@@ -1,0 +1,162 @@
+[
+  {
+    "id": "lcms_raw_peak_detection",
+    "purpose": "workflow",
+    "query": "LC-MS mzML untargeted peak detection centWave parameter workflow",
+    "filters": {"platform": "lcms", "data_stage": "converted", "analysis_stage": "feature_detection"},
+    "relevant_sources": ["XCMS", "MZMine"],
+    "forbidden_terms": ["MRI", "EEG", "RNA-seq"]
+  },
+  {
+    "id": "peak_table_skip_detection",
+    "purpose": "workflow",
+    "query": "LC-MS peak table normalization statistical analysis skip raw peak detection",
+    "filters": {"platform": "lcms", "data_stage": "peak_table", "analysis_stage": "normalization"},
+    "relevant_sources": ["metaX", "MetNormalizer", "quality_control"],
+    "forbidden_terms": ["EEG", "MRI"]
+  },
+  {
+    "id": "missing_value_imputation",
+    "purpose": "method",
+    "query": "metabolomics feature table missing value imputation MissForest kNN",
+    "filters": {"data_stage": "peak_table", "analysis_stage": "missing_value_imputation"},
+    "relevant_sources": ["MissForest", "kNN", "Bayesian_PCA"],
+    "forbidden_terms": ["genotype imputation", "MRI"]
+  },
+  {
+    "id": "batch_correction_qc",
+    "purpose": "method",
+    "query": "metabolomics QC sample batch effect correction signal drift",
+    "filters": {"data_stage": "peak_table", "analysis_stage": "batch_correction"},
+    "relevant_sources": ["WaveICA", "MetNormalizer", "MetaboGroupS", "quality_control"],
+    "forbidden_terms": ["X-ray", "EEG"]
+  },
+  {
+    "id": "pca_statistics",
+    "purpose": "method",
+    "query": "metabolomics PCA score plot quality control group separation statistical analysis",
+    "filters": {"data_stage": "normalized_table", "analysis_stage": "statistical_analysis"},
+    "relevant_sources": ["metaX", "mixOmics", "SIMCA", "figure_catalog"],
+    "forbidden_terms": ["proteomics only", "MRI"]
+  },
+  {
+    "id": "differential_volcano",
+    "purpose": "figure",
+    "query": "metabolomics volcano plot log2 fold change adjusted p value figure",
+    "filters": {"data_stage": "differential_table", "analysis_stage": "differential_analysis"},
+    "relevant_sources": ["figure_catalog", "figure_index", "MetaboAnalyst"],
+    "forbidden_terms": ["MRI", "EEG"]
+  },
+  {
+    "id": "heatmap_figure",
+    "purpose": "figure",
+    "query": "differential metabolites clustered heatmap samples groups figure caption",
+    "filters": {"data_stage": "differential_table", "analysis_stage": "visualization"},
+    "relevant_sources": ["figure_catalog", "figure_index"],
+    "forbidden_terms": ["X-ray", "EEG"]
+  },
+  {
+    "id": "pathway_bubble",
+    "purpose": "figure",
+    "query": "metabolomics pathway enrichment bubble dot plot adjusted p value impact",
+    "filters": {"data_stage": "enrichment_table", "analysis_stage": "pathway_analysis"},
+    "relevant_sources": ["figure_catalog", "mummichog", "MetaboAnalyst", "KEGG"],
+    "forbidden_terms": ["MRI", "EEG"]
+  },
+  {
+    "id": "gnps_network",
+    "purpose": "workflow",
+    "query": "LC-MS MS/MS MGF GNPS feature based molecular networking cosine matched peaks",
+    "filters": {"platform": "lcms", "data_stage": "msms_spectra", "analysis_stage": "network_analysis"},
+    "relevant_sources": ["GNPS", "FBMN", "MolNetEnhancer"],
+    "forbidden_terms": ["MRI", "RNA-seq"]
+  },
+  {
+    "id": "spectral_library_matching",
+    "purpose": "method",
+    "query": "MS/MS spectral library matching cosine spectral entropy metabolite annotation",
+    "filters": {"data_stage": "msms_spectra", "analysis_stage": "library_matching"},
+    "relevant_sources": ["Cosine", "Spectral_entropy", "Spec2Vec", "MS2DeepScore"],
+    "forbidden_terms": ["MRI", "EEG"]
+  },
+  {
+    "id": "gcms_deconvolution",
+    "purpose": "workflow",
+    "query": "GC-MS EI deconvolution retention index library matching workflow",
+    "filters": {"platform": "gcms", "data_stage": "raw", "analysis_stage": "feature_detection"},
+    "relevant_sources": ["MZMine", "OpenMS", "literature_summary"],
+    "forbidden_terms": ["LC-MS only", "MRI"]
+  },
+  {
+    "id": "nmr_workflow",
+    "purpose": "workflow",
+    "query": "NMR metabolomics spectrum peak integration normalization multivariate analysis",
+    "filters": {"platform": "nmr", "data_stage": "raw", "analysis_stage": "workflow"},
+    "relevant_sources": ["literature_summary", "data_preprocess_statistic_analysis"],
+    "forbidden_terms": ["X-ray", "EEG"]
+  },
+  {
+    "id": "hmdb_annotation",
+    "purpose": "method",
+    "query": "accurate mass retention time MS/MS HMDB metabolite annotation confidence",
+    "filters": {"data_stage": "feature_table", "analysis_stage": "annotation"},
+    "relevant_sources": ["HMDB", "mzAnnotation", "MS-Finder"],
+    "forbidden_terms": ["MRI", "EEG"]
+  },
+  {
+    "id": "kegg_enrichment",
+    "purpose": "method",
+    "query": "identified metabolites KEGG pathway enrichment multiple testing correction",
+    "filters": {"data_stage": "annotated_table", "analysis_stage": "pathway_analysis"},
+    "relevant_sources": ["KEGG", "MetaboAnalyst", "mummichog"],
+    "forbidden_terms": ["MRI", "EEG"]
+  },
+  {
+    "id": "qc_acceptance",
+    "purpose": "parameter",
+    "query": "LC-MS pooled QC RSD acceptance threshold metabolomics feature filtering",
+    "filters": {"platform": "lcms", "data_stage": "peak_table", "analysis_stage": "quality_control"},
+    "relevant_sources": ["quality_control_standards", "metaX", "MetNormalizer"],
+    "forbidden_terms": ["MRI", "EEG"]
+  },
+  {
+    "id": "oplsda_validation",
+    "purpose": "parameter",
+    "query": "OPLS-DA permutation test cross validation metabolomics overfitting",
+    "filters": {"data_stage": "normalized_table", "analysis_stage": "statistical_analysis"},
+    "relevant_sources": ["SIMCA", "mixOmics", "figure_catalog"],
+    "forbidden_terms": ["MRI", "EEG"]
+  },
+  {
+    "id": "targeted_quantification",
+    "purpose": "workflow",
+    "query": "targeted LC-MS metabolite quantification calibration curve internal standard QC",
+    "filters": {"platform": "lcms", "data_stage": "peak_table", "analysis_stage": "quantification"},
+    "relevant_sources": ["literature_summary", "quality_control_standards"],
+    "forbidden_terms": ["MRI", "EEG"]
+  },
+  {
+    "id": "mummichog_unannotated",
+    "purpose": "method",
+    "query": "mummichog pathway prediction significant m/z features without metabolite identification",
+    "filters": {"data_stage": "differential_features", "analysis_stage": "pathway_analysis"},
+    "relevant_sources": ["mummichog"],
+    "forbidden_terms": ["MRI", "EEG"]
+  },
+  {
+    "id": "report_interpretation",
+    "purpose": "interpretation",
+    "query": "metabolomics report biological interpretation limitations pathway evidence",
+    "filters": {"data_stage": "analysis_results", "analysis_stage": "reporting"},
+    "relevant_sources": ["biological_interpretation_guide", "literature_summary"],
+    "forbidden_terms": ["MRI", "EEG"]
+  },
+  {
+    "id": "figure_caption_statistics",
+    "purpose": "figure",
+    "query": "scientific figure caption sample size statistical test adjusted p value metabolomics",
+    "filters": {"data_stage": "analysis_results", "analysis_stage": "reporting"},
+    "relevant_sources": ["figure_catalog", "figure_index"],
+    "forbidden_terms": ["MRI", "EEG"]
+  }
+]

@@ -1,0 +1,314 @@
+[
+  {
+    "id": "positive_1",
+    "purpose": "method",
+    "query": "XCMS 峰宽 peakwidth centWave",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "feature_detection"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "RESOURCE:xcms"
+    ]
+  },
+  {
+    "id": "positive_2",
+    "purpose": "method",
+    "query": "XCMS 保留时间对齐 Obiwarp reference FILE INDEX",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "peak_alignment"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "RESOURCE:xcms_alignment"
+    ]
+  },
+  {
+    "id": "positive_3",
+    "purpose": "method",
+    "query": "MZmine ADAP 噪声 minimum absolute height",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "feature_detection"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "RESOURCE:mzmine_processing"
+    ]
+  },
+  {
+    "id": "positive_4",
+    "purpose": "parameter",
+    "query": "kNN 插补 donor samples nearest neighboring samples",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "missing_value_imputation"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "RESOURCE:knn"
+    ]
+  },
+  {
+    "id": "positive_5",
+    "purpose": "method",
+    "query": "PCA centered not scaled 中心化 缩放",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "statistical_analysis"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "RESOURCE:pca"
+    ]
+  },
+  {
+    "id": "positive_6",
+    "purpose": "method",
+    "query": "ropls 成分选择 independent outer held-out Q2",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "statistical_analysis"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "RESOURCE:ropls_validation"
+    ]
+  },
+  {
+    "id": "positive_7",
+    "purpose": "method",
+    "query": "library matching 谱库 precursor fragment cosine",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "library_matching"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "RESOURCE:library_matching"
+    ]
+  },
+  {
+    "id": "positive_8",
+    "purpose": "method",
+    "query": "QC ddof=1 standard deviation positive mean",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "quality_control"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "RESOURCE:qc_diagnostics"
+    ]
+  },
+  {
+    "id": "positive_9",
+    "purpose": "workflow",
+    "query": "非靶向液相质谱 分析流程 MS1 matrix MS2",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": ""
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "MOA:lcms_workflow"
+    ]
+  },
+  {
+    "id": "positive_10",
+    "purpose": "workflow",
+    "query": "矩阵统计流程 fold_preprocessing component seed",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "statistical_analysis"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "MOA:statistics_workflow"
+    ]
+  },
+  {
+    "id": "positive_11",
+    "purpose": "workflow",
+    "query": "谱图流程 feature SCANS networking",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "network_analysis"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "MOA:spectral_workflow"
+    ]
+  },
+  {
+    "id": "positive_12",
+    "purpose": "workflow",
+    "query": "论文参数配置 not_reported ParameterEvidence tool_parameters",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": ""
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "MOA:parameter_workflow"
+    ]
+  },
+  {
+    "id": "positive_13",
+    "purpose": "figure",
+    "query": "主成分图 PCA score variance centering",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "statistical_analysis"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "MOA:pca_figure"
+    ]
+  },
+  {
+    "id": "positive_14",
+    "purpose": "figure",
+    "query": "火山图 volcano effect size adjusted-p full background",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "statistical_analysis"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "MOA:volcano_figure"
+    ]
+  },
+  {
+    "id": "positive_15",
+    "purpose": "figure",
+    "query": "网络图 spectral similarity edges causal",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "network_analysis"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "MOA:network_figure"
+    ]
+  },
+  {
+    "id": "positive_16",
+    "purpose": "figure",
+    "query": "热图 row-scaled display feature identity",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "statistical_analysis"
+    },
+    "annotation_version": 2,
+    "answerable": true,
+    "relevant_source_ids": [
+      "MOA:heatmap_figure"
+    ]
+  },
+  {
+    "id": "negative_1",
+    "purpose": "method",
+    "query": "XCMS centWave peakwidth",
+    "filters": {
+      "platform": "gcms",
+      "analysis_stage": "feature_detection"
+    },
+    "annotation_version": 2,
+    "answerable": false
+  },
+  {
+    "id": "negative_2",
+    "purpose": "workflow",
+    "query": "LC-MS workflow",
+    "filters": {
+      "platform": "nmr",
+      "analysis_stage": ""
+    },
+    "annotation_version": 2,
+    "answerable": false
+  },
+  {
+    "id": "negative_3",
+    "purpose": "figure",
+    "query": "PCA score plot",
+    "filters": {
+      "platform": "gcms",
+      "analysis_stage": "statistical_analysis"
+    },
+    "annotation_version": 2,
+    "answerable": false
+  },
+  {
+    "id": "negative_4",
+    "purpose": "method",
+    "query": "KNOWLEDGE_UNAVAILABLE_TOKEN_X73",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": ""
+    },
+    "annotation_version": 2,
+    "answerable": false
+  },
+  {
+    "id": "negative_5",
+    "purpose": "workflow",
+    "query": "UNKNOWN_WORKFLOW_Z91",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": ""
+    },
+    "annotation_version": 2,
+    "answerable": false
+  },
+  {
+    "id": "negative_6",
+    "purpose": "figure",
+    "query": "UNKNOWN_FIGURE_Z91",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": ""
+    },
+    "annotation_version": 2,
+    "answerable": false
+  },
+  {
+    "id": "negative_7",
+    "purpose": "method",
+    "query": "centWave peakwidth",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "data_conversion"
+    },
+    "annotation_version": 2,
+    "answerable": false
+  },
+  {
+    "id": "negative_8",
+    "purpose": "figure",
+    "query": "PCA score plot",
+    "filters": {
+      "platform": "lcms",
+      "analysis_stage": "data_conversion"
+    },
+    "annotation_version": 2,
+    "answerable": false
+  }
+]

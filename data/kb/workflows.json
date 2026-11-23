@@ -1,0 +1,1261 @@
+[
+  {
+    "name": "LC-MS 非靶向代谢组学",
+    "domains": [
+      "LC-MS",
+      "Liquid Chromatography",
+      "non-targeted",
+      "untargeted",
+      "undirected"
+    ],
+    "keywords": [
+      "peak detection",
+      "XCMS",
+      "retention time",
+      "feature detection",
+      "alignment",
+      "annotation",
+      "MZMine"
+    ],
+    "description": "LC-MS 非靶向代谢组学经典流程：原始质谱数据预处理、峰检测与对齐、峰表提取、代谢物注释、统计分析与差异代谢物。",
+    "steps": [
+      "数据预处理: 峰检测、保留时间校正、峰对齐 (XCMS/MZMine)",
+      "峰表提取: 得到 feature × sample 的强度矩阵",
+      "数据归一化: QC 校正 + 总强度/内标归一化",
+      "统计分析: 主成分分析(PCA)、正交偏最小二乘判别(OPLS-DA)",
+      "差异代谢物筛选: VIP + 显著性检验",
+      "代谢物注释: 数据库匹配 (HMDB/KEGG/METLIN)",
+      "通路分析并绘图"
+    ],
+    "known_tools": [
+      "xcms",
+      "MZMine",
+      "MetaboAnalyst",
+      "CAMERA",
+      "R"
+    ],
+    "step_tools": [
+      "xcms",
+      "xcms",
+      "R",
+      "ropls",
+      "R",
+      "CAMERA",
+      "MetaboAnalyst"
+    ],
+    "tool_units": {
+      "xcms": {
+        "role": "峰检测、保留时间校正、峰对齐，输出 feature×sample 峰表",
+        "executor": "python tools/xcms_run.py",
+        "inputs": [
+          {
+            "name": "raw_files",
+            "type": "dir|mzML/mzXML",
+            "desc": "原始质谱文件目录，支持 mzML/mzXML"
+          },
+          {
+            "name": "sample_groups",
+            "type": "csv",
+            "desc": "样本分组表(sample, condition)"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "peak_table",
+            "type": "csv",
+            "desc": "feature×sample 强度矩阵"
+          },
+          {
+            "name": "peak_metadata",
+            "type": "csv",
+            "desc": "每个feature的m/z、RT、峰宽"
+          }
+        ],
+        "params": [
+          {
+            "name": "ppm",
+            "default": 15,
+            "type": "float",
+            "desc": "质量公差(ppm)"
+          },
+          {
+            "name": "peakwidth",
+            "default": [
+              5,
+              20
+            ],
+            "type": "list",
+            "desc": "峰宽范围(秒)"
+          },
+          {
+            "name": "snthresh",
+            "default": 10,
+            "type": "float",
+            "desc": "信噪比阈值"
+          },
+          {
+            "name": "bw",
+            "default": 0.25,
+            "type": "float",
+            "desc": "对齐带宽(分钟)"
+          },
+          {
+            "name": "mzgap",
+            "default": 0.25,
+            "type": "float",
+            "desc": "m/z 分组间隙"
+          },
+          {
+            "name": "method",
+            "default": "centWave",
+            "type": "str",
+            "desc": "峰检测算法"
+          }
+        ],
+        "skill": "tools/xcms/SKILL.md"
+      },
+      "MZMine": {
+        "role": "LC-MS 峰检测/去卷积/对齐（图形界面或命令行批量）",
+        "executor": "python tools/mzmine_batch.py",
+        "inputs": [
+          {
+            "name": "raw_files",
+            "type": "dir|mzML",
+            "desc": "原始质谱文件"
+          },
+          {
+            "name": "batch_xml",
+            "type": "xml",
+            "desc": "MZMine 批处理流程定义"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "peak_list",
+            "type": "csv",
+            "desc": "对齐后峰表"
+          },
+          {
+            "name": "aligned_gnps",
+            "type": "csv",
+            "desc": "GNPS 格式导出(可选)"
+          }
+        ],
+        "params": [
+          {
+            "name": "mz_tol",
+            "default": 10,
+            "type": "float",
+            "desc": "m/z 容差(ppm)"
+          },
+          {
+            "name": "rt_tol",
+            "default": 0.1,
+            "type": "float",
+            "desc": "保留时间容差(分钟)"
+          },
+          {
+            "name": "min_intensity",
+            "default": 10000.0,
+            "type": "float",
+            "desc": "最小峰强度"
+          }
+        ],
+        "skill": "tools/MZMine/SKILL.md"
+      },
+      "CAMERA": {
+        "role": "feature 注释：加合物、同位素、去重与分组",
+        "executor": "python tools/camera_run.py",
+        "inputs": [
+          {
+            "name": "peak_table",
+            "type": "csv",
+            "desc": "xcms 峰表"
+          },
+          {
+            "name": "peak_metadata",
+            "type": "csv",
+            "desc": "m/z与RT信息"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "annotated_features",
+            "type": "csv",
+            "desc": "含加合物/同位素分组标注"
+          }
+        ],
+        "params": [
+          {
+            "name": "cor_eic_th",
+            "default": 0.75,
+            "type": "float",
+            "desc": "EIC相关阈值"
+          },
+          {
+            "name": "cor_rt_th",
+            "default": 0.5,
+            "type": "float",
+            "desc": "RT相关阈值"
+          },
+          {
+            "name": "max_iso",
+            "default": 4,
+            "type": "int",
+            "desc": "最大同位素数"
+          }
+        ],
+        "skill": "tools/CAMERA/SKILL.md"
+      },
+      "ropls": {
+        "role": "PCA 与 OPLS-DA 判别分析，输出得分图与 VIP",
+        "executor": "python tools/ropls_run.py",
+        "inputs": [
+          {
+            "name": "peak_table",
+            "type": "csv",
+            "desc": "归一化峰表"
+          },
+          {
+            "name": "sample_groups",
+            "type": "csv",
+            "desc": "样本分组"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "scores",
+            "type": "csv",
+            "desc": "PCA/OPLS-DA得分"
+          },
+          {
+            "name": "vip",
+            "type": "csv",
+            "desc": "VIP值"
+          },
+          {
+            "name": "scores_plot",
+            "type": "png",
+            "desc": "得分图"
+          }
+        ],
+        "params": [
+          {
+            "name": "n_pred",
+            "default": 1,
+            "type": "int",
+            "desc": "预测分量数"
+          },
+          {
+            "name": "scale",
+            "default": "pareto",
+            "type": "str",
+            "desc": "缩放方式"
+          },
+          {
+            "name": "crossval",
+            "default": "7-fold",
+            "type": "str",
+            "desc": "交叉验证方式"
+          }
+        ],
+        "skill": "tools/ropls/SKILL.md"
+      }
+    }
+  },
+  {
+    "name": "GC-MS 代谢组学",
+    "domains": [
+      "GC-MS",
+      "Gas Chromatography",
+      "Volatile",
+      "derivatization"
+    ],
+    "keywords": [
+      "mass spectrum",
+      "derivatization",
+      "compound identification",
+      "Fiehn",
+      "chromatogram"
+    ],
+    "description": "GC-MS 代谢组学：谱图预处理、峰检测与反卷积、谱库匹配鉴定、相对定量、统计比较。",
+    "steps": [
+      "数据导入与谱图预处理",
+      "峰检测、反卷积与峰对齐",
+      "质谱谱库匹配鉴定化合物",
+      "相对定量与归一化",
+      "统计分析与差异比较",
+      "结果汇总与质控报告"
+    ],
+    "known_tools": [
+      "MS-DIAL",
+      "Chromatof",
+      "Agilent MassHunter",
+      "NIST",
+      "AMDIS"
+    ],
+    "step_tools": [
+      "MS-DIAL",
+      "MS-DIAL",
+      "NIST",
+      "R",
+      "MetaboAnalyst",
+      "R"
+    ],
+    "tool_units": {
+      "MS-DIAL": {
+        "role": "GC-MS 峰检测、反卷积、对齐（也可用于 LC-MS）",
+        "executor": "python tools/msdial_batch.py",
+        "inputs": [
+          {
+            "name": "raw_files",
+            "type": "dir|abf",
+            "desc": "原始数据(建议转 abf 格式)"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "peak_area",
+            "type": "csv",
+            "desc": "峰面积矩阵"
+          },
+          {
+            "name": "ms_export",
+            "type": "txt/msp",
+            "desc": "质谱导出(msp)供谱库匹配"
+          }
+        ],
+        "params": [
+          {
+            "name": "min_peak_height",
+            "default": 1000,
+            "type": "float",
+            "desc": "最小峰高"
+          },
+          {
+            "name": "smoothing",
+            "default": "linear weighted moving average",
+            "type": "str",
+            "desc": "平滑方法"
+          },
+          {
+            "name": "mass_range",
+            "default": [
+              85,
+              600
+            ],
+            "type": "list",
+            "desc": "采集质量范围"
+          }
+        ],
+        "skill": "tools/MS-DIAL/SKILL.md"
+      },
+      "NIST": {
+        "role": "质谱谱库匹配鉴定化合物",
+        "executor": "python tools/nist_match.py",
+        "inputs": [
+          {
+            "name": "ms_export",
+            "type": "msp",
+            "desc": "待匹配质谱"
+          },
+          {
+            "name": "nist_library",
+            "type": "dir",
+            "desc": "NIST 谱库路径"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "identification",
+            "type": "csv",
+            "desc": "化合物名+匹配得分"
+          }
+        ],
+        "params": [
+          {
+            "name": "similarity_threshold",
+            "default": 70,
+            "type": "float",
+            "desc": "匹配相似度阈值(%)"
+          },
+          {
+            "name": "top_hits",
+            "default": 3,
+            "type": "int",
+            "desc": "每峰保留候选数"
+          }
+        ],
+        "skill": "tools/NIST/SKILL.md"
+      },
+      "AMDIS": {
+        "role": "GC-MS 反卷积与谱库匹配",
+        "executor": "python tools/amdis_batch.py",
+        "inputs": [
+          {
+            "name": "raw_files",
+            "type": "dir|netCDF",
+            "desc": "原始数据(netCDF)"
+          },
+          {
+            "name": "library",
+            "type": "msl",
+            "desc": "谱库文件"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "report",
+            "type": "txt",
+            "desc": "反卷积与匹配报告"
+          }
+        ],
+        "params": [
+          {
+            "name": "component_width",
+            "default": 12,
+            "type": "int",
+            "desc": "组分宽度(scan)"
+          },
+          {
+            "name": "resolution",
+            "default": "medium",
+            "type": "str",
+            "desc": "分辨率档位"
+          }
+        ],
+        "skill": "tools/AMDIS/SKILL.md"
+      }
+    }
+  },
+  {
+    "name": "NMR 代谢组学",
+    "domains": [
+      "NMR",
+      "Nuclear Magnetic Resonance",
+      "1H-NMR"
+    ],
+    "keywords": [
+      "proton",
+      "peaks",
+      "binning",
+      "bucketing",
+      "spectra",
+      "Chenomx"
+    ],
+    "description": "NMR 代谢组学流程: 谱图读取、谱峰 bin/bucket、基线校正、归一化、统计分析与代谢物归属。",
+    "steps": [
+      "NMR 自由感应衰减(FID)数据/谱图读取",
+      "谱图预处理: 相位/基线/漂移校正",
+      "谱图分段(binning)与归一化",
+      "多变量统计: PCA/PLS-DA/OPLS-DA",
+      "代谢物归属 (标准品谱库)",
+      "结果可视化"
+    ],
+    "known_tools": [
+      "Chenomun",
+      "MNova",
+      "Matlab",
+      "MetaboAnalyst",
+      "rNMR"
+    ],
+    "step_tools": [
+      "MNova",
+      "MNova",
+      "Matlab",
+      "MetaboAnalyst",
+      "Chenomun",
+      "MetaboAnalyst"
+    ],
+    "tool_units": {
+      "MNova": {
+        "role": "NMR 谱图预处理：相位/基线校正、对齐",
+        "executor": "python tools/mnova_batch.py",
+        "inputs": [
+          {
+            "name": "fid_files",
+            "type": "dir|fid/fid",
+            "desc": "原始 FID 数据"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "spectra",
+            "type": "csv",
+            "desc": "处理后谱图(ppm, intensity)"
+          }
+        ],
+        "params": [
+          {
+            "name": "phasing",
+            "default": "automatic",
+            "type": "str",
+            "desc": "相位校正方式"
+          },
+          {
+            "name": "baseline_correction",
+            "default": "polynomial",
+            "type": "str",
+            "desc": "基线校正方法"
+          },
+          {
+            "name": "reference_ppm",
+            "default": 0.0,
+            "type": "float",
+            "desc": "化学位移参考"
+          }
+        ],
+        "skill": "tools/MNova/SKILL.md"
+      },
+      "Chenomun": {
+        "role": "代谢物归属与定量（标准品谱库）",
+        "executor": "python tools/chenomx_profile.py",
+        "inputs": [
+          {
+            "name": "spectra",
+            "type": "csv",
+            "desc": "处理后谱图"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "concentrations",
+            "type": "csv",
+            "desc": "代谢物浓度表"
+          }
+        ],
+        "params": [
+          {
+            "name": "library",
+            "default": "default",
+            "type": "str",
+            "desc": "目标谱库"
+          },
+          {
+            "name": "quant_method",
+            "default": "fit",
+            "type": "str",
+            "desc": "定量方式"
+          }
+        ],
+        "skill": "tools/Chenomun/SKILL.md"
+      },
+      "rNMR": {
+        "role": "NMR 谱可视化与交互式 binning",
+        "executor": "python tools/rnmr_bin.py",
+        "inputs": [
+          {
+            "name": "spectra",
+            "type": "csv",
+            "desc": "谱图数据"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "binned_table",
+            "type": "csv",
+            "desc": "bin×sample 表"
+          }
+        ],
+        "params": [
+          {
+            "name": "bin_width",
+            "default": 0.02,
+            "type": "float",
+            "desc": "bin 宽度(ppm)"
+          }
+        ],
+        "skill": "tools/rNMR/SKILL.md"
+      }
+    }
+  },
+  {
+    "name": "靶向代谢组学",
+    "domains": [
+      "targeted",
+      "quantitative",
+      "MRM",
+      "三重四极杆",
+      "QqQ"
+    ],
+    "keywords": [
+      "multiple reaction monitoring",
+      "standard curve",
+      "QC",
+      "tissue quantification",
+      "IS"
+    ],
+    "description": "靶向代谢组学:建立标准曲线、内标校正、多反应监测(MRM)定量、质量控制(QC)，得到目标代谢物绝对/半定量浓度。",
+    "steps": [
+      "化合物与方法准备: MRM 通道、标曲",
+      "样品进样与采集: 数据采集",
+      "峰面积积分与标曲拟合",
+      "内标校正与浓度计算",
+      "QC 评估与批次校正",
+      "结果表输出并绘图"
+    ],
+    "known_tools": [
+      "MassHunter",
+      "Xcalibur",
+      "Analyst",
+      "MultiObserv",
+      "Skyline"
+    ],
+    "step_tools": [
+      "Skyline",
+      "Skyline",
+      "Skyline",
+      "R",
+      "R",
+      "MetaboAnalyst"
+    ],
+    "tool_units": {
+      "Skyline": {
+        "role": "MRM 峰面积积分、标曲拟合、内标校正",
+        "executor": "python tools/skyline_process.py",
+        "inputs": [
+          {
+            "name": "raw_files",
+            "type": "dir|raw",
+            "desc": "靶向采集数据"
+          },
+          {
+            "name": "method_template",
+            "type": "sky",
+            "desc": "Skyline 方法模板(含MRM通道)"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "areas",
+            "type": "csv",
+            "desc": "各峰面积/内标比"
+          },
+          {
+            "name": "concentrations",
+            "type": "csv",
+            "desc": "校正后浓度"
+          }
+        ],
+        "params": [
+          {
+            "name": "calibration_model",
+            "default": "linear",
+            "type": "str",
+            "desc": "标曲模型"
+          },
+          {
+            "name": "is_normalization",
+            "default": true,
+            "type": "bool",
+            "desc": "是否内标校正"
+          }
+        ],
+        "skill": "tools/Skyline/SKILL.md"
+      },
+      "MultiObserv": {
+        "role": "多组学数据处理与可视化",
+        "executor": "python tools/multiomics_plot.py",
+        "inputs": [
+          {
+            "name": "data_table",
+            "type": "csv",
+            "desc": "浓度/峰表"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "plots",
+            "type": "png",
+            "desc": "图表输出"
+          }
+        ],
+        "params": [
+          {
+            "name": "plot_type",
+            "default": "heatmap",
+            "type": "str",
+            "desc": "图表类型"
+          }
+        ],
+        "skill": "tools/MultiObserv/SKILL.md"
+      }
+    }
+  },
+  {
+    "name": "代谢组学统计与差异分析",
+    "domains": [
+      "statistics",
+      "differential",
+      "PCA",
+      "OPLS-DA",
+      "ANOVA"
+    ],
+    "keywords": [
+      "volance plot",
+      "heatmap",
+      "VIP",
+      "fold change",
+      "FDR",
+      "pathway",
+      "enrichment"
+    ],
+    "description": "代谢组学下游统计分析: 数据归一化、单变量差异检验、多变量判别分析(PCA/OPLS-DA)、差异代谢物筛选、通路富集分析及可视化。",
+    "steps": [
+      "数据质量检查与归一化",
+      "单变量分析: t检验/Wilcoxon/ANOVA + FDR 校正",
+      "多变量分析: PCA + OPLS-DA",
+      "差异代谢物筛选: 结合 VIP 与 fold change、显著性",
+      "通路富集: 基于差异代谢物映射通路的富集",
+      "可视化: 火山图/热图/PCA散点/通路气泡图"
+    ],
+    "known_tools": [
+      "MetaboAnalyst",
+      "scipy",
+      "rocca",
+      "R",
+      "Python"
+    ],
+    "step_tools": [
+      "scipy",
+      "scipy",
+      "ropls",
+      "scipy",
+      "MetaboAnalyst",
+      "matplotlib"
+    ],
+    "tool_units": {
+      "scipy": {
+        "role": "单变量统计: t检验/Wilcoxon/ANOVA + FDR 校正",
+        "executor": "python tools/stats_univariate.py",
+        "inputs": [
+          {
+            "name": "peak_table",
+            "type": "csv",
+            "desc": "归一化峰表"
+          },
+          {
+            "name": "sample_groups",
+            "type": "csv",
+            "desc": "分组信息"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "pvals",
+            "type": "csv",
+            "desc": "p值/FDR 表"
+          }
+        ],
+        "params": [
+          {
+            "name": "test",
+            "default": "t-test",
+            "type": "str",
+            "desc": "检验方法"
+          },
+          {
+            "name": "fdr",
+            "default": "BH",
+            "type": "str",
+            "desc": "多重检验校正"
+          },
+          {
+            "name": "alpha",
+            "default": 0.05,
+            "type": "float",
+            "desc": "显著性阈值"
+          }
+        ],
+        "skill": "tools/scipy/SKILL.md"
+      },
+      "MetaboAnalyst": {
+        "role": "通路富集、统计整合与可视化",
+        "executor": "python tools/metaboanalyst_upload.py",
+        "inputs": [
+          {
+            "name": "diff_metabolites",
+            "type": "csv",
+            "desc": "差异代谢物(KEGG/HMDB ID)"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "pathway_results",
+            "type": "csv",
+            "desc": "富集通路表"
+          },
+          {
+            "name": "bubble_plot",
+            "type": "png",
+            "desc": "通路气泡图"
+          }
+        ],
+        "params": [
+          {
+            "name": "org",
+            "default": "hsa",
+            "type": "str",
+            "desc": "物种(如 hsa/mmus)"
+          },
+          {
+            "name": "enrich_method",
+            "default": "hypergeometric",
+            "type": "str",
+            "desc": "富集方法"
+          }
+        ],
+        "skill": "tools/MetaboAnalyst/SKILL.md"
+      },
+      "matplotlib": {
+        "role": "可视化: 火山图/热图/PCA散点/通路气泡图",
+        "executor": "python tools/plot_results.py",
+        "inputs": [
+          {
+            "name": "stats_results",
+            "type": "csv",
+            "desc": "统计结果"
+          },
+          {
+            "name": "scores",
+            "type": "csv",
+            "desc": "PCA/OPLS得分"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "volcano",
+            "type": "png",
+            "desc": "火山图"
+          },
+          {
+            "name": "heatmap",
+            "type": "png",
+            "desc": "热图"
+          },
+          {
+            "name": "pca_plot",
+            "type": "png",
+            "desc": "PCA散点图"
+          },
+          {
+            "name": "pathway_bubble",
+            "type": "png",
+            "desc": "通路气泡图"
+          }
+        ],
+        "params": [
+          {
+            "name": "fc_threshold",
+            "default": 1.5,
+            "type": "float",
+            "desc": "倍数变化阈值"
+          },
+          {
+            "name": "color_map",
+            "default": "RdYlBu",
+            "type": "str",
+            "desc": "热图配色"
+          }
+        ],
+        "skill": "tools/matplotlib/SKILL.md"
+      }
+    }
+  },
+  {
+    "name": "LC-MS 非靶向代谢组学（纯代码可执行）",
+    "domains": [
+      "LC-MS",
+      "untargeted",
+      "non-targeted"
+    ],
+    "keywords": [
+      "xcms",
+      "peak detection",
+      "alignment",
+      "differential",
+      "PCA",
+      "pathway"
+    ],
+    "description": "完整可复现的 LC-MS 非靶向流程：峰检测对齐→TIC归一化→差异检验(BH-FDR)→PCA/OPLS-DA→出图→通路富集。全程纯 Python 工具。",
+    "known_tools": [
+      "xcms_cli",
+      "norm",
+      "diff_stats",
+      "opls",
+      "plots",
+      "pathway"
+    ],
+    "tool_units": {
+      "xcms_cli": {
+        "role": "峰检测+对齐",
+        "executor": "python tools/xcms_cli.py",
+        "inputs": [
+          {
+            "name": "in-dir",
+            "type": "dir"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "peak_table",
+            "type": "csv"
+          }
+        ],
+        "params": [
+          {
+            "name": "snthresh",
+            "default": 10
+          },
+          {
+            "name": "peakwidth",
+            "default": "3,25"
+          },
+          {
+            "name": "bw",
+            "default": 0.25
+          }
+        ],
+        "skill": "tools/xcms_cli/SKILL.md"
+      },
+      "norm": {
+        "role": "TIC归一化",
+        "executor": "python tools/norm.py",
+        "inputs": [
+          {
+            "name": "peak_table",
+            "type": "csv"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "norm_table",
+            "type": "csv"
+          }
+        ],
+        "params": [
+          {
+            "name": "method",
+            "default": "tic"
+          }
+        ],
+        "skill": "tools/norm/SKILL.md"
+      },
+      "diff_stats": {
+        "role": "单变量差异检验+BH-FDR",
+        "executor": "python tools/diff_stats.py",
+        "inputs": [
+          {
+            "name": "norm_table",
+            "type": "csv"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "diff",
+            "type": "csv"
+          }
+        ],
+        "params": [
+          {
+            "name": "test",
+            "default": "wilcoxon"
+          },
+          {
+            "name": "alpha",
+            "default": 0.05
+          }
+        ],
+        "skill": "tools/diff_stats/SKILL.md"
+      },
+      "opls": {
+        "role": "PCA/OPLS-DA+VIP",
+        "executor": "python tools/opls.py",
+        "inputs": [
+          {
+            "name": "norm_table",
+            "type": "csv"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "scores/vip",
+            "type": "csv"
+          }
+        ],
+        "params": [
+          {
+            "name": "scale",
+            "default": "pareto"
+          }
+        ],
+        "skill": "tools/opls/SKILL.md"
+      },
+      "plots": {
+        "role": "火山图/热图",
+        "executor": "python tools/plots.py",
+        "inputs": [
+          {
+            "name": "diff",
+            "type": "csv"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "png",
+            "type": "png"
+          }
+        ],
+        "params": [
+          {
+            "name": "fc",
+            "default": 1.5
+          }
+        ],
+        "skill": "tools/plots/SKILL.md"
+      },
+      "pathway": {
+        "role": "通路富集(超几何，KEGG 真实库)",
+        "executor": "python tools/pathway.py",
+        "inputs": [
+          {
+            "name": "diff_metabs",
+            "type": "txt"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "pathway",
+            "type": "csv"
+          }
+        ],
+        "params": [
+          {
+            "name": "background",
+            "default": 2000
+          },
+          {
+            "name": "species",
+            "default": "hsa",
+            "desc": "KEGG 物种代码，真实通路库"
+          },
+          {
+            "name": "cache",
+            "default": "data/kegg_cache",
+            "desc": "KEGG 缓存目录(断点续传)"
+          }
+        ],
+        "skill": "tools/pathway/SKILL.md"
+      }
+    }
+  },
+  {
+    "name": "GC-MS 非靶向代谢组学（纯代码可执行）",
+    "domains": [
+      "GC-MS",
+      "untargeted"
+    ],
+    "keywords": [
+      "deconvolution",
+      "spectral",
+      "library match",
+      "TIC"
+    ],
+    "description": "GC-MS 非靶向流程：去卷积→谱库匹配→归一化→差异检验→出图。",
+    "known_tools": [
+      "deconv_gc",
+      "libmatch",
+      "norm",
+      "diff_stats",
+      "plots"
+    ],
+    "tool_units": {
+      "deconv_gc": {
+        "role": "去卷积+特征表",
+        "executor": "python tools/deconv_gc.py",
+        "inputs": [
+          {
+            "name": "in_dir",
+            "type": "dir"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "gc_features",
+            "type": "csv"
+          }
+        ],
+        "params": [
+          {
+            "name": "snthresh",
+            "default": 10
+          },
+          {
+            "name": "peakwidth",
+            "default": "30,90"
+          }
+        ],
+        "skill": "tools/deconv_gc/SKILL.md"
+      },
+      "libmatch": {
+        "role": "谱库匹配(真实 MSP)",
+        "executor": "python tools/libmatch.py",
+        "inputs": [
+          {
+            "name": "gc_features",
+            "type": "csv"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "libmatch",
+            "type": "csv"
+          }
+        ],
+        "params": [
+          {
+            "name": "threshold",
+            "default": 0.7
+          },
+          {
+            "name": "library",
+            "default": "data/libs/mona_gcms.msp",
+            "desc": "MSP 谱库路径(fetch_spectra.py 下载)"
+          }
+        ],
+        "skill": "tools/libmatch/SKILL.md"
+      },
+      "pubchem_annotate": {
+        "role": "结构鉴定附件(PubChem)",
+        "executor": "python tools/pubchem_annotate.py",
+        "inputs": [
+          {
+            "name": "libmatch",
+            "type": "csv"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "annotated",
+            "type": "csv"
+          },
+          {
+            "name": "structures",
+            "type": "png",
+            "desc": "2D 结构图目录"
+          }
+        ],
+        "params": [
+          {
+            "name": "struct_dir",
+            "default": "data/structures"
+          }
+        ],
+        "skill": "tools/pubchem_annotate/SKILL.md"
+      },
+      "norm": {
+        "skill": "tools/norm/SKILL.md",
+        "role": "TIC归一化",
+        "executor": "python tools/norm.py"
+      },
+      "diff_stats": {
+        "skill": "tools/diff_stats/SKILL.md",
+        "role": "差异检验",
+        "executor": "python tools/diff_stats.py"
+      },
+      "plots": {
+        "skill": "tools/plots/SKILL.md",
+        "role": "出图",
+        "executor": "python tools/plots.py"
+      }
+    }
+  },
+  {
+    "name": "LC-MS 靶向代谢组学（纯代码可执行）",
+    "domains": [
+      "LC-MS",
+      "targeted",
+      "quantitative"
+    ],
+    "keywords": [
+      "MRM",
+      "standard curve",
+      "internal standard",
+      "calibration"
+    ],
+    "description": "靶向定量流程：目标峰积分→线性标曲→内标校正→浓度表。",
+    "known_tools": [
+      "quant_targeted"
+    ],
+    "tool_units": {
+      "quant_targeted": {
+        "skill": "tools/quant_targeted/SKILL.md",
+        "role": "靶向定量(积分+标曲+内标)",
+        "executor": "python tools/quant_targeted.py",
+        "inputs": [
+          {
+            "name": "in_dir",
+            "type": "dir"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "quant",
+            "type": "csv"
+          }
+        ],
+        "params": [
+          {
+            "name": "width",
+            "default": 4
+          },
+          {
+            "name": "is_feature",
+            "default": ""
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "GC-MS 靶向代谢组学（纯代码可执行）",
+    "domains": [
+      "GC-MS",
+      "targeted"
+    ],
+    "keywords": [
+      "targeted",
+      "quantitative",
+      "mrm"
+    ],
+    "description": "GC-MS 靶向定量：已知 m/z 通道峰积分→标曲→浓度表。",
+    "known_tools": [
+      "quant_targeted"
+    ],
+    "tool_units": {
+      "quant_targeted": {
+        "skill": "tools/quant_targeted/SKILL.md",
+        "role": "靶向定量",
+        "executor": "python tools/quant_targeted.py",
+        "inputs": [
+          {
+            "name": "in_dir",
+            "type": "dir"
+          }
+        ],
+        "outputs": [
+          {
+            "name": "quant",
+            "type": "csv"
+          }
+        ],
+        "params": [
+          {
+            "name": "width",
+            "default": 4
+          }
+        ]
+      }
+    }
+  }
+]

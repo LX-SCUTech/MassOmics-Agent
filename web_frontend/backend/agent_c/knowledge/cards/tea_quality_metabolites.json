@@ -1,0 +1,110 @@
+{
+  "card_set": "tea_quality_metabolites",
+  "version": "1.0",
+  "matrix": "tea",
+  "reviewed": false,
+  "curation": "2026-11-04 对照 PubMed 或 Europe PMC 摘要核对题录与原句；未通读全文，故 reviewed 仍为 false。statement 只转述摘要，evidence_quote 为摘要原句。",
+  "cards": [
+    {
+      "card_id": "tea_theanine_umami",
+      "statement_zh": "茶氨酸是茶树特有的非蛋白氨基酸，也是茶叶中含量最高的游离氨基酸，赋予茶汤鲜味，其含量与绿茶品质和价格直接相关；主要在根部合成后运输到新梢。",
+      "entities": ["theanine", "L-theanine", "N5-ethyl-L-glutamine", "茶氨酸"],
+      "kegg_ids": ["C01047"],
+      "evidence_quote": "Theanine, a tea plant-specific non-proteinogenic amino acid, is the most abundant free amino acid in tea leaves. ... it endows the \"umami\" taste ... Its content in tea leaves is directly correlated with the quality and price of green tea. Theanine biosynthesis primarily occurs in roots and is transported to new shoots in tea plants.",
+      "refs": [
+        {"pmid": "35430936", "doi": "10.1080/07388551.2022.2036692", "year": 2023, "journal": "Crit Rev Biotechnol",
+         "title": "Theanine metabolism and transport in tea plants (Camellia sinensis L.): advances and perspectives"}
+      ]
+    },
+    {
+      "card_id": "tea_theanine_health",
+      "statement_zh": "L-茶氨酸赋予茶特殊风味。Frontiers 这篇综述汇总了抗氧化、抗炎、神经保护等作用，正文主要是细胞和动物实验，也引用了小样本临床试验，并且写明人体研究仍然有限。另一篇 Food Chem 综述没有开放全文，摘要写的是体外、体内和临床研究里的中枢神经作用。这些都不是本次样本的结论。",
+      "entities": ["theanine", "L-theanine", "茶氨酸"],
+      "kegg_ids": ["C01047"],
+      "evidence_quote": "[PMID 35445053] L-theanine, a unique free amino acid, is one of the most important substances in tea and endows tea with a special flavor. Moreover, L-theanine is also a bioactive compound with plenty of health benefits, including antioxidant, anti-inflammatory, neuroprotective ... [PMID 29037735] In vitro, in vivo as well as clinical studies have shown its positive effect in regulating CNS disorders. ... anti-stress and neuroprotective role",
+      "refs": [
+        {"pmid": "35445053", "doi": "10.3389/fnut.2022.853846", "year": 2022, "journal": "Front Nutr",
+         "title": "L-Theanine: A Unique Functional Amino Acid in Tea (Camellia sinensis L.) With Multiple Health Benefits and Food Applications"},
+        {"pmid": "29037735", "doi": "10.1016/j.foodchem.2017.09.046", "year": 2018, "journal": "Food Chem",
+         "title": "l-Theanine: An astounding sui generis integrant in tea"}
+      ]
+    },
+    {
+      "card_id": "tea_catechins_taste_antioxidant",
+      "statement_zh": "儿茶素是茶树次生代谢的核心黄烷醇类物质，决定茶汤的苦味和涩味，也是其抗氧化活性的化学基础，并参与茶树对非生物胁迫的耐受。",
+      "entities": ["catechin", "catechins", "epicatechin", "epigallocatechin", "epigallocatechin gallate", "EGCG", "epicatechin gallate", "gallocatechin", "儿茶素"],
+      "kegg_ids": ["C06562", "C09727", "C12136", "C09731", "C22594"],
+      "evidence_quote": "The synthesis and accumulation of catechins, central flavonols in the secondary metabolism of the tea plant, not only define the bitterness and astringency of the tea infusion but also form the chemical cornerstone of its remarkable antioxidant activity, playing a key physiological role in the plant's abiotic stress tolerance.",
+      "refs": [
+        {"pmid": "41328052", "doi": "10.1002/fsn3.71277", "year": 2025, "journal": "Food Sci Nutr",
+         "title": "Biosynthesis and Application of Catechins and Their Derivatives in Camellia sinensis"}
+      ]
+    },
+    {
+      "card_id": "tea_gallated_catechin_astringency",
+      "statement_zh": "用覆盖唾液肽的人工油体做的体外实验显示，酯型儿茶素（ECG、EGCG、GCG 等）比非酯型更涩；EGCG 使油体表面变粗糙，芦丁使其变光滑。这不是人体感官品评。",
+      "entities": ["epigallocatechin gallate", "EGCG", "epicatechin gallate", "gallocatechin gallate", "catechin gallate", "rutin", "flavonol glycoside", "flavonol glycosides"],
+      "kegg_ids": ["C09731", "C22594", "C05625"],
+      "evidence_quote": "gallate-type catechins were more astringent than non-gallate-type catechins ... catechins and flavonol glycosides induce the sensation of rough (puckering) and smooth (velvety) astringency in tea, respectively.",
+      "refs": [
+        {"pmid": "36080445", "doi": "10.3390/molecules27175679", "year": 2022, "journal": "Molecules",
+         "title": "Exploring The Relative Astringency of Tea Catechins and Distinct Astringent Sensation of Catechins and Flavonol Glycosides via an In Vitro Assay Composed of Artificial Oil Bodies"}
+      ]
+    },
+    {
+      "card_id": "tea_flavonol_glycoside_ppo",
+      "statement_zh": "黄酮醇苷与茶的涩味和苦味相关；茶叶中多酚氧化酶主导其酶促转化，敏感性为杨梅素苷 > 槲皮素苷 > 山奈酚苷。",
+      "entities": ["flavonol glycoside", "flavonol glycosides", "quercetin glycoside", "kaempferol glycoside", "myricetin glycoside", "rutin", "quercetin", "kaempferol", "myricetin"],
+      "kegg_ids": ["C05625", "C00389", "C05903", "C10107"],
+      "evidence_quote": "Flavonol glycosides are associated with astringency and bitterness of teas. ... The sensitivity ranking to PPO was: myricetin glycosides > quercetin glycosides > kaempferol glycosides.",
+      "refs": [
+        {"pmid": "32979714", "doi": "10.1016/j.foodchem.2020.128088", "year": 2021, "journal": "Food Chem",
+         "title": "Polyphenol oxidase dominates the conversions of flavonol glycosides in tea leaves"}
+      ]
+    },
+    {
+      "card_id": "tea_seasonal_catechin_theanine_caffeine",
+      "statement_zh": "该研究只测了信阳车云山品种‘车云种’的 6 株茶树，2017 年 4、6、9 月的一芽一叶。儿茶素总量夏季高于春秋，茶氨酸 4 月高于 6 月和 9 月，咖啡碱三季变化不显著。光照通过光合作用和转录因子影响积累，是作者根据光合作用基因下调和已有文献作出的解释，实验没有设置光照处理。",
+      "entities": ["catechin", "catechins", "theanine", "caffeine", "茶氨酸", "咖啡碱"],
+      "kegg_ids": ["C01047", "C07481", "C06562"],
+      "evidence_quote": "the catechins abundance was higher in Summer than that in Spring and Autumn, and the theanine abundance was significantly higher in Spring than that in Summer and Autumn, whereas caffeine exhibited no significant changes over three seasons. ... Sunshine intensity as a key factor can affect photosynthesis of tea plants, further affect the expression of major Transcription factors (TFs) and structural genes ... and finally resulted in the various amounts of catechins, caffeine and theaine in tea-leaves over three seasons.",
+      "refs": [
+        {"pmid": "32600265", "doi": "10.1186/s12870-020-02443-y", "year": 2020, "journal": "BMC Plant Biol",
+         "title": "Integrated transcriptomics and metabolomics analysis of catechins, caffeine and theanine biosynthesis in tea plant (Camellia sinensis) over the course of seasons"}
+      ]
+    },
+    {
+      "card_id": "tea_processing_amino_catechin_alkaloid",
+      "statement_zh": "同批鲜叶制成六类茶的研究显示：发酵过程中总游离氨基酸和儿茶素大幅下降、没食子酸显著升高；咖啡碱相对稳定，可可碱随工艺略有波动；游离氨基酸可区分鲜叶与不同茶类。",
+      "entities": ["amino acids", "free amino acids", "catechin", "catechins", "gallic acid", "caffeine", "theobromine", "可可碱", "没食子酸"],
+      "kegg_ids": ["C01424", "C07481", "C07480"],
+      "evidence_quote": "Principal component analysis (PCA) showed fresh tea leaves and the six tea types processed by different methods could be distinguished based on free amino acid chemometric analysis. The content of total free amino acids and catechins drastically decreased during fermentation, whereas GA content increased significantly. ... Caffeine content was relatively stable, whereas theobromine content fluctuated slightly according to the production process",
+      "refs": [
+        {"pmid": "", "doi": "10.1016/j.jfca.2019.01.005", "year": 2019, "journal": "J Food Compost Anal",
+         "title": "Dynamic change in amino acids, catechins, alkaloids, and gallic acid in six types of tea processed from the same batch of fresh tea (Camellia sinensis L.) leaves"}
+      ]
+    },
+    {
+      "card_id": "tea_nitrogen_amino_polyphenol",
+      "statement_zh": "游离氨基酸和多酚是绿茶品质的重要决定因素；水培茶苗中氮供应升高使氨基酸增加，组成偏向精氨酸、谷氨酰胺而远离茶氨酸，并降低新梢多酚含量。",
+      "entities": ["amino acids", "free amino acids", "arginine", "glutamine", "theanine", "polyphenols", "catechins"],
+      "kegg_ids": ["C00062", "C00064", "C01047"],
+      "evidence_quote": "The concentrations of free amino acids (AA) and polyphenols (PP) are important determinants of green tea quality. ... Concentrations of AA increased with increasing N supply, and the AA profile was shifted towards AA characterised by low C/N ratios (arginine, glutamine) and away from theanine ... High N supply significantly reduced the concentrations of PP in young shoots",
+      "refs": [
+        {"pmid": "20701695", "doi": "10.1111/j.1438-8677.2009.00288.x", "year": 2010, "journal": "Plant Biol (Stuttg)",
+         "title": "Impact of nitrogen supply on carbon/nitrogen allocation: a case study on amino acids and catechins in green tea [Camellia sinensis (L.) O. Kuntze] plants"}
+      ]
+    },
+    {
+      "card_id": "tea_black_tea_sweet_mellow",
+      "statement_zh": "在 33 款工夫红茶茶汤中，咖啡碱、γ-氨基丁酸、芦丁、琥珀酸、柠檬酸和没食子酸对甜醇味有负面影响，其中芦丁、γ-氨基丁酸、没食子酸和咖啡碱是主要抑制成分；葡萄糖、蔗糖、鸟氨酸为正向贡献。该结论来自红茶感官与添加实验，外推到绿茶需谨慎。",
+      "entities": ["caffeine", "gamma-aminobutyric acid", "GABA", "4-aminobutanoate", "rutin", "gallic acid", "succinic acid", "citric acid", "glucose", "sucrose", "ornithine"],
+      "kegg_ids": ["C07481", "C00334", "C05625", "C01424", "C00042", "C00158", "C00031", "C00089", "C00077"],
+      "evidence_quote": "caffeine, γ-aminobutyric acid, rutin, succinic acid, citric acid, and gallic acid negatively affect the sweet-mellow taste, whereas glucose, sucrose, and ornithine positively contribute to the sweet-mellow taste of congou black tea infusions.",
+      "refs": [
+        {"pmid": "31757064", "doi": "10.3390/molecules24234221", "year": 2019, "journal": "Molecules",
+         "title": "Rutin, γ-Aminobutyric Acid, Gallic Acid, and Caffeine Negatively Affect the Sweet-Mellow Taste of Congou Black Tea Infusions"}
+      ]
+    }
+  ]
+}

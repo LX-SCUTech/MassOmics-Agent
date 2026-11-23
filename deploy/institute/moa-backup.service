@@ -1,0 +1,6 @@
+[Unit]
+Description=Backup MassAgent sessions and workspace
+
+[Service]
+Type=oneshot
+ExecStart=/home/chenyihang/massagent/agent_py_V2.0/deploy/institute/backup_runtime.sh

@@ -1,0 +1,59 @@
+{
+  "card_set": "generic_methods",
+  "version": "1.0",
+  "matrix": "*",
+  "reviewed": false,
+  "curation": "2026-11-05 对照 Europe PMC 摘要逐句核对。evidence_quote 只收录同一摘要中连续的完整原句；两篇文献的原句用 PMID 分开，不把不相邻的句子接成一句。未通读全文，故 reviewed 仍为 false。这些卡片约束所有基质的结果解释，不描述某一种样品的特殊生物学。",
+  "cards": [
+    {
+      "card_id": "metabolite_identification_reporting",
+      "statement_zh": "代谢组学实验的最低报告标准包含样品制备、实验分析、质量控制、代谢物鉴定和数据预处理；这些标准目前主要针对质谱和核磁共振。因此，谱库给出的名称仍需要按鉴定证据来报告，不能只凭名称进入生物学结论。",
+      "entities": [],
+      "kegg_ids": [],
+      "applies_to": ["annotated_compound"],
+      "evidence_quote": "This article proposes the minimum reporting standards related to the chemical analysis aspects of metabolomics experiments including: sample preparation, experimental analysis, quality control, metabolite identification, and data pre-processing. These minimum standards currently focus mostly upon mass spectrometry and nuclear magnetic resonance spectroscopy due to the popularity of these techniques in metabolomics.",
+      "refs": [
+        {"pmid": "24039616", "doi": "10.1007/s11306-007-0082-2", "year": 2007, "journal": "Metabolomics",
+         "title": "Proposed minimum reporting standards for chemical analysis Chemical Analysis Working Group (CAWG) Metabolomics Standards Initiative (MSI)"}
+      ]
+    },
+    {
+      "card_id": "annotation_limits_interpretation",
+      "statement_zh": "非靶向质谱代谢组学中，小分子注释仍然是主要困难。只有先阐明未知代谢物，才能解释复杂系统、把化合物映射到通路，并建立可靠的预测模型。注释不完整时，通路和机制解释都要受到这个限制。",
+      "entities": [],
+      "kegg_ids": [],
+      "applies_to": ["annotated_compound"],
+      "evidence_quote": "The annotation of small molecules remains a major challenge in untargeted mass spectrometry-based metabolomics. We here critically discuss structured elucidation approaches and software that are designed to help during the annotation of unknown compounds. Only by elucidating unknown metabolites first is it possible to biologically interpret complex systems, to map compounds to pathways and to create reliable predictive metabolic models for translational and clinical research.",
+      "refs": [
+        {"pmid": "29748461", "doi": "10.3390/metabo8020031", "year": 2018, "journal": "Metabolites",
+         "title": "Software Tools and Approaches for Compound Identification of LC-MS/MS Data in Metabolomics"}
+      ]
+    },
+    {
+      "card_id": "biomarker_not_mechanism",
+      "statement_zh": "代谢组学是对生物体液、细胞和组织中代谢物的分析，常规用途是发现生物标志物。要把分析扩展到代谢物的系统层面作用，需要分析技术、信息学以及正交的生物学证据。分组差异本身只说明代谢物水平不同，不能写成机制已经被证明。",
+      "entities": [],
+      "kegg_ids": [],
+      "applies_to": ["annotated_compound", "pathway"],
+      "evidence_quote": "Metabolomics, which is the profiling of metabolites in biofluids, cells and tissues, is routinely applied as a tool for biomarker discovery. Owing to innovative developments in informatics and analytical technologies, and the integration of orthogonal biological approaches, it is now possible to expand metabolomic analyses to understand the systems-level effects of metabolites.",
+      "refs": [
+        {"pmid": "26979502", "doi": "10.1038/nrm.2016.25", "year": 2016, "journal": "Nat Rev Mol Cell Biol",
+         "title": "Metabolomics: beyond biomarkers and towards mechanisms"}
+      ]
+    },
+    {
+      "card_id": "kegg_reference_maps",
+      "statement_zh": "KEGG 是解释大规模分子数据的参考知识库，通路图、BRITE 层级和模块表示的是细胞与生物体的高层功能。分类映射用来比较通路中基因的功能联系在不同生物类群之间是否保守。因此，一个样本命中某张参考通路图，只说明化合物或基因被映射到这张参考网络，不说明该生物体内正在发生图名所写的生理或疾病过程。",
+      "entities": [],
+      "kegg_ids": [],
+      "applies_to": ["pathway"],
+      "evidence_quote": "[PMID 31423653] KEGG is a reference knowledge base for biological interpretation of large-scale molecular datasets, such as genome and metagenome sequences. It accumulates experimental knowledge about high-level functions of the cell and the organism represented in terms of KEGG molecular networks, including KEGG pathway maps, BRITE hierarchies, and KEGG modules. [PMID 36300620] The taxonomy mapping enables analysis of, for example, how functional links of genes in the pathway and physical links of genes on the chromosome are conserved among organism groups.",
+      "refs": [
+        {"pmid": "31423653", "doi": "10.1002/pro.3711", "year": 2020, "journal": "Protein Sci",
+         "title": "KEGG Mapper for inferring cellular functions from protein sequences"},
+        {"pmid": "36300620", "doi": "10.1093/nar/gkac963", "year": 2023, "journal": "Nucleic Acids Res",
+         "title": "KEGG for taxonomy-based analysis of pathways and genomes"}
+      ]
+    }
+  ]
+}

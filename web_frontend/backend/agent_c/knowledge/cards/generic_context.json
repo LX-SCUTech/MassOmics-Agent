@@ -1,0 +1,77 @@
+{
+  "card_set": "generic_context",
+  "version": "1.0",
+  "matrix": "*",
+  "reviewed": false,
+  "curation": "2026-11-05 对照 Europe PMC 摘要逐句核对。evidence_quote 均为同一摘要中连续的完整原句。未检索到摘要的主题没有写卡片。未通读全文，故 reviewed 仍为 false。",
+  "cards": [
+    {
+      "card_id": "mummichog_predicts_without_identification",
+      "statement_zh": "高通量质谱代谢组的功能解释受代谢物鉴定困难的限制。该文提出的一组算法利用代谢通路和网络，直接从特征表预测功能活性，不要求事先鉴定代谢物。实验验证只做了先天免疫细胞的激活。摘要没有出现 mummichog 这个名字，也没有说这种预测可以代替鉴定或证明机制。",
+      "entities": [],
+      "kegg_ids": [],
+      "applies_to": ["pathway"],
+      "evidence_quote": "The functional interpretation of high throughput metabolomics by mass spectrometry is hindered by the identification of metabolites, a tedious and challenging task. We present a set of computational algorithms which, by leveraging the collective power of metabolic pathways and networks, predict functional activity directly from spectral feature tables without a priori identification of metabolites. The algorithms were experimentally validated on the activation of innate immune cells.",
+      "refs": [
+        {"pmid": "23861661", "doi": "10.1371/journal.pcbi.1003123", "year": 2013, "journal": "PLoS Comput Biol",
+         "title": "Predicting network activity from high throughput metabolomics"}
+      ]
+    },
+    {
+      "card_id": "qc_samples_analytical_error",
+      "statement_zh": "非靶向质谱代谢组里，系统适用性样品用于分析前检查仪器是否正常、有没有污染；同位素内标用于检查每个样品分析时的系统稳定性；混合质控样品用于平衡仪器、评估研究内重复性，并用数学方法校正系统误差。这些步骤约束的是数据质量。它们不能把一个代谢物的组间差异解释成生物学机制。",
+      "entities": [],
+      "kegg_ids": [],
+      "applies_to": ["annotated_compound", "pathway"],
+      "evidence_quote": "System suitability samples are applied to assess the operation and lack of contamination of the analytical platform prior to sample analysis. Isotopically-labelled internal standards are applied to assess system stability for each sample analysed. Pooled QC samples are applied to condition the analytical platform, perform intra-study reproducibility measurements (QC) and to correct mathematically for systematic errors.",
+      "refs": [
+        {"pmid": "29805336", "doi": "10.1007/s11306-018-1367-3", "year": 2018, "journal": "Metabolomics",
+         "title": "Guidelines and considerations for the use of system suitability and quality control samples in mass spectrometry assays applied in untargeted clinical metabolomic studies"}
+      ]
+    },
+    {
+      "card_id": "scfa_bacterial_metabolites",
+      "statement_zh": "这篇综述把短链脂肪酸作为一类主要的细菌代谢物，用来讨论饮食相关的微生物对宿主的影响。短链脂肪酸可以直接激活 G 蛋白偶联受体、抑制组蛋白去乙酰化酶，并作为能量底物，从而影响多种生理过程，并可能与健康和疾病有关。摘要写的是“可能有关”，不是已经证明因果，也没有点名具体的酸。丙酸和丁酸用来识别这类化合物。乙酸太常见，摘要又没有点名，所以不拿来匹配。",
+      "entities": ["propionate", "propionic acid", "butyrate", "butyric acid", "丙酸", "丁酸"],
+      "kegg_ids": ["C00163", "C00246"],
+      "evidence_quote": "A growing body of work implicates microbially produced metabolites as crucial executors of diet-based microbial influence on the host. Here, we will review data supporting the diverse functional roles carried out by a major class of bacterial metabolites, the short-chain fatty acids (SCFAs). SCFAs can directly activate G-coupled-receptors, inhibit histone deacetylases, and serve as energy substrates. They thus affect various physiological processes and may contribute to health and disease.",
+      "refs": [
+        {"pmid": "27259147", "doi": "10.1016/j.cell.2016.05.041", "year": 2016, "journal": "Cell",
+         "title": "From Dietary Fiber to Host Physiology: Short-Chain Fatty Acids as Key Bacterial Metabolites"}
+      ]
+    },
+    {
+      "card_id": "acylcarnitines_fatty_acid_oxidation",
+      "statement_zh": "酰基肉碱是脂肪酸代谢物，参与多条细胞能量代谢通路。它们长期以来是脂肪酸氧化先天缺陷的诊断标志物，也被作为能量代谢、线粒体和过氧化物酶体 β 氧化不足、胰岛素抵抗和体力活动的标志物来研究。摘要说的是标志物和研究用途，不是这些状态的病因，也没有限定只适用于某一种样品。",
+      "entities": ["carnitine", "L-carnitine", "acetylcarnitine", "O-acetylcarnitine", "palmitoylcarnitine", "acylcarnitine", "肉碱", "乙酰肉碱", "棕榈酰肉碱"],
+      "kegg_ids": ["C00318", "C00487", "C02571", "C02990", "C02301"],
+      "evidence_quote": "Acylcarnitines are fatty acid metabolites that play important roles in many cellular energy metabolism pathways. They have historically been used as important diagnostic markers for inborn errors of fatty acid oxidation and are being intensively studied as markers of energy metabolism, deficits in mitochondrial and peroxisomal β -oxidation activity, insulin resistance, and physical activity.",
+      "refs": [
+        {"pmid": "35710135", "doi": "10.1124/pharmrev.121.000408", "year": 2022, "journal": "Pharmacol Rev",
+         "title": "Acylcarnitines: Nomenclature, Biomarkers, Therapeutic Potential, Drug Targets, and Clinical Trials"}
+      ]
+    },
+    {
+      "card_id": "aerobic_glycolysis_proliferating_cells",
+      "statement_zh": "从微生物到淋巴细胞的许多细胞在快速增殖时使用有氧糖酵解。这篇综述讨论分裂细胞中的糖酵解，并认为它的主要功能是维持较高水平的糖酵解中间物以支持合成代谢，因此增殖细胞会提高葡萄糖代谢。摘要没有把任意样品里的葡萄糖升高定义为癌细胞的沃伯格效应，也没有测量本次样本。",
+      "entities": ["glucose", "D-glucose", "fructose", "D-fructose", "glucose 6-phosphate", "fructose 6-phosphate", "fructose 1,6-bisphosphate", "dihydroxyacetone phosphate", "glyceraldehyde 3-phosphate", "3-phosphoglycerate", "phosphoenolpyruvate", "pyruvate", "葡萄糖", "果糖", "丙酮酸"],
+      "kegg_ids": ["C00031", "C00095", "C00092", "C00085", "C00354", "C00111", "C00118", "C00197", "C00074", "C00022"],
+      "evidence_quote": "Many cells ranging from microbes to lymphocytes use aerobic glycolysis during rapid proliferation, which suggests it may play a fundamental role in supporting cell growth. Here, we review how glycolysis contributes to the metabolic processes of dividing cells. We provide a detailed accounting of the biosynthetic requirements to construct a new cell and illustrate the importance of glycolysis in providing carbons to generate biomass. We argue that the major function of aerobic glycolysis is to maintain high levels of glycolytic intermediates to support anabolic reactions in cells, thus providing an explanation for why increased glucose metabolism is selected for in proliferating cells throughout nature.",
+      "refs": [
+        {"pmid": "21985671", "doi": "10.1146/annurev-cellbio-092910-154237", "year": 2011, "journal": "Annu Rev Cell Dev Biol",
+         "title": "Aerobic glycolysis: meeting the metabolic requirements of cell proliferation"}
+      ]
+    },
+    {
+      "card_id": "membrane_lipid_organization",
+      "statement_zh": "这篇综述给出的膜模型包括脂双层两侧的脂质不对称，以及膜平面上的脂域。它讨论的是膜的组成、结构和组织方式。摘要没有把某一种磷脂或胆固醇的升高解释成特定样品中的机制。",
+      "entities": ["phosphatidylcholine", "sphingomyelin", "cholesterol", "磷脂酰胆碱", "鞘磷脂", "胆固醇"],
+      "kegg_ids": ["C00157", "C00550", "C00187"],
+      "evidence_quote": "Biochemical and biophysical findings have provided a detailed model of the composition and structure of membranes, which includes levels of dynamic organization both across the lipid bilayer (lipid asymmetry) and in the lateral dimension (lipid domains) of membranes.",
+      "refs": [
+        {"pmid": "18216768", "doi": "10.1038/nrm2330", "year": 2008, "journal": "Nat Rev Mol Cell Biol",
+         "title": "Membrane lipids: where they are and how they behave"}
+      ]
+    }
+  ]
+}

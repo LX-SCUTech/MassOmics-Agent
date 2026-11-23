@@ -1,0 +1,427 @@
+"""Adapt a MassOmics PlanDocument into MOA atomic execution stages."""
+
+from __future__ import annotations
+
+import math
+import os
+from typing import Any
+
+from src.artifact_manifest import ARTIFACT_URI_PREFIX
+from src.plan_parser import Stage
+from src.tool_catalog import get_catalog_entry
+from src.tool_registry import get_tool_registry
+from plan.param_domains import check_params_against_schema
+
+_MODES = {"sequential", "comparison"}
+_EXECUTOR_OWNED_PARAMETERS = {"output_dir", "metadata_csv"}
+_PLOT_REQUIRED_FIELDS = {
+    "volcano": {"x", "y"},
+    "scatter": {"x", "y"},
+    "bar": {"x", "y"},
+    "heatmap": {"row", "column", "value"},
+}
+_PLOT_TRANSFORMS = {"x=log10(x)", "x=-log10(x)", "y=log10(y)", "y=-log10(y)"}
+
+
+def is_massomics_plan(data: Any) -> bool:
+    return isinstance(data, dict) and isinstance(data.get("steps"), list) and "goal" in data
+
+
+def adapt_plot_specs(document: dict[str, Any]) -> list[dict[str, Any]]:
+    """Validate the artifact-bound plotting contract without resolving any files."""
+    raw_specs = document.get("plot_specs") or []
+    if not isinstance(raw_specs, list):
+        raise ValueError("plot_specs 必须是列表")
+    normalized: list[dict[str, Any]] = []
+    plot_ids: set[str] = set()
+    output_files: set[str] = set()
+    for index, raw in enumerate(raw_specs, start=1):
+        if not isinstance(raw, dict):
+            raise ValueError(f"PlotSpec {index} 必须是对象")
+        plot_id = str(raw.get("plot_id") or "").strip()
+        chart_type = str(raw.get("chart_type") or "").strip().lower()
+        source_artifact = str(raw.get("source_artifact") or "").strip()
+        source_file = str(raw.get("source_file") or "").strip()
+        output_file = str(raw.get("output_file") or "").strip()
+        if not plot_id or not source_artifact:
+            raise ValueError(f"PlotSpec {index} 缺少 plot_id 或 source_artifact")
+        if chart_type not in _PLOT_REQUIRED_FIELDS:
+            raise ValueError(f"PlotSpec {plot_id} 的图类型不受支持: {chart_type}")
+        if os.path.basename(output_file) != output_file or not output_file.lower().endswith(".png"):
+            raise ValueError(f"PlotSpec {plot_id} 的 output_file 必须是安全的 PNG 文件名")
+        if source_file and (
+            os.path.basename(source_file) != source_file or not source_file.lower().endswith(".csv")
+        ):
+            raise ValueError(f"PlotSpec {plot_id} 的 source_file 必须是安全的 CSV 文件名")
+        if plot_id in plot_ids or output_file in output_files:
+            raise ValueError(f"PlotSpec 的 plot_id 和 output_file 必须唯一: {plot_id}")
+
+        field_mapping = raw.get("field_mapping") or {}
+        if not isinstance(field_mapping, dict) or not all(
+            isinstance(key, str) and isinstance(value, str) and value.strip()
+            for key, value in field_mapping.items()
+        ):
+            raise ValueError(f"PlotSpec {plot_id} 的字段映射必须是非空字符串对象")
+        missing = sorted(_PLOT_REQUIRED_FIELDS[chart_type] - set(field_mapping))
+        if missing:
+            raise ValueError(f"PlotSpec {plot_id} 的字段映射缺少角色: {missing}")
+
+        transforms = raw.get("transforms") or []
+        if not isinstance(transforms, list) or not all(isinstance(item, str) for item in transforms):
+            raise ValueError(f"PlotSpec {plot_id} 的 transforms 必须是字符串列表")
+        unsupported = sorted(set(transforms) - _PLOT_TRANSFORMS)
+        if unsupported:
+            raise ValueError(f"PlotSpec {plot_id} 包含不支持的变换: {unsupported}")
+
+        sort_by = str(raw.get("sort_by") or "").strip()
+        sort_order = str(raw.get("sort_order") or "asc").strip().lower()
+        if sort_order not in {"asc", "desc"}:
+            raise ValueError(f"PlotSpec {plot_id} 的 sort_order 必须是 asc 或 desc")
+        if sort_by and sort_by not in field_mapping.values():
+            raise ValueError(f"PlotSpec {plot_id} 的 sort_by 必须引用字段映射中的列")
+        limit = raw.get("limit")
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000
+        ):
+            raise ValueError(f"PlotSpec {plot_id} 的 limit 必须是 1 到 1000 的整数")
+
+        thresholds = raw.get("thresholds") or {}
+        if not isinstance(thresholds, dict):
+            raise ValueError(f"PlotSpec {plot_id} 的 thresholds 必须是数值对象")
+        clean_thresholds: dict[str, float] = {}
+        for name, value in thresholds.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"PlotSpec {plot_id} 的阈值必须是有限数值: {name}")
+            clean_thresholds[str(name)] = float(value)
+
+        normalized.append({
+            "plot_id": plot_id,
+            "chart_type": chart_type,
+            "source_step": int(raw.get("source_step") or 0),
+            "source_artifact": source_artifact,
+            "source_file": source_file,
+            "field_mapping": {key: value.strip() for key, value in field_mapping.items()},
+            "transforms": list(transforms),
+            "thresholds": clean_thresholds,
+            "sort_by": sort_by,
+            "sort_order": sort_order,
+            "limit": limit,
+            "statistical_method": str(raw.get("statistical_method") or "").strip(),
+            "output_file": output_file,
+            "title": str(raw.get("title") or "").strip(),
+            "caption": str(raw.get("caption") or "").strip(),
+            "evidence_refs": list(raw.get("evidence_refs") or []),
+            "confidence": float(raw.get("confidence") or 0.0),
+        })
+        plot_ids.add(plot_id)
+        output_files.add(output_file)
+    return normalized
+
+
+def _names(value: Any, field: str, step_number: int) -> list[str]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        names = [part.strip() for part in value.split(",") if part.strip()]
+    elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+        names = [item.strip() for item in value if item.strip()]
+    else:
+        raise ValueError(f"步骤 {step_number} 的 {field} 必须是字符串或字符串列表")
+    return names
+
+
+def _resolve_entry(stage: str, keyword: str, step_number: int) -> dict[str, Any]:
+    try:
+        entry = get_catalog_entry(stage, keyword)
+    except KeyError as exc:
+        from plan.type_repair import find_entry
+
+        entry = find_entry(stage, keyword)
+        if entry is None:
+            raise ValueError(f"步骤 {step_number} 的工具不在规范目录中: {stage}/{keyword}") from exc
+    if entry["support_status"] != "supported":
+        raise ValueError(f"步骤 {step_number} 的工具当前不可执行: {entry['keyword']}")
+    return entry
+
+
+def adapt_massomics_plan(
+    document: dict[str, Any],
+    *,
+    data_path: str,
+    metadata_path: str = "",
+    registry: dict[str, Any] | None = None,
+) -> list[Stage]:
+    """Validate and expand MassOmics steps into deterministic MOA stages."""
+    if not is_massomics_plan(document):
+        raise ValueError("不是有效的 MassOmics PlanDocument：缺少 goal 或 steps")
+    # An explicitly supplied empty registry is a deliberate capability boundary in tests
+    # and callers; do not silently replace it with the live MCP registry.
+    registry = get_tool_registry() if registry is None else registry
+    from plan.tool_decisions import decision_errors
+    errors = decision_errors(document, registry)
+    if errors:
+        raise ValueError("; ".join(error["note"] for error in errors))
+    steps = document["steps"]
+    if not steps:
+        raise ValueError("MassOmics 计划为空：没有可执行步骤")
+
+    adapted: list[Stage] = []
+    prior_output_tokens: dict[str, str] = {}
+
+    def remember_output_aliases(names: list[str], token: str | None) -> None:
+        if not token:
+            return
+        for name in names:
+            prior_output_tokens[name] = token
+            if os.path.isabs(name):
+                prior_output_tokens[os.path.normpath(name)] = token
+
+    for step_index, raw_step in enumerate(steps):
+        if not isinstance(raw_step, dict):
+            raise ValueError(f"步骤 {step_index + 1} 必须是对象")
+        step_number = int(raw_step.get("step_number", step_index + 1))
+        stage = str(raw_step.get("stage") or "").strip()
+        tools = raw_step.get("tools") or []
+        if not stage:
+            raise ValueError(f"步骤 {step_number} 缺少 stage")
+        if not isinstance(tools, list) or not tools or not all(isinstance(t, str) for t in tools):
+            raise ValueError(f"步骤 {step_number} 的 tools 必须是非空字符串列表")
+        mode = str(raw_step.get("mode") or "sequential")
+        if mode not in _MODES:
+            raise ValueError(f"步骤 {step_number} 的 mode 必须是 sequential 或 comparison")
+        if mode == "comparison" and len(tools) < 2:
+            raise ValueError(f"步骤 {step_number} 的 comparison 至少需要两个工具")
+
+        entries = [_resolve_entry(stage, keyword, step_number) for keyword in tools]
+        if document.get("tool_selection_version"):
+            from plan.runtime_capabilities import inspect_tool
+            for entry in entries:
+                capability = inspect_tool(entry["keyword"])
+                if capability.status == "unavailable":
+                    raise ValueError(f"步骤 {step_number} 的候选运行条件不满足: "
+                                     + "; ".join(capability.reasons))
+        canonical_tools = [entry["keyword"] for entry in entries]
+        if len(set(canonical_tools)) != len(canonical_tools):
+            raise ValueError(f"步骤 {step_number} 的 tools 包含重复工具")
+        selected = raw_step.get("selected_output_tool")
+        if selected is not None:
+            selected_entry = _resolve_entry(stage, str(selected), step_number)
+            selected = selected_entry["keyword"]
+            if selected not in canonical_tools:
+                raise ValueError(f"步骤 {step_number} 的 selected_output_tool 不在 tools 中")
+        trial_config = raw_step.get("trial")
+        if trial_config is not None and not isinstance(trial_config, dict):
+            raise ValueError(f"步骤 {step_number} 的 trial 必须是对象")
+        if trial_config is not None:
+            trial_config = dict(trial_config)
+            if not trial_config.get("unresolved_question"):
+                raise ValueError("trial requires an explicit unresolved_question")
+            trial_config["require_representative_subset"] = True
+            if stage not in {"feature_detection", "data_conversion"}:
+                raise ValueError("trial 首批仅支持 LC-MS 特征提取或必要前处理")
+            trial_candidates = trial_config.get("candidates", canonical_tools)
+            if not isinstance(trial_candidates, list) or not trial_candidates:
+                raise ValueError(f"步骤 {step_number} 的 trial.candidates 必须是非空列表")
+            trial_candidates = [_resolve_entry(stage, str(candidate), step_number)["keyword"]
+                                for candidate in trial_candidates]
+            unknown_candidates = set(str(x) for x in trial_candidates) - set(canonical_tools)
+            if unknown_candidates:
+                raise ValueError(f"步骤 {step_number} 的 trial 候选不在 tools 中: {sorted(unknown_candidates)}")
+            max_candidates = trial_config.get("max_candidates", 2)
+            if isinstance(max_candidates, bool) or not isinstance(max_candidates, int) or max_candidates < 1:
+                raise ValueError("trial.max_candidates must be a positive task limit")
+            if len(set(map(str, trial_candidates))) > max_candidates:
+                raise ValueError("trial candidate count exceeds the declared task limit")
+            if max_candidates != 2 and not trial_config.get("budget_adjustment_reason"):
+                raise ValueError("trial candidate-limit adjustment requires budget_adjustment_reason")
+            trial_config["max_candidates"] = max_candidates
+            trial_config["candidates"] = [t for t in canonical_tools if t in set(map(str, trial_candidates))]
+            if selected is None and trial_config.get("selected_output_tool"):
+                selected = _resolve_entry(stage, str(trial_config["selected_output_tool"]), step_number)["keyword"]
+                if selected not in canonical_tools:
+                    raise ValueError(f"步骤 {step_number} 的 trial.selected_output_tool 不在 tools 中")
+            trial_config.setdefault("budget_seconds", 1800)
+            if not isinstance(trial_config["budget_seconds"], int) or trial_config["budget_seconds"] <= 0:
+                raise ValueError(f"步骤 {step_number} 的 trial.budget_seconds 必须为正整数")
+            if trial_config["budget_seconds"] != 1800 and not trial_config.get("budget_adjustment_reason"):
+                raise ValueError("trial 调整时间预算必须在运行前记录 budget_adjustment_reason")
+            trial_config.setdefault("representative_inputs", {})
+            trial_config.setdefault("metrics", [
+                "peak_shape", "qc_repeatability", "blank_contamination",
+                "missing_rate", "rt_alignment", "ms2_pairing",
+            ])
+        if mode == "comparison" and step_index < len(steps) - 1 and selected is None and trial_config is None:
+            raise ValueError(f"步骤 {step_number} 的 comparison 有下游步骤，必须指定 selected_output_tool")
+
+        input_names = _names(raw_step.get("input_filename"), "input_filename", step_number)
+        output_names = _names(raw_step.get("output_filename"), "output_filename", step_number)
+        if not output_names:
+            output_names = [f"step_{step_number}_output"]
+        tool_parameters = raw_step.get("tool_parameters") or {}
+        if not isinstance(tool_parameters, dict):
+            raise ValueError(f"步骤 {step_number} 的 tool_parameters 必须是对象")
+
+        previous_token: str | None = None
+        selected_token: str | None = None
+
+        def source_for_input(name: str) -> str:
+            token = prior_output_tokens.get(name)
+            if token is None and os.path.isabs(name):
+                token = prior_output_tokens.get(os.path.normpath(name))
+            if token:
+                return ARTIFACT_URI_PREFIX + token
+            return _input_source(name, step_index=step_index, data_path=data_path)
+
+        stage_entries = list(zip(tools, entries))
+        if trial_config is not None:
+            allowed = set(trial_config["candidates"])
+            stage_entries = [(requested, entry) for requested, entry in stage_entries
+                             if entry["keyword"] in allowed]
+        for tool_index, (requested_keyword, entry) in enumerate(stage_entries):
+            keyword = entry["keyword"]
+            mcp_tool = entry["mcp_tools"][0]
+            if mcp_tool not in registry:
+                raise ValueError(f"步骤 {step_number} 映射的 MCP 工具未注册: {mcp_tool}")
+            configured = tool_parameters.get(requested_keyword, tool_parameters.get(keyword, {}))
+            if not isinstance(configured, dict):
+                raise ValueError(f"步骤 {step_number} 工具 {keyword} 的参数必须是对象")
+            params = dict(configured)
+            primary_input = entry["primary_input"]["parameter"]
+            required = list(registry[mcp_tool].get("required", []))
+            forbidden = _EXECUTOR_OWNED_PARAMETERS | {primary_input}
+            forbidden.update(name for name in required if name != "output_dir")
+            controlled = sorted(forbidden.intersection(params))
+            if controlled:
+                raise ValueError(
+                    f"步骤 {step_number} 工具 {keyword} 不能设置执行器托管参数: {controlled}"
+                )
+            unknown = sorted(set(params) - set(registry[mcp_tool].get("params", {})))
+            if unknown:
+                raise ValueError(f"步骤 {step_number} 工具 {keyword} 包含未知参数: {unknown}")
+            # 参数值类型门（run_20260917_144141）：直跑路径不构造 PlanDocument，
+            # 此前的唯一防线只查枚举值域，integer 参数被写成小数时一路透传到 MCP，
+            # 由 pydantic 在工具签名处抛 int_from_float，阶段白跑、下游连锁跳过。
+            # 在这里按注册表的 type 判定并 fail-fast，报错含工具/参数/期望类型。
+            type_errors = check_params_against_schema(
+                registry[mcp_tool].get("params", {}), params
+            )
+            if type_errors:
+                raise ValueError(
+                    f"步骤 {step_number} 工具 {keyword} 参数类型非法: "
+                    + "；".join(type_errors)
+                )
+
+            if mode == "sequential" and previous_token:
+                source = ARTIFACT_URI_PREFIX + previous_token
+            elif step_index == 0:
+                source = _first_input_source(
+                    input_names[0] if input_names else "", data_path=data_path,
+                    primary_parameter=primary_input,
+                )
+            elif input_names:
+                source = source_for_input(input_names[0])
+            else:
+                raise ValueError(f"步骤 {step_number} 缺少可解析的 input_filename")
+            params[primary_input] = source
+
+            # Bind additional required file inputs from the remaining logical input names.
+            # output_dir is executor-owned; metadata_csv is injected from the CLI.
+            if metadata_path and "metadata_csv" in registry[mcp_tool].get("params", {}):
+                params.setdefault("metadata_csv", metadata_path)
+            remaining_inputs = [name for name in input_names[1:]]
+            for required_name in required:
+                if required_name in {primary_input, "output_dir", "metadata_csv"}:
+                    continue
+                if required_name in params:
+                    continue
+                if not remaining_inputs:
+                    raise ValueError(
+                        f"步骤 {step_number} 工具 {keyword} 缺少必需输入参数: {required_name}"
+                    )
+                params[required_name] = source_for_input(remaining_inputs.pop(0))
+
+            missing_required = [
+                name for name in required
+                if name != "output_dir" and name not in params
+                and "default" not in registry[mcp_tool].get("params", {}).get(name, {})
+            ]
+            if missing_required:
+                raise ValueError(
+                    f"步骤 {step_number} 工具 {keyword} 缺少必需参数: {missing_required}"
+                )
+
+            internal_token = f"__step_{step_number}_tool_{tool_index + 1}"
+            publish = [internal_token]
+            if mode == "sequential" and tool_index == len(entries) - 1 and trial_config is None:
+                publish.extend(output_names)
+            elif mode == "comparison":
+                publish.extend(f"{name}#{keyword}" for name in output_names)
+                if selected == keyword and trial_config is None:
+                    publish.extend(output_names)
+            elif trial_config is not None:
+                # Trial outputs stay addressable by candidate only.  The executor publishes
+                # the ordinary output aliases after an explicit selection is finalized.
+                publish.extend(f"{name}#{keyword}" for name in output_names)
+            if trial_config is not None:
+                # Trial artifacts are diagnostic evidence, never formal manifest inputs.
+                publish = []
+
+            adapted.append(Stage(
+                stage=f"{stage}:{step_number}:{keyword}",
+                mode="standard",
+                task=f"Use {mcp_tool} for MassOmics step {step_number}",
+                parameters=params,
+                expected_output=str(raw_step.get("expected_output") or raw_step.get("expected_result") or ""),
+                quality_check=str(raw_step.get("quality_check") or ""),
+                tool=mcp_tool,
+                extra={
+                    "phase": str(raw_step.get("phase") or ""),
+                    "massomics_step_number": step_number,
+                    "massomics_stage": stage,
+                    "massomics_mode": mode,
+                    "massomics_tool": keyword,
+                    "tool_selection_version": int(document.get("tool_selection_version") or 0),
+                    "publish_artifacts": list(dict.fromkeys(publish)),
+                },
+            ))
+            if trial_config is not None:
+                adapted[-1].extra["trial"] = {
+                    **trial_config,
+                    "group": f"step_{step_number}",
+                    "candidate": keyword,
+                    "output_names": list(output_names),
+                    "selected_output_tool": selected,
+                }
+            if mode == "comparison" and selected == keyword and trial_config is None:
+                selected_token = internal_token
+            previous_token = internal_token if trial_config is None else None
+
+        remember_output_aliases(
+            output_names,
+            selected_token if mode == "comparison" else previous_token,
+        )
+    return adapted
+
+
+def _input_source(name: str, *, step_index: int, data_path: str) -> str:
+    if step_index == 0:
+        if os.path.isabs(name) or os.path.exists(name):
+            return name
+        if os.path.isdir(data_path) or not os.path.splitext(data_path)[1]:
+            return os.path.join(data_path, name)
+        return name
+    if os.path.isabs(name) or os.path.exists(name):
+        return name
+    return ARTIFACT_URI_PREFIX + name
+
+
+def _first_input_source(name: str, *, data_path: str, primary_parameter: str) -> str:
+    if primary_parameter == "input_dir" or not name:
+        return data_path
+    if os.path.isfile(data_path):
+        return data_path
+    if os.path.isabs(name) or os.path.exists(name):
+        return name
+    if os.path.isdir(data_path) or not os.path.splitext(data_path)[1]:
+        return os.path.join(data_path, name)
+    return name

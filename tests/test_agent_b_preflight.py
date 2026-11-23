@@ -1,0 +1,384 @@
+import copy
+
+import pytest
+
+from agent_b.preflight import prepare_execution_plan
+
+
+def _plan(*steps, plot_specs=None):
+    return {
+        "goal": "test",
+        "steps": list(steps),
+        "plot_specs": list(plot_specs or []),
+    }
+
+
+def _step(number, stage, tool, input_name, output_name):
+    return {
+        "step_number": number,
+        "stage": stage,
+        "description": tool,
+        "tools": [tool],
+        "input_filename": input_name,
+        "output_filename": output_name,
+        "mode": "sequential",
+    }
+
+
+def test_defers_unknown_matrix_without_inserting_knn_or_mutating_source():
+    source = _plan(
+        _step(1, "feature_detection", "XCMS-Centwave", "raw", "feature_table"),
+        _step(2, "statistical_analysis", "mixOmics", "feature_table", "statistics"),
+    )
+    original = copy.deepcopy(source)
+    execution, changes = prepare_execution_plan(source)
+    assert source == original
+    assert execution["steps"] == source["steps"]
+    assert execution["steps"][1]["input_filename"] == "feature_table"
+    assert [item["type"] for item in changes] == ["defer_boundary_check"]
+    assert execution["preflight"]["deferred_boundary_checks"]
+
+
+def test_does_not_insert_knn_when_imputation_already_precedes_statistics():
+    source = _plan(
+        _step(1, "feature_detection", "XCMS-Centwave", "raw", "feature_table"),
+        _step(2, "missing_value_imputation", "MissForest", "feature_table", "imputed"),
+        _step(3, "statistical_analysis", "mixOmics", "imputed", "statistics"),
+    )
+
+    execution, changes = prepare_execution_plan(source)
+
+    assert execution["steps"] == source["steps"]
+    assert execution["plot_specs"][0]["source_step"] == 3
+    assert [item["type"] for item in changes] == ["defer_boundary_check"]
+
+
+def test_removes_redundant_alignment_after_complete_xcms_preprocessing():
+    source = _plan(
+        _step(1, "feature_detection", "data_preprocessing_xcms", "mzml", "xcms_features"),
+        _step(2, "peak_alignment", "peak_alignment_xcms_obiwarp", "xcms_features", "aligned"),
+        _step(3, "missing_value_imputation", "feature_filtering_and_missing_value_imputation_knn",
+              "aligned", "imputed"),
+    )
+
+    execution, changes = prepare_execution_plan(source)
+
+    assert [step["stage"] for step in execution["steps"]] == [
+        "feature_detection",
+        "missing_value_imputation",
+    ]
+    assert execution["steps"][1]["input_filename"] == "xcms_features"
+    assert changes == [{
+        "type": "remove_step",
+        "tool": "peak_alignment_xcms_obiwarp",
+        "original_step": 2,
+        "reason": "data_preprocessing_xcms_already_performs_retention_time_alignment",
+    }]
+
+
+def test_injects_explicit_blank_pattern_into_xcms_parameters():
+    xcms = _step(1, "feature_detection", "data_preprocessing_xcms", "mzml", "features")
+    xcms["tool_parameters"] = {"data_preprocessing_xcms": {}}
+    source = _plan(xcms)
+
+    execution, changes = prepare_execution_plan(
+        source,
+        data_description="使用 blank_pattern='BK-' 识别空白样本。",
+    )
+
+    assert execution["steps"][0]["tool_parameters"] == {
+        "data_preprocessing_xcms": {"blank_pattern": "BK-"}
+    }
+    assert changes == [{
+        "type": "set_parameter",
+        "tool": "data_preprocessing_xcms",
+        "parameter": "blank_pattern",
+        "value": "BK-",
+        "reason": "explicit_blank_pattern_in_plan",
+    }]
+
+
+def test_infers_blank_pattern_from_named_blank_samples():
+    xcms = _step(1, "feature_detection", "data_preprocessing_xcms", "mzml", "features")
+    xcms["tool_parameters"] = {"data_preprocessing_xcms": {}}
+    imputation = _step(
+        2,
+        "missing_value_imputation",
+        "feature_filtering_and_missing_value_imputation_knn",
+        "features",
+        "imputed",
+    )
+    imputation["description"] = "去除空白样本 BK-1 至 BK-11 中的背景特征。"
+
+    execution, changes = prepare_execution_plan(_plan(xcms, imputation))
+
+    assert execution["steps"][0]["tool_parameters"]["data_preprocessing_xcms"] == {
+        "blank_pattern": "BK-"
+    }
+    assert changes[0]["reason"] == "blank_sample_prefix_in_plan"
+
+
+def test_does_not_insert_knn_when_actual_statistics_input_has_no_missing_values(tmp_path):
+    table = tmp_path / "feature_table.csv"
+    table.write_text(
+        "feature_id,mz,rt_med,S1,S2\nF1,100,1,10,20\nF2,200,2,30,40\n",
+        encoding="utf-8",
+    )
+    metadata = tmp_path / "metadata.csv"
+    metadata.write_text("Sample,Group\nS1,A\nS2,B\n", encoding="utf-8")
+    source = _plan(
+        _step(1, "statistical_analysis", "mixOmics", str(table), "statistics")
+    )
+
+    execution, changes = prepare_execution_plan(
+        source, data_path=str(table), metadata_path=str(metadata)
+    )
+
+    assert [step["stage"] for step in execution["steps"]] == ["statistical_analysis"]
+    assert changes == []
+
+
+def test_missing_statistics_input_requires_explicit_method_choice(tmp_path):
+    table = tmp_path / "feature_table.csv"
+    table.write_text(
+        "feature_id,mz,rt_med,S1,S2\nF1,100,1,10,\nF2,200,2,30,40\n",
+        encoding="utf-8",
+    )
+    metadata = tmp_path / "metadata.csv"
+    metadata.write_text("Sample,Group\nS1,A\nS2,B\n", encoding="utf-8")
+    source = _plan(
+        _step(1, "statistical_analysis", "mixOmics", str(table), "statistics")
+    )
+
+    with pytest.raises(ValueError, match="缺失值处理必须由 Agent"):
+        prepare_execution_plan(source, data_path=str(table), metadata_path=str(metadata))
+
+def test_keeps_plot_spec_source_step_without_implicit_imputation():
+    source = _plan(
+        _step(1, "feature_detection", "XCMS-Centwave", "raw", "feature_table"),
+        _step(2, "statistical_analysis", "mixOmics", "feature_table", "statistics"),
+        plot_specs=[{
+            "plot_id": "volcano",
+            "chart_type": "volcano",
+            "source_step": 2,
+            "source_artifact": "statistics",
+            "field_mapping": {"x": "log2FC", "y": "padj"},
+            "output_file": "volcano.png",
+        }],
+    )
+
+    execution, _ = prepare_execution_plan(source)
+
+    assert all(spec["source_step"] == 2 for spec in execution["plot_specs"])
+
+
+def test_unknown_tool_fails_closed():
+    source = _plan(_step(1, "feature_detection", "not-a-real-tool", "raw", "out"))
+
+    with pytest.raises(ValueError, match="not-a-real-tool"):
+        prepare_execution_plan(source)
+
+
+def test_injects_ms2_and_differential_extraction_for_downstream_library_match(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    for name in ("S-1.raw", "S-2.raw", "Blank-1.raw"):
+        (raw / name).write_bytes(b"raw")
+    metadata = tmp_path / "metadata.csv"
+    metadata.write_text(
+        "Sample,Group,Role\nS-1,A,sample\nS-2,B,sample\nBlank-1,blank,blank\n",
+        encoding="utf-8",
+    )
+    source = _plan(
+        _step(1, "feature_detection", "data_preprocessing_xcms", "raw", "features"),
+        _step(2, "statistical_analysis", "mixOmics", "features", "stats"),
+        _step(3, "library_matching", "library_match_cosine", "stats", "library"),
+    )
+
+    execution, changes = prepare_execution_plan(
+        source, data_path=str(raw), metadata_path=str(metadata)
+    )
+
+    xcms_params = execution["steps"][0]["tool_parameters"]["data_preprocessing_xcms"]
+    assert xcms_params["extract_ms2"] is True
+    assert xcms_params["blank_pattern"] == "Blank\\-"
+    assert any(step["stage"] == "differential_feature_extraction" for step in execution["steps"])
+    assert any(item["tool"] == "extract_differential_features" for item in changes)
+
+
+def test_metadata_coverage_rejects_missing_biological_sample(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "DY-1-1.raw").write_bytes(b"raw")
+    (raw / "DY-1-2.raw").write_bytes(b"raw")
+    metadata = tmp_path / "metadata.csv"
+    metadata.write_text("Sample,Group\nDY-1-1,DY-1\n", encoding="utf-8")
+    source = _plan(_step(1, "feature_detection", "XCMS-Centwave", "raw", "features"))
+
+    with pytest.raises(ValueError, match="DY-1-2"):
+        prepare_execution_plan(source, data_path=str(raw), metadata_path=str(metadata))
+
+
+def test_scientific_numeric_expectation_is_not_used_as_execution_gate():
+    step = _step(1, "missing_value_imputation", "kNN", "features", "imputed")
+    step["quality_check"] = "过滤后 feature 数量 > 500，填补后无 NA"
+
+    execution, changes = prepare_execution_plan(_plan(step))
+
+    prepared = execution["steps"][0]
+    assert prepared["scientific_quality_check"] == "过滤后 feature 数量 > 500，填补后无 NA"
+    assert prepared["quality_check"] == (
+        "feature_table_filtered_imputed.csv exists and has at least 1 row and no missing values"
+    )
+    assert any(change["type"] == "separate_quality_check" for change in changes)
+
+
+def test_stage_suffix_uses_registered_execution_quality_check():
+    from agent_b.preflight import _separate_scientific_quality_checks
+
+    step = _step(1, "missing_value_imputation:1:kNN", "kNN", "features", "imputed")
+    step["quality_check"] = "feature_table.csv exists and has at least 1 row"
+
+    changes = _separate_scientific_quality_checks([step])
+
+    assert step["quality_check"] == (
+        "feature_table_filtered_imputed.csv exists and has at least 1 row and no missing values"
+    )
+    assert step["scientific_quality_check"] == (
+        "feature_table.csv exists and has at least 1 row"
+    )
+    assert any(change["type"] == "separate_quality_check" for change in changes)
+
+
+def test_enrichment_execution_check_allows_no_local_pathway_mapping():
+    from agent_b.preflight import _EXECUTION_QUALITY_CHECKS
+
+    assert "empty result is valid" in _EXECUTION_QUALITY_CHECKS["enrichment_analysis"]
+
+
+def test_scientific_enrichment_expectation_is_not_an_execution_gate():
+    from agent_b.preflight import _EXECUTION_QUALITY_CHECKS
+
+    step = _step(1, "enrichment_analysis", "mummichog", "features", "enrichment")
+    step["quality_check"] = "富集到与茶叶品质相关的通路（如类黄酮生物合成）"
+
+    execution, changes = prepare_execution_plan(_plan(step))
+
+    prepared = execution["steps"][0]
+    assert prepared["scientific_quality_check"] == step["quality_check"]
+    assert prepared["quality_check"] == _EXECUTION_QUALITY_CHECKS["enrichment_analysis"]
+    assert any(change["type"] == "separate_quality_check" for change in changes)
+
+
+def _design_plan(visualizations):
+    plan = _plan(
+        _step(1, "feature_detection", "XCMS-Centwave", "raw", "feature_table"),
+        _step(2, "statistical_analysis", "mixOmics", "feature_table", "statistics"),
+    )
+    plan["visualizations"] = list(visualizations)
+    return plan
+
+
+def test_multi_group_design_drops_volcano_visualization(tmp_path):
+    """多组设计没有单一两组比较 → 差异统计的 log2fc 为空 → 火山图必须不进入执行计划。"""
+    metadata = tmp_path / "metadata.csv"
+    metadata.write_text("Sample,Group\nS1,A\nS2,B\nS3,C\nS4,D\nS5,E\n", encoding="utf-8")
+    for sample in ("S1", "S2", "S3", "S4", "S5"):
+        (tmp_path / f"{sample}.raw").write_bytes(b"raw")
+
+    execution, changes = prepare_execution_plan(
+        _design_plan([
+            {"name": "火山图", "chart_type": "Volcano plot", "source_step": 2},
+            {"name": "PCA得分图", "chart_type": "PCA scores plot", "source_step": 2},
+        ]),
+        data_path=str(tmp_path),
+        metadata_path=str(metadata),
+    )
+
+    assert [item["name"] for item in execution["visualizations"]] == ["PCA得分图"]
+    dropped = [change for change in changes if change.get("type") == "drop_visualization"]
+    assert dropped and dropped[0]["group_count"] == 5
+    assert "log2FC" in dropped[0]["note"]
+
+
+def test_two_group_design_keeps_volcano_visualization(tmp_path):
+    metadata = tmp_path / "metadata.csv"
+    metadata.write_text("Sample,Group\nS1,A\nS2,B\nS3,B\n", encoding="utf-8")
+    for sample in ("S1", "S2", "S3"):
+        (tmp_path / f"{sample}.raw").write_bytes(b"raw")
+
+    execution, changes = prepare_execution_plan(
+        _design_plan([{"name": "火山图", "chart_type": "Volcano plot", "source_step": 2}]),
+        data_path=str(tmp_path),
+        metadata_path=str(metadata),
+    )
+
+    assert [item["name"] for item in execution["visualizations"]] == ["火山图"]
+    assert not [change for change in changes if change.get("type") == "drop_visualization"]
+
+
+def test_existing_invalid_table_is_not_deferred(tmp_path):
+    table = tmp_path / 'feature_table.csv'
+    table.write_text('feature_id,S1,S2\nF1,2,3\n')
+    plan = _plan(_step(1, 'statistical_analysis', 'mixOmics', str(table), 'statistics'))
+    with pytest.raises(ValueError, match='invalid_input.*mz'):
+        prepare_execution_plan(plan, data_path=str(table))
+
+
+def test_explicit_quantitative_matrix_preflight_and_metadata(tmp_path):
+    table = tmp_path / 'matrix.csv'
+    table.write_text('ID,S1,S2\nF1,2,3\n')
+    meta = tmp_path / 'metadata.csv'
+    meta.write_text('Sample,Group\nS1,A\nS2,B\n')
+    step = _step(1, 'statistical_analysis', 'statistical_analysis_simca', str(table), 'statistics')
+    step['tool_parameters'] = {'statistical_analysis_simca': {
+        'input_type': 'quantitative_matrix', 'model_type': 'plsda', 'use_fc_threshold': False,
+        'matrix_schema': {'schema_version': 1, 'orientation': 'feature_by_sample',
+                          'feature_id_column': 'ID', 'sample_columns': ['S1', 'S2'],
+                          'feature_roles': {'F1': 'measurement'}, 'metadata_columns': [], 'coordinates': None}}}
+    invalid = copy.deepcopy(step)
+    invalid['tool_parameters']['statistical_analysis_simca'].pop('use_fc_threshold')
+    with pytest.raises(ValueError, match='unsupported_capability.*legacy|unsupported_capability.*log2_mean_ratio'):
+        prepare_execution_plan(_plan(invalid), data_path=str(table), metadata_path=str(meta))
+    execution, changes = prepare_execution_plan(_plan(step), data_path=str(table), metadata_path=str(meta))
+    assert not any(c['type'] == 'defer_boundary_check' for c in changes)
+    assert execution['preflight']['metadata_coverage']['table_samples'] == 2
+    meta.write_text('Sample,Group\nS1,A\n')
+    with pytest.raises(ValueError, match='metadata 样本不一致'):
+        prepare_execution_plan(_plan(step), data_path=str(table), metadata_path=str(meta))
+
+
+def test_canonical_quantitative_directory_metadata_coverage(tmp_path):
+    from src.tools._artifact_resolve import materialize_stats_dir
+    table = tmp_path / 'input.csv'
+    table.write_text('ID,S1,S2\nF1,2,3\n')
+    meta = tmp_path / 'metadata.csv'
+    meta.write_text('Sample,Group\nS1,A\nS2,B\n')
+    schema = {'schema_version': 1, 'orientation': 'feature_by_sample', 'feature_id_column': 'ID',
+              'sample_columns': ['S1', 'S2'], 'feature_roles': {'F1': 'measurement'},
+              'metadata_columns': [], 'coordinates': None}
+    view = materialize_stats_dir(table, tmp_path / 'view', input_type='quantitative_matrix', matrix_schema=schema)
+    step = _step(1, 'statistical_analysis', 'statistical_analysis_simca', view, 'statistics')
+    step['tool_parameters'] = {'statistical_analysis_simca': {'input_type': 'quantitative_matrix', 'model_type': 'plsda', 'use_fc_threshold': False}}
+    execution, _ = prepare_execution_plan(_plan(step), data_path=view, metadata_path=str(meta))
+    assert execution['preflight']['metadata_coverage']['table_samples'] == 2
+
+
+def test_mapped_analysis_groups_preserve_applicable_volcano(tmp_path):
+    import json
+    table = tmp_path / "features.csv"
+    table.write_text("feature_id,mz,rt,s1,s2,s3\nf1,100,60,1,2,3\n")
+    metadata = tmp_path / "metadata.csv"
+    metadata.write_text("Sample,Group,Role\ns1,A,sample\ns2,B,sample\ns3,C,sample\n")
+    step = _step(1, "statistical_analysis", "statistical_analysis_simca", str(table), "stats")
+    for mapping in ({"C": "B"}, json.dumps({"C": "B"})):
+        step["tool_parameters"] = {"statistical_analysis_simca": {
+            "model_type": "plsda", "ortho_components": 0,
+            "test_method": "welch_t", "group_mapping": mapping}}
+        source = _plan(step, plot_specs=[{"plot_id": "v", "chart_type": "volcano"}])
+        execution, changes = prepare_execution_plan(source, data_path=str(table), metadata_path=str(metadata))
+        from agent_b.preflight import _prune_inapplicable_visualizations
+        prunable = copy.deepcopy(source)
+        assert _prune_inapplicable_visualizations(prunable, metadata_path=str(metadata)) == []
+        assert prunable["plot_specs"] == source["plot_specs"]
+        assert not any(change.get("type") == "prune_inapplicable_visualizations" for change in changes)

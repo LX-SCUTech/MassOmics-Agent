@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily MassAgent runtime backup
+
+[Timer]
+OnCalendar=*-*-* 03:20:00
+Persistent=true
+RandomizedDelaySec=20min
+
+[Install]
+WantedBy=timers.target

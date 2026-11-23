@@ -1,0 +1,237 @@
+{
+  "recipe_id": "duyun_maojian_fochx_2026",
+  "version": "1.0",
+  "paper": {
+    "title": "Different grades of green tea 'Duyun Maojian': a comprehensive constituent, bioactivity, and sensory evaluation from the consumer's specific perspective",
+    "short_title": "都匀毛尖五等级成分-活性-感官综合评价",
+    "doi": "10.1016/j.fochx.2026.103843",
+    "pii": "S2590157526003640",
+    "journal": "Food Chemistry: X",
+    "volume": "35",
+    "year": 2026,
+    "article_number": "103843",
+    "local_pdf": "softwares/pdf/main.pdf"
+  },
+  "study_design": {
+    "sample_groups": [
+      "Supreme",
+      "Premium",
+      "Special",
+      "Grade I",
+      "Grade II"
+    ],
+    "n_grades": 5,
+    "replicates_per_grade": 3,
+    "sample_matrix": "五等级商业都匀毛尖（同季同园）"
+  },
+  "agent_boundaries": {
+    "agent_a": "规划：按论文 Methods 拆解预处理→统计→活性→感官；输出 PlanDocument + required_visualization（Fig 1–8）",
+    "agent_b": "执行：LC-MS/MS(MZmine)、GC-MS(GNPS)、分光法 TPC/TFC/TFAA、DPPH/ABTS、RAW264.7、斑马鱼抗血栓、感官评分；产出标准 CSV",
+    "agent_c": "消费 A 方案 + B CSV：按 Fig 1–8 渲染 + 结构化报告（Methods/Results 对齐论文）"
+  },
+  "workflow_b": [
+    {
+      "step": 1,
+      "name": "constituent_assays",
+      "description": "Folin-Ciocalteu TPC、AlCl3-NaNO2 TFC、ninhydrin TFAA（各等级 triplicate）",
+      "outputs": ["tea_constituents.csv"]
+    },
+    {
+      "step": 2,
+      "name": "gcms_volatile",
+      "description": "GC-MS EI；GNPS workflow；UV-scaling PCA；PLS-DA VIP>1.5；78 差异香气",
+      "software": ["GNPS"],
+      "outputs": [
+        "volatile_pca_scores.csv",
+        "volatile_plsda_scores.csv",
+        "volatile_differential_abundance.csv",
+        "volatile_network_nodes.csv",
+        "volatile_network_edges.csv"
+      ],
+      "parameters": {"vip_threshold": 1.5, "pca_scaling": "UV"}
+    },
+    {
+      "step": 3,
+      "name": "lcms_nonvolatile",
+      "description": "UHPLC-Q-Orbitrap MS/MS；MZmine 预处理；920 features；SIMCA PCA/PLS-DA/HCA；VIP>1.2；23 差异代谢物",
+      "software": ["MZmine"],
+      "outputs": [
+        "pca_scores.csv",
+        "plsda_scores.csv",
+        "plsda_permutation.csv",
+        "hca_matrix.csv",
+        "differential_metabolites_abundance.csv",
+        "network_layout.csv",
+        "network_nodes.csv",
+        "network_edges.csv"
+      ],
+      "parameters": {"vip_threshold": 1.2, "plsda_permutation_n": 200, "hca_euclidean_cutoff": 1000}
+    },
+    {
+      "step": 4,
+      "name": "bioactivity",
+      "description": "DPPH/ABTS 抗氧化；LPS-RAW264.7 NO 抑制；斑马鱼 AH 诱导血栓",
+      "outputs": ["bioactivity_assays.csv"]
+    },
+    {
+      "step": 5,
+      "name": "sensory",
+      "description": "GB/T 23776-2018；12 人 panel；Kruskal-Wallis + Dunn；5 点量表",
+      "outputs": ["sensory_scores.csv"]
+    },
+    {
+      "step": 6,
+      "name": "integration",
+      "description": "TPC/TFC/TFAA 与感官/活性 Pearson 相关",
+      "outputs": ["correlation_matrix.csv"]
+    }
+  ],
+  "figures": [
+    {
+      "figure_id": "Fig 1",
+      "title": "TPC / TFC / TFAA by grade",
+      "plot_type": "constituent_bar",
+      "stem": "fig01_constituents",
+      "source_files": ["tea_constituents.csv"],
+      "panels": ["A: TPC", "B: TFC", "C: TFAA"],
+      "plot_config_hint": {"show_significance_letters": true, "y_unit": "μg/g DM"}
+    },
+    {
+      "figure_id": "Fig 2A",
+      "title": "Volatile PCA",
+      "plot_type": "pca",
+      "stem": "fig02a_volatile_pca",
+      "source_files": ["volatile_pca_scores.csv"]
+    },
+    {
+      "figure_id": "Fig 2B",
+      "title": "Volatile PLS-DA (3 grade groups)",
+      "plot_type": "plsda",
+      "stem": "fig02b_volatile_plsda",
+      "source_files": ["volatile_plsda_scores.csv"]
+    },
+    {
+      "figure_id": "Fig 2C",
+      "title": "Volatile molecular network",
+      "plot_type": "network_topology",
+      "stem": "fig02c_volatile_network",
+      "source_files": ["volatile_network_layout.csv", "volatile_network_nodes.csv"]
+    },
+    {
+      "figure_id": "Fig 3",
+      "title": "Relative abundance of differential volatiles",
+      "plot_type": "relative_abundance_heatmap",
+      "stem": "fig03_volatile_abundance",
+      "source_files": ["volatile_differential_abundance.csv"]
+    },
+    {
+      "figure_id": "Fig 4",
+      "title": "LC-MS/MS FBMN",
+      "plot_type": "network_topology",
+      "stem": "fig04_lcms_network",
+      "source_files": ["network_layout.csv"]
+    },
+    {
+      "figure_id": "Fig 5A",
+      "title": "Non-volatile PCA",
+      "plot_type": "pca",
+      "stem": "fig05a_pca",
+      "source_files": ["pca_scores.csv"]
+    },
+    {
+      "figure_id": "Fig 5B",
+      "title": "Hierarchical cluster analysis",
+      "plot_type": "hca_heatmap",
+      "stem": "fig05b_hca",
+      "source_files": ["hca_matrix.csv"]
+    },
+    {
+      "figure_id": "Fig 5C",
+      "title": "Non-volatile PLS-DA",
+      "plot_type": "plsda",
+      "stem": "fig05c_plsda",
+      "source_files": ["plsda_scores.csv"]
+    },
+    {
+      "figure_id": "Fig 5D",
+      "title": "PLS-DA permutation test",
+      "plot_type": "plsda_permutation",
+      "stem": "fig05d_permutation",
+      "source_files": ["plsda_permutation.csv"]
+    },
+    {
+      "figure_id": "Fig 5E",
+      "title": "23 differential metabolites",
+      "plot_type": "relative_abundance_heatmap",
+      "stem": "fig05e_diff_metabolites",
+      "source_files": ["differential_metabolites_abundance.csv"]
+    },
+    {
+      "figure_id": "Fig 6",
+      "title": "Vascular protective activities",
+      "plot_type": "bioactivity_bar",
+      "stem": "fig06_bioactivity",
+      "source_files": ["bioactivity_assays.csv"],
+      "panels": ["A: DPPH", "B: ABTS", "C: Anti-inflammatory", "D: Anti-thrombotic"]
+    },
+    {
+      "figure_id": "Fig 7",
+      "title": "Sensory evaluation scores",
+      "plot_type": "sensory_scores",
+      "stem": "fig07_sensory",
+      "source_files": ["sensory_scores.csv"]
+    },
+    {
+      "figure_id": "Fig 8",
+      "title": "Pearson correlation heatmap",
+      "plot_type": "correlation_heatmap",
+      "stem": "fig08_correlation",
+      "source_files": ["correlation_matrix.csv"]
+    }
+  ],
+  "data_contract": {
+    "tea_constituents.csv": {
+      "columns": ["grade", "metric", "mean", "sd", "significance_letter"],
+      "metrics": ["TPC", "TFC", "TFAA"]
+    },
+    "bioactivity_assays.csv": {
+      "columns": ["grade", "assay", "value", "sd", "unit"],
+      "assays": ["DPPH_IC50", "ABTS_IC50", "NO_inhibition", "Thrombus_area"]
+    },
+    "sensory_scores.csv": {
+      "columns": ["grade", "attribute", "score", "sd"],
+      "attributes": ["bitterness", "astringency", "sweetness", "umami", "intensity"]
+    },
+    "correlation_matrix.csv": {
+      "format": "square matrix with row/col labels; variables include TPC,TFC,TFAA and sensory/bioactivity traits"
+    },
+    "hca_matrix.csv": {
+      "format": "sample x feature abundance matrix for clustering heatmap"
+    },
+    "differential_metabolites_abundance.csv": {
+      "format": "compound rows x grade columns (relative abundance)"
+    },
+    "volatile_differential_abundance.csv": {
+      "format": "compound rows x grade columns (relative abundance)"
+    },
+    "plsda_permutation.csv": {
+      "columns": ["permutation", "R2", "Q2"]
+    },
+    "metadata.csv": {
+      "columns": ["Sample", "Group"],
+      "note": "Group = grade name; QC samples labeled QC"
+    }
+  },
+  "report_sections": [
+    "Introduction",
+    "Materials and Methods",
+    "Results — Constituents (Fig 1)",
+    "Results — Volatile profiling (Fig 2–3)",
+    "Results — Non-volatile LC-MS/MS (Fig 4–5)",
+    "Results — Bioactivity (Fig 6)",
+    "Results — Sensory (Fig 7)",
+    "Results — Integration (Fig 8)",
+    "Discussion",
+    "Conclusion"
+  ]
+}

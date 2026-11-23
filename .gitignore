@@ -1,0 +1,72 @@
+# 环境变量 - 包含 API Key，绝不能上传
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+*.egg
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+runtime/
+workspace/
+scientific_plots/
+web_frontend/data/*.sqlite3*
+temporary_script/validation/deps_*/
+temporary_script/validation/editable_*/
+temporary_script/validation/pytest_*/
+temporary_script/validation/clean_*/
+temporary_script/validation/wheelhouse_*/
+temporary_script/validation/r_*/
+*.backup*
+*.bak
+
+# MOA B 项目级 R 隔离层
+rlib_B/
+rlib_*/
+models/
+softwares_database/
+softwares_database_RAG/
+data/chroma/
+data/chroma_*/
+external/
+data/memory/
+data/plans/
+agent_c_output/
+receipts/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# 不上传的内容
+database_file
+database_file/
+docs/references/
+outputspace/
+inputspace/
+phase1_output/
+phase2_output/
+database_other/
+softwares_database_RAG.bak_*/
+extracted_paper_method/
+v6_test_output/
+
+# 日志
+*.log
+
+# OS
+.DS_Store
+Thumbs.db

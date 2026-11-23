@@ -1,0 +1,21 @@
+{
+  "card_set": "pathway_analysis_methods",
+  "version": "1.0",
+  "matrix": "*",
+  "reviewed": false,
+  "curation": "2026-11-04 对照 PubMed 摘要核对题录与原句；未通读全文，故 reviewed 仍为 false。用于约束通路富集结果的解读边界。",
+  "cards": [
+    {
+      "card_id": "ora_parameter_sensitivity",
+      "statement_zh": "代谢组过代表分析（ORA）的结果对背景集、差异代谢物筛选方法和通路数据库选择高度敏感；使用非检测特异的背景集会产生大量假阳性通路，低至 4% 的误鉴定率即可同时造成假阳性通路和真实通路丢失。",
+      "entities": ["over-representation analysis", "ORA", "pathway enrichment", "KEGG enrichment", "pathway analysis"],
+      "kegg_ids": [],
+      "applies_to": ["pathway"],
+      "evidence_quote": "changes in parameters such as the background set, differential metabolite selection methods, and pathway database used can result in profoundly different ORA results. The use of a non-assay-specific background set, for example, resulted in large numbers of false-positive pathways. ... Simulated metabolite misidentification rates as low as 4% resulted in both gain of false-positive pathways and loss of truly significant pathways",
+      "refs": [
+        {"pmid": "34492007", "doi": "10.1371/journal.pcbi.1009105", "year": 2021, "journal": "PLoS Comput Biol",
+         "title": "Pathway analysis in metabolomics: Recommendations for the use of over-representation analysis"}
+      ]
+    }
+  ]
+}

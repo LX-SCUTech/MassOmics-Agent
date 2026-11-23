@@ -1,0 +1,103 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moa-complete"
+version = "0.1.0"
+description = "MOA A planning, B execution, and C visualization/reporting agents"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.0",
+    "scipy>=1.11",
+    "statsmodels>=0.14",
+    "scikit-learn>=1.4",
+    "networkx>=3.0",
+    "matplotlib>=3.7",
+    "fpdf2>=2.7",
+    "pymzml>=2.6",
+    "mcp>=1.27",
+    "openai>=1.0",
+    "pydantic>=2.0",
+    "chromadb>=0.5",
+    "python-dotenv>=1.0",
+    "pillow>=10",
+]
+
+[project.optional-dependencies]
+web = [
+    "fastapi>=0.110",
+    "uvicorn>=0.23",
+    "python-multipart>=0.0.9",
+    "aiofiles>=23",
+    "langchain-openai>=0.1",
+    "seaborn>=0.13",
+    "plotly>=5",
+]
+test = ["pytest>=8", "httpx>=0.27"]
+dev = ["ruff>=0.8", "mypy>=1.10"]
+legacy-rag = [
+    "llama-index-core>=0.10",
+    "llama-index-embeddings-openai>=0.1",
+    "llama-index-embeddings-dashscope>=0.1",
+]
+legacy-rag-local = ["llama-index-embeddings-huggingface>=0.1"]
+quality-gates = [
+    "PyMuPDF>=1.23.0",  # PDF 解析和碰撞检测
+]
+
+[tool.setuptools]
+include-package-data = false
+py-modules = [
+    "config", "main", "agent_a", "act_agent", "run_executor", "run_web",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["plan", "src", "src.*", "agent_b", "agent_c", "agent_c.*", "web_frontend", "web_frontend.*", "tools", "scripts", "scripts.compat", "scripts.diagnostics"]
+exclude = ["*.tests", "web_frontend.data", "web_frontend.static", "web_frontend.scripts", "agent_c.repro_recipes"]
+namespaces = true
+
+[tool.setuptools.package-data]
+src = ["tool_catalog.json"]
+web_frontend = ["index.html", "static/*.js", "static/*.css", "static/*.svg", "auth.html", "static/score_styles/*.png"]
+
+agent_c = ["skills/**/*.md", "repro_recipes/*.json"]
+
+agent_c = ["skills/**/*.md", "repro_recipes/*.json"]
+
+agent_c = ["skills/**/*.md", "repro_recipes/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "agent_c/tests", "web_frontend/backend"]
+pythonpath = ["."]
+addopts = "-q --import-mode=importlib"
+markers = [
+    "integration: 真实调用外部依赖（R 子进程/外部二进制/docker/预训练模型），环境不可用自动 skip",
+    "smoke: L1 冒烟测试，代码可跑 + 输出结构正确",
+]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+# 默认规则集 E,F,I,W + 升级规则 UP
+select = ["E", "F", "I", "W", "UP"]
+# 历史遗留大文件（工具实现层）先限流，仅对新增/修改代码强制
+# 注：MS1 重组后旧文件名（xcms.py 等）已并入 stepN 脚本；step12 于 M15 修订后为分子网络独狼工具家（本地算法实现，无外部软件依赖），已通过 ruff/mypy，不再豁免
+exclude = [
+    "src/tools/step2_peak_detection.py",
+    "src/tools/step3_redundant_feature_filtering.py",
+]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = false
+# 历史遗留文件先限流，新增/修改文件必须干净通过
+# 注：MS1 重组后旧文件名（xcms.py 等）已并入 stepN 脚本；step12 于 M15 修订后为分子网络独狼工具家，已通过 ruff/mypy，不再豁免
+exclude = [
+    "src/tools/step2_peak_detection.py",
+    "src/tools/step3_redundant_feature_filtering.py",
+]

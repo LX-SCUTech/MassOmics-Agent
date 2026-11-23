@@ -1,0 +1,951 @@
+"""M4 确定性执行引擎：按方案阶段顺序确定性执行（方案优先，LLM 兜底）。
+
+`execute_plan(stages, ...) -> RunResult` 是主流程（agent.execution_phase）与
+`run_executor.py` 共用的执行核心（FR-3.7），不复制逻辑。每步核心循环：
+M3 校验 → 组装参数 → M8 MCP 调用 → M5 QC 判定 → 纯程序化修正重试 → 落盘。
+
+职责覆盖 FR-3.1~3.7：
+  FR-3.1/3.2 方案优先：参数取方案 parameters + MCP 签名 / 模板默认值补全
+  FR-3.3 LLM 兜底   M3 无法确定工具名时调用注入的 llm_fallback（唯一触发点）
+  FR-3.4 comparison 对同组多个工具依次执行，输出互不覆盖
+  FR-3.5 跳过规则   skip_condition / 计划标记无需执行
+  FR-3.6 输入转换   .raw 输入且无转换阶段时自动补转换阶段
+  FR-3.7 共享核心   run_executor 与 agent.execution_phase 共用本模块
+
+失败处理（FR-7.1/7.2）：单阶段连续失败超重试上限 → 清理 + 跳过 + 记录原因，
+继续后续阶段；方案为空直接中止，无成功阶段则置 aborted 由调用方清理。
+"""
+
+from __future__ import annotations
+
+import inspect
+import asyncio
+import json
+import os
+import re
+import sys
+import time
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+from agent_b.artifact_bridge import prepare_tool_args
+from plan.param_domains import normalize_param
+from src.artifact_manifest import ArtifactManifest
+from src.pipeline_template import PIPELINE_TEMPLATE
+from src.plan_parser import Stage
+from src.run_directories import create_run_directory
+from src.plan_validation import ValidatedStage, validate_stage
+from src.quality_engine import apply_retry_fix, run_quality_checks
+from src.tool_registry import get_tool_registry
+from plan.trial import TrialController, representative_subset, collect_trial_quality
+from plan.runtime_capabilities import inspect_tool
+
+# 装配层不做值域归一化的参数：执行器托管/路径类，由 prepare_tool_args 负责重写
+_DOMAIN_NORMALIZE_SKIP = {"input_dir", "output_dir", "metadata_csv"}
+
+# 需要 ground truth metadata_csv 的工具（缺失时由执行器注入）
+_TOOLS_REQUIRING_METADATA = {
+    "preprocess_feature_matrix",
+    "normalize_quantitative_matrix",
+    "data_preprocessing_xcms",
+    "data_preprocessing_mzmine",
+    "peak_alignment_xcms_obiwarp",
+    "peak_alignment_xcms_loess_peakgroups",
+    "statistical_analysis_metax",
+    "statistical_analysis_mixomics",
+    "statistical_analysis_sklearn",
+    "statistical_analysis_simca",
+    "statistical_analysis_dl",
+    "molecular_networking_fbmn",
+}
+
+# FR-2.3/3.6 输入路径参数键（与 plan_validation._INPUT_PATH_KEYS 对齐）
+_INPUT_PATH_KEYS = (
+    "input_dir",
+    "input_mgf",
+    "input_feature_table",
+    "input_csv",
+    "differential_csv",
+    "metadata_csv",
+)
+
+# FR-3.6 转换阶段可用工具（按优先序）
+_CONVERSION_TOOLS = (
+    "convert_raw_to_mzml_msconvert",
+    "convert_raw_to_mzml_ThermoRawFileParser",
+    "convert_raw_to_mzml_OpenMS_FileConverter",
+    "data_transformation_proteowizard",
+)
+
+CallTool = Callable[[str, dict[str, Any]], Awaitable[Any]]
+CancelTool = Callable[[str, dict[str, Any]], Awaitable[Any]]
+
+
+@dataclass
+class RunConfig:
+    """执行配置：独立入口与主流程共用。"""
+
+    run_output_dir: str = ""
+    metadata_csv_path: str = ""
+    max_retries: int = 3
+    # 回归对比用：把计划里的历史运行前缀重映射到本次运行目录（如
+    # {"/outputspace/run_20260805_150423": "/outputspace/run_<新时间戳>"}）
+    path_remap: dict[str, str] = field(default_factory=dict)
+    artifact_manifest: ArtifactManifest | None = None
+    initial_stage_output_dirs: list[dict[str, Any]] = field(default_factory=list)
+    allow_input_conversion: bool = True
+    isolate_steps: bool = False
+    output_attempt: int = 1
+    cancel_tool: CancelTool | None = None
+
+
+@dataclass
+class StageResult:
+    """单个阶段的执行结果（成功 / 失败 / 跳过）。"""
+
+    stage: str
+    status: str  # success / failed / skipped
+    tool_name: str | None = None
+    task: str = ""
+    output_dir: str | None = None
+    warnings: list[str] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
+    skip_reason: str | None = None
+    qc: dict[str, Any] | None = None
+    metrics: dict[str, Any] = field(default_factory=dict)
+    # 工具原始结构化结果（供 M7 落盘 / 报告层消费）
+    structured: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"stage": self.stage, "status": self.status}
+        for key, val in (
+            ("tool_name", self.tool_name),
+            ("task", self.task),
+            ("output_dir", self.output_dir),
+            ("skip_reason", self.skip_reason),
+        ):
+            if val:
+                out[key] = val
+        if self.warnings:
+            out["warnings"] = self.warnings
+        if self.issues:
+            out["issues"] = self.issues
+        if self.qc is not None:
+            out["qc"] = {
+                "passed": self.qc.get("passed"),
+                "rule_hits": self.qc.get("rule_hits"),
+                "threshold_source": self.qc.get("threshold_source"),
+            }
+        if self.metrics:
+            out["metrics"] = self.metrics
+        return out
+
+
+@dataclass
+class RunResult:
+    """整条管线的执行结果。"""
+
+    results: list[StageResult]
+    stage_output_dirs: list[dict[str, Any]]
+    stats: dict[str, Any]
+    aborted: bool = False
+    abort_reason: str | None = None
+    # M11 兜底审计记录（FR-3.3 / T11.5）：每笔兜底触发与结果，供运行总结落盘
+    llm_fallback_records: list[dict[str, Any]] = field(default_factory=list)
+    artifact_manifest: dict[str, Any] | None = None
+    trials: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------- 参数组装
+
+
+def _apply_path_remap(params: dict[str, Any], remap: dict[str, str]) -> dict[str, Any]:
+    """把计划里的历史运行路径前缀重映射到本次运行目录（回归对比）。"""
+    if not remap:
+        return params
+    out = dict(params)
+    for k, v in out.items():
+        if isinstance(v, str):
+            for old, new in remap.items():
+                if old in v:
+                    out[k] = v.replace(old, new)
+                    break
+    return out
+
+
+def _assemble_parameters(
+    tool_name: str,
+    params: dict[str, Any],
+    reg: dict[str, Any],
+    metadata_csv_path: str,
+) -> dict[str, Any]:
+    """FR-3.1/3.2 参数组装：方案参数优先，缺失用 MCP 签名 / 模板默认值补全。
+
+    在补默认值**之前**做一次值域归一化（plan/param_domains）：把合法别名
+    （如 CAMERA 的 polarity="POS"）转成规范值，真非法值直接抛 ValueError 而不是
+    透传给工具。这是 `run_executor.py` 直跑路径的唯一防线——该入口不构造
+    PlanDocument，因此不经过 plan/schema.py 的 validator。
+
+    参考 run_20260916_161223：polarity="POS" 一路透传到 R 侧，CAMERA 的
+    findAdducts() 报 "polarity mode unknown"，第 3 步失败、下游 4 步连锁跳过。
+    """
+    out = dict(params)
+    for name in list(out.keys()):
+        if name in _DOMAIN_NORMALIZE_SKIP:
+            continue
+        out[name] = normalize_param(tool_name, name, out[name])
+    info = reg.get(tool_name) or {}
+    for k, v in (info.get("defaults") or {}).items():
+        out.setdefault(k, v)
+    for st in PIPELINE_TEMPLATE.get("stages", []):
+        if tool_name in st.get("valid_tools", []):
+            for k, conf in (st.get("key_params") or {}).items():
+                out.setdefault(k, conf.get("default"))
+            break
+    if tool_name in _TOOLS_REQUIRING_METADATA and metadata_csv_path and not out.get("metadata_csv"):
+        if os.path.isfile(metadata_csv_path):
+            out["metadata_csv"] = metadata_csv_path
+        else:
+            print(f"  [警告] metadata_csv 不是文件，已跳过注入: {metadata_csv_path}")
+    return out
+
+
+# ---------------------------------------------------------------- 跳过规则
+
+
+def _skip_reason(stage: Stage) -> str | None:
+    """FR-3.5 跳过规则：计划标记无需执行 / skip_condition 字段。"""
+    task = (stage.task or "").strip()
+    tl = task.lower()
+    if task.startswith("N/A"):
+        return "计划标记 N/A"
+    if "no additional tool execution required" in tl or "no tool execution required" in tl:
+        return "计划标记无需工具执行"
+    if not task:
+        return "task 为空"
+    if stage.extra.get("skip_condition"):
+        return f"skip_condition: {stage.extra['skip_condition']}"
+    return None
+
+
+# ---------------------------------------------------------------- 结果解析
+
+
+def _parse_tool_result(result: Any, tool_name: str) -> tuple[dict[str, Any], bool]:
+    """把 M8 返回解析为结构化结果 dict（供 R1~R7 消费）+ MCP 协议级 isError。"""
+    mcp_is_error = bool(getattr(result, "isError", False))
+    if hasattr(result, "content") and result.content:
+        texts = [b.text for b in result.content if getattr(b, "type", "") == "text"]
+        result_text = "\n".join(texts) if texts else str(result)
+    else:
+        result_text = str(result)
+
+    structured: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(result_text)
+        if isinstance(parsed, dict):
+            structured = parsed
+    except (json.JSONDecodeError, TypeError):
+        structured = None
+
+    if structured is not None:
+        return structured, mcp_is_error
+
+    # 非 JSON（纯文本 / 旧格式）：组装最小结构化结果，让 R1 能判定失败
+    errors: list[str] = []
+    stripped = result_text.strip()
+    if not stripped:
+        errors.append("工具返回空结果")
+    elif stripped.lower().startswith("error"):
+        errors.append(stripped if len(stripped) <= 8000 else stripped[:2000] + "\n…\n" + stripped[-6000:])
+    return {
+        "tool": tool_name,
+        "success": not errors and not mcp_is_error,
+        "files_created": [],
+        "total_files": 0,
+        "total_size_bytes": 0,
+        "csv_summaries": {},
+        "summary_contents": {},
+        "metrics": {},
+        "warnings": [],
+        "errors": errors,
+    }, mcp_is_error
+
+
+# ---------------------------------------------------------------- 清理
+
+
+def _clean_failed_output_dir(
+    output_dir: Any,
+    run_output_dir: str,
+    stage_output_dirs: list[dict[str, Any]],
+) -> None:
+    """Archive a failed attempt before retrying, preserving diagnostic evidence."""
+    if not output_dir or not run_output_dir:
+        return
+    out_abs = os.path.abspath(str(output_dir))
+    run_abs = os.path.abspath(run_output_dir)
+    known = {os.path.abspath(str(s.get("output_dir") or "")) for s in stage_output_dirs}
+    if (
+        out_abs != run_abs
+        and out_abs.startswith(run_abs + os.sep)
+        and out_abs not in known
+        and os.path.isdir(out_abs)
+    ):
+        archive_root = create_run_directory(os.path.dirname(run_abs))
+        archived = os.path.join(archive_root, "_failed_attempts", os.path.basename(run_abs),
+                                os.path.relpath(out_abs, run_abs))
+        os.makedirs(os.path.dirname(archived), exist_ok=True)
+        (archive_root / "failed_attempt.json").write_text(
+            json.dumps({"run_dir": run_abs, "source": out_abs, "destination": archived}, indent=2),
+            encoding="utf-8",
+        )
+        os.rename(out_abs, archived)
+
+
+# ---------------------------------------------------------------- FR-3.6 输入转换
+
+
+def _ensure_input_conversion(
+    stages: list[Stage],
+    reg: dict[str, Any],
+) -> tuple[list[Stage], str]:
+    """FR-3.6：方案直接引用 .raw 而下游需 mzML 且无转换阶段时，前置补转换阶段。"""
+    has_conversion = any(
+        any(ct in (s.task or "") for ct in _CONVERSION_TOOLS) for s in stages
+    )
+    refs_raw = any(
+        isinstance(v, str) and v.lower().rstrip().endswith(".raw")
+        for s in stages
+        for v in (s.parameters or {}).values()
+    )
+    if not refs_raw or has_conversion:
+        return stages, ""
+
+    available = [t for t in _CONVERSION_TOOLS if t in reg]
+    raw_dir = ""
+    for s in stages:
+        for v in (s.parameters or {}).values():
+            if isinstance(v, str) and v.lower().rstrip().endswith(".raw"):
+                raw_dir = os.path.dirname(v.rstrip("/"))
+                break
+        if raw_dir:
+            break
+    if not available:
+        return stages, "输入含 .raw 但无可用转换工具，未补转换阶段"
+    if not raw_dir:
+        return stages, "输入含 .raw 但无法定位原始数据目录，未补转换阶段"
+
+    tool = available[0]
+    conv = Stage(
+        stage="Stage 0: Format Conversion (auto-inserted)",
+        mode="standard",
+        task=f"Use {tool} to convert raw files to mzML",
+        parameters={"input_dir": raw_dir},
+        expected_output="mzML files",
+        quality_check="contains ≥1 mzML files",
+    )
+    return [conv, *stages], f"自动补插转换阶段: {tool} (input_dir={raw_dir})"
+
+
+def _extract_all_tools(task: str, reg: dict[str, Any]) -> list[str]:
+    """comparison 模式：返回 task 文本中出现的所有已注册工具（最具体优先）。
+
+    与 resolve_tool_name 同理，排除路径段/文件扩展名上下文内的命中，避免输入/输出
+    路径中嵌入的工具名被误当作比较对象。
+    """
+    return [
+        t
+        for t in sorted(reg.keys(), key=len, reverse=True)
+        if re.search(rf"(?i)(?<![a-z0-9_./]){re.escape(t)}(?![a-z0-9_])", task)
+    ]
+
+
+# ---------------------------------------------------------------- 单阶段执行
+
+
+async def _execute_stage(
+    st: Stage,
+    vs: ValidatedStage,
+    cfg: RunConfig,
+    reg: dict[str, Any],
+    call_tool: CallTool,
+    stage_output_dirs: list[dict[str, Any]],
+    stats: dict[str, Any],
+) -> StageResult:
+    """组装参数 → MCP 调用 → QC 判定 → 纯程序化修正重试（≤max_retries）。"""
+    tool_name = vs.tool_name or ""
+    try:
+        # 参数组装内含值域归一化/校验（plan/param_domains）：非法参数值在此抛
+        # ValueError，按阶段失败处理（记 issues 并继续后续阶段），不让整个 run 崩掉。
+        params = _assemble_parameters(tool_name, vs.parameters, reg, cfg.metadata_csv_path)
+        if vs.output_dir:
+            params["output_dir"] = vs.output_dir
+        params = prepare_tool_args(tool_name, params, run_output_dir=cfg.run_output_dir)
+        from src.measurement_provenance import copy_acquisition_provenance
+        copy_acquisition_provenance(params.get("input_dir"), params.get("output_dir"))
+    except Exception as exc:
+        stats["failed"] = stats.get("failed", 0) + 1
+        return StageResult(
+            stage=st.stage,
+            status="failed",
+            tool_name=tool_name,
+            task=st.task,
+            output_dir=vs.output_dir,
+            issues=[f"输入准备失败: {exc}"],
+            structured={
+                "tool": tool_name,
+                "success": False,
+                "files_created": [],
+                "total_files": 0,
+                "total_size_bytes": 0,
+                "csv_summaries": {},
+                "errors": [f"输入准备失败: {exc}"],
+            },
+        )
+
+    last_qc: dict[str, Any] | None = None
+    attempts = 0
+    while attempts < cfg.max_retries:
+        attempts += 1
+        try:
+            result = await call_tool(tool_name, params)
+        except Exception as e:  # MCP 调用层异常（连接/序列化失败等）
+            structured = {
+                "tool": tool_name,
+                "success": False,
+                "files_created": [],
+                "total_files": 0,
+                "total_size_bytes": 0,
+                "csv_summaries": {},
+                "summary_contents": {},
+                "metrics": {},
+                "warnings": [],
+                "errors": [f"MCP 调用异常: {e}"],
+            }
+            mcp_is_error = True
+        else:
+            structured, mcp_is_error = _parse_tool_result(result, tool_name)
+
+        qc = run_quality_checks(
+            structured,
+            quality_check_text=st.quality_check,
+            params=params,
+            mcp_is_error=mcp_is_error,
+        )
+        qc["tool_name"] = tool_name
+        last_qc = qc
+
+        if qc["passed"]:
+            actual_out = str(params.get("output_dir") or "")
+            if cfg.artifact_manifest is not None:
+                try:
+                    cfg.artifact_manifest.publish(
+                        list(st.extra.get("publish_artifacts") or []),
+                        producer_stage=st.stage,
+                        tool_name=tool_name,
+                        output_dir=actual_out or str(vs.output_dir or ""),
+                        structured=structured,
+                    )
+                except ValueError as exc:
+                    stats["failed"] = stats.get("failed", 0) + 1
+                    return StageResult(
+                        stage=st.stage,
+                        status="failed",
+                        tool_name=tool_name,
+                        task=st.task,
+                        output_dir=actual_out or vs.output_dir,
+                        issues=[str(exc)],
+                        qc=qc,
+                        structured=structured,
+                    )
+            if actual_out:
+                input_paths = {k: v for k, v in params.items() if k in _INPUT_PATH_KEYS}
+                stage_output_dirs.append(
+                    {
+                        "stage": st.stage,
+                        "tool": tool_name,
+                        "output_dir": actual_out,
+                        "inputs": input_paths,
+                    }
+                )
+            stats["success"] = stats.get("success", 0) + 1
+            return StageResult(
+                stage=st.stage,
+                status="success",
+                tool_name=tool_name,
+                task=st.task,
+                output_dir=actual_out or vs.output_dir,
+                # FR-2.2 的参数回退（值域/类型）只存在于 vs.warnings；成功路径若丢弃它，
+                # "模板把非法值改回默认值"就变成静默改值（run_20260917_144141 的 multiple=1.5
+                # 修复后必须能在 run_summary 里看到这次回退）。
+                warnings=list(vs.warnings),
+                qc=qc,
+                metrics=qc.get("metrics", {}),
+                structured=structured,
+            )
+
+        # 失败 → 纯程序化修正（FR-4.4），LLM 不参与
+        # Keep the final attempt's outputs for diagnosis; there is no next
+        # invocation whose outputs need a clean directory.
+        if attempts >= cfg.max_retries:
+            break
+        fix = apply_retry_fix(qc, params, stage_output_dirs)
+        action = fix["action"]
+        if action == "clean_output":
+            _clean_failed_output_dir(
+                params.get("output_dir"), cfg.run_output_dir, stage_output_dirs
+            )
+        params = fix["params"]
+        if action == "no_fix":
+            break
+
+    stats["failed"] = stats.get("failed", 0) + 1
+    return StageResult(
+        stage=st.stage,
+        status="failed",
+        tool_name=tool_name,
+        task=st.task,
+        output_dir=vs.output_dir,
+        issues=list(last_qc.get("issues", [])) if last_qc else [],
+        qc=last_qc,
+        structured=structured,
+    )
+
+
+# ---------------------------------------------------------------- 主循环
+
+
+async def _execute_with(
+    plan_stages: list[Stage],
+    cfg: RunConfig,
+    call_tool: CallTool,
+    llm_fallback: Callable[..., Any] | None,
+) -> RunResult:
+    reg = get_tool_registry()
+    stats: dict[str, Any] = {
+        "total_stages": len(plan_stages),
+        "success": 0,
+        "skipped": 0,
+        "failed": 0,
+        "llm_fallback_calls": 0,
+    }
+    fallback_records: list[dict[str, Any]] = []
+    trial_controllers: dict[str, TrialController] = {}
+    trial_subsets: dict[str, dict[str, Any]] = {}
+    trial_results: dict[str, dict[str, Any]] = {}
+    trial_started: dict[str, float] = {}
+    trial_output_dirs: list[dict[str, Any]] = []
+    # Preserve ordinary comparison behavior. Explicit trial comparisons expand into
+    # individual calls so the same group controller bounds every MCP invocation.
+    expanded_stages: list[Stage] = []
+    for original in plan_stages:
+        meta = original.extra.get("trial")
+        if original.mode == "comparison" and isinstance(meta, dict):
+            tools = list(meta.get("candidates") or _extract_all_tools(original.task or "", reg))[:2]
+            for candidate in tools:
+                expanded_stages.append(replace(
+                    original, mode="standard", tool=candidate,
+                    extra={**original.extra, "trial": {**meta, "candidates": tools,
+                           "group": meta.get("group") or original.stage,
+                           "candidate": candidate}},
+                ))
+        else:
+            expanded_stages.append(original)
+    plan_stages = expanded_stages
+
+    conv_note = None
+    if cfg.allow_input_conversion and not any(
+            stage.extra.get("tool_selection_version") for stage in plan_stages):
+        plan_stages, conv_note = _ensure_input_conversion(plan_stages, reg)
+    if conv_note:
+        stats["input_conversion"] = conv_note
+
+    stage_output_dirs: list[dict[str, Any]] = list(cfg.initial_stage_output_dirs)
+    results: list[StageResult] = []
+
+    for stage_index, st in enumerate(plan_stages):
+        trial_meta = st.extra.get("trial") if isinstance(st.extra, dict) else None
+        if isinstance(trial_meta, dict):
+            trial_group = str(trial_meta.get("group") or st.stage)
+            trial_controllers.setdefault(trial_group, TrialController(
+                candidates=list(trial_meta.get("candidates") or [st.tool]),
+                budget_seconds=int(trial_meta.get("budget_seconds") or 1800),
+                max_candidates=int(trial_meta.get("max_candidates", 2)),
+            ))
+        if not isinstance(trial_meta, dict) and any(
+                isinstance(value, str) and any(
+                    value == str(record.get("output_dir") or "") or
+                    value.startswith(str(record.get("output_dir") or "") + os.sep)
+                    for record in trial_output_dirs if record.get("output_dir"))
+                for value in st.parameters.values()):
+            results.append(StageResult(stage=st.stage, status="skipped", tool_name=st.tool,
+                                       skip_reason="trial outputs cannot be formal downstream inputs"))
+            stats["skipped"] += 1
+            continue
+        # FR-3.5 计划标记跳过
+        reason = _skip_reason(st)
+        if reason:
+            results.append(StageResult(stage=st.stage, status="skipped", skip_reason=reason))
+            stats["skipped"] += 1
+            continue
+
+        # 回归对比：把计划里的历史运行路径前缀重映射到本次运行目录
+        if cfg.path_remap:
+            st.parameters = _apply_path_remap(st.parameters, cfg.path_remap)
+        if cfg.artifact_manifest is not None:
+            try:
+                st.parameters = cfg.artifact_manifest.resolve_parameters(st.parameters)
+            except ValueError as exc:
+                results.append(StageResult(
+                    stage=st.stage,
+                    status="skipped",
+                    tool_name=st.tool,
+                    task=st.task,
+                    skip_reason=str(exc),
+                ))
+                stats["skipped"] += 1
+                continue
+
+        # FR-2.x M3 程序化校验
+        step_root = cfg.run_output_dir
+        if isinstance(trial_meta, dict):
+            group = re.sub(r"[^A-Za-z0-9_.-]", "_", str(trial_meta.get("group") or st.stage))
+            candidate = re.sub(r"[^A-Za-z0-9_.-]", "_", str(trial_meta.get("candidate") or st.tool or "candidate"))
+            # Every candidate receives a separate root; no candidate directory is reused by
+            # the formal pipeline or by another candidate.
+            step_root = os.path.join(cfg.run_output_dir, "trials", group, candidate)
+            if trial_meta.get("require_representative_subset"):
+                try:
+                    if group not in trial_subsets:
+                        source = str(st.parameters.get("input_dir") or "")
+                        trial_subsets[group] = representative_subset(
+                            source, cfg.metadata_csv_path,
+                            os.path.join(cfg.run_output_dir, "trials", group, "representative_subset"))
+                    st.parameters["input_dir"] = trial_subsets[group]["input_dir"]
+                    st.parameters["metadata_csv"] = trial_subsets[group]["metadata_csv"]
+                    trial_meta["sampling_audit"] = trial_subsets[group]
+                except (OSError, ValueError) as exc:
+                    trial_controllers[str(trial_meta.get("group") or st.stage)].status = "blocked"
+                    trial_results[str(trial_meta.get("group") or st.stage)] = trial_controllers[
+                        str(trial_meta.get("group") or st.stage)].summary()
+                    results.append(StageResult(stage=st.stage, status="skipped", tool_name=st.tool,
+                                               skip_reason=f"trial_stop: blocked: {exc}"))
+                    stats["skipped"] += 1
+                    continue
+        if cfg.isolate_steps and not isinstance(trial_meta, dict):
+            step_id = re.sub(r"[^A-Za-z0-9_.-]", "_", st.stage)
+            step_root = os.path.join(step_root, "steps", step_id, f"attempt_{cfg.output_attempt}")
+        vs = validate_stage(
+            st, registry=reg, stage_output_dirs=stage_output_dirs, run_output_dir=step_root
+        )
+
+        # FR-3.3 LLM 兜底（唯一触发场景）
+        if vs.needs_llm_fallback:
+            if llm_fallback is None:
+                results.append(
+                    StageResult(
+                        stage=st.stage,
+                        status="skipped",
+                        skip_reason="工具名未解析且无 LLM 兜底可用",
+                        warnings=vs.warnings,
+                    )
+                )
+                stats["skipped"] += 1
+                continue
+            stats["llm_fallback_calls"] = stats.get("llm_fallback_calls", 0) + 1
+            fb = llm_fallback(st, stage_output_dirs)
+            if inspect.isawaitable(fb):
+                fb = await fb
+            fb_dict = dict(fb or {})
+            # M11 兜底审计记录（T11.5）：工具名 + 参数落盘，供运行总结查证
+            fallback_records.append({
+                "stage": st.stage,
+                "requested_task": (st.task or "")[:200],
+                "tool_name": fb_dict.get("tool_name"),
+                "parameters": fb_dict.get("parameters"),
+            })
+            if not fb_dict.get("tool_name"):
+                results.append(
+                    StageResult(
+                        stage=st.stage,
+                        status="skipped",
+                        skip_reason="LLM 兜底未返回工具名",
+                        warnings=vs.warnings,
+                    )
+                )
+                stats["skipped"] += 1
+                continue
+            st2 = Stage(
+                stage=st.stage,
+                mode=st.mode,
+                task=st.task,
+                parameters=fb_dict.get("parameters", {}),
+                expected_output=st.expected_output,
+                quality_check=st.quality_check,
+                tool=fb_dict.get("tool_name"),
+            )
+            # 兜底结果仍过 M3 程序化校验（FR-3.3）
+            vs = validate_stage(
+                st2,
+                registry=reg,
+                stage_output_dirs=stage_output_dirs,
+                run_output_dir=cfg.run_output_dir,
+            )
+            st = st2
+
+        if vs.skipped:
+            results.append(
+                StageResult(
+                    stage=st.stage,
+                    status="skipped",
+                    skip_reason=vs.skip_reason,
+                    warnings=vs.warnings,
+                )
+            )
+            stats["skipped"] += 1
+            if isinstance(trial_meta, dict):
+                trial_controllers[trial_group].record({
+                    "candidate": str(trial_meta.get("candidate") or st.tool or ""),
+                    "status": "skipped", "reason": vs.skip_reason, "elapsed_seconds": 0,
+                })
+            continue
+
+        # FR-3.4 comparison 模式：同组多工具依次执行，输出互不覆盖
+        if st.mode == "comparison":
+            tools = _extract_all_tools(st.task or "", reg)
+            for t in tools:
+                stt = Stage(
+                    stage=f"{st.stage} ({t})",
+                    mode=st.mode,
+                    task=st.task,
+                    parameters=dict(st.parameters),
+                    expected_output=st.expected_output,
+                    quality_check=st.quality_check,
+                    tool=t,
+                )
+                vst = validate_stage(
+                    stt,
+                    registry=reg,
+                    stage_output_dirs=stage_output_dirs,
+                    run_output_dir=cfg.run_output_dir,
+                )
+                if vst.skipped:
+                    results.append(
+                        StageResult(
+                            stage=stt.stage,
+                            status="skipped",
+                            skip_reason=vst.skip_reason,
+                            warnings=vst.warnings,
+                        )
+                    )
+                    stats["skipped"] += 1
+                    continue
+                results.append(
+                    await _execute_stage(stt, vst, cfg, reg, call_tool, stage_output_dirs, stats)
+                )
+            continue
+
+        started = time.monotonic() if isinstance(trial_meta, dict) else 0.0
+        if isinstance(trial_meta, dict):
+            group = str(trial_meta.get("group") or st.stage)
+            controller = trial_controllers.setdefault(group, TrialController(
+                candidates=list(trial_meta.get("candidates") or [st.tool]),
+                budget_seconds=int(trial_meta.get("budget_seconds") or 1800),
+                max_candidates=int(trial_meta.get("max_candidates", 2)),
+            ))
+            trial_started.setdefault(group, started)
+            candidate = str(trial_meta.get("candidate") or st.tool or "")
+            trial_stage = str(st.extra.get("massomics_stage") or st.stage.split(":", 1)[0])
+            if trial_stage not in {"feature_detection", "data_conversion"} or (
+                    (controller.budget_seconds != 1800 or controller.max_candidates != 2)
+                    and not trial_meta.get("budget_adjustment_reason")):
+                controller.status = "blocked"
+                trial_results[group] = controller.summary()
+                results.append(StageResult(stage=st.stage, status="skipped", tool_name=st.tool,
+                                           skip_reason="trial scope or budget adjustment evidence missing"))
+                stats["skipped"] += 1
+                continue
+            remaining = controller.budget_seconds - (started - trial_started[group])
+            if controller.status in {"budget_exhausted", "cancelled", "blocked"} or remaining <= 0:
+                if remaining <= 0:
+                    controller.status = "budget_exhausted"
+                trial_results[group] = controller.summary()
+                results.append(StageResult(stage=st.stage, status="skipped", tool_name=st.tool,
+                                           skip_reason="trial_stop: " + controller.status))
+                stats["skipped"] += 1
+                continue
+            if candidate not in controller.candidates or any(r.get("candidate") == candidate for r in controller.runs):
+                results.append(StageResult(stage=st.stage, status="skipped", tool_name=st.tool,
+                                           skip_reason="trial candidate excluded or already executed"))
+                stats["skipped"] += 1
+                continue
+            capability = inspect_tool(candidate)
+            if capability.status == "unavailable":
+                controller.status = "blocked"
+                trial_results[group] = controller.summary()
+                results.append(StageResult(stage=st.stage, status="skipped", tool_name=st.tool,
+                                           skip_reason="trial_stop: blocked runtime capability: " + "; ".join(capability.reasons)))
+                stats["skipped"] += 1
+                continue
+            trial_cfg = replace(cfg, max_retries=1, artifact_manifest=None)
+            try:
+                stage_result = await asyncio.wait_for(
+                    _execute_stage(st, vs, trial_cfg, reg, call_tool, trial_output_dirs, stats),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                if cfg.cancel_tool is not None:
+                    try:
+                        cancellation = cfg.cancel_tool(st.tool, dict(st.parameters))
+                        if inspect.isawaitable(cancellation):
+                            await cancellation
+                    except Exception as exc:  # cancellation evidence must remain visible
+                        controller.status = "blocked"
+                        trial_results[group] = controller.summary()
+                        stage_result = StageResult(stage=st.stage, status="failed", tool_name=st.tool,
+                                                   output_dir=vs.output_dir,
+                                                   issues=[f"trial cancellation failed: {exc}"])
+                        stats["failed"] += 1
+                        results.append(stage_result)
+                        continue
+                controller.status = "budget_exhausted"
+                stage_result = StageResult(stage=st.stage, status="failed", tool_name=st.tool,
+                                           output_dir=vs.output_dir, issues=["trial_stop: budget_exhausted"])
+                stats["failed"] += 1
+            except asyncio.CancelledError:
+                controller.status = "cancelled"
+                trial_results[group] = controller.summary()
+                return RunResult(results=results, stage_output_dirs=stage_output_dirs, stats=stats,
+                                 trials=trial_results)
+        else:
+            stage_result = await _execute_stage(st, vs, cfg, reg, call_tool, stage_output_dirs, stats)
+        results.append(stage_result)
+
+        if isinstance(trial_meta, dict):
+            group = str(trial_meta.get("group") or st.stage)
+            controller = trial_controllers[group]
+            candidate = str(trial_meta.get("candidate") or stage_result.tool_name or st.tool or "")
+            # A chooses after observing trial diagnostics; a pre-run hint is
+            # not a completed scientific comparison.
+            selected_hint = None
+            record = {
+                "candidate": candidate,
+                "elapsed_seconds": max(0, int(time.monotonic() - started)),
+                "selected": bool(selected_hint and str(selected_hint) == candidate),
+                "output_dir": stage_result.output_dir,
+                "tool_name": stage_result.tool_name,
+                "structured": stage_result.structured or {},
+                "manifest": {
+                    "candidate": candidate,
+                    "output_dir": stage_result.output_dir,
+                    "files": (stage_result.structured or {}).get("files_created", []),
+                },
+                "status": stage_result.status,
+                "metrics": stage_result.metrics,
+                "sampling_audit": trial_meta.get("sampling_audit", {"status": "unavailable"}),
+                "quality_facts": collect_trial_quality(
+                    str(stage_result.output_dir or ""),
+                    metadata_path=str(st.parameters.get("metadata_csv") or cfg.metadata_csv_path),
+                    input_dir=str(trial_meta.get("input_dir") or ""),
+                ) if stage_result.status == "success" and stage_result.output_dir else {},
+            }
+            if controller.status == "budget_exhausted":
+                record["output_isolated"] = True
+                record["formal_input_bound"] = False
+                controller.runs.append(record)
+            else:
+                controller.record(record)
+            trial_results[group] = controller.summary()
+            next_meta = None
+            if stage_index + 1 < len(plan_stages):
+                nxt = plan_stages[stage_index + 1]
+                next_meta = nxt.extra.get("trial") if isinstance(nxt.extra, dict) else None
+            if not isinstance(next_meta, dict) or str(next_meta.get("group") or nxt.stage) != group:
+                if controller.status not in {"budget_exhausted", "cancelled", "blocked"}:
+                    controller.finalize(selected=str(selected_hint) if selected_hint else None)
+                trial_results[group] = controller.summary()
+
+    for group, controller in trial_controllers.items():
+        if controller.status == "pending":
+            controller.finalize()
+        trial_results[group] = controller.summary()
+
+    # FR-7.2 中止判定：尝试执行但无任何成功阶段
+    aborted = stats["success"] == 0 and stats["failed"] > 0
+    abort_reason = "所有执行阶段均失败，管线中止（FR-7.2）" if aborted else None
+
+    return RunResult(
+        results=results,
+        stage_output_dirs=stage_output_dirs,
+        stats=stats,
+        aborted=aborted,
+        abort_reason=abort_reason,
+        llm_fallback_records=fallback_records,
+        artifact_manifest=cfg.artifact_manifest.to_dict() if cfg.artifact_manifest else None,
+        trials=trial_results,
+    )
+
+
+async def execute_plan(
+    stages: Sequence[Stage | dict[str, Any]],
+    *,
+    config: RunConfig | None = None,
+    call_tool: CallTool | None = None,
+    llm_fallback: Callable[..., Any] | None = None,
+) -> RunResult:
+    """M4 执行核心统一入口（FR-3.7）。
+
+    Args:
+        stages: M2 统一阶段列表（Stage 或 plan JSON dict）；
+        config: 运行配置（run 目录 / metadata / 重试次数 / 路径重映射）；
+        call_tool: MCP 调用可调用对象（async (name, args) -> 工具返回）；
+            None 时自行打开 MCP stdio 会话（独立入口场景）；
+        llm_fallback: 工具名兜底（唯一 LLM 触发点）；None 时无法解析工具名的
+            阶段直接跳过并记录。
+
+    Returns:
+        RunResult：每阶段结果 + 跨阶段锚定表 + 统计 + 是否中止。
+    """
+    cfg = config or RunConfig()
+    if not stages:
+        raise ValueError("方案为空：没有可执行的阶段（FR-7.2）")
+
+    plan_stages: list[Stage] = []
+    for s in stages:
+        if isinstance(s, Stage):
+            plan_stages.append(s)
+        else:
+            plan_stages.append(Stage.from_dict(s))
+
+    if call_tool is not None:
+        return await _execute_with(plan_stages, cfg, call_tool, llm_fallback)
+
+    # 独立入口场景：自行打开 MCP 客户端会话
+    from mcp import ClientSession, StdioServerParameters, stdio_client
+    from src.tool_registry import assert_runtime_unchanged, assert_session_registry
+
+    assert_runtime_unchanged()
+    runtime_keys = (
+        "R_B_SCRIPT", "MOA_R_LIBS", "MOA_RLIB_B", "R_LIBS_USER", "CONDA_PREFIX",
+        "MOA_RUNTIME_ROOT", "MOA_INPUTSPACE", "MOA_OUTPUTSPACE", "MOA_WORKSPACE",
+        "MOA_RESOURCE_ROOT", "MPLCONFIGDIR", "MPLBACKEND", "PYTHONDONTWRITEBYTECODE",
+        "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+    )
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "src.mcp_server.server"],
+        env={key: os.environ[key] for key in runtime_keys if key in os.environ},
+    )
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            await assert_session_registry(session)
+            async def _call(name: str, args: dict[str, Any]) -> Any:
+                assert_runtime_unchanged()
+                if any(stage.extra.get("trial") and stage.tool == name for stage in plan_stages):
+                    from src.trial_process import isolated_tool_call
+                    return await isolated_tool_call(name, args)
+                return await session.call_tool(name, args)
+
+            return await _execute_with(plan_stages, cfg, _call, llm_fallback)

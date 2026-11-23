@@ -1,0 +1,83 @@
+{
+  "version": "1.0",
+  "note": "研究基质/表型的确定性中英映射：triggers 命中方案目标或用户描述时，query 用于文献检索，card_matrix 用于匹配知识卡片。",
+  "matrices": [
+    {
+      "id": "tea",
+      "label": "茶叶（Camellia sinensis）",
+      "triggers": ["都匀毛尖", "毛尖", "绿茶", "红茶", "白茶", "乌龙", "普洱", "黑茶", "茶叶", "茶汤", "茶树", "Camellia sinensis", "green tea", "black tea", "oolong", "tea leaves", "tea"],
+      "query": ["Camellia sinensis", "tea"],
+      "card_matrix": "tea"
+    },
+    {
+      "id": "coffee",
+      "label": "咖啡",
+      "triggers": ["咖啡", "coffee"],
+      "query": ["coffee"],
+      "card_matrix": "coffee"
+    },
+    {
+      "id": "wine",
+      "label": "葡萄/葡萄酒",
+      "triggers": ["葡萄酒", "葡萄", "wine", "grape"],
+      "query": ["wine", "grape"],
+      "card_matrix": "wine"
+    },
+    {
+      "id": "rice",
+      "label": "水稻/稻米",
+      "triggers": ["水稻", "稻米", "大米", "rice", "Oryza sativa"],
+      "query": ["rice", "Oryza sativa"],
+      "card_matrix": "rice"
+    },
+    {
+      "id": "serum_plasma",
+      "label": "血清/血浆",
+      "triggers": ["血清", "血浆", "serum", "plasma"],
+      "query": ["serum", "plasma"],
+      "card_matrix": "blood"
+    },
+    {
+      "id": "urine",
+      "label": "尿液",
+      "triggers": ["尿液", "尿样", "urine", "urinary"],
+      "query": ["urine"],
+      "card_matrix": "urine"
+    },
+    {
+      "id": "gut",
+      "label": "粪便/肠道菌群",
+      "triggers": ["粪便", "肠道", "菌群", "feces", "faecal", "gut microbiota"],
+      "query": ["feces", "gut microbiota"],
+      "card_matrix": "gut"
+    },
+    {
+      "id": "lupus",
+      "label": "系统性红斑狼疮",
+      "triggers": ["狼疮", "红斑狼疮", "lupus", "SLE"],
+      "query": ["systemic lupus erythematosus"],
+      "card_matrix": "lupus"
+    },
+    {
+      "id": "heart_failure",
+      "label": "心力衰竭",
+      "triggers": ["心衰", "心力衰竭", "heart failure"],
+      "query": ["heart failure"],
+      "card_matrix": "heart_failure"
+    },
+    {
+      "id": "mouse",
+      "label": "小鼠",
+      "triggers": ["小鼠", "mouse", "mice"],
+      "query": ["mice"],
+      "card_matrix": "mouse"
+    },
+    {
+      "id": "rat",
+      "label": "大鼠",
+      "triggers": ["大鼠", "rat", "rats"],
+      "query": ["rats"],
+      "card_matrix": "rat"
+    }
+  ]
+}

@@ -1,0 +1,260 @@
+"""跟踪进行中的 Agent 任务，支持按会话取消，并杀掉已登记的子进程（如 Rscript）。
+
+每次 :func:`register_job` 返回一个独立的 ``asyncio.Event``，它同时代表该次任务的
+身份。清理和取消都必须带上这个事件，避免旧任务在退出时误删新任务的取消标志或
+清理掉新任务的子进程。
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+import threading
+from typing import Any, Awaitable, Callable, Dict, Optional, Set
+
+_lock: asyncio.Lock | None = None
+_cancel_events: Dict[str, asyncio.Event] = {}
+_thread_flags: Dict[str, threading.Event] = {}
+_session_pids: Dict[str, Set[int]] = {}
+_pid_lock = threading.Lock()
+
+
+class JobAlreadyActive(RuntimeError):
+    """同会话已有登记任务（即使已请求取消、但旧任务尚未退出）。"""
+
+    def __init__(self, session_id: str) -> None:
+        self.session_id = session_id
+        super().__init__(
+            f"session {session_id!r} already has an active job; "
+            "wait for it to exit before registering a new one"
+        )
+
+
+def _job_lock() -> asyncio.Lock:
+    global _lock
+    if _lock is None:
+        _lock = asyncio.Lock()
+    return _lock
+
+
+def _has_active_job_locked(session_id: str) -> bool:
+    return session_id in _cancel_events or session_id in _thread_flags
+
+
+def has_active_job(session_id: str) -> bool:
+    """该会话是否仍有已登记任务（取消请求后、旧任务退出前仍为 True）。"""
+    return _has_active_job_locked(session_id)
+
+
+def is_current_job(session_id: str, cancel_event: asyncio.Event | None) -> bool:
+    """给定事件是否仍是该会话当前登记的任务。"""
+    return cancel_event is not None and _cancel_events.get(session_id) is cancel_event
+
+
+async def register_job(session_id: str) -> asyncio.Event:
+    """登记新任务并返回其取消事件。
+
+    同会话已有任务时抛出 :class:`JobAlreadyActive`，不再“先取消旧任务再登记
+    新任务”：旧任务的同步计算可能仍在写同一输出目录，必须等它真正退出并由
+    所属事件调用 :func:`clear_job` 后，才能登记下一次任务。
+    """
+    async with _job_lock():
+        if _has_active_job_locked(session_id):
+            raise JobAlreadyActive(session_id)
+        ev = asyncio.Event()
+        flag = threading.Event()
+        _cancel_events[session_id] = ev
+        _thread_flags[session_id] = flag
+        return ev
+
+
+def get_thread_cancel_flag(
+    session_id: str,
+    cancel_event: asyncio.Event | None = None,
+) -> threading.Event | None:
+    """供线程池内的长任务轮询（与 asyncio.Event 同步）。
+
+    传入 ``cancel_event`` 时只返回该次任务绑定的标志；旧任务不会读到新任务的
+    标志，新任务也不会因为旧任务退出而失去自己的标志。
+    """
+    if cancel_event is not None and not is_current_job(session_id, cancel_event):
+        return None
+    return _thread_flags.get(session_id)
+
+
+async def cancel_job(
+    session_id: str,
+    cancel_event: asyncio.Event | None = None,
+) -> bool:
+    """请求取消当前任务；带事件时只取消仍属于该事件的任务。"""
+    async with _job_lock():
+        if cancel_event is not None and not is_current_job(session_id, cancel_event):
+            return False
+        ev = _cancel_events.get(session_id)
+        flag = _thread_flags.get(session_id)
+        if ev is None and flag is None:
+            return False
+        if ev is not None:
+            ev.set()
+        if flag is not None:
+            flag.set()
+        kill_session_processes(session_id)
+        return True
+
+
+async def clear_job(session_id: str, cancel_event: asyncio.Event) -> bool:
+    """只清理仍属于 ``cancel_event`` 的任务；过期清理返回 False。
+
+    旧任务的延迟 ``finally`` 因此不会删除新任务的取消事件、线程标志或子进程
+    登记。返回是否真的完成了清理。
+    """
+    async with _job_lock():
+        if not is_current_job(session_id, cancel_event):
+            return False
+        _cancel_events.pop(session_id, None)
+        _thread_flags.pop(session_id, None)
+        with _pid_lock:
+            _session_pids.pop(session_id, None)
+        return True
+
+
+def is_cancelled(cancel_event: Optional[asyncio.Event]) -> bool:
+    return cancel_event is not None and cancel_event.is_set()
+
+
+async def run_bound_executor(
+    fn: Callable[[], Any],
+    *,
+    session_id: str | None,
+    cancel_event: asyncio.Event | None,
+    should_stop: Callable[[], Awaitable[bool]],
+    poll_interval: float = 0.4,
+) -> tuple[bool, Any]:
+    """在默认线程池运行阻塞任务，并等待其真正结束后才返回。
+
+    取消（协作取消或调用方任务被 ``CancelledError``/生成器关闭打断）时：
+
+    1. 设置该任务绑定的线程取消标志；
+    2. 杀掉该会话已登记的子进程；
+    3. 等待 ``fn`` 实际执行完成后再返回/抛出。
+
+    因此调用方在 ``finally`` 中清理任务槽位时，不会出现旧计算仍写同一输出目录
+    而新任务已登记的“重叠”窗口。返回 ``(cancelled, outcome)``：正常完成时
+    ``cancelled=False`` 且 ``outcome`` 为返回值；取消时 ``cancelled=True``，
+    ``outcome`` 为取消期间 ``fn`` 抛出的异常（若有），正常结束则为 ``None``。
+    调用方任务被取消或生成器被关闭时，排空后仍会重新抛出原控制流异常。
+    """
+    loop = asyncio.get_running_loop()
+    flag = get_thread_cancel_flag(session_id, cancel_event) if session_id else None
+    task = loop.run_in_executor(None, fn)
+    signalled = False
+
+    def _signal_cancel() -> None:
+        nonlocal signalled
+        if signalled:
+            return
+        signalled = True
+        if cancel_event is not None:
+            cancel_event.set()
+        if flag is not None:
+            flag.set()
+        kill_session_processes(session_id)
+
+    async def _drain() -> BaseException | None:
+        _signal_cancel()
+        while True:
+            try:
+                await asyncio.shield(task)
+            except (asyncio.CancelledError, GeneratorExit):
+                # 调用方被取消/关闭时仍要继续等底层线程真正退出；
+                # 只有底层 future 自己已结束才读取其结果并收尾。
+                if not task.done():
+                    continue
+                try:
+                    task.result()
+                except BaseException as exc:  # noqa: BLE001
+                    return exc
+                return None
+            except BaseException as exc:  # noqa: BLE001 - 原样交回调用方判断
+                return exc
+            return None
+
+    try:
+        while True:
+            if await should_stop():
+                return True, await _drain()
+            done, _ = await asyncio.wait({task}, timeout=poll_interval)
+            if done:
+                try:
+                    result = task.result()
+                except BaseException as exc:  # noqa: BLE001
+                    if await should_stop() or "已终止" in str(exc):
+                        return True, exc
+                    raise
+                if await should_stop():
+                    # 计算刚结束但取消已到达：按取消处理，不把本次结果当成功。
+                    _signal_cancel()
+                    return True, None
+                return False, result
+    except (asyncio.CancelledError, GeneratorExit):
+        await _drain()
+        raise
+
+
+def register_process(session_id: str | None, pid: int | None) -> None:
+    if not session_id or not pid or pid <= 0:
+        return
+    with _pid_lock:
+        _session_pids.setdefault(session_id, set()).add(int(pid))
+
+
+def unregister_process(session_id: str | None, pid: int | None) -> None:
+    if not session_id or not pid:
+        return
+    with _pid_lock:
+        pids = _session_pids.get(session_id)
+        if not pids:
+            return
+        pids.discard(int(pid))
+        if not pids:
+            _session_pids.pop(session_id, None)
+
+
+def _kill_pid(pid: int, sig: signal.Signals) -> bool:
+    """对单个 pid 发信号（优先进程组）。成功发出返回 True。"""
+    try:
+        os.killpg(pid, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        try:
+            os.kill(pid, sig)
+            return True
+        except Exception:
+            return False
+    except Exception:
+        try:
+            os.kill(pid, sig)
+            return True
+        except Exception:
+            return False
+
+
+def kill_session_processes(session_id: str | None) -> int:
+    """尽力杀掉该会话登记的子进程（含进程组）。返回尝试 kill 的数量。
+
+    先 SIGTERM 再立刻 SIGKILL，避免只发 TERM 后进程迟迟不退、前端终止卡住。
+    """
+    if not session_id:
+        return 0
+    with _pid_lock:
+        pids = list(_session_pids.get(session_id) or ())
+        _session_pids.pop(session_id, None)
+    killed = 0
+    for pid in pids:
+        term_ok = _kill_pid(pid, signal.SIGTERM)
+        kill_ok = _kill_pid(pid, signal.SIGKILL)
+        if term_ok or kill_ok:
+            killed += 1
+    return killed

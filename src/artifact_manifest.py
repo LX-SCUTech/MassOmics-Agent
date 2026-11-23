@@ -1,0 +1,339 @@
+"""Logical artifact references for MassOmics-to-MOA execution."""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from src.result_tables import ANNOTATION_NAMES, DIFFERENTIAL_NAMES, FULL_STATISTICS_NAMES
+from src.tools._artifact_resolve import FEATURE_TABLE_CANDIDATES, complete_feature_views, csv_has_mz_rt
+
+ARTIFACT_URI_PREFIX = "artifact://"
+
+
+def _file_identity(path: str) -> dict[str, Any]:
+    """Cheap input identity for reuse checks: stat only, never file content.
+
+    Hashing a large RAW file on every replan would be prohibitively expensive;
+    the same staged run only needs a stable identity to prove it is reusing the
+    same input. Files use size+mtime_ns, directories use their resolved path.
+    """
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return {"path": os.path.abspath(str(path)), "missing": True}
+    if os.path.isdir(path):
+        return {"path": os.path.abspath(str(path)), "directory": True}
+    return {
+        "path": os.path.abspath(str(path)),
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+    }
+
+
+def is_valid_mgf(path: str) -> bool:
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            content = handle.read(262144)
+    except OSError:
+        return False
+    return bool(
+        "BEGIN IONS" in content
+        and "PEPMASS=" in content
+        and re.search(r"(?m)^\s*\d+(?:\.\d+)?\s+[\d.eE+-]+\s*$", content)
+    )
+
+_PARAMETER_FILE_PREFERENCES: dict[str, tuple[str, ...]] = {
+    "differential_csv": (*DIFFERENTIAL_NAMES, *FULL_STATISTICS_NAMES, "statistical_analysis_dl_result.csv"),
+    "input_mgf": ("differential_spectra.mgf", "spectra.mgf", "all_spectra.mgf"),
+    "input_feature_table": FEATURE_TABLE_CANDIDATES,
+    "feature_table": FEATURE_TABLE_CANDIDATES,
+    "network_edges_csv": ("enhanced_edges.csv", "fbmn_edges.csv", "network_edges.csv", "edges.csv"),
+    "network_nodes_csv": ("enhanced_nodes.csv", "fbmn_nodes.csv", "network_nodes.csv", "nodes.csv"),
+    "annotation_csv": (*ANNOTATION_NAMES, "differential_feature_table.csv"),
+}
+
+
+@dataclass
+class ArtifactRecord:
+    logical_name: str
+    producer_stage: str
+    tool_name: str
+    output_dir: str
+    files: list[str] = field(default_factory=list)
+    primary_artifact: str = ""
+    #: D2 feature views (view_id/kind/feature_namespace/sample_ids/...) for this output.
+    feature_views: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = {
+            "logical_name": self.logical_name,
+            "producer_stage": self.producer_stage,
+            "tool_name": self.tool_name,
+            "output_dir": self.output_dir,
+            "files": list(self.files),
+        }
+        if self.feature_views:
+            payload["feature_views"] = [dict(view) for view in self.feature_views]
+        if self.primary_artifact:
+            payload["primary_artifact"] = self.primary_artifact
+        return payload
+
+
+class ArtifactManifest:
+    """Map planner-facing logical names to executor-owned physical outputs."""
+
+    def __init__(self) -> None:
+        self._records: dict[str, ArtifactRecord] = {}
+
+    def publish(
+        self,
+        logical_names: list[str],
+        *,
+        producer_stage: str,
+        tool_name: str,
+        output_dir: str,
+        structured: dict[str, Any],
+    ) -> None:
+        files = self._extract_files(structured, output_dir)
+        feature_views = self._extract_feature_views(structured, output_dir)
+        declared_primary = (structured.get("primary_artifact")
+                            or (structured.get("metrics") or {}).get("primary_artifact"))
+        primary = ""
+        if declared_primary:
+            primary = os.path.abspath(os.path.join(output_dir, str(declared_primary)))
+            if primary not in files or not os.path.isfile(primary):
+                raise ValueError(f"声明的 primary_artifact 未由该工具发布: {declared_primary}")
+        for logical_name in logical_names:
+            if logical_name in self._records:
+                raise ValueError(f"逻辑产物重复发布: {logical_name}")
+            self._records[logical_name] = ArtifactRecord(
+                logical_name=logical_name,
+                producer_stage=producer_stage,
+                tool_name=tool_name,
+                output_dir=output_dir,
+                files=files,
+                primary_artifact=primary,
+                feature_views=[dict(view) for view in feature_views],
+            )
+
+    def resolve(self, value: str, parameter: str) -> str:
+        if not value.startswith(ARTIFACT_URI_PREFIX):
+            return value
+        logical_name = value[len(ARTIFACT_URI_PREFIX):]
+        record = self._records.get(logical_name)
+        if record is None:
+            raise ValueError(f"逻辑产物尚未生成: {logical_name}")
+        if parameter == "input_dir":
+            if not os.path.isdir(record.output_dir):
+                raise ValueError(f"逻辑产物 {logical_name} 的输出不是目录: {record.output_dir}")
+            return record.output_dir
+
+        if record.primary_artifact and parameter in {"input_feature_table", "feature_table"}:
+            if not os.path.isfile(record.primary_artifact):
+                raise ValueError(f"声明的 primary_artifact 已不可读: {record.primary_artifact}")
+            return record.primary_artifact
+
+        preferred_names = _PARAMETER_FILE_PREFERENCES.get(parameter, ())
+        for preferred_name in preferred_names:
+            matches = [
+                path for path in record.files
+                if os.path.basename(path) == preferred_name
+                and os.path.isfile(path)
+                and (parameter != "input_mgf" or is_valid_mgf(path))
+            ]
+            if len(matches) > 1:
+                raise ValueError(
+                    f"逻辑产物 {logical_name} 无法唯一解析为参数 {parameter}，"
+                    f"候选数: {len(matches)}"
+                )
+            if matches:
+                return matches[0]
+
+        basename = os.path.basename(logical_name)
+        exact = [
+            path for path in record.files
+            if os.path.basename(path) == basename
+            and os.path.isfile(path)
+            and (parameter != "input_mgf" or is_valid_mgf(path))
+        ]
+        if len(exact) == 1:
+            return exact[0]
+        suffix = os.path.splitext(basename)[1].lower()
+        same_suffix = [
+            path for path in record.files
+            if os.path.splitext(path)[1].lower() == suffix
+            and os.path.isfile(path)
+            and (parameter != "input_mgf" or is_valid_mgf(path))
+        ]
+        if suffix and len(same_suffix) == 1:
+            return same_suffix[0]
+        if parameter in {"input_feature_table", "feature_table"}:
+            # Native MZmine names depend on its feature list and gap-filling
+            # mode. Resolve only published quantitative tables, excluding the
+            # paired-MS2 view when its exact complete sibling is present.
+            tables = complete_feature_views(
+                Path(path) for path in record.files
+                if (path.lower().endswith(".csv") and os.path.isfile(path)
+                    and Path(path).parent.resolve() == Path(record.output_dir).resolve()
+                    and csv_has_mz_rt(path))
+            )
+            if len(tables) > 1:
+                raise ValueError(
+                    f"逻辑产物 {logical_name} 无法唯一解析为参数 {parameter}，"
+                    f"候选数: {len(tables)}"
+                )
+            if tables:
+                return str(tables[0])
+        if parameter in {"input_feature_table", "differential_csv", "annotation_csv"}:
+            csv_files = [
+                path for path in record.files
+                if os.path.splitext(path)[1].lower() == ".csv" and os.path.isfile(path)
+            ]
+            if len(csv_files) == 1:
+                return csv_files[0]
+        valid_files = [
+            path for path in record.files
+            if os.path.isfile(path) and (parameter != "input_mgf" or is_valid_mgf(path))
+        ]
+        if len(valid_files) == 1:
+            return valid_files[0]
+        if parameter == "input_mgf":
+            raise ValueError(f"逻辑产物 {logical_name} 没有可读取的 MGF 文件")
+        raise ValueError(
+            f"逻辑产物 {logical_name} 无法唯一解析为参数 {parameter} 的文件，"
+            f"候选数: {len(record.files)}"
+        )
+
+    def resolve_parameters(self, parameters: dict[str, Any]) -> dict[str, Any]:
+        resolved = dict(parameters)
+        for key, value in resolved.items():
+            if isinstance(value, str) and value.startswith(ARTIFACT_URI_PREFIX):
+                resolved[key] = self.resolve(value, key)
+        return resolved
+
+    def logical_names(self) -> list[str]:
+        """Logical artifact names currently considered valid (publication order)."""
+        return list(self._records)
+
+    def invalidate(self, *, logical_names=None) -> list[dict[str, Any]]:
+        """Drop references to outputs produced by invalidated upstream work.
+
+        Only the live references are removed; the physical files stay on disk so
+        the invalidated attempt's receipts/artifacts remain auditable. Returns
+        the removed records for the replan trace.
+        """
+        names = {str(name) for name in (logical_names or [])}
+        removed: list[dict[str, Any]] = []
+        for name in list(self._records):
+            if name not in names:
+                continue
+            removed.append(self._records[name].to_dict())
+            del self._records[name]
+        return removed
+
+    def identity(self, value: str) -> dict[str, Any] | None:
+        """Stable manifest identity for a logical name or a recorded file path.
+
+        Returns ``None`` when the value is not a published artifact, so callers
+        can fall back to a filesystem stat. This is the manifest half of the
+        same-run reuse fingerprint and never reads artifact contents.
+        """
+        if not isinstance(value, str) or not value.strip():
+            return None
+        logical = value[len(ARTIFACT_URI_PREFIX):] if value.startswith(ARTIFACT_URI_PREFIX) else ""
+        record = self._records.get(logical) if logical else None
+        if record is None:
+            for candidate in self._records.values():
+                if value == candidate.logical_name or value in candidate.files:
+                    record = candidate
+                    break
+        if record is None:
+            return None
+        return {
+            "logical_name": record.logical_name,
+            "producer_stage": record.producer_stage,
+            "tool_name": record.tool_name,
+            "output_dir": record.output_dir,
+            "files": [_file_identity(path) for path in record.files],
+        }
+
+    def feature_views(self) -> list[dict[str, Any]]:
+        """All current feature views, tagged with their producing artifact."""
+        views: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for record in self._records.values():
+            for view in record.feature_views:
+                key = (str(view.get("feature_namespace") or ""), str(view.get("view_id") or ""),
+                       str(view.get("path") or ""))
+                if key in seen:
+                    continue
+                seen.add(key)
+                item = dict(view)
+                item.setdefault("logical_name", record.logical_name)
+                item.setdefault("producer_stage", record.producer_stage)
+                item.setdefault("tool_name", record.tool_name)
+                views.append(item)
+        return views
+
+    def feature_view_counts(self) -> dict[str, Any]:
+        """Unique ms1/ms2 counts from current feature views (never summed)."""
+        from src.measurement_provenance import feature_view_counts
+
+        return feature_view_counts(self.feature_views())
+
+    def to_dict(self) -> dict[str, Any]:
+        has_views = any(record.feature_views for record in self._records.values())
+        payload = {
+            # v2 carries feature_views; v1 readers keep working and simply lack scope.
+            "schema_version": 2 if has_views else 1,
+            "artifacts": [record.to_dict() for record in self._records.values()],
+        }
+        if has_views:
+            payload["feature_views"] = self.feature_views()
+        return payload
+
+    @staticmethod
+    def _extract_files(structured: dict[str, Any], output_dir: str) -> list[str]:
+        files: list[str] = []
+        for item in structured.get("files_created") or []:
+            if isinstance(item, str):
+                path = item
+            elif isinstance(item, dict):
+                path = item.get("path") or item.get("file") or item.get("name") or ""
+                directory = item.get("directory") or output_dir
+                if path and not os.path.isabs(path):
+                    path = os.path.join(directory, path)
+            else:
+                continue
+            if path:
+                files.append(os.path.abspath(path))
+        return list(dict.fromkeys(files))
+
+    @staticmethod
+    def _extract_feature_views(structured: dict[str, Any], output_dir: str) -> list[dict[str, Any]]:
+        """Read D2 feature views from a tool result (never invent scope for v1 outputs)."""
+        raw = structured.get("feature_views") if isinstance(structured, dict) else None
+        if isinstance(raw, dict):
+            raw = raw.get("views")
+        if not isinstance(raw, list):
+            return []
+        views: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            view = dict(item)
+            path = view.get("path")
+            if isinstance(path, str) and path and not os.path.isabs(path):
+                view["path"] = os.path.abspath(os.path.join(output_dir, path))
+            for key in ("measurement_state_path", "processing_audit_path", "feature_ids_path"):
+                candidate = view.get(key)
+                if isinstance(candidate, str) and candidate and not os.path.isabs(candidate):
+                    view[key] = os.path.abspath(os.path.join(output_dir, candidate))
+            views.append(view)
+        return views

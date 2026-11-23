@@ -1,0 +1,64 @@
+{
+  "card_set": "generic_chemical_classes",
+  "version": "1.0",
+  "matrix": "*",
+  "reviewed": false,
+  "curation": "2026-11-05 对照 Europe PMC 摘要逐句核对。evidence_quote 是同一摘要中连续的完整原句。化合物名单只用于把结果中的注释匹配到这张卡片；摘要没有逐一测量这些化合物。未通读全文，故 reviewed 仍为 false。茶叶滋味和加工不写在这里。",
+  "cards": [
+    {
+      "card_id": "amino_acids_building_blocks",
+      "statement_zh": "氨基酸既是蛋白质和多肽的组成单位，其中一些还能调节维持、生长、生殖和免疫所需的关键代谢通路。该综述把精氨酸、半胱氨酸、谷氨酰胺、亮氨酸、脯氨酸和色氨酸称为功能性氨基酸。这是营养与机体稳态综述中的表述，不是某次植物、食品或细胞实验已经证明的调控。",
+      "entities": ["arginine", "L-arginine", "cysteine", "L-cysteine", "glutamine", "L-glutamine", "leucine", "L-leucine", "proline", "L-proline", "tryptophan", "L-tryptophan", "glutamate", "glutamic acid", "L-glutamate", "lysine", "L-lysine", "alanine", "L-alanine", "asparagine", "L-asparagine", "phenylalanine", "L-phenylalanine", "tyrosine", "L-tyrosine", "精氨酸", "半胱氨酸", "谷氨酰胺", "亮氨酸", "脯氨酸", "色氨酸", "谷氨酸", "赖氨酸", "丙氨酸", "天冬酰胺", "苯丙氨酸", "酪氨酸"],
+      "kegg_ids": ["C00062", "C00097", "C00064", "C00123", "C00148", "C00078", "C00025", "C00047", "C00041", "C00152", "C00079", "C00082"],
+      "evidence_quote": "There is growing recognition that besides their role as building blocks of proteins and polypeptides, some AA regulate key metabolic pathways that are necessary for maintenance, growth, reproduction, and immunity. They are called functional AA, which include arginine, cysteine, glutamine, leucine, proline, and tryptophan.",
+      "refs": [
+        {"pmid": "19301095", "doi": "10.1007/s00726-009-0269-0", "year": 2009, "journal": "Amino Acids",
+         "title": "Amino acids: metabolism, functions, and nutrition"}
+      ]
+    },
+    {
+      "card_id": "tca_central_carbon",
+      "statement_zh": "柠檬酸循环被这篇综述称为碳水化合物、脂肪和氨基酸最终的共同氧化通路，是为机体供能最重要的代谢通路，并连接几乎所有个别代谢通路。卡片在结果出现循环中间物或入口丙酮酸时匹配。乳酸不是循环中间物，不放进这张卡片。摘要把对象写成机体供能，没有报告某一次样本中这些酸的升降。",
+      "entities": ["citrate", "citric acid", "isocitrate", "2-oxoglutarate", "alpha-ketoglutarate", "succinate", "succinic acid", "fumarate", "fumaric acid", "malate", "malic acid", "oxaloacetate", "pyruvate", "pyruvic acid", "柠檬酸", "异柠檬酸", "酮戊二酸", "琥珀酸", "延胡索酸", "苹果酸", "草酰乙酸", "丙酮酸"],
+      "kegg_ids": ["C00158", "C00311", "C00026", "C00042", "C00122", "C00149", "C00036", "C00022"],
+      "evidence_quote": "The citric acid cycle is the final common oxidative pathway for carbohydrates, fats and amino acids. It is the most important metabolic pathway for the energy supply to the body. TCA is the most important central pathway connecting almost all the individual metabolic pathways.",
+      "refs": [
+        {"pmid": "24068518", "doi": "10.1007/s12013-013-9750-1", "year": 2014, "journal": "Cell Biochem Biophys",
+         "title": "Citric acid cycle and role of its intermediates in metabolism"}
+      ]
+    },
+    {
+      "card_id": "bile_acids_host_microbiota",
+      "statement_zh": "胆汁酸在肝脏由胆固醇生成，并在肠道被微生物转化。这些转化通过法尼醇 X 受体和 G 蛋白偶联受体 5 改变胆汁酸的信号性质，从而调节宿主的多条代谢通路；胆汁酸也能直接或间接改变肠道微生物组成。这是宿主与肠道微生物的关系，不是植物次生代谢。",
+      "entities": ["cholic acid", "cholate", "chenodeoxycholic acid", "chenodeoxycholate", "deoxycholic acid", "deoxycholate", "lithocholic acid", "lithocholate", "glycocholic acid", "glycocholate", "taurocholic acid", "taurocholate", "glycochenodeoxycholic acid", "taurochenodeoxycholic acid", "胆酸", "鹅脱氧胆酸", "脱氧胆酸", "石胆酸"],
+      "kegg_ids": ["C00695", "C02528", "C04483", "C03990", "C01921", "C05122", "C05466", "C05465"],
+      "evidence_quote": "One such class of metabolites, bile acids, is produced in the liver from cholesterol and metabolized in the intestine by the gut microbiota. These bioconversions modulate the signaling properties of bile acids via the nuclear farnesoid X receptor and the G protein-coupled membrane receptor 5, which regulate numerous metabolic pathways in the host. Conversely, bile acids can modulate gut microbial composition both directly and indirectly through activation of innate immune genes in the small intestine.",
+      "refs": [
+        {"pmid": "27320064", "doi": "10.1016/j.cmet.2016.05.005", "year": 2016, "journal": "Cell Metab",
+         "title": "Intestinal Crosstalk between Bile Acids and Microbiota and Its Impact on Host Metabolism"}
+      ]
+    },
+    {
+      "card_id": "lipid_maps_classification",
+      "statement_zh": "国际脂质分类与命名委员会在 LIPID MAPS 下建立了综合分类。分类依据明确的化学和生物化学原则，并可扩展；该系统已被国际采用。摘要没有给某一种脂肪酸、甘油酯或磷脂指定样品中的功能，因此这张卡片只说明它们属于这套分类，不解释具体生物效应。",
+      "entities": ["palmitic acid", "palmitate", "oleic acid", "oleate", "linoleic acid", "linoleate", "arachidonic acid", "arachidonate", "cholesterol", "triglyceride", "triacylglycerol", "phosphatidylcholine", "sphingomyelin", "棕榈酸", "油酸", "亚油酸", "花生四烯酸", "胆固醇", "甘油三酯", "磷脂酰胆碱", "鞘磷脂"],
+      "kegg_ids": ["C00249", "C00712", "C01595", "C00219", "C00187", "C00422", "C00157", "C00550"],
+      "evidence_quote": "In 2005, the International Lipid Classification and Nomenclature Committee under the sponsorship of the LIPID MAPS Consortium developed and established a \"Comprehensive Classification System for Lipids\" based on well-defined chemical and biochemical principles and using an ontology that is extensible, flexible, and scalable. This classification system, which is compatible with contemporary databasing and informatics needs, has now been accepted internationally and widely adopted.",
+      "refs": [
+        {"pmid": "19098281", "doi": "10.1194/jlr.r800095-jlr200", "year": 2009, "journal": "J Lipid Res",
+         "title": "Update of the LIPID MAPS comprehensive classification system for lipids"}
+      ]
+    },
+    {
+      "card_id": "phenylpropanoid_plant_metabolism",
+      "statement_zh": "一般苯丙烷代谢以莽草酸途径的少数中间物为核心，产生大量次生代谢物；由此形成的羟基肉桂酸及其酯类再经还原、氧化和转移反应放大，并且随植物器官、发育时期和物种而不同。这条途径不限于木质素或黄酮合成，还进入香豆素、酚类挥发物和可水解单宁。这是植物代谢。在动物或人体样品中检出这些物质，不能说明该样品自身在运行这条植物途径。",
+      "entities": ["chlorogenic acid", "caffeic acid", "ferulic acid", "cinnamic acid", "trans-cinnamate", "quercetin", "kaempferol", "rutin", "绿原酸", "咖啡酸", "阿魏酸", "肉桂酸", "槲皮素", "山奈酚", "芦丁"],
+      "kegg_ids": ["C00852", "C01197", "C01494", "C00423", "C00389", "C05903", "C05625"],
+      "evidence_quote": "[摘要开头连续两句] The general phenylpropanoid metabolism generates an enormous array of secondary metabolites based on the few intermediates of the shikimate pathway as the core unit. The resulting hydroxycinnamic acids and esters are amplified in several cascades by a combination of reductases, oxygenases, and transferases to result in an organ and developmentally specific pattern of metabolites, characteristic for each plant species. [摘要末句，与上文不相邻] This review aims to give an update on the various facets of the general phenylpropanoid pathway, which is not only restricted to common lignin or flavonoid biosynthesis, but feeds into a variety of other aromatic metabolites like coumarins, phenolic volatiles, or hydrolyzable tannins.",
+      "refs": [
+        {"pmid": "20035037", "doi": "10.1093/mp/ssp106", "year": 2010, "journal": "Mol Plant",
+         "title": "Phenylpropanoid biosynthesis"}
+      ]
+    }
+  ]
+}

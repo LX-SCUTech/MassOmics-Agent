@@ -1,0 +1,288 @@
+import hashlib
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from src.runtime_paths import resolve_runtime_paths
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+RUNTIME_PATHS = resolve_runtime_paths(PROJECT_ROOT)
+_resource_root_value = os.environ.get("MOA_RESOURCE_ROOT", "").strip()
+RESOURCE_ROOT = Path(_resource_root_value).expanduser() if _resource_root_value else None
+MOA_ROOT = str(PROJECT_ROOT)
+MOA_PYTHON = sys.executable
+MOA_RUN_EXECUTOR = str(PROJECT_ROOT / "run_executor.py")
+MOA_INPUTSPACE = str(RUNTIME_PATHS.inputspace)
+MOA_TOOL_CATALOG_PATH = os.environ.get(
+    "MOA_TOOL_CATALOG_PATH", str(PROJECT_ROOT / "src" / "tool_catalog.json")
+)
+MOA_OUTPUTSPACE = str(RUNTIME_PATHS.outputspace)
+try:
+    MOA_REFERENCE_MAX_CHARS = int(os.environ.get("MOA_REFERENCE_MAX_CHARS", "50000"))
+except ValueError as exc:
+    raise ValueError("MOA_REFERENCE_MAX_CHARS must be a positive integer") from exc
+if MOA_REFERENCE_MAX_CHARS <= 0:
+    raise ValueError("MOA_REFERENCE_MAX_CHARS must be a positive integer")
+
+KB_PATH = os.environ.get("MOA_KB_PATH", str(PROJECT_ROOT / "data" / "kb" / "workflows.json"))
+PLANS_DIR = str(RUNTIME_PATHS.plans)
+CHROMA_PATH = os.environ.get(
+    "MOA_CHROMA_PATH",
+    str(RUNTIME_PATHS.runtime / "chroma" if os.environ.get("MOA_RUNTIME_ROOT", "").strip() else PROJECT_ROOT / "data" / "chroma"),
+)
+
+
+def _default_curated_chroma() -> Path:
+    """Find the published curated index without copying large resources into this repo."""
+    if RESOURCE_ROOT:
+        candidates = [RESOURCE_ROOT / "chroma_v2_2", RESOURCE_ROOT / "chroma_v2_1"]
+    else:
+        candidates = [
+            PROJECT_ROOT / "data" / "chroma_v2_2",
+            PROJECT_ROOT.parent / "MassOmics-Agent" / "data" / "chroma_v2_2",
+            PROJECT_ROOT / "data" / "chroma_v2_1",
+            PROJECT_ROOT.parent / "MassOmics-Agent" / "data" / "chroma_v2_1",
+        ]
+    return next((path for path in candidates if (path / "index_manifest.json").is_file()), candidates[0])
+
+
+CURATED_CHROMA_PATH = os.environ.get(
+    "MOA_CURATED_CHROMA_PATH", str(_default_curated_chroma())
+)
+
+
+def knowledge_paths(policy: str) -> dict[str, str]:
+    """Resolve explicitly configured knowledge resources for this policy.
+
+    Process variables take priority.  Legacy callers retain their existing
+    index unless a policy profile explicitly supplies a different resource.
+    """
+    config_path = Path(os.environ.get(
+        "MOA_KNOWLEDGE_CONFIG", str(PROJECT_ROOT / "data" / "knowledge_config.json")))
+    profile = {}
+    if config_path.is_file():
+        payload = json.loads(config_path.read_text(encoding="utf-8"))
+        profile = payload.get("policies", {}).get(policy, {})
+        if not isinstance(profile, dict):
+            raise ValueError(f"Invalid knowledge profile for {policy}: {config_path}")
+
+    def path_for(variable: str, field: str, default: str) -> str:
+        explicit = os.environ.get(variable, "").strip()
+        if explicit:
+            return explicit
+        value = str(profile.get(field) or "").strip()
+        if not value:
+            return default
+        path = Path(value).expanduser()
+        return str(path if path.is_absolute() else PROJECT_ROOT / path)
+
+    return {
+        "curated_chroma_path": path_for("MOA_CURATED_CHROMA_PATH", "curated_chroma_path", CURATED_CHROMA_PATH),
+        "source_review_manifest": path_for("MOA_SOURCE_REVIEW_MANIFEST", "source_review_manifest", ""),
+    }
+
+
+def _knowledge_file_hash(path: str) -> str:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def knowledge_context(policy: str | None = None, *, analysis_context: str = "expert",
+                      enabled_method_packages=None) -> dict:
+    """Resolve one task's resources without mutating process environment."""
+    from plan.retrieval import normalize_knowledge_policy
+
+    policy = normalize_knowledge_policy(
+        policy or os.environ.get("MOA_KNOWLEDGE_POLICY") or "generic_only")
+    if analysis_context == "benchmark_blind":
+        policy = "generic_only"
+    from plan.method_packages import resolve_method_packages
+    enabled = (os.environ.get("MOA_ENABLED_METHOD_PACKAGES", "")
+               if enabled_method_packages is None else enabled_method_packages)
+    packages = resolve_method_packages(
+        os.environ.get("MOA_KNOWLEDGE_CONFIG", str(PROJECT_ROOT / "data" / "knowledge_config.json")),
+        enabled, analysis_context=analysis_context, project_root=PROJECT_ROOT)
+    resources = knowledge_paths(policy)
+    manifest = Path(resources["curated_chroma_path"]) / "index_manifest.json"
+    try:
+        index_version = json.loads(manifest.read_text(encoding="utf-8")).get("index_version", "")
+    except (OSError, ValueError, AttributeError):
+        index_version = ""
+    return {
+        **resources, **packages, "analysis_context": analysis_context, "knowledge_policy": policy,
+        "index_version": index_version,
+        "index_fingerprint": _knowledge_file_hash(str(manifest)),
+        "review_fingerprint": _knowledge_file_hash(resources["source_review_manifest"]),
+    }
+
+
+def read_run_knowledge_context(results_dir: str | Path | None = None) -> dict:
+    """C consumes the task record; missing old records fail closed to generic."""
+    payload = None
+    if results_dir is not None:
+        try:
+            payload = json.loads((Path(results_dir) / "knowledge_policy.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+    if not isinstance(payload, dict) or payload.get("knowledge_policy") not in {"generic_only", "legacy"}:
+        return {**knowledge_context("generic_only", enabled_method_packages=[]),
+                "context_status": "legacy_context_unverified"}
+    context = knowledge_context(payload["knowledge_policy"],
+                                analysis_context=payload.get("analysis_context") or "expert",
+                                enabled_method_packages=[])
+    # A's resource snapshot is authoritative for this task, including explicit
+    # missing-manifest state. Never borrow another request's process settings.
+    for field in ("curated_chroma_path", "source_review_manifest", "index_version",
+                  "index_fingerprint", "review_fingerprint"):
+        if field in payload:
+            context[field] = payload[field]
+    if context["analysis_context"] != "benchmark_blind":
+        context["enabled_method_packages"] = payload.get("enabled_method_packages") or []
+        context["method_packages"] = payload.get("method_packages") or []
+        from plan.method_packages import verify_method_packages
+        verify_method_packages(context)
+    context["context_status"] = "recorded"
+    if payload.get("index_fingerprint") and payload["index_fingerprint"] != _knowledge_file_hash(
+            str(Path(context["curated_chroma_path"]) / "index_manifest.json")):
+        raise ValueError("recorded knowledge index changed")
+    if payload.get("review_fingerprint") and payload["review_fingerprint"] != _knowledge_file_hash(
+            context["source_review_manifest"]):
+        raise ValueError("recorded knowledge source review changed")
+    return context
+
+
+def prepare_knowledge_index(source: str) -> str:
+    """Give Chroma its required mutable runtime copy of a published index.
+
+    Published knowledge is immutable. Chroma initializes storage even for read
+    queries, so the interactive runtime uses a content-addressed copy; source
+    paragraphs, hashes and the review manifest are not rewritten.
+    """
+    root = Path(source)
+    if not root.is_dir():
+        return source  # normal retrieval boundary reports a missing resource
+    files = sorted(path for path in root.rglob("*") if path.is_file())
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(str(path.relative_to(root)).encode("utf-8"))
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+    target = RUNTIME_PATHS.runtime / "knowledge_index" / digest.hexdigest()
+    if not target.is_dir():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(root, target)
+    return str(target)
+CHROMA_COLLECTIONS = {
+    "application": "lit_app",   # 实际应用文献：真实方法与参数
+    "workflow": "lit_wf",       # 方法流程文献：各步骤作用与选择依据
+    "param_kb": "param_kb",     # 工具参数的方法学依据
+}
+
+
+# ── LLM 配置（机密放在 .env，不入库）──
+def _load_env_file() -> dict:
+    env_path = PROJECT_ROOT / ".env"
+    env = {}
+    if env_path.is_file():
+        with open(env_path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+
+_env = _load_env_file()
+
+# 优先级：系统环境变量 > .env 文件 > 默认值
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY") or _env.get("DEEPSEEK_API_KEY", "")
+DEEPSEEK_BASE_URL = (os.environ.get("DEEPSEEK_BASE_URL") or _env.get(
+    "DEEPSEEK_BASE_URL") or "https://api.deepseek.com")
+DEEPSEEK_MODEL = (os.environ.get("DEEPSEEK_MODEL") or _env.get(
+    "DEEPSEEK_MODEL") or "deepseek-chat")
+_planning_model_config_path = PROJECT_ROOT / "data" / "planning_model_config.json"
+_planning_model_settings = (json.loads(_planning_model_config_path.read_text(encoding="utf-8"))
+                            if _planning_model_config_path.is_file() else {})
+
+
+def _load_planning_harness_profile(profile):
+    """Resolve an explicitly selected existing profile without copying secrets."""
+    if profile is None:
+        return {}
+    if (not isinstance(profile, dict)
+            or set(profile) != {"settings_path", "credentials_path"}
+            or not all(isinstance(value, str) and value for value in profile.values())):
+        raise ValueError("planning harness_profile requires settings_path and credentials_path")
+    import yaml
+
+    settings = yaml.safe_load(Path(profile["settings_path"]).expanduser().read_text(encoding="utf-8"))
+    selected = settings["agent-default-model"]
+    provider = settings["llm-pi-ai"]["providers"][selected["provider"]]
+    if provider.get("api") != "openai-completions":
+        raise ValueError("planning harness provider must use openai-completions")
+    model = selected["model"]
+    base_url = provider["baseURL"]
+    if not isinstance(model, str) or not model or not isinstance(base_url, str):
+        raise ValueError("planning harness model and baseURL must be nonempty strings")
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("planning harness baseURL must be an HTTP endpoint")
+    key_name = provider["apiKeyEnv"]
+    api_key = os.environ.get(key_name)
+    if not api_key:
+        credentials = yaml.safe_load(Path(profile["credentials_path"]).expanduser().read_text(encoding="utf-8"))
+        api_key = credentials.get(key_name) if isinstance(credentials, dict) else None
+    if not isinstance(api_key, str) or not api_key:
+        raise ValueError("planning harness credential reference could not be resolved")
+    return {"model": model, "base_url": base_url, "api_key": api_key,
+            "conversation_header": ("x-opencode-session" if parsed.scheme == "https"
+                and parsed.hostname == "opencode.ai"
+                and (parsed.path == "/zen/go" or parsed.path.startswith("/zen/go/")) else None)}
+
+
+_planning_transport = _load_planning_harness_profile(_planning_model_settings.get("harness_profile"))
+MOA_PLANNING_BASE_URL = _planning_transport.get("base_url", DEEPSEEK_BASE_URL)
+MOA_PLANNING_API_KEY = _planning_transport.get("api_key", DEEPSEEK_API_KEY)
+MOA_PLANNING_CONVERSATION_HEADER = _planning_transport.get("conversation_header")
+_planning_models = _planning_model_settings.get("models_by_provider", {})
+if not isinstance(_planning_models, dict) or any(not isinstance(v, str) for v in _planning_models.values()):
+    raise ValueError("planning_model_config.json models_by_provider must map provider hosts to model names")
+MOA_PLANNING_MODEL = (os.environ.get("MOA_PLANNING_MODEL") or _env.get(
+    "MOA_PLANNING_MODEL") or _planning_transport.get("model")
+    or _planning_models.get(urlsplit(MOA_PLANNING_BASE_URL).hostname)
+    or DEEPSEEK_MODEL)
+MOA_PLANNING_REQUEST_OPTIONS_BY_MODEL = _planning_model_settings.get("request_options_by_model", {})
+if not isinstance(MOA_PLANNING_REQUEST_OPTIONS_BY_MODEL, dict):
+    raise ValueError("request_options_by_model must be an object")
+for _planning_options in MOA_PLANNING_REQUEST_OPTIONS_BY_MODEL.values():
+    if (not isinstance(_planning_options, dict)
+            or set(_planning_options) - {"enable_thinking", "thinking_budget", "thinking", "reasoning_effort"}
+            or ("enable_thinking" in _planning_options and not isinstance(_planning_options["enable_thinking"], bool))
+            or ("thinking" in _planning_options and _planning_options["thinking"] not in
+                ({"type": "enabled"}, {"type": "disabled"}))
+            or ("reasoning_effort" in _planning_options and _planning_options["reasoning_effort"] not in
+                {"low", "medium", "high"})
+            or ("thinking_budget" in _planning_options and
+                (isinstance(_planning_options["thinking_budget"], bool)
+                 or not isinstance(_planning_options["thinking_budget"], int)
+                 or _planning_options["thinking_budget"] <= 0))):
+        raise ValueError("invalid model-specific planning request options")
+TEMPERATURE = float(os.environ.get("TEMPERATURE") or _env.get("TEMPERATURE") or "0.3")
+
+# 执行 Agent 使用通用 OpenAI 兼容变量；共享传输，规划模型可独立覆盖。
+if DEEPSEEK_API_KEY:
+    os.environ.setdefault("LLM_API_KEY", DEEPSEEK_API_KEY)
+os.environ.setdefault("LLM_BASE_URL", DEEPSEEK_BASE_URL)
+os.environ.setdefault("LLM_MODEL_ID", DEEPSEEK_MODEL)
+os.environ.setdefault(
+    "LLM_TIMEOUT",
+    os.environ.get("LLM_TIMEOUT") or _env.get("LLM_TIMEOUT") or "180",
+)
