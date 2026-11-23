@@ -19,6 +19,24 @@ _session_pids: Dict[str, Set[int]] = {}
 _pid_lock = threading.Lock()
 
 
+class JobEvent(asyncio.Event):
+    """Keep the session reserved while cancelled thread work is finishing."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.workers: set[asyncio.Future] = set()
+
+    def hold_until_done(self, worker: asyncio.Future) -> None:
+        self.workers.add(worker)
+
+        def finished(done):
+            self.workers.discard(done)
+            if not done.cancelled():
+                done.exception()  # A cancelled consumer cannot receive a late error.
+
+        worker.add_done_callback(finished)
+
+
 class JobAlreadyActive(RuntimeError):
     """同会话已有登记任务（即使已请求取消、但旧任务尚未退出）。"""
 
@@ -61,7 +79,7 @@ async def register_job(session_id: str) -> asyncio.Event:
     async with _job_lock():
         if _has_active_job_locked(session_id):
             raise JobAlreadyActive(session_id)
-        ev = asyncio.Event()
+        ev = JobEvent()
         flag = threading.Event()
         _cancel_events[session_id] = ev
         _thread_flags[session_id] = flag
@@ -111,10 +129,18 @@ async def clear_job(session_id: str, cancel_event: asyncio.Event) -> bool:
     async with _job_lock():
         if not is_current_job(session_id, cancel_event):
             return False
-        _cancel_events.pop(session_id, None)
-        _thread_flags.pop(session_id, None)
-        with _pid_lock:
-            _session_pids.pop(session_id, None)
+
+        def release(_=None):
+            if is_current_job(session_id, cancel_event):
+                _cancel_events.pop(session_id, None)
+                _thread_flags.pop(session_id, None)
+                with _pid_lock:
+                    _session_pids.pop(session_id, None)
+
+        if isinstance(cancel_event, JobEvent) and cancel_event.workers:
+            asyncio.gather(*cancel_event.workers, return_exceptions=True).add_done_callback(release)
+            return False
+        release()
         return True
 
 
@@ -130,23 +156,10 @@ async def run_bound_executor(
     should_stop: Callable[[], Awaitable[bool]],
     poll_interval: float = 0.4,
 ) -> tuple[bool, Any]:
-    """在默认线程池运行阻塞任务，并等待其真正结束后才返回。
-
-    取消（协作取消或调用方任务被 ``CancelledError``/生成器关闭打断）时：
-
-    1. 设置该任务绑定的线程取消标志；
-    2. 杀掉该会话已登记的子进程；
-    3. 等待 ``fn`` 实际执行完成后再返回/抛出。
-
-    因此调用方在 ``finally`` 中清理任务槽位时，不会出现旧计算仍写同一输出目录
-    而新任务已登记的“重叠”窗口。返回 ``(cancelled, outcome)``：正常完成时
-    ``cancelled=False`` 且 ``outcome`` 为返回值；取消时 ``cancelled=True``，
-    ``outcome`` 为取消期间 ``fn`` 抛出的异常（若有），正常结束则为 ``None``。
-    调用方任务被取消或生成器被关闭时，排空后仍会重新抛出原控制流异常。
+    """Run blocking work off-loop. Registered jobs retain their slot while a
+    cancelled worker drains in the background. Unregistered callers wait for it.
     """
-    loop = asyncio.get_running_loop()
     flag = get_thread_cancel_flag(session_id, cancel_event) if session_id else None
-    task = loop.run_in_executor(None, fn)
     signalled = False
 
     def _signal_cancel() -> None:
@@ -158,10 +171,20 @@ async def run_bound_executor(
             cancel_event.set()
         if flag is not None:
             flag.set()
-        kill_session_processes(session_id)
+        if not isinstance(cancel_event, JobEvent) or is_current_job(session_id, cancel_event):
+            kill_session_processes(session_id)
+
+    if is_cancelled(cancel_event) or await should_stop():
+        _signal_cancel()
+        return True, None
+    task = asyncio.create_task(asyncio.to_thread(fn))
+    stop = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
 
     async def _drain() -> BaseException | None:
         _signal_cancel()
+        if isinstance(cancel_event, JobEvent):
+            cancel_event.hold_until_done(task)
+            return None
         while True:
             try:
                 await asyncio.shield(task)
@@ -181,10 +204,15 @@ async def run_bound_executor(
 
     try:
         while True:
-            if await should_stop():
+            if is_cancelled(cancel_event) or await should_stop():
                 return True, await _drain()
-            done, _ = await asyncio.wait({task}, timeout=poll_interval)
-            if done:
+            done, _ = await asyncio.wait(
+                (task, stop) if stop else (task,), timeout=poll_interval,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop in done:
+                return True, await _drain()
+            if task in done:
                 try:
                     result = task.result()
                 except BaseException as exc:  # noqa: BLE001
@@ -199,13 +227,21 @@ async def run_bound_executor(
     except (asyncio.CancelledError, GeneratorExit):
         await _drain()
         raise
+    finally:
+        if stop:
+            stop.cancel()
 
 
 def register_process(session_id: str | None, pid: int | None) -> None:
     if not session_id or not pid or pid <= 0:
         return
     with _pid_lock:
-        _session_pids.setdefault(session_id, set()).add(int(pid))
+        flag = _thread_flags.get(session_id)
+        if flag is None or not flag.is_set():
+            _session_pids.setdefault(session_id, set()).add(int(pid))
+            return
+    # Cancellation may have arrived between spawning and registering this child.
+    kill_process_group(pid)
 
 
 def unregister_process(session_id: str | None, pid: int | None) -> None:
@@ -241,6 +277,12 @@ def _kill_pid(pid: int, sig: signal.Signals) -> bool:
             return False
 
 
+def kill_process_group(pid: int) -> bool:
+    term_ok = _kill_pid(pid, signal.SIGTERM)
+    kill_ok = _kill_pid(pid, signal.SIGKILL)
+    return term_ok or kill_ok
+
+
 def kill_session_processes(session_id: str | None) -> int:
     """尽力杀掉该会话登记的子进程（含进程组）。返回尝试 kill 的数量。
 
@@ -253,8 +295,6 @@ def kill_session_processes(session_id: str | None) -> int:
         _session_pids.pop(session_id, None)
     killed = 0
     for pid in pids:
-        term_ok = _kill_pid(pid, signal.SIGTERM)
-        kill_ok = _kill_pid(pid, signal.SIGKILL)
-        if term_ok or kill_ok:
+        if kill_process_group(pid):
             killed += 1
     return killed

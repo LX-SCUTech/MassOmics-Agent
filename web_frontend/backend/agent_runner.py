@@ -31,7 +31,7 @@ from src.platform_utils import (
 from web_frontend.backend.agent_jobs import (
     get_thread_cancel_flag,
     is_cancelled,
-    kill_session_processes,
+    run_bound_executor,
 )
 from web_frontend.backend.json_parse import (
     extract_first_json_object,
@@ -443,7 +443,6 @@ async def stream_agent_pipeline(
         recent_messages=recent_messages,
     )
     history_summary: list[dict] = []
-    loop = asyncio.get_event_loop()
     literature_context = ""
     literature_mode = "empty"
     skill_context = ""
@@ -457,36 +456,13 @@ async def stream_agent_pipeline(
         return False
 
     async def _run_cancellable(fn, *, label: str = "任务"):
-        """在线程池跑阻塞任务；取消时杀子进程并尽快返回。"""
-        flag = get_thread_cancel_flag(session_id) if session_id else None
-        task = loop.run_in_executor(None, fn)
-
-        def _cancelled_payload(exc: BaseException | None = None):
-            extra = f"（{exc}）" if exc and "已终止" not in str(exc) else ""
+        cancelled, result = await run_bound_executor(
+            fn, session_id=session_id, cancel_event=cancel_event, should_stop=_should_stop,
+        )
+        if cancelled:
+            extra = f"（{result}）" if result and "已终止" not in str(result) else ""
             return ("__cancelled__", f"\n\n**已终止**：已停止{label}{extra}。\n")
-
-        while True:
-            if await _should_stop():
-                if flag is not None:
-                    flag.set()
-                kill_session_processes(session_id)
-                try:
-                    result = await asyncio.wait_for(asyncio.shield(task), timeout=3.0)
-                    if isinstance(result, BaseException):
-                        return _cancelled_payload(result)
-                    return result
-                except asyncio.TimeoutError:
-                    return _cancelled_payload()
-                except Exception as exc:
-                    return _cancelled_payload(exc)
-            done, _ = await asyncio.wait({task}, timeout=0.4)
-            if done:
-                try:
-                    return task.result()
-                except Exception as exc:
-                    if await _should_stop() or "已终止" in str(exc):
-                        return _cancelled_payload(exc)
-                    raise
+        return result
 
     mode_norm = (mode or "full").strip().lower()
     if mode_norm not in {"plan", "execute", "full"}:
@@ -1067,6 +1043,17 @@ async def stream_agent_pipeline(
     had_tool_failure = False
     open_mcp = _needs_mcp_session(tasks)
 
+    class StepStopped(asyncio.CancelledError):
+        """Cooperative stop, including during a local tool or model call."""
+
+    async def run_step(fn):
+        cancelled, result = await run_bound_executor(
+            fn, session_id=session_id, cancel_event=cancel_event, should_stop=_should_stop,
+        )
+        if cancelled:
+            raise StepStopped
+        return result
+
     async def _run_task_loop(session: Optional[ClientSession]):
         nonlocal visual_results, had_tool_failure
         while tasks:
@@ -1099,7 +1086,7 @@ async def stream_agent_pipeline(
 
             raw_match = None
             try:
-                raw_match = await loop.run_in_executor(None, _match_tool)
+                raw_match = await run_step(_match_tool)
             except Exception as exc:
                 yield {"delta": f"⚠️ LLM 匹配异常: {exc}，尝试从任务文本推断工具…\n"}
 
@@ -1122,8 +1109,7 @@ async def stream_agent_pipeline(
                         skill_context=skill_context or None,
                     )
                     try:
-                        raw2 = await loop.run_in_executor(
-                            None,
+                        raw2 = await run_step(
                             lambda: llm.think(
                                 messages_with_system(
                                     TOOL_MATCH_SYSTEM_GUARD, str(retry_prompt)
@@ -1164,8 +1150,7 @@ async def stream_agent_pipeline(
                     ).strip()
                 yield {"delta": f"🛠 调用本地工具 **{tool_name}** …\n"}
                 try:
-                    payload = await loop.run_in_executor(
-                        None,
+                    payload = await run_step(
                         lambda: run_local_tool(tool_name, tool_args, agent_ctx),
                     )
                     result_str = format_local_tool_result(payload)
@@ -1294,9 +1279,7 @@ async def stream_agent_pipeline(
                                 "file_pattern", "*.mzML"
                             ),
                         )
-                    log_path = await loop.run_in_executor(
-                        None, _run_xcms_patched
-                    )
+                    log_path = await run_step(_run_xcms_patched)
                     result = type(
                         "R",
                         (),
@@ -1333,7 +1316,7 @@ async def stream_agent_pipeline(
                             n_neighbors=int(tool_args.get("n_neighbors", 5)),
                         )
 
-                    out_csv = await loop.run_in_executor(None, _run_knn_filter)
+                    out_csv = await run_step(_run_knn_filter)
                     result = type(
                         "R",
                         (),
@@ -1708,8 +1691,7 @@ async def stream_agent_pipeline(
                             )
 
                             out_dir = tool_args.get("output_dir") or paths.get("outputspace")
-                            written = await loop.run_in_executor(
-                                None,
+                            written = await run_step(
                                 lambda: ensure_default_plot_configs(
                                     out_dir or paths["outputspace"],
                                     upload_dir=paths.get("upload"),
@@ -1720,8 +1702,7 @@ async def stream_agent_pipeline(
                             if paths.get("outputspace") and Path(str(out_dir or "")).resolve() != Path(
                                 paths["outputspace"]
                             ).resolve():
-                                written2 = await loop.run_in_executor(
-                                    None,
+                                written2 = await run_step(
                                     lambda: ensure_default_plot_configs(
                                         paths["outputspace"],
                                         upload_dir=paths.get("upload"),
@@ -1772,8 +1753,7 @@ async def stream_agent_pipeline(
                                 out_for_intent = tool_args.get("output_dir") or paths.get(
                                     "outputspace"
                                 )
-                                coloring_results = await loop.run_in_executor(
-                                    None,
+                                coloring_results = await run_step(
                                     lambda: apply_analysis_intent_after_tool(
                                         project_root=project_root,
                                         session_id=session_id,
@@ -1877,6 +1857,8 @@ async def stream_agent_pipeline(
         if visual_results:
             yield {"visual_results": visual_results, "finished": True}
 
+    except StepStopped:
+        yield {"cancelled": True}
     except Exception as exc:
         yield {"delta": f"\nAgent 执行中断: {exc}\n{traceback.format_exc()}\n"}
         yield {"error": str(exc)}

@@ -24,8 +24,9 @@ from web_frontend.backend.agent_backends import (
 from web_frontend.backend.agent_b.plan_locate import find_massomics_plan_json
 from web_frontend.backend.agent_jobs import (
     is_cancelled,
-    kill_session_processes,
+    kill_process_group,
     register_process,
+    run_bound_executor,
     unregister_process,
 )
 
@@ -203,6 +204,12 @@ async def stream_massomics_b_execution(
     if metadata:
         command.extend(["--metadata", metadata])
 
+    async def stop_requested():
+        return is_cancelled(cancel_event) or (should_stop is not None and await should_stop())
+
+    if await stop_requested():
+        yield {"cancelled": True}
+        return
     proc = await asyncio.create_subprocess_exec(
         *command,
         cwd=str(b_root),
@@ -216,10 +223,7 @@ async def stream_massomics_b_execution(
     try:
         assert proc.stdout is not None
         while True:
-            if should_stop is not None and await should_stop():
-                cancelled = True
-                break
-            if is_cancelled(cancel_event):
+            if await stop_requested():
                 cancelled = True
                 break
             try:
@@ -233,8 +237,8 @@ async def stream_massomics_b_execution(
                 text += "\n"
             yield {"delta": text}
 
-        if cancelled:
-            kill_session_processes(session_id)
+        if cancelled or await stop_requested():
+            kill_process_group(proc.pid)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=3.0)
             except asyncio.TimeoutError:
@@ -245,6 +249,8 @@ async def stream_massomics_b_execution(
 
         returncode = await proc.wait()
     finally:
+        if proc.returncode is None:
+            kill_process_group(proc.pid)
         unregister_process(session_id, proc.pid)
 
     receipt: dict[str, Any] = {}
@@ -267,15 +273,20 @@ async def stream_massomics_b_execution(
     try:
         from web_frontend.backend.plot_edit_service import ensure_default_plot_configs
 
-        n_lit = len(
-            ensure_default_plot_configs(
+        cancelled, plots = await run_bound_executor(
+            lambda: ensure_default_plot_configs(
                 plot_root,
                 upload_dir=upload if upload.is_dir() else None,
                 goal_text=goal_text,
                 project_root=project_root,
                 use_literature=use_literature,
-            )
+            ),
+            session_id=session_id, cancel_event=cancel_event, should_stop=stop_requested,
         )
+        if cancelled:
+            yield {"cancelled": True}
+            return
+        n_lit = len(plots)
         if n_lit:
             style = "文献样式" if use_literature else "通用样式（generic_only 已禁用应用文献样式）"
             yield {"delta": f"📚 已按{style}首次渲染 {n_lit} 张结果图（Vega-Lite）。\n"}

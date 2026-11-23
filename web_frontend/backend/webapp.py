@@ -26,7 +26,7 @@ from web_frontend.backend.agent_intent import (
     looks_like_c_visual_request,
 )
 from web_frontend.backend.agent_jobs import (
-    cancel_job, clear_job, has_active_job, is_cancelled, register_job,
+    JobEvent, cancel_job, clear_job, has_active_job, is_cancelled, register_job, run_bound_executor,
 )
 from web_frontend.backend.anti_hallucination import chat_guard_messages
 from web_frontend.backend.plot_versioning import prefer_effective_among_rels
@@ -47,7 +47,7 @@ from web_frontend.backend.session_storage import (
 
 from dotenv import find_dotenv, load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from web_frontend.backend.session_repository import SessionRepository
 from web_frontend.backend.request_models import (
@@ -1788,20 +1788,6 @@ def _visual_chat_files(events: list) -> list[str]:
     return prefer_effective_among_rels([rel for item in events if (rel := _chat_file_rel(item))])
 
 
-def _should_auto_agent(session_id: str, user_message: str) -> bool:
-    """规划 / 确认 / 执行 / 出图 / 改图 时走编排器，闲聊仍走纯 LLM。"""
-    from web_frontend.backend.workflow import is_plan_confirmation
-
-    sess = db_get_session(session_id) or {}
-    sess, has_figs = _sync_workflow_for_existing_outputs(session_id, sess)
-    action, _, _ = _resolve_session_chat_action(
-        session_id, user_message, sess, has_figs=has_figs
-    )
-    if action not in {"chat", "clarify", "remind_confirm", "remind_rerun"}:
-        return True
-    return looks_like_agent_request(user_message) or is_plan_confirmation(user_message)
-
-
 @app.post("/api/chat/stream")
 async def chat_stream(req: ChatStreamRequest, request: Request):
     sess = db_get_session(req.session_id)
@@ -1839,7 +1825,6 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
         if title_preview:
             maybe_update_title_from_first_user_message(req.session_id, title_preview)
 
-    use_agent = req.use_agent or _should_auto_agent(req.session_id, stream_user_message)
     req.user_message = stream_user_message
 
     headers = {
@@ -1850,8 +1835,14 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
     from web_frontend.backend.workflow import is_plan_confirmation
 
     sess, has_figs = _sync_workflow_for_existing_outputs(req.session_id, sess)
-    action, clarify_msg, router_meta = _resolve_session_chat_action(
-        req.session_id, stream_user_message, sess, has_figs=has_figs
+    action, clarify_msg, router_meta = await asyncio.to_thread(
+        _resolve_session_chat_action, req.session_id, stream_user_message, sess, has_figs=has_figs
+    )
+    if await request.is_disconnected():
+        return Response(status_code=204)
+    use_agent = (
+        req.use_agent or action not in {"chat", "clarify", "remind_confirm", "remind_rerun"}
+        or looks_like_agent_request(stream_user_message) or is_plan_confirmation(stream_user_message)
     )
     print(
         f"[workflow] status={sess.get('workflow_status')} action={action} "
@@ -2041,7 +2032,7 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
     async def gen_llm():
         assistant_text_parts: list[str] = []
         try:
-            for delta in client.stream_think(payload, temperature=req.temperature):
+            async for delta in _thread_events(client.stream_think(payload, temperature=req.temperature)):
                 assistant_text_parts.append(delta)
                 yield _sse_pack({"delta": delta})
             assistant_text = "".join(assistant_text_parts)
@@ -2119,54 +2110,46 @@ async def _stream_replan_after_abort(req: ChatStreamRequest, request: Request):
         yield pack
 
 
-async def _thread_events(iterator, *, cancel_event=None, abandon_after: float = 0.4):
-    """在线程里拉同步生成器；取消时短等后放弃，避免无限 shield 卡住终止。"""
+async def _thread_events(iterator, *, cancel_event=None):
+    """Wake the SSE consumer on cancellation even if the current next() is blocked."""
     sentinel = object()
-    task: asyncio.Task | None = None
+    stop = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+    worker = None
+    close = getattr(iterator, "close", None)
 
-    async def _abandon_current() -> None:
-        nonlocal task
-        if task is None or task.done():
-            return
+    async def finish_next(pending):
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=abandon_after)
-        except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
-            # 同步 next() 可能仍占用线程池一个工人，直到底层调用返回；终止以响应性优先。
+            await pending
+        except Exception:
+            # There is no consumer for a result or error after cancellation.
             pass
+        finally:
+            if close:
+                await asyncio.to_thread(close)
 
     try:
-        while True:
+        while not is_cancelled(cancel_event):
+            worker = asyncio.create_task(asyncio.to_thread(next, iterator, sentinel))
+            await asyncio.wait(
+                (worker, stop) if stop else (worker,), return_when=asyncio.FIRST_COMPLETED
+            )
             if is_cancelled(cancel_event):
                 return
-            task = asyncio.create_task(asyncio.to_thread(next, iterator, sentinel))
-            while True:
-                if is_cancelled(cancel_event):
-                    await _abandon_current()
-                    return
-                try:
-                    done, _ = await asyncio.wait({task}, timeout=abandon_after)
-                except asyncio.CancelledError:
-                    await _abandon_current()
-                    raise
-                if done:
-                    break
-            try:
-                event = task.result()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                raise
-            task = None
+            completed, worker = worker, None
+            event = completed.result()
             if event is sentinel:
                 return
             yield event
     finally:
-        close = getattr(iterator, "close", None)
-        if close:
-            try:
-                close()
-            except Exception:
-                pass
+        if stop:
+            stop.cancel()
+        if worker is not None:
+            # close() may only run after next() has returned on the worker.
+            cleanup = asyncio.create_task(finish_next(worker))
+            if isinstance(cancel_event, JobEvent):
+                cancel_event.hold_until_done(cleanup)
+        elif close:
+            await asyncio.to_thread(close)
 
 
 async def _stream_registered_visual(req, request, *, plot_message=None, merge_message=None):
@@ -2186,12 +2169,14 @@ async def _stream_registered_visual(req, request, *, plot_message=None, merge_me
     try:
         async for pack in stream:
             yield pack
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, GeneratorExit):
         await cancel_job(req.session_id, cancel_event)
         raise
     finally:
-        await stream.aclose()
-        await clear_job(req.session_id, cancel_event)
+        try:
+            await stream.aclose()
+        finally:
+            await clear_job(req.session_id, cancel_event)
 
 
 async def _stream_plain_sse_async(req: ChatStreamRequest, text: str):
@@ -2231,11 +2216,18 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
                     metadata_goal = saved_plan.get("objective") or metadata_goal
                 except (OSError, ValueError, AttributeError):
                     pass
-            metadata_state = await asyncio.to_thread(_analysis_metadata_state, req.session_id, metadata_goal)
+            cancelled, metadata_state = await run_bound_executor(
+                lambda: _analysis_metadata_state(req.session_id, metadata_goal),
+                session_id=req.session_id, cancel_event=cancel_event, should_stop=request.is_disconnected,
+            )
+            if cancelled or is_cancelled(cancel_event):
+                return
             if action == "execute":
                 _check_plan_metadata(req.session_id, metadata_state)
         except ValueError as exc:
             from web_frontend.backend.legacy_plan_bridge import ReviewedPlanError
+            if is_cancelled(cancel_event):
+                return
             db_set_workflow(req.session_id, "WAITING_INPUT")
             yield _sse_pack({"delta": str(exc), "done": True, "finished": False,
                              "input_required": "plan" if isinstance(exc, ReviewedPlanError) else "metadata",
@@ -2264,7 +2256,7 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
             sess = db_get_session(req.session_id) or {}
             if sess.get("workflow_status") == REPORTING and not is_cancelled(cancel_event):
                 db_set_workflow(req.session_id, COMPLETED)
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, GeneratorExit):
         await cancel_job(req.session_id, cancel_event)
         raise
     finally:
@@ -2317,6 +2309,8 @@ async def _stream_agent_c_sse_async(req: ChatStreamRequest, request: Request, *,
             if event.get("agent_c_report"):
                 agent_c_report = event["agent_c_report"]
 
+        if is_cancelled(cancel_event):
+            parts.append("\n\n[已终止]")
         text = "".join(parts) or (final_error or "Agent C 未产生输出")
         chat_files = [
             str(item.get("file") or "").strip()
@@ -2349,6 +2343,8 @@ async def _stream_agent_c_sse_async(req: ChatStreamRequest, request: Request, *,
         done_payload["workflow_status"] = sess_now.get("workflow_status")
         yield _sse_pack(done_payload)
     except Exception as exc:
+        if is_cancelled(cancel_event):
+            return
         err_msg = f"Agent C 失败: {exc}"
         db_set_workflow(req.session_id, "FAILED")
         parts.append(f"\n❌ {err_msg}\n")
@@ -2407,6 +2403,9 @@ async def _stream_agent_sse_async(
             recent_messages=recent_messages,
             mode=mode,
         ):
+            if is_cancelled(cancel_event):
+                was_cancelled = True
+                break
             if "delta" in event:
                 parts.append(event["delta"])
                 yield _sse_pack({"delta": event["delta"]})
@@ -2438,7 +2437,7 @@ async def _stream_agent_sse_async(
                     plan_path.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
                 db_set_workflow(req.session_id, AWAITING_APPROVAL)
                 yield _sse_pack({"workflow_status": AWAITING_APPROVAL})
-            if event.get("execute_done"):
+            if event.get("execute_done") and not is_cancelled(cancel_event):
                 if event.get("had_tool_failure"):
                     db_set_workflow(req.session_id, FAILED)
                 elif chain_agent_c and not was_cancelled and not final_error:
@@ -2476,7 +2475,7 @@ async def _stream_agent_sse_async(
                             visual_results = cev["visual_results"]
                         if cev.get("agent_c_report"):
                             agent_c_report = cev["agent_c_report"]
-                    if not was_cancelled:
+                    if not was_cancelled and not is_cancelled(cancel_event):
                         db_set_workflow(
                             req.session_id, FAILED if final_error else COMPLETED
                         )
@@ -2539,7 +2538,8 @@ async def _stream_agent_sse_async(
         if parts:
             db_append_message(req.session_id, "assistant", "".join(parts))
         yield _sse_pack({"done": True, "error": err_msg, "finished": False})
-        db_set_workflow(req.session_id, FAILED)
+        if not is_cancelled(cancel_event):
+            db_set_workflow(req.session_id, FAILED)
     finally:
         reset_llm_override(llm_token)
 
@@ -2594,6 +2594,8 @@ async def _stream_plot_edit_sse_async(
             elif "error" in event:
                 final_error = event["error"]
 
+        if is_cancelled(cancel_event):
+            parts.append("\n\n[已终止]")
         text = "".join(parts) or (final_error or "改图未产生输出")
         chat_files = _visual_chat_files(chat_images)
         text = _append_chat_images_marker(text, chat_files)
@@ -2661,6 +2663,8 @@ async def _stream_image_merge_sse_async(
             elif "error" in event:
                 final_error = event["error"]
 
+        if is_cancelled(cancel_event):
+            parts.append("\n\n[已终止]")
         text = "".join(parts) or (final_error or "拼图未产生输出")
         chat_files = _visual_chat_files(chat_images)
         text = _append_chat_images_marker(text, chat_files)
@@ -2765,6 +2769,8 @@ async def _stream_compound_visual_sse_async(
             elif "error" in event:
                 final_error = event["error"]
 
+        if is_cancelled(cancel_event):
+            parts.append("\n\n[已终止]")
         text = "".join(parts) or (final_error or "改图/拼图未产生输出")
         chat_files = _visual_chat_files(chat_images)
         text = _append_chat_images_marker(text, chat_files)

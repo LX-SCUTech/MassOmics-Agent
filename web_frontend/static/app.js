@@ -1210,8 +1210,7 @@ let serverImportInProgress = false;
 let attachmentOpen = null;
 let isStreaming = false;
 let activeStreamAbort = null;
-let cancelRequestInFlight = false;
-let cancelPollToken = 0;
+const stoppingSessions = new Set();
 let lastAssistantMessageId = null;
 let messagesPinToBottom = true;
 let messagesScrollLock = 0;
@@ -2159,7 +2158,10 @@ function workflowIsBusy(st) {
 }
 
 function syncStopButton() {
-  const show = !isSharedView && (isStreaming || workflowIsBusy());
+  const stopping = stoppingSessions.has(currentSessionId);
+  const show = !isSharedView && !stopping && (isStreaming || workflowIsBusy());
+  if (stopping) stageStopBtn?.classList.add("hidden");
+  sendButton.disabled = isStreaming || stopping || isSharedView;
   stopButton?.classList.toggle("hidden", !show);
   sendButton?.classList.toggle("hidden", isStreaming);
 }
@@ -6337,6 +6339,7 @@ function renderSessionList() {
     item.appendChild(actionsEl);
     item.addEventListener("click", () => {
       if (session.id === currentSessionId) return;
+      forceStopStreamingUI();
       currentSessionId = session.id;
       updateBrowserUrl(session.id, false);
       renderSessionList();
@@ -6505,6 +6508,7 @@ async function loadSessionView(sessionId) {
   }
   if (token !== sessionViewToken || sessionId !== currentSessionId) return;
   const data = await statusPromise;
+  if (token !== sessionViewToken || sessionId !== currentSessionId) return;
   updateWorkflowStatus(data?.session?.workflow_status || "WAITING_INPUT", data?.session);
 }
 
@@ -6950,9 +6954,12 @@ async function runAssistantStream({
   editMessageId = null,
   scoreStyle = null,
 }) {
-  if (!currentSessionId) return;
+  const sessionId = currentSessionId;
+  if (!sessionId || stoppingSessions.has(sessionId)) return;
+  const ctrl = new AbortController();
+  const isCurrent = () => ctrl === activeStreamAbort && sessionId === currentSessionId;
   setStreamingState(true);
-  activeStreamAbort = new AbortController();
+  activeStreamAbort = ctrl;
   scrollMessagesIfPinned(true);
 
   const assistantEl = createMessageEl("assistant", "", "");
@@ -6968,15 +6975,16 @@ async function runAssistantStream({
 
   try {
     await streamChat({
-      sessionId: currentSessionId,
+      sessionId,
       userMessage,
       model: getEffectiveModelId(),
       temperature: Number(tempInput.value || 0),
       useAgent,
       editMessageId,
       scoreStyle,
-      signal: activeStreamAbort.signal,
+      signal: ctrl.signal,
       onDelta: (delta) => {
+        if (!isCurrent()) return;
         assistantText += delta;
         setMessageContent(assistantEl.contentEl, assistantText, {
           markdown: true,
@@ -6985,11 +6993,13 @@ async function runAssistantStream({
         scrollMessagesIfPinned();
       },
       onChatImage: (img) => {
+        if (!isCurrent()) return;
         const entry = normalizeChatImageEntry(img);
         if (entry) appendChatImageToMessage(assistantEl, currentSessionId, entry.file, entry.version);
       },
-      onStatus: (status) => updateWorkflowStatus(status),
+      onStatus: (status) => { if (isCurrent()) updateWorkflowStatus(status); },
       onDone: async (payload) => {
+        if (!isCurrent()) return;
         setAssistantLive(assistantEl, false);
         if (assistantText) {
           setMessageContent(assistantEl.contentEl, assistantText, {
@@ -7048,7 +7058,8 @@ async function runAssistantStream({
         applyCompletionStatus(payload);
         if (payload?.agent_c_report?.view_url) {
           attachAgentCReportButton(assistantEl, currentSessionId);
-          await syncAgentCReportButton(currentSessionId);
+          await syncAgentCReportButton(sessionId);
+          if (!isCurrent()) return;
         }
         if (payload?.workflow_status) {
           updateWorkflowStatus(payload.workflow_status);
@@ -7056,54 +7067,42 @@ async function runAssistantStream({
         if (payload?.input_required === "metadata") await openMetadataEditor();
       },
       onError: (msg) => {
+        if (!isCurrent()) return;
         setMessageContent(assistantEl.contentEl, msg, {
           markdown: true,
           immediate: true,
         });
       },
     });
+    if (!isCurrent()) return;
     await fetchSessions();
+    if (!isCurrent()) return;
     renderSessionList();
     await loadSessionView(currentSessionId);
   } catch (err) {
-    if (err.name === "AbortError") {
-      const partial = String(getMessagePlainText(assistantEl.contentEl) || "").trim();
-      setMessageContent(
-        assistantEl.contentEl,
-        partial ? `${partial}\n\n⚠️ **[已终止]**` : "⚠️ **[已终止]**",
-        { markdown: true, immediate: true }
-      );
-      statusText.className = "status-text status-warn";
-      setStatus(t("status.cancelledBg"));
-      try {
-        await loadSessionView(currentSessionId);
-      } catch {
-        /* ignore */
-      }
-    } else {
-      statusText.className = "status-text status-error";
-      setStatus(t("status.failed", { msg: err.message }));
-      try {
-        const res = await fetch(`/api/sessions/${currentSessionId}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.session?.workflow_status) {
-            updateWorkflowStatus(data.session.workflow_status, data.session);
-          }
+    if (!isCurrent() || ctrl.signal.aborted) return;
+    statusText.className = "status-text status-error";
+    setStatus(t("status.failed", { msg: err.message }));
+    try {
+      const res = await fetch(`/api/sessions/${sessionId}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (isCurrent() && data?.session?.workflow_status) {
+          updateWorkflowStatus(data.session.workflow_status, data.session);
         }
-      } catch {
-        /* 失败时仍以服务端状态为准 */
       }
+    } catch {
+      /* 失败时仍以服务端状态为准 */
     }
   } finally {
     setAssistantLive(assistantEl, false);
-    forceStopStreamingUI();
+    if (activeStreamAbort === ctrl) forceStopStreamingUI();
   }
 }
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (isSharedView) return;
+  if (isSharedView || stoppingSessions.has(currentSessionId)) return;
   if (isStreaming) {
     setStatus(t("status.streaming"));
     return;
@@ -7162,37 +7161,7 @@ form.addEventListener("submit", async (event) => {
   }
 });
 
-async function requestCancelCurrentJob() {
-  if (!currentSessionId || isSharedView) return { ok: false, skipped: true };
-  if (cancelRequestInFlight) return { ok: false, inFlight: true };
-  cancelRequestInFlight = true;
-  statusText.className = "status-text status-warn";
-  setStatus(t("status.stopRequested"));
-  const sessionId = currentSessionId;
-  try {
-    const res = await fetch(`/api/sessions/${sessionId}/cancel`, { method: "POST" });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      return {
-        ok: false,
-        error: data?.detail || t("err.requestFailed", { status: res.status }),
-      };
-    }
-    if (data?.workflow_status) {
-      updateWorkflowStatus(data.workflow_status);
-    }
-    return { ok: true, data: data || {} };
-  } catch (err) {
-    return { ok: false, error: err?.message || t("err.network") };
-  } finally {
-    cancelRequestInFlight = false;
-  }
-}
-
-function markLastAssistantCancelled() {
-  const lastContent = messagesEl.querySelector(
-    ".message.assistant:last-of-type .message-content"
-  );
+function markAssistantCancelled(lastContent) {
   if (!lastContent) return;
   const cur = String(getMessagePlainText(lastContent) || "").trim();
   if (cur && !cur.includes("已终止")) {
@@ -7209,89 +7178,38 @@ function markLastAssistantCancelled() {
   }
 }
 
-async function pollCancelCompletion(ctrl, sessionId) {
-  const token = ++cancelPollToken;
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    if (token !== cancelPollToken || sessionId !== currentSessionId) return;
-    let data = null;
-    try {
-      const res = await fetch(`/api/sessions/${sessionId}`);
-      if (res.ok) data = await res.json();
-    } catch {
-      /* 网络波动时继续轮询，最终会如实显示仍在结束中 */
-    }
-    const session = data?.session;
-    const status = session?.workflow_status;
-    if (status) updateWorkflowStatus(status, session);
-    if (status && !workflowIsBusy(status)) {
-      if (ctrl && !ctrl.signal.aborted) {
-        try {
-          ctrl.abort();
-        } catch {
-          /* ignore */
-        }
-      } else if (!ctrl) {
-        try {
-          await loadSessionView(sessionId);
-        } catch {
-          /* ignore */
-        }
-      }
-      statusText.className = "status-text status-warn";
-      setStatus(t("status.stopDone"));
-      return;
-    }
-  }
-  if (token === cancelPollToken) {
-    statusText.className = "status-text status-warn";
-    setStatus(t("status.stopPending"));
-  }
-}
-
 async function handleStopClick() {
-  if (cancelRequestInFlight) return;
-  const ctrl = activeStreamAbort;
   const sessionId = currentSessionId;
-  // 立刻收起流式 UI，不再等旧工具真正退出才反馈。
-  cancelPollToken += 1;
-  markLastAssistantCancelled();
-  if (ctrl) {
-    try {
-      ctrl.abort();
-    } catch {
-      /* ignore */
-    }
-  }
-  activeStreamAbort = null;
-  setStreamingState(false);
+  if (!sessionId || isSharedView || stoppingSessions.has(sessionId)) return;
+  stoppingSessions.add(sessionId);
+  // Invalidate any in-flight view refresh before it can restore a busy state.
+  sessionViewToken += 1;
+  messagesEl?.classList.remove("is-loading");
+  const ctrl = activeStreamAbort;
+  const content = messagesEl.querySelector(".message.assistant.is-live .message-content");
+  forceStopStreamingUI();
   statusText.className = "status-text status-warn";
   setStatus(t("status.stopRequested"));
-
-  const result = await requestCancelCurrentJob();
-  if (result?.inFlight) return;
-  if (!result?.ok) {
-    if (result?.skipped) return;
-    statusText.className = "status-text status-error";
-    setStatus(t("status.stopFailed", { msg: result?.error || t("err.network") }));
-    return;
-  }
-  const data = result.data || {};
-  if (data?.workflow_status) {
-    updateWorkflowStatus(data.workflow_status);
-  }
-  statusText.className = "status-text status-warn";
-  setStatus(t("status.stopDone"));
-  syncStopButton();
-  // 后台任务可能仍在排空：轻量轮询刷新会话，但不阻塞终止按钮交互。
-  if (data?.pending && sessionId) {
-    void pollCancelCompletion(null, sessionId);
-  } else if (sessionId) {
-    try {
-      await loadSessionView(sessionId);
-    } catch {
-      /* ignore */
+  try {
+    const pending = fetch(`/api/sessions/${sessionId}/cancel`, {
+      method: "POST", signal: fetchTimeoutSignal(10000),
+    });
+    ctrl?.abort();
+    const res = await pending;
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || t("err.requestFailed", { status: res.status }));
+    if (sessionId !== currentSessionId) return;
+    if (ctrl) markAssistantCancelled(content);
+    if (data.workflow_status) updateWorkflowStatus(data.workflow_status);
+    setStatus(t(data.pending ? "status.stopPending" : "status.stopDone"));
+  } catch (err) {
+    if (sessionId === currentSessionId) {
+      statusText.className = "status-text status-error";
+      setStatus(t("status.stopFailed", { msg: err.message }));
     }
+  } finally {
+    stoppingSessions.delete(sessionId);
+    if (sessionId === currentSessionId) applyWorkflowChrome(currentWorkflowStatus);
   }
 }
 

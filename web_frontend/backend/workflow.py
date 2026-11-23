@@ -147,7 +147,7 @@ def maybe_advance_workflow_for_outputs(
     if not has_result_figures:
         return None
     st = normalize_status(status)
-    if st in {COMPLETED, REPORTING, EXECUTING}:
+    if st != WAITING_INPUT:
         return None
     return COMPLETED
 

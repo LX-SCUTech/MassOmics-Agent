@@ -21,7 +21,9 @@ async def run_process_group(command: list[str], payload: bytes, *, cwd: str | No
         except ProcessLookupError:
             pass
         try:
-            await asyncio.wait_for(process.wait(), 2)
+            # A descendant can keep stdout/stderr open after the leader exits.
+            # Keep the TERM grace period short before killing the whole group.
+            await asyncio.wait_for(process.wait(), 0.2)
         except asyncio.TimeoutError:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
