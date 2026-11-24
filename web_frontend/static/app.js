@@ -1650,6 +1650,7 @@ let semanticEditorState = {
   previewRequest: 0,
 };
 let workspaceOutputImages = [];
+let paperSourceFiles = [];
 let konvaHistory = [];
 let konvaHistoryIndex = -1;
 let plotlyHistory = [];
@@ -1800,6 +1801,10 @@ function renderOutputImageGallery(files, sessionId) {
   if (!outputImageGallery) return;
   outputImageGallery.innerHTML = "";
   const fileNames = new Set((files || []).map((file) => String(file.name || "")));
+  paperSourceFiles = (files || []).map(file => file.name).filter(name =>
+    isImagePath(name) && !isMergedFigureRel(name)
+    && !(name.toLowerCase().endsWith(".svg") && fileNames.has(name.slice(0, -4) + ".png"))
+  );
   const images = dedupeOutputImagesByBasename(
     (files || []).filter((file) => {
       if (!isImagePath(file.name)) return false;
@@ -1987,6 +1992,9 @@ function buildOutputImageActionsMenu({ sessionId, file, url, download, svgDownlo
     });
   }
 
+  if (/^merged_figures\/paper_figure_[a-f0-9]+\.svg$/.test(file.name) && !isSharedView) {
+    addItem(t("paper.relayout"), () => window.openPaperFigureEditor(file.name));
+  }
   if (isMergedFigureRel(file.name)) {
     addItem(t("image.mergeAgentEdit"), () => {
       openMergeAgentEditor({
@@ -3296,7 +3304,7 @@ function shouldUseMergeFigureEdit(message) {
 function shouldUseImageMerge(message) {
   const text = (message || "").trim();
   if (!text) return false;
-  if (shouldUseMergeFigureEdit(text)) return true;
+  if (shouldUseMergeFigureEdit(text) || /(?<!分)组图(?!谱|像)|(?:组合|拼成|拼为|合成).{0,8}大图|论文.{0,8}(?:拼图|合并|组合)|multi[- ]panel figure/i.test(text)) return true;
   if (
     /标题|颜色|色号|配色|#|改成|改为|改图|recolor|change\s+(?:the\s+)?title/i.test(text)
   ) {
@@ -4699,6 +4707,8 @@ async function submitMergeAgentEdit() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || t("image.mergeAgentFail", { msg: "request failed" }));
     if (mergeAgentPreviewImg && data.file?.name && currentSessionId) {
+      mergeAgentState.sourceRel = data.file.name;
+      if (mergeAgentEditorTitle) mergeAgentEditorTitle.textContent = t("image.mergeAgentTitle", { name: data.file.name.split("/").pop() });
       const url = workspaceFileUrl(currentSessionId, data.file.name);
       if (url) mergeAgentPreviewImg.src = `${url}&_=${Date.now()}`;
     }
@@ -6193,7 +6203,6 @@ function shouldUseAgent(message, hasNewUpload = false) {
   if (!text) return false;
   if (shouldUsePlotEdit(text)) return true;
   if (shouldUseImageMerge(text)) return true;
-  if (shouldUseMergeFigureEdit(text)) return true;
   void hasNewUpload;
   return /确认计划|批准执行|按此执行|confirm(?:\s+the)?\s+plan|开始分析|执行分析|进行分析|做分析|跑一遍|运行工具|execute pipeline|run analysis|start agent|重新(?:运行|进行|分析)|峰检测|预处理|gap[\s-]?fill|补峰|XCMS|OpenMS|MZmine|MS-?DIAL|KPIC|PeakOnly|PITracer|TracMass|convert(?:ed)?_mzml|ThermoRaw|msconvert|\.raw\b|DeepMASS|deepmass|谱库注释|谱库匹配|feature[_\s-]?filter|缺失值|molecular_networking_|data_preprocessing_|写(?:一份|篇)?报告|生成报告|分析报告|final_report|按方案出图|出图|可视化|科研图表|figure\s*list|interpretation|图注|caption|统计(?:分析|作图)?|做统计|跑统计|mixOmics|mixomics|火山图|volcano|PLS-?DA|做\s*PCA|跑\s*PCA|(?<![a-z])pca(?![a-z])|主成分|组间对比|两组对比|显著性分析|差异分析|分子网(?:络|格)|molecular\s*network|GNPS|FBMN|富集分析|KEGG|Treatment\s*vs\.?\s*Control|Control\s*vs\.?\s*Treatment|(?:Treatment|Control|Group).{0,20}(?:vs|VS|对比|比较)/i.test(
     text

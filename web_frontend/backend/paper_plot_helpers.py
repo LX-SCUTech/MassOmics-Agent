@@ -11,6 +11,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from agent_c.plotting.paper_plot_helpers import ellipse_axis_bounds as ellipse_axis_bounds
+
 GRADE_ORDER = ["Supreme", "Premium", "Special", "Grade I", "Grade II"]
 FIVE_GRADE = frozenset(GRADE_ORDER)
 BK_DY_QC = frozenset({"BK", "DY", "QC"})

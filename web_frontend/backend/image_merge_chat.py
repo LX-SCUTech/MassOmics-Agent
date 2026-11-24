@@ -6,6 +6,7 @@ from typing import Any, Iterator
 
 from web_frontend.backend.image_merge_registry import (
     list_mergeable_images,
+    is_paper_request,
     list_merged_figures,
     looks_like_merged_figure_edit_request,
 )
@@ -51,7 +52,7 @@ def stream_chat_image_merge_deltas(
                 model=model,
             )
         else:
-            available = list_mergeable_images(work_dir)
+            available = list_mergeable_images(work_dir, include_svg=is_paper_request(message))
             if len(available) < 2:
                 raise ImageMergeError(
                     "当前会话可合并的图片不足 2 张。请先完成分析，或在右侧输出文件区确认已有 PNG 结果图。"
@@ -87,7 +88,12 @@ def stream_chat_image_merge_deltas(
             summary_parts.append(f"自定义标签 {len(patch['custom_labels'])} 项")
         summary = "；".join(summary_parts) if summary_parts else ("已重排" if is_edit else "已合并")
 
-        action = "更新" if is_edit else "写入"
+        if opts.get("layout") == "paper":
+            original = [chr(65 + i) for i, styled in enumerate(result["styled_text"]) if not styled]
+            summary = f"印刷宽度 180 mm，可编辑文字 {opts['font_pt']:g} pt"
+            if original:
+                summary += "；保留原字的面板：" + "、".join(original)
+        action = "更新" if is_edit and opts.get("layout") != "paper" else "写入"
         yield {
             "delta": (
                 f"✅ 拼图已{action}（从原图真实重绘，非 LLM 模拟）\n"

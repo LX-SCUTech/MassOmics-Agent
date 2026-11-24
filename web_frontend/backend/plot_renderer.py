@@ -11,6 +11,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from agent_c.plotting.paper_plot_helpers import save_figure_png_svg
 from agent_c.plotting.volcano_data import prepare_volcano_frame
 
 from web_frontend.backend.plot_fonts import cjk_fontproperties, configure_matplotlib_cjk
@@ -421,7 +422,7 @@ def render_score_plot_png(
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
     fig.tight_layout()
-    fig.savefig(out, dpi=300, bbox_inches="tight", facecolor="white")
+    save_figure_png_svg(fig, out, bbox_inches="tight", write_pdf=False)
     plt.close(fig)
     return out
 
@@ -665,7 +666,7 @@ def _render_family_size_png_web(
     fig.tight_layout()
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out, dpi=300, bbox_inches="tight", facecolor="white")
+    save_figure_png_svg(fig, out, bbox_inches="tight", write_pdf=False)
     plt.close(fig)
     return out
 
@@ -720,7 +721,7 @@ def render_degree_hist_png(
     fig.tight_layout()
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out, dpi=300, bbox_inches="tight", facecolor="white")
+    save_figure_png_svg(fig, out, bbox_inches="tight", write_pdf=False)
     plt.close(fig)
     return out
 
@@ -793,7 +794,7 @@ def render_cosine_hist_png(
     fig.tight_layout()
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out, dpi=300, bbox_inches="tight", facecolor="white")
+    save_figure_png_svg(fig, out, bbox_inches="tight", write_pdf=False)
     plt.close(fig)
     return out
 
@@ -981,7 +982,8 @@ def render_vip_bar_png(
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=300, bbox_inches="tight", facecolor="white")
     fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight", facecolor="white")
-    fig.savefig(out.with_suffix(".svg"), bbox_inches="tight", facecolor="white")
+    with matplotlib.rc_context({"svg.fonttype": "none"}):
+        fig.savefig(out.with_suffix(".svg"), bbox_inches="tight", facecolor="white")
     plt.close(fig)
     ranked.head(top_n).to_csv(out.with_name("vip_top_checked.csv"), index=False)
     audit["displayed_top_n"] = int(len(top))
@@ -1134,7 +1136,8 @@ def render_heatmap_vip_png(
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=300, bbox_inches="tight", facecolor="white")
     fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight", facecolor="white")
-    fig.savefig(out.with_suffix(".svg"), bbox_inches="tight", facecolor="white")
+    with matplotlib.rc_context({"svg.fonttype": "none"}):
+        fig.savefig(out.with_suffix(".svg"), bbox_inches="tight", facecolor="white")
     plt.close(fig)
     (out.with_name("heatmap_top_vip_feature_ids.txt")).write_text(
         "\n".join(features) + "\n", encoding="utf-8"
@@ -1263,7 +1266,7 @@ def _render_network_topology_png_web(
     fig.tight_layout()
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out, dpi=300, bbox_inches="tight", facecolor="white")
+    save_figure_png_svg(fig, out, bbox_inches="tight", write_pdf=False)
     plt.close(fig)
     return out
 

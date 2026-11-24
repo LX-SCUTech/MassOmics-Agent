@@ -533,7 +533,8 @@ def render_simca_score_png(
 
     export_matplotlib_figure(fig, out)
     try:
-        fig.savefig(out.with_suffix(".svg"), format="svg", bbox_inches="tight", facecolor="white")
+        with matplotlib.rc_context({"svg.fonttype": "none"}):
+            fig.savefig(out.with_suffix(".svg"), format="svg", bbox_inches="tight", facecolor="white")
     except Exception:
         pass
     plt.close(fig)

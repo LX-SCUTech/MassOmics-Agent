@@ -84,6 +84,9 @@ def _panel_letter(ax, letter: str) -> None:
 def _save_fig(fig: plt.Figure, output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=300, bbox_inches="tight", facecolor="white")
+    if output_path.suffix.lower() == ".png":
+        with plt.rc_context({"svg.fonttype": "none"}):
+            fig.savefig(output_path.with_suffix(".svg"), bbox_inches="tight", facecolor="white")
     plt.close(fig)
 
 
