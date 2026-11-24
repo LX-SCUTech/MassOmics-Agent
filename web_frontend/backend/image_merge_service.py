@@ -21,6 +21,7 @@ from web_frontend.backend.image_merge_registry import (
     apply_merge_options,
     compute_cols,
     list_mergeable_images,
+    is_paper_request,
     list_merged_figures,
     parse_merge_options,
     resolve_merge_image_rels,
@@ -190,10 +191,10 @@ def _load_merge_meta(output_root: Path, target_rel: str) -> tuple[Path, dict[str
         png_path.relative_to(output_root)
     except ValueError as exc:
         raise ImageMergeError("只能编辑 outputspace 中的拼图") from exc
-    if not png_path.is_file() or png_path.suffix.lower() != ".png":
-        raise ImageMergeError("目标必须是 PNG 拼图文件")
+    if not png_path.is_file() or png_path.suffix.lower() not in {".png", ".svg"}:
+        raise ImageMergeError("目标必须是拼图文件")
     meta_path = png_path.with_suffix(".merge.json")
-    if not meta_path.is_file():
+    if not meta_path.resolve().is_relative_to(output_root) or not meta_path.is_file():
         raise ImageMergeError(
             f"找不到拼图参数文件 {meta_path.name}，无法 Agent 重绘。"
             "请使用带 .merge.json 的拼图，或重新合并生成。"
@@ -219,8 +220,8 @@ def _render_merged_figure(
     paths: list[Path] = []
     for rel in sources:
         path = (output_root / rel).resolve()
-        if not path.is_file():
-            raise ImageMergeError(f"拼图源图不存在：{rel}")
+        if not path.is_relative_to(output_root) or not path.is_file():
+            raise ImageMergeError(f"无效的会话子图：{rel}")
         paths.append(path)
     custom = options.get("custom_labels") or {}
     if not isinstance(custom, dict):
@@ -245,7 +246,8 @@ def agent_merge_images(
     filename: str | None = None,
 ) -> dict[str, Any]:
     output_root = session_work_dir(project_root, storage_slug).resolve()
-    images = list_mergeable_images(output_root)
+    paper = is_paper_request(message)
+    images = list_mergeable_images(output_root, include_svg=paper)
     if len(images) < 2:
         raise ImageMergeError(
             "当前会话可合并的图片不足 2 张。请先完成分析生成结果图，"
@@ -258,6 +260,14 @@ def agent_merge_images(
             f"仅匹配到 {len(rels)} 张图片，合并至少需要 2 张。"
             "请明确说明要合并哪些图，例如：「合并 PCA 和火山图」。"
         )
+
+    if paper:
+        from web_frontend.backend.paper_figure_service import create_paper_figure, paper_options
+
+        try:
+            return create_paper_figure(output_root, rels, paper_options(message))
+        except ValueError as exc:
+            raise ImageMergeError(str(exc)) from exc
 
     opts = apply_merge_options(DEFAULT_MERGE_OPTIONS, parse_merge_options(message))
     from web_frontend.backend.visual_edit_journal import append_journal_event
@@ -363,6 +373,16 @@ def agent_edit_merged_figure(
 
     png_path, meta = _load_merge_meta(output_root, rel)
     sources = [str(s) for s in meta.get("sources") or []]
+    if png_path.suffix.lower() == ".svg":
+        from web_frontend.backend.paper_figure_service import create_paper_figure, paper_options
+
+        try:
+            options = paper_options(message, meta.get("options"))
+            if options == meta.get("options"):
+                raise ValueError("请指定新的列数、字体、字号或标签，例如“改成两列，图内文字 9 pt”。")
+            return create_paper_figure(output_root, sources, options)
+        except ValueError as exc:
+            raise ImageMergeError(str(exc)) from exc
     current_opts = apply_merge_options(DEFAULT_MERGE_OPTIONS, meta.get("options") or {})
 
     rule_patch = parse_merge_options(message)

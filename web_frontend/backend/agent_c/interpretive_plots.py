@@ -31,6 +31,9 @@ def _save(fig, output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
     fig.savefig(output_path, dpi=200, bbox_inches="tight", facecolor="white")
+    if output_path.suffix.lower() == ".png":
+        with plt.rc_context({"svg.fonttype": "none"}):
+            fig.savefig(output_path.with_suffix(".svg"), bbox_inches="tight", facecolor="white")
     plt.close(fig)
 
 

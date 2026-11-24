@@ -5,6 +5,7 @@ import re
 
 from web_frontend.backend.image_merge_registry import (
     looks_like_image_merge_request,
+    is_paper_request,
     looks_like_merged_figure_edit_request,
 )
 from web_frontend.backend.plot_edit_registry import looks_like_plot_edit_request
@@ -60,7 +61,7 @@ def _classify_visual_block(block: str) -> tuple[str | None, str | None]:
                 merge_right = right if looks_like_image_merge_request(right) else None
             return plot_left, merge_right
 
-    if is_merge and not is_plot:
+    if is_merge and (not is_plot or is_paper_request(line)):
         return None, line
     if is_plot:
         return line, None

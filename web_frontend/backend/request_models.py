@@ -3,7 +3,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ShareSessionRequest(BaseModel):
@@ -138,3 +138,23 @@ class AgentCSessionRunRequest(BaseModel):
     figure_mode: str = "plan"
     language: str | None = None
     use_llm: bool = False
+
+
+class PaperFigureRequest(BaseModel):
+    sources: list[str] = Field(min_length=2, max_length=12)
+    cols: int | None = Field(default=None, ge=1, le=99)
+    font_pt: float = Field(default=8, ge=6, le=14)
+    font_family: Literal["sans", "serif"] = "sans"
+    label_mode: Literal["upper", "lower", "num", "none", "custom"] = "upper"
+    gap: int | None = Field(default=None, ge=0, le=120)
+    label_font_size: float | None = Field(default=None, ge=8, le=400)
+    custom_labels: dict[str, str] | None = Field(default=None, max_length=24)
+
+
+class RequestedPlotRequest(BaseModel):
+    source_kind: Literal["input", "output"]
+    source_rel: str = Field(min_length=1, max_length=1024)
+    instruction: str = Field(min_length=1, max_length=4000)
+    model: str | None = None
+    llm_api_key: str | None = None
+    llm_base_url: str | None = None

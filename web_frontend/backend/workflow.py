@@ -118,13 +118,14 @@ def session_has_result_figures(project_root: Path, storage_slug: str) -> bool:
     output_root = session_work_dir(project_root, storage_slug)
     if not output_root.is_dir():
         return False
+    image_suffixes = IMAGE_SUFFIXES | {".svg"}
     for dirpath, dirnames, filenames in os.walk(output_root):
         rel = Path(dirpath).relative_to(output_root)
         if rel.parts[:1] == (MERGED_FIGURES_SUBDIR,):
             dirnames.clear()
             continue
         dirnames[:] = [name for name in dirnames if not name.startswith(".")]
-        if any(Path(name).suffix.lower() in IMAGE_SUFFIXES for name in filenames):
+        if any(Path(name).suffix.lower() in image_suffixes for name in filenames):
             return True
     return False
 

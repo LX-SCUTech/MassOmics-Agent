@@ -1,5 +1,6 @@
 import base64
 import binascii
+import hashlib
 import logging
 import os
 import json
@@ -65,6 +66,8 @@ from web_frontend.backend.request_models import (
     SemanticPlotSaveRequest,
     PlotEditAgentRequest,
     ImageMergeEditRequest,
+    PaperFigureRequest,
+    RequestedPlotRequest,
     MetadataSaveRequest,
     AgentCParsePlanRequest,
     AgentCInventoryRequest,
@@ -590,6 +593,8 @@ def _collect_tree_files(root: Path, max_files: int = 800, *, ignore_hidden: bool
             except OSError:
                 continue
             if is_dir:
+                if current == root / "custom_figures" and entry.name.startswith(".draft-"):
+                    continue
                 if ignore_hidden and entry.name.startswith("."):
                     continue
                 stack.append(Path(entry.path))
@@ -1505,6 +1510,59 @@ def plot_literature_hints(session_id: str, source_rel: str = ""):
     }
 
 
+@app.post("/api/sessions/{session_id}/requested-plot")
+def requested_plot(session_id: str, req: RequestedPlotRequest):
+    from agent_c.requested_plot import generate_requested_plot
+    from web_frontend.backend.web_llm import llm_override_context
+
+    sess = db_get_session(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="session not found")
+    if not req.instruction.strip():
+        raise HTTPException(status_code=400, detail="请输入绘图要求")
+    slug = resolve_storage_slug(session_id)
+    output = session_work_dir(PROJECT_ROOT, slug)
+    source = storage_upload_dir(PROJECT_ROOT, slug) if req.source_kind == "input" else output
+    model = req.model or sess.get("model")
+    try:
+        with llm_override_context(api_key=req.llm_api_key, base_url=req.llm_base_url, model=model):
+            return generate_requested_plot(
+                table_root=source, source_rel=req.source_rel, source_kind=req.source_kind,
+                output_root=output, instruction=req.instruction.strip(), client=LLM_Client(model=model),
+            )
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="请在 Web 服务环境安装项目的 web 依赖") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/sessions/{session_id}/paper-figure")
+def paper_figure(session_id: str, req: PaperFigureRequest, save: bool = False, preview_hash: str | None = None):
+    from agent_c.paper_figure import compose_paper_figure
+    from web_frontend.backend.paper_figure_service import save_paper_figure
+
+    if not db_get_session(session_id):
+        raise HTTPException(status_code=404, detail="session not found")
+    root = session_work_dir(PROJECT_ROOT, resolve_storage_slug(session_id)).resolve()
+    options = req.model_dump(exclude={"sources"}, exclude_none=True)
+    try:
+        svg, coverage = compose_paper_figure(root, req.sources, options)
+        digest = hashlib.sha256(svg).hexdigest()
+        if save:
+            if preview_hash is not None and preview_hash != digest:
+                raise HTTPException(status_code=409, detail="源图已更新，请重新预览后保存")
+            return save_paper_figure(root, req.sources, options, svg, coverage)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return Response(svg, media_type="image/svg+xml", headers={
+        "X-Preview-Hash": digest,
+        "X-Panel-Text": ",".join("1" if styled else "0" for styled in coverage),
+        "Cache-Control": "no-store",
+    })
+
+
 @app.post("/api/sessions/{session_id}/image-merge/edit")
 def agent_image_merge_edit(session_id: str, req: ImageMergeEditRequest):
     """Agent 调整已拼合 figure 的标签、字号、列数等，从原图重排并覆盖 merged_figures/ 中 PNG。"""
@@ -1953,6 +2011,7 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
 
     if action == "visual":
         from web_frontend.backend.image_merge_registry import (
+            is_paper_request,
             looks_like_merged_figure_edit_request,
             should_route_image_merge,
         )
@@ -1960,7 +2019,7 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
         from web_frontend.backend.visual_message_router import split_compound_visual_message
 
         plot_msg, merge_msg = split_compound_visual_message(stream_user_message)
-        if not plot_msg and should_route_plot_edit(stream_user_message):
+        if not plot_msg and not (merge_msg and is_paper_request(merge_msg)) and should_route_plot_edit(stream_user_message):
             plot_msg = stream_user_message
         if not merge_msg and (
             looks_like_merged_figure_edit_request(stream_user_message)

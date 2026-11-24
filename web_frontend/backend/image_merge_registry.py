@@ -60,10 +60,22 @@ DEFAULT_MERGE_OPTIONS: dict[str, Any] = {
 }
 
 
+def is_paper_request(text: str) -> bool:
+    return bool(re.search(
+        r"(?<!分)组图(?!谱|像)|(?:组合|拼成|拼为|合成).{0,8}大图|论文.{0,8}(?:拼图|合并|组合)|multi[- ]panel figure|"
+        r"(?:拼|合并|组合).*(?:统一.*(?:字体|字号)|论文)|统一.*(?:字体|字号).*(?:拼|合并)",
+        text, re.I,
+    ))
+
+
 def looks_like_merged_figure_edit_request(message: str) -> bool:
     """调整已拼合 figure 的标签、字号、列数等（非首次合并）。"""
     text = (message or "").strip()
     if not text:
+        return False
+    if re.search(r"(?:调整|编辑|修改|更新|重排)(?:这张|已有的?)?(?:论文)?(?:组图|拼图)|merged_figures/", text, re.I):
+        return True
+    if is_paper_request(text):
         return False
     if re.search(
         r"(?:"
@@ -96,7 +108,7 @@ def looks_like_image_merge_request(message: str) -> bool:
     if looks_like_merged_figure_edit_request(text):
         return True
     # 明确「合并/拼图」意图优先，避免「标签字号」等词误伤
-    if _IMAGE_MERGE_INTENT_RE.search(text):
+    if is_paper_request(text) or _IMAGE_MERGE_INTENT_RE.search(text):
         return True
     if _MERGE_EXCLUDE_STYLE_RE.search(text):
         return False
@@ -123,15 +135,19 @@ def list_merged_figures(output_root: Path, *, limit: int = 20) -> list[dict[str,
     if not merge_dir.is_dir():
         return []
     found: list[dict[str, Any]] = []
-    for png in sorted(merge_dir.glob("*.png")):
+    for png in sorted(merge_dir.iterdir()):
+        if png.suffix.lower() not in {".png", ".svg"} or not png.is_file():
+            continue
         meta_path = png.with_suffix(".merge.json")
         meta: dict[str, Any] | None = None
-        if meta_path.is_file():
+        if meta_path.is_file() and meta_path.resolve().is_relative_to(output_root.resolve()):
             try:
                 data = json.loads(meta_path.read_text(encoding="utf-8"))
                 meta = data if isinstance(data, dict) else None
             except json.JSONDecodeError:
                 meta = None
+        if png.suffix.lower() == ".svg" and (meta or {}).get("options", {}).get("layout") != "paper":
+            continue
         rel = png.relative_to(output_root).as_posix()
         stat = png.stat()
         found.append(
@@ -189,7 +205,7 @@ def apply_merge_options(base: dict[str, Any], patch: dict[str, Any]) -> dict[str
     return merged
 
 
-def list_mergeable_images(output_root: Path, *, limit: int = 40) -> list[dict[str, Any]]:
+def list_mergeable_images(output_root: Path, *, limit: int = 40, include_svg: bool = False) -> list[dict[str, Any]]:
     """扫描 outputspace 中可用于拼图的 PNG/JPG（排除 merged_figures 目录自身）。
 
     同 basename 只保留一份（优先 edited_plots，其次最新修改），避免多工具目录重复入选。
@@ -201,12 +217,13 @@ def list_mergeable_images(output_root: Path, *, limit: int = 40) -> list[dict[st
         if not path.is_file():
             continue
         if path.suffix.lower() not in IMAGE_SUFFIXES:
-            continue
+            if not include_svg or path.suffix.lower() != ".svg" or path.with_suffix(".png").exists():
+                continue
         try:
             rel_parts = path.relative_to(output_root).parts
         except ValueError:
             continue
-        if rel_parts and rel_parts[0] in {MERGED_FIGURES_SUBDIR}:
+        if rel_parts[0] == MERGED_FIGURES_SUBDIR or any(part.startswith(".") for part in rel_parts):
             continue
         rel = path.relative_to(output_root).as_posix()
         stem = path.stem
@@ -242,63 +259,21 @@ def list_mergeable_images(output_root: Path, *, limit: int = 40) -> list[dict[st
     return deduped[:limit]
 
 
-def _alias_stems_from_message(message: str) -> list[str]:
-    lower = message.lower()
-    stems: list[str] = []
-    seen: set[str] = set()
-    for alias, stem in sorted(PLOT_ALIASES.items(), key=lambda x: len(x[0]), reverse=True):
-        if alias in lower or alias in message:
-            if stem not in seen:
-                seen.add(stem)
-                stems.append(stem)
-    return stems
+def _mentioned_images(message: str, images: list[dict[str, Any]]) -> list[str]:
+    """Match explicit paths, filenames and plot aliases in the requested panel order."""
+    ordered = sorted(images, key=lambda item: (not item.get("in_edited"), -float(item.get("modified") or 0)))
+    lookup: dict[str, str | None] = {}
+    for item in ordered:
+        for name in (item["rel"], item["name"], item["stem"]):
+            lookup.setdefault(name.lower(), item["rel"])
+    for alias, stem in PLOT_ALIASES.items():
+        match = next((item for item in ordered if item["stem"] == stem or item["stem"].startswith(stem + "_")), None)
+        lookup.setdefault(alias.lower(), match["rel"] if match else None)
 
-
-def _match_images_by_stems(stems: list[str], images: list[dict[str, Any]]) -> list[str]:
-    """每个 stem_prefix 只选一张图（优先 edited_plots、较新 mtime）。"""
-    selected: list[str] = []
-    used_rels: set[str] = set()
-    used_prefixes: set[str] = set()
-    ordered = sorted(
-        images,
-        key=lambda item: (not item.get("in_edited"), -float(item.get("modified") or 0)),
-    )
-    for stem in stems:
-        prefix = stem
-        if prefix in used_prefixes:
-            continue
-        for item in ordered:
-            rel = item["rel"]
-            if rel in used_rels:
-                continue
-            item_stem = item["stem"]
-            if item_stem == prefix or item_stem.startswith(f"{prefix}_"):
-                selected.append(rel)
-                used_rels.add(rel)
-                used_prefixes.add(prefix)
-                break
-    return selected
-
-
-def _match_images_by_filename(message: str, images: list[dict[str, Any]]) -> list[str]:
-    """按消息中出现顺序匹配文件名 / stem / 相对路径。"""
-    hits: list[tuple[int, str]] = []
-    seen: set[str] = set()
-    for item in images:
-        rel = item["rel"]
-        keys = [item["name"], item["stem"], rel]
-        best_pos = -1
-        for key in keys:
-            if not key:
-                continue
-            pos = message.find(key)
-            if pos >= 0 and (best_pos < 0 or pos < best_pos):
-                best_pos = pos
-        if best_pos >= 0 and rel not in seen:
-            hits.append((best_pos, rel))
-            seen.add(rel)
-    hits.sort(key=lambda pair: pair[0])
-    return [rel for _, rel in hits]
+    # Longest match wins at the same position (e.g. "VIP热图" before "VIP").
+    pattern = "|".join(re.escape(name) for name in sorted(lookup, key=len, reverse=True) if name)
+    hits = re.findall(pattern, message.lower()) if pattern else []
+    return list(dict.fromkeys(lookup[name] for name in hits if lookup[name]))
 
 
 def _default_merge_selection(images: list[dict[str, Any]]) -> list[str]:
@@ -331,18 +306,11 @@ def resolve_merge_image_rels(message: str, images: list[dict[str, Any]]) -> list
     if re.search(r"所有|全部|all\s+(?:images?|figures?|plots?)", lower):
         return [item["rel"] for item in images[:12]]
 
-    by_name = _match_images_by_filename(text, images)
-    if by_name:
-        return by_name[:12]
-
-    alias_stems = _alias_stems_from_message(text)
-    if alias_stems:
-        picked = _match_images_by_stems(alias_stems, images)
-        if len(picked) >= 2:
-            return picked[:12]
-        if picked:
-            # 用户已指明图型：只返回匹配到的，不自动塞入目录里其余图
-            return picked[:12]
+    mentioned = _mentioned_images(text, images)
+    if mentioned:
+        return mentioned[:12]
+    if any(alias.lower() in lower for alias in PLOT_ALIASES) or re.search(r"\.(?:png|svg|jpe?g|webp)\b", lower):
+        return []
 
     default = _default_merge_selection(images)
     return default[:12]

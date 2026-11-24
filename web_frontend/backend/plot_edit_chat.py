@@ -44,6 +44,10 @@ def run_chat_plot_edit(
     return {"results": results, "available_plots": [p["rel"] for p in plots]}
 
 
+def _file_rel_from_result(result: dict[str, Any]) -> str:
+    return str((result.get("file") or {}).get("name") or result.get("effective_rel") or "")
+
+
 def stream_chat_plot_edit_deltas(
     *,
     project_root: Path,
@@ -51,6 +55,8 @@ def stream_chat_plot_edit_deltas(
     storage_slug: str,
     message: str,
     model: str | None = None,
+    goal_text: str | None = None,
+    score_style: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     from web_frontend.backend.session_storage import session_work_dir
 
@@ -67,6 +73,7 @@ def stream_chat_plot_edit_deltas(
         elif len(plots) > 1:
             yield {"delta": f"当前会话共有 **{len(plots)}** 张可改图；已按描述自动选择。\n\n"}
 
+        preview_rels: list[str] = []
         last_result = None
         for index, (source_rel, instruction) in enumerate(tasks, start=1):
             plot_name = source_rel.split("/")[-1]
@@ -89,7 +96,7 @@ def stream_chat_plot_edit_deltas(
                 score_style=score_style,
             )
             last_result = result
-            new_rel = str((result.get("file") or {}).get("name") or result.get("effective_rel") or "")
+            new_rel = _file_rel_from_result(result)
             if not new_rel:
                 raise PlotEditError("改图结果缺少输出文件路径")
             preview_rels.append(new_rel)

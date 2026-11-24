@@ -23,7 +23,6 @@ from web_frontend.backend.paper_plot_helpers import (
     ellipse_axis_bounds,
     ellipse_enabled,
     is_qc_label,
-    plump_thin_ellipse,
 )
 from web_frontend.backend.plot_fonts import cjk_fontproperties, configure_matplotlib_cjk
 
@@ -87,7 +86,6 @@ def ggplot_group_ellipse_bounds(
         if not params:
             continue
         cx, cy, width, height, angle = params
-        width, height = plump_thin_ellipse(width, height)
         bounds.append(ellipse_axis_bounds(cx, cy, width, height, angle))
     return bounds
 
@@ -288,7 +286,6 @@ def render_ggplot_score_png(
             params = confidence_ellipse_params(xs[mask], ys[mask], n_std=_ELLIPSE_NSTD)
             if params:
                 cx, cy, w, h, ang = params
-                w, h = plump_thin_ellipse(w, h)
                 ax.add_patch(
                     Ellipse(
                         (cx, cy),
@@ -441,7 +438,8 @@ def render_ggplot_score_png(
 
     export_matplotlib_figure(fig, out)
     try:
-        fig.savefig(out.with_suffix(".svg"), format="svg", bbox_inches="tight", facecolor="white")
+        with matplotlib.rc_context({"svg.fonttype": "none"}):
+            fig.savefig(out.with_suffix(".svg"), format="svg", bbox_inches="tight", facecolor="white")
     except Exception:
         pass
     plt.close(fig)
