@@ -1,3 +1,2 @@
 *.msp filter=lfs diff=lfs merge=lfs -text
 *.mgf filter=lfs diff=lfs merge=lfs -text
-*.json filter=lfs diff=lfs merge=lfs -text
