@@ -503,6 +503,26 @@ def build_report_model(
         result_blocks = evidence_blocks(findings, zh=zh)
         if not result_blocks:
             result_blocks = statistical_blocks(presentation, zh=zh)
+    candidate_counts = []
+    if not llm_sections:
+        selections = assessment.get("statistical_selections") or []
+        for selection in selections:
+            if (selection.get("selection_statuses") or {}).get("n_selected") != "observed":
+                continue
+            rule = selection.get("differential_statistics") or {}
+            g1, g2 = rule.get("group1"), rule.get("group2")
+            count = selection.get("n_selected")
+            if type(count) is not int or count < 0 or (not (g1 and g2) and len(selections) != 1):
+                continue
+            candidate_counts.append(count)
+            comparison = (f"{g1} 与 {g2} 的比较中" if zh else f"In the comparison of {g1} and {g2}") if g1 and g2 else (
+                "在实际纳入分析的样本中" if zh else "Among the samples analysed")
+            result_blocks.append({
+                "title": "候选特征筛选" if zh else "Candidate feature selection",
+                "text": (f"{comparison}，{count} 个特征同时满足差异检验和变量重要性筛选条件。"
+                         if zh else f"{comparison}, {count} features met both the differential-test and variable-importance criteria."),
+                "figure_ids": [], "evidence_refs": [selection["source"]] if selection.get("source") else [],
+            })
     intro = str(llm_sections.get("introduction") or "").strip()
     discussion = str(llm_sections.get("discussion") or "").strip()
     conclusion = str(llm_sections.get("conclusion") or "").strip()
@@ -514,39 +534,45 @@ def build_report_model(
             untranslated.append({"original": str(llm_sections.get("title") or ""), "source": "manuscript_sections:title"})
             report_title = "科学报告" if zh else "Scientific report"
     if not intro:
-        intro = (
-            f"本次分析目标为：{objective}。"
-            + ("研究背景和研究空白尚无可核验来源，不能据此作新颖性判断。" if zh
-               else "No verifiable background or research-gap source was supplied; novelty is not assessed.")
-        )
+        intro = objective
     if not discussion:
         discussion = (
             "当前证据仅支持已观察到的结果；生物学解释、因果关系和外推范围须结合独立证据评估。"
             if zh
             else "The current evidence supports only the observed results; biological interpretation, causality and generalization require independent evidence."
         )
+    lead = result_blocks[0]["text"] if result_blocks else ""
+    if len(candidate_counts) == 1:
+        lead = result_blocks[-1]["text"]
+    if not conclusion and candidate_counts:
+        if any(candidate_counts):
+            conclusion = ("联合筛选为独立样本复核提供了一组候选特征。" if zh else
+                          "Joint screening identified candidate features for follow-up in independent samples.")
+        else:
+            conclusion = ("本次联合筛选未得到符合条件的候选特征。" if zh else
+                          "No candidate features met the joint selection criteria.")
     if not conclusion:
-        conclusion = _join(block["text"] for block in result_blocks[:2]) or questions[0]["answer"]
+        conclusion = lead or ("现有结果尚不足以回答研究问题。" if zh else
+                              "The available results do not resolve the research question.")
     if not abstract:
-        abstract = _join(x for x in [
-            objective, actual_methods, _join(block["text"] for block in result_blocks[:2])
-        ] if x)
+        abstract = " ".join(filter(None, [objective, lead]))
+    result_refs = list(dict.fromkeys(ref for block in result_blocks for ref in block.get("evidence_refs", []) if ref))
     manuscript_sections = {
         "abstract": {"text": abstract, "status": "drafted" if insights_enabled and llm_sections.get("abstract") else "evidence_summary",
-                     "evidence_refs": [fact.get("source_ref") for finding in findings for fact in finding.get("facts") or []]},
+                     "evidence_refs": result_refs},
         "introduction": {"text": intro, "status": "drafted" if llm_sections.get("introduction") else "background_missing",
                          "evidence_refs": [str(item.get("doi") or item.get("source") or "") for item in literature_sources if isinstance(item, dict)]},
         "methods": {"text": str(llm_sections.get("methods") or actual_methods),
                     "status": "observed" if actual_methods else "execution_evidence_missing",
                     "evidence_refs": [item.get("source") for item in methods if item.get("source")]},
-        "results": {"text": observed_results or ("证据不足，暂无可报告结果。" if zh else "Insufficient evidence for reportable results."),
+        "results": {"text": observed_results or lead or ("证据不足，暂无可报告结果。" if zh else "Insufficient evidence for reportable results."),
                     "blocks": result_blocks,
-                    "status": "observed" if observed_results else "insufficient_evidence",
-                    "evidence_refs": [fact.get("source_ref") for finding in findings for fact in finding.get("facts") or []]},
+                    "status": "observed" if result_blocks or observed_results else "insufficient_evidence",
+                    "evidence_refs": result_refs},
         "discussion": {"text": discussion, "status": "drafted" if llm_sections.get("discussion") else "bounded_fallback",
-                       "evidence_refs": [fact.get("source_ref") for finding in findings for fact in finding.get("facts") or []]},
+                       "evidence_refs": result_refs},
         "conclusion": {"text": conclusion, "status": "drafted" if llm_sections.get("conclusion") else "evidence_summary",
-                       "evidence_refs": [fact.get("source_ref") for finding in findings for fact in finding.get("facts") or []]},
+                       "evidence_refs": result_refs},
         "limitations": {"text": _join(limitations), "status": "observed", "evidence_refs": []},
     }
     for name, item in manuscript_sections.items():
@@ -673,7 +699,7 @@ def _render_manuscript_markdown(model: dict) -> str:
             # Failures and missing measurements remain visible; exhaustive technical
             # qualifications are available in the unabridged audit/model.
             limits = list(dict.fromkeys(model.get("reader_limitations", model.get("limitations")) or []))
-            visible = [x for x in limits if not re.search(r"/|\.csv|\.json|plot_config|PDF 碰撞", x)]
+            visible = [x for x in limits if not re.search(r"(?:steps|outputspace|inputspace)/|\.(?:csv|json|txt)\b|plot_config|PDF 碰撞", x, re.I)]
             if visible:
                 lines += ["### 局限性" if zh else "### Limitations", "", _join(visible), ""]
     lines += ["## 参考文献" if zh else "## References", ""]

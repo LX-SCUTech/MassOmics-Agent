@@ -32,6 +32,8 @@ def research_context(text: str) -> dict:
         line = raw.strip()
         if not line:
             continue
+        # The Web goal composer also uses standalone headings such as 【数据描述】.
+        line = re.sub(r"^【([^】]+)】\s*[:：]?\s*", r"\1：", line)
         hit = re.match(
             r"^(分析目标|研究目标|研究问题|objective|research question|数据描述|data description|"
             r"参考文献/资料|参考文献|参考资料|references?)\s*[:：]\s*(.*)",
@@ -296,6 +298,10 @@ def validate_sections(sections, figures: list[dict], source_facts: dict) -> list
         # evidence IDs may contain '/', so inspect prose separately.
         if key == "results":
             text = "\n".join(str(b.get("title", "")) + str(b.get("text", "")) for b in blocks if isinstance(b, dict))
+        if key in {"abstract", "conclusion"}:
+            diagnostics = re.findall(r"(?<![a-z])(?:R(?:²|2)[XY]?|Q(?:²|2)|BER|RMSE|AUROC)\s*(?:[=:：]|为|of|was)?\s*[-+]?\d", text, re.I)
+            if len(diagnostics) >= 3 or re.search(r"finite\(vip\)|n_permutations\s*=", text, re.I):
+                errors.append(f"{key}: summarize the observed finding and move the diagnostic list to the audit")
         if _PRIVATE_TEXT.search(text) or "请生成分析计划" in text:
             errors.append(f"{key} contains task/path text")
         if re.search(r"(?:^|\n)#{1,4}\s*统计结果|PDF 碰撞检查|来源步骤：|作图规范：", text):
@@ -305,18 +311,22 @@ def validate_sections(sections, figures: list[dict], source_facts: dict) -> list
 
 def _reader_fact(text: str) -> str:
     """Drop technical bookkeeping sentences, keep observed zero/negative results."""
-    parts = re.split(r"[；;\n]", str(text))
-    return "；".join(
-        p.strip(" 。")
-        for p in parts
-        if p.strip()
-        and not _PRIVATE_TEXT.search(p)
-        and not re.search(
-            r"\.csv|\.json|vip_display_source|坐标轴使用|列存在|结果表|不能|不等于|不是|不证明|unknown|口径|未提供鉴定",
-            p,
-            re.I,
-        )
-    )
+    # Remove a trailing provenance sentence without discarding its observation.
+    text = re.split(r"(?:。|\.\s+)\s*(?:来源|Source)\s*[:：]", str(text), maxsplit=1, flags=re.I)[0].strip()
+    if _PRIVATE_TEXT.search(text) or re.search(
+        r"\.(?:csv|json|txt)\b|vip_display_source|坐标轴使用|列存在|文件计数|^来源[:：]|"
+        r"VIP.{0,6}最高若干|(?:R2Y|Q2|R²Y|Q²)\s*[:=为]?\s*\d+\.\d{5,}", text, re.I
+    ):
+        return ""
+    return text.rstrip("。")
+
+
+def _lead_fact(finding: dict) -> str:
+    facts = list(filter(None, (_reader_fact(f["text"]) for f in finding.get("facts") or [])))
+    # Pick an intact observation. Keep qualifiers, negative results and scope
+    # attached; deleting individual clauses can reverse their scientific meaning.
+    observation = re.compile(r"未发现|无显著|重叠|聚集|入选|升高|降低|高于|低于|候选注释|overlap|higher|lower|no significant|selected", re.I)
+    return next((fact for fact in facts if observation.search(fact)), facts[0] if facts else "")
 
 
 def evidence_blocks(findings: list[dict], *, zh: bool) -> list[dict]:
@@ -339,16 +349,18 @@ def evidence_blocks(findings: list[dict], *, zh: bool) -> list[dict]:
         group = groups.setdefault(theme, {"title": theme, "sentences": [], "figure_ids": [], "evidence_refs": []})
         fid = str(finding.get("figure_id") or "")
         # One contribution per source/plot type; preserve distinct biological scopes.
-        text = _reader_fact("；".join(f["text"] for f in finding.get("facts") or []))
+        text = _lead_fact(finding)
         if text and text not in group["sentences"]:
+            if len(group["sentences"]) >= 4:
+                continue
             group["sentences"].append(text)
             group["evidence_refs"].append(f"figure:{fid}/data_narrative")
-        if finding.get("image") and not group["figure_ids"]:
+        if text and finding.get("image") and fid not in group["figure_ids"]:
             group["figure_ids"].append(fid)
     return [
         {
             "title": g["title"],
-            "text": "。".join(g["sentences"][:4]) + ("。" if g["sentences"] else ""),
+            "text": ("。" if zh else " ").join(g["sentences"]) + ("。" if zh else ""),
             "figure_ids": g["figure_ids"],
             "evidence_refs": g["evidence_refs"],
         }
@@ -360,13 +372,21 @@ def evidence_blocks(findings: list[dict], *, zh: bool) -> list[dict]:
 def method_prose(presentation: dict, *, zh: bool) -> str:
     """Use existing scientific labels rather than raw audit parameter keys."""
     sentences = []
-    items = list(presentation.get("method_items") or [])
+    # Keep the analysis and its decision rule; fold counts, software settings
+    # and diagnostics remain available verbatim in the presentation audit.
+    items = [i for i in presentation.get("method_items") or []
+             if re.fullmatch(r"method_(?:transform|scaling|univariate_test|multiple_testing|vip)(?:_\d+)?", i.get("id", ""))]
     for section in presentation.get("statistics") or []:
         if section.get("id") == "univariate":
-            items.extend(section.get("items") or [])
+            items.extend(i for i in section.get("items") or []
+                         if re.match(r"univariate_(?:test|contrast|significance|effect_gate)_", i.get("id", ""))
+                         and not i.get("evidence_gap"))
+    if not items:
+        items = [i for i in presentation.get("method_items") or [] if not i.get("evidence_gap")][:1]
     for item in items:
         label, value = item.get("label", ""), item.get("display_value", "")
-        label = re.sub(r"[（(]steps/[^）)]+[）)]", "", label)
+        if re.search(r"[（(]steps/", label):
+            continue  # ambiguous producer-specific values remain in the audit
         sentence = f"{label}：{value}" if zh else f"{label}: {value}"
         if sentence not in sentences and not _PRIVATE_TEXT.search(sentence):
             sentences.append(sentence)
@@ -380,7 +400,19 @@ def statistical_blocks(presentation: dict, *, zh: bool) -> list[dict]:
         if section.get("id") != "model_validation":
             continue
         items = [item for item in section.get("items") or [] if item.get("display_value")]
-        text = ("；" if zh else "; ").join(f"{i['label']}: {i['display_value']}" for i in items)
+        if not items:
+            continue
+        by_id = {item.get("id"): item for item in items}
+        score = by_id.get("model_Q2")
+        if score:
+            value = score["display_value"]
+            text = (f"模型在本批样本中的内部验证 Q² 为 {value}。独立样本的预测表现需另行评估。"
+                    if zh else f"Internal validation yielded a Q² of {value}. Performance on independent samples requires separate evaluation.")
+        else:
+            observed = next((item for item in items if not item.get("evidence_gap")), None)
+            if not observed:
+                continue
+            text = f"{observed['label']}{'为' if zh else ': '}{observed['display_value']}{'。' if zh else '.'}"
         blocks.append(
             {
                 "title": "模型内部验证" if zh else "Internal model validation",

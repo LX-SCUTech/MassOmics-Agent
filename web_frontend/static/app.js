@@ -720,7 +720,7 @@ async function openAgentCReportViewer(sessionId) {
     if (!res.ok) throw new Error(data.detail || res.statusText);
     cacheAgentCFigureCards(data.figure_cards);
     const summaryParts = [];
-    if (data.insights_summary) summaryParts.push(data.insights_summary);
+    if (data.layout !== "manuscript" && data.insights_summary) summaryParts.push(data.insights_summary);
     const nFig = data.figure_cards?.length || (data.figures?.length || 0) + (data.existing_figures?.length || 0);
     if (nFig) summaryParts.push(t("report.figureCount", { n: nFig }));
     agentCReportSummary.textContent = summaryParts.join(" · ");
