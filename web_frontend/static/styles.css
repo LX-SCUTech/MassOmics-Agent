@@ -3531,7 +3531,8 @@ body:has(.shared-banner:not(.hidden)) {
 
 .output-image-gallery-toolbar {
   display: flex;
-  justify-content: flex-end;
+  gap: 8px;
+  align-items: center;
   margin-bottom: 0.5rem;
 }
 
@@ -4200,8 +4201,9 @@ body:has(.shared-banner:not(.hidden)) {
 .paper-source button { padding: 4px 6px; }
 .paper-layout { padding: 16px; min-width: 0; }
 #paperControls { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
-#paperControls label { display: grid; gap: 4px; font-size: .78rem; color: var(--muted); }
+#paperControls label { display: grid; gap: 4px; max-width: 100%; font-size: .78rem; color: var(--muted); }
 #paperControls input, #paperControls select { width: auto; min-width: 65px; padding: 5px; }
+#paperFont { max-width: 100%; }
 .paper-preview { background: #eef1f5; border: 1px solid var(--border); padding: 12px; min-height: 235px; max-height: 53vh; overflow: auto; }
 #paperPreview { display: block; margin: 0 auto; width: var(--paper-zoom, 100%); max-width: none; height: auto; background: white; }
 #paperDraft {
