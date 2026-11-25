@@ -14,7 +14,7 @@
 
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
 
-    <link rel="stylesheet" href="/static/styles.css?v=20261125-paper-workspace" />
+    <link rel="stylesheet" href="/static/styles.css?v=requested-schema-2" />
 
   </head>
 
@@ -1098,12 +1098,20 @@
         <button id="requestedClose" type="button" class="icon-btn" data-i18n-aria-label="paper.close" aria-label="关闭">×</button>
       </header>
       <form id="requestedForm">
+        <p class="requested-intro" data-i18n="custom.intro">选择一张结果表或输入表，用自己的话描述想看的图。Agent C 会为这次需求编写 Vega-Lite 代码，生成可下载的 SVG。</p>
         <label><span data-i18n="custom.table">数据表</span><select id="requestedTable" required></select></label>
+        <div id="requestedSchema" hidden>
+          <details><summary id="requestedDimensions"></summary><ul id="requestedFields"></ul></details>
+          <div class="requested-example">
+            <p id="requestedSuggestion"></p>
+            <button type="button" class="secondary-btn small-btn" id="requestedUse" data-i18n="custom.apply">填入示例</button>
+          </div>
+        </div>
         <label><span data-i18n="custom.goal">绘图要求</span>
-          <textarea id="requestedGoal" required rows="3" maxlength="4000" data-i18n-placeholder="custom.example"
-            placeholder="例如：按组绘制峰面积密度曲线，叠加各组中位数线。"></textarea>
+          <textarea id="requestedGoal" required rows="4" maxlength="4000" data-i18n-placeholder="custom.example"
+            placeholder="写明要用的列、每个标记代表什么，以及希望如何排序、分组或标注。"></textarea>
         </label>
-        <div class="requested-run"><button id="requestedRun" data-i18n="custom.run">生成并绘制</button>
+        <div class="requested-run"><button id="requestedRun" data-i18n="custom.run">生成代码并绘图</button>
           <span id="requestedStatus" role="status" aria-live="polite"></span></div>
       </form>
       <section id="requestedResult" hidden>
@@ -1232,9 +1240,9 @@
     <script src="https://cdn.jsdelivr.net/npm/vega-embed@6"></script>
 
     <script src="https://cdn.jsdelivr.net/npm/markdown-it@14.1.0/dist/markdown-it.min.js"></script>
-    <script src="/static/i18n.js?v=20261125-paper-workspace"></script>
+    <script src="/static/i18n.js?v=requested-schema-2"></script>
     <script src="/static/app.js?v=20261125-paper-workspace"></script>
-    <script src="/static/requested_plot.js?v=1"></script>
+    <script src="/static/requested_plot.js?v=requested-schema-2"></script>
     <script src="/static/paper_figure.js?v=20261125-paper-workspace"></script>
     <script src="/static/lx_gallery_adapter.js?v=20261117-preserved"></script>
 

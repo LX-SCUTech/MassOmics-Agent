@@ -110,3 +110,23 @@ def test_source_must_belong_to_session_and_have_unambiguous_header(source, tmp_p
     source.write_text("x\tx\n1\t2\n")
     with pytest.raises(ValueError, match="重名"):
         read_plot_table(source.parent, source.name)
+
+
+def test_table_guide_uses_selected_root_and_same_headers_as_render(source, tmp_path, monkeypatch):
+    output = tmp_path / "results"
+    output.mkdir()
+    (output / source.name).write_text("\tPC1\tPC2\nDY-1a\t1.5\t2\n", encoding="utf-8")
+    monkeypatch.setattr(webapp, "db_get_session", lambda _: {"id": "s"})
+    monkeypatch.setattr(webapp, "resolve_storage_slug", lambda _: "s")
+    monkeypatch.setattr(webapp, "storage_upload_dir", lambda *_: source.parent)
+    monkeypatch.setattr(webapp, "session_work_dir", lambda *_: output)
+    assert webapp.requested_plot_table("s", "output", source.name) == {
+        "rows": 1, "columns": [{"name": "row_id", "numeric": False}, {"name": "PC1", "numeric": True},
+                               {"name": "PC2", "numeric": True}]}
+    info = webapp.requested_plot_table("s", "input", source.name)
+    assert info["rows"] == 6
+    assert info["columns"] == [{"name": "group", "numeric": False}, {"name": "area", "numeric": True}]
+    assert read_plot_table(output, source.name)[0].iloc[0]["row_id"] == "DY-1a"
+    with pytest.raises(webapp.HTTPException) as err:
+        webapp.requested_plot_table("s", "input", "../results/" + source.name)
+    assert err.value.status_code == 400

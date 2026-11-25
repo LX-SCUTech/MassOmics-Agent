@@ -14,7 +14,7 @@ import tempfile
 from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 # 添加项目根目录到Python路径
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -1541,6 +1541,23 @@ def plot_literature_hints(session_id: str, source_rel: str = ""):
         "hints": payload.get("hints") or [],
         "context_preview": (payload.get("text") or "")[:800],
     }
+
+
+@app.get("/api/sessions/{session_id}/requested-plot/table")
+def requested_plot_table(session_id: str, source_kind: Literal["input", "output"], source_rel: str):
+    from agent_c.requested_plot import read_plot_table
+
+    if not db_get_session(session_id):
+        raise HTTPException(status_code=404, detail="session not found")
+    slug = resolve_storage_slug(session_id)
+    root = storage_upload_dir(PROJECT_ROOT, slug) if source_kind == "input" else session_work_dir(PROJECT_ROOT, slug)
+    try:
+        frame, _ = read_plot_table(root, source_rel)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"rows": len(frame), "columns": [
+        {"name": name, "numeric": dtype.kind in "iuf"} for name, dtype in frame.dtypes.items()
+    ]}
 
 
 @app.post("/api/sessions/{session_id}/requested-plot")
