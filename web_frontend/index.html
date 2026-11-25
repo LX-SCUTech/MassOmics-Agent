@@ -14,7 +14,7 @@
 
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
 
-    <link rel="stylesheet" href="/static/styles.css?v=20261124-paper-tools" />
+    <link rel="stylesheet" href="/static/styles.css?v=20261125-live-layout" />
 
   </head>
 
@@ -1146,7 +1146,7 @@
             <button type="button" id="paperZoomIn" class="secondary-btn" data-i18n-aria-label="paper.zoomIn" aria-label="放大">+</button>
             <button type="button" id="paperFit" class="secondary-btn" data-i18n="paper.fit">适应宽度</button>
           </div>
-          <div class="paper-preview"><p id="paperEmpty" data-i18n="paper.empty">选择 2 至 12 张子图以预览</p><img id="paperPreview" hidden data-i18n-aria-label="paper.preview" alt="组图预览"></div>
+          <div class="paper-preview"><p id="paperEmpty" data-i18n="paper.empty">选择 2 至 12 张子图以预览</p><div id="paperDraft" hidden aria-hidden="true"></div><img id="paperPreview" hidden data-i18n-aria-label="paper.preview" alt="组图预览"></div>
           <p class="paper-note" data-i18n="paper.note">印刷宽度 180 mm。字号应用于可编辑的 SVG 文字，位图和已转曲的文字保留原样。</p>
           <p id="paperStatus" role="status" aria-live="polite"></p>
         </section>
@@ -1185,10 +1185,10 @@
     <script src="https://cdn.jsdelivr.net/npm/vega-embed@6"></script>
 
     <script src="https://cdn.jsdelivr.net/npm/markdown-it@14.1.0/dist/markdown-it.min.js"></script>
-    <script src="/static/i18n.js?v=20261124-paper-tools"></script>
+    <script src="/static/i18n.js?v=20261125-live-layout"></script>
     <script src="/static/app.js?v=20261124-report"></script>
     <script src="/static/requested_plot.js?v=1"></script>
-    <script src="/static/paper_figure.js?v=20261124-paper-tools"></script>
+    <script src="/static/paper_figure.js?v=20261125-live-layout"></script>
     <script src="/static/lx_gallery_adapter.js?v=20261117-preserved"></script>
 
       <script src="/static/auth_bar.js?v=20261116-preserved"></script>

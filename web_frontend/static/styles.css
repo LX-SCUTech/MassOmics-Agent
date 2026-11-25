@@ -4203,7 +4203,16 @@ body:has(.shared-banner:not(.hidden)) {
 #paperControls label { display: grid; gap: 4px; font-size: .78rem; color: var(--muted); }
 #paperControls input, #paperControls select { width: auto; min-width: 65px; padding: 5px; }
 .paper-preview { background: #eef1f5; border: 1px solid var(--border); padding: 12px; min-height: 235px; max-height: 53vh; overflow: auto; }
-.paper-preview img { display: block; margin: 0 auto; width: var(--paper-zoom, 100%); max-width: none; height: auto; background: white; }
+#paperPreview { display: block; margin: 0 auto; width: var(--paper-zoom, 100%); max-width: none; height: auto; background: white; }
+#paperDraft {
+  box-sizing: border-box; width: var(--paper-zoom, 100%); margin: 0 auto;
+  background: white; padding: 1.76%; container-type: inline-size;
+  display: flex; flex-wrap: wrap; justify-content: center; align-items: flex-start;
+  column-gap: var(--panel-gap); row-gap: .4rem;
+}
+#paperDraft > div { flex: 0 0 var(--panel-width); min-width: 0; }
+#paperDraft b { display: block; font-size: var(--label-size); overflow-wrap: anywhere; }
+#paperDraft img { display: block; width: 100%; max-height: var(--panel-height); object-fit: contain; }
 .paper-preview-tools { display: flex; justify-content: flex-end; align-items: center; gap: 6px; margin-bottom: 6px; }
 .paper-preview-tools button { padding: 4px 8px; }
 #paperScale { min-width: 4ch; text-align: center; font-size: .8rem; }

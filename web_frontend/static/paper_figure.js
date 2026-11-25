@@ -3,7 +3,11 @@
   const byId = (id) => document.getElementById(id);
   const dialog = byId("paperFigure");
   const list = byId("paperSources");
-  const preview = byId("paperPreview");
+  let preview = byId("paperPreview");
+  const draft = byId("paperDraft");
+  const rows = new Map();
+  const panels = new Map();
+  let dragged, pendingPreview;
   const download = byId("paperDownload");
   const save = byId("paperSave");
   const status = byId("paperStatus");
@@ -41,7 +45,7 @@
 
   function setZoom(value) {
     zoom = Math.min(300, Math.max(50, value));
-    preview.style.setProperty("--paper-zoom", zoom + "%");
+    preview.parentElement.style.setProperty("--paper-zoom", zoom + "%");
     byId("paperScale").value = zoom + "%";
     byId("paperZoomOut").disabled = zoom === 50;
     byId("paperZoomIn").disabled = zoom === 300;
@@ -53,7 +57,8 @@
 
   function clearPreview() {
     clearTimeout(timer);
-    request?.abort();
+    pendingPreview = null;
+    draft.hidden = true;
     revision += 1;
     save.disabled = true;
     preview.hidden = download.hidden = png.hidden = byId("paperZoom").hidden = true;
@@ -96,13 +101,99 @@
     return res;
   }
 
-  function refresh(notice = "") {
+  // This layout uses the original panels while the server applies print fonts.
+  // Keep their image nodes alive when labels or panel order change.
+  function showDraft(body) {
+    const count = body.sources.length;
+    const cols = Math.min(count, body.cols || (count <= 5 ? 2 : Math.ceil(Math.sqrt(count))));
+    // Mirror the 180 mm page and 9 pt margins of the print compositor.
+    const pageWidth = 180 * 72 / 25.4;
+    const innerWidth = pageWidth - 18;
+    const gutter = (body.gap ?? 24) * 72 / 300;
+    draft.style.setProperty("--panel-gap", (gutter / innerWidth * 100) + "%");
+    const cellPercent = (innerWidth - (cols - 1) * gutter) / cols / innerWidth * 100;
+    draft.style.setProperty("--panel-width", cellPercent + "%");
+    draft.style.setProperty("--panel-height", (cellPercent * 1.3) + "cqw");
+    draft.style.fontFamily = body.font_family === "serif" ? "'Times New Roman', serif" : "Arial, sans-serif";
+    const pt = body.label_font_size == null ? body.font_pt + 1 : body.label_font_size * 72 / 300;
+    draft.style.setProperty("--label-size", (pt / innerWidth * 100) + "cqw");
+    for (const [name, panel] of panels) {
+      if (!selected.includes(name)) {
+        panel.remove();
+        panels.delete(name);
+      }
+    }
+    body.sources.forEach((name, i) => {
+      let panel = panels.get(name);
+      if (!panel) {
+        panel = document.createElement("div");
+        const img = document.createElement("img");
+        img.decoding = "async";
+        img.alt = name.split("/").pop();
+        img.src = workspaceFileUrl(sessionId, name);
+        panel.append(document.createElement("b"), img);
+        panels.set(name, panel);
+      }
+      const label = panel.firstElementChild;
+      label.hidden = body.label_mode === "none";
+      label.textContent = body.custom_labels?.[name] ?? automaticLabel(i, body.label_mode);
+      if (draft.children[i] !== panel) draft.insertBefore(panel, draft.children[i] || null);
+    });
+    draft.hidden = byId("paperZoom").hidden = false;
+  }
+
+  async function renderLatestPreview() {
+    if (request || !pendingPreview) return;
+    const { body, seq, notice } = pendingPreview;
+    pendingPreview = null;
+    const controller = new AbortController();
+    request = controller;
+    let candidateUrl;
+    try {
+      const res = await post(body, false, controller.signal);
+      const blob = await res.blob();
+      if (seq !== revision || currentSessionId !== sessionId) return;
+      // Decode offscreen so a subsequent edit cannot interrupt this image's
+      // decoder and hold the next network request behind it.
+      request = null;
+      const next = preview.cloneNode(false);
+      candidateUrl = URL.createObjectURL(blob);
+      next.src = candidateUrl;
+      await next.decode();
+      if (seq !== revision || currentSessionId !== sessionId) return;
+      preview.replaceWith(next);
+      preview = next;
+      previewHash = res.headers.get("X-Preview-Hash");
+      previewBlob = blob;
+      url = candidateUrl;
+      candidateUrl = null;
+      draft.hidden = true;
+      preview.hidden = download.hidden = png.hidden = byId("paperZoom").hidden = false;
+      download.href = url;
+      save.disabled = false;
+      const fixed = (res.headers.get("X-Panel-Text") || "").split(",")
+        .flatMap((value, i) => value === "0" ? [body.sources[i].split("/").pop()] : []);
+      const description = fixed.length ? t("paper.original", { panels: fixed.join(", ") })
+        : t("paper.ready", { count: selected.length });
+      status.textContent = notice ? notice + " " + description : description;
+    } catch (err) {
+      if (seq === revision && err.name !== "AbortError") status.textContent = err.message;
+    } finally {
+      if (candidateUrl) URL.revokeObjectURL(candidateUrl);
+      if (request === controller) {
+        request = null;
+        void renderLatestPreview();
+      }
+    }
+  }
+
+  function refresh(notice = "", typing = false) {
     clearPreview();
     labelSize.disabled = saving || labelMode.value === "none";
     const body = payload();
-    byId("paperEmpty").hidden = selected.length >= 2;
+    byId("paperEmpty").hidden = selected.length !== 0;
     status.textContent = "";
-    if (selected.length < 2) return;
+    if (!selected.length) return;
     if (selected.length > 12) {
       status.textContent = t("paper.tooMany");
       return;
@@ -115,37 +206,20 @@
       status.textContent = t("paper.sizeInvalid");
       return;
     }
-    status.textContent = t("paper.loading");
+    showDraft(body);
+    if (selected.length === 1) {
+      status.textContent = t("paper.oneMore");
+      return;
+    }
+    status.textContent = t("paper.refining");
     const seq = revision;
-    timer = setTimeout(async () => {
-      request = new AbortController();
-      try {
-        const res = await post(body, false, request.signal);
-        const blob = await res.blob();
-        if (seq !== revision || currentSessionId !== sessionId) return;
-        previewHash = res.headers.get("X-Preview-Hash");
-        previewBlob = blob;
-        url = URL.createObjectURL(blob);
-        preview.src = url;
-        await preview.decode();
-        if (seq !== revision || currentSessionId !== sessionId) return;
-        preview.hidden = download.hidden = png.hidden = byId("paperZoom").hidden = false;
-        download.href = url;
-        save.disabled = false;
-        const fixed = (res.headers.get("X-Panel-Text") || "").split(",")
-          .flatMap((value, i) => value === "0" ? [body.sources[i].split("/").pop()] : []);
-        const description = fixed.length ? t("paper.original", { panels: fixed.join(", ") })
-          : t("paper.ready", { count: selected.length });
-        status.textContent = notice ? notice + " " + description : description;
-      } catch (err) {
-        if (seq === revision && err.name !== "AbortError") status.textContent = err.message;
-      }
-    }, 150);
+    timer = setTimeout(() => {
+      pendingPreview = { body, seq, notice };
+      void renderLatestPreview();
+    }, typing ? 120 : 0);
   }
 
   function drawList(focusRel) {
-    list.replaceChildren();
-    let dragged;
     function movePanel(name, destination) {
       const from = selected.indexOf(name);
       if (saving || from < 0 || destination < 0 || destination >= selected.length || from === destination) return;
@@ -156,32 +230,53 @@
       refresh();
     }
     const names = [...selected, ...files.filter(name => !selected.includes(name))];
-    names.forEach((name) => {
-      const i = selected.indexOf(name);
-      const row = document.createElement("div");
-      row.className = "paper-source";
-      const label = document.createElement("label");
-      const check = document.createElement("input");
-      check.type = "checkbox";
-      check.checked = i >= 0;
+    const container = list.childElementCount ? list : document.createDocumentFragment();
+    let cursor = container.firstElementChild;
+    for (const [index, name] of names.entries()) {
+      const i = index < selected.length ? index : -1;
+      let entry = rows.get(name);
+      if (!entry) {
+        const row = document.createElement("div");
+        row.className = "paper-source";
+        const label = document.createElement("label");
+        const check = document.createElement("input");
+        check.type = "checkbox";
+        check.onchange = () => {
+          if (check.checked) selected.push(name);
+          else selected.splice(selected.indexOf(name), 1);
+          remember();
+          drawList(name);
+          refresh();
+        };
+        const thumb = document.createElement("img");
+        thumb.src = workspaceFileUrl(sessionId, name);
+        thumb.loading = "lazy";
+        thumb.decoding = "async";
+        thumb.alt = "";
+        const title = document.createElement("span");
+        label.title = name;
+        label.append(check, thumb, title);
+        row.append(label);
+        entry = { row, check, thumb, title };
+        rows.set(name, entry);
+      }
+      const { row, check, thumb, title } = entry;
+      if (row !== cursor) container.insertBefore(row, cursor);
+      cursor = row.nextElementSibling;
+      if (name === focusRel) check.focus({ preventScroll: true });
       check.disabled = saving || (i < 0 && selected.length >= 12);
-      check.onchange = () => {
-        if (check.checked) selected.push(name);
-        else selected.splice(i, 1);
-        remember();
-        drawList(name);
-        refresh();
-      };
-      const thumb = document.createElement("img");
-      thumb.src = workspaceFileUrl(sessionId, name);
-      thumb.loading = "lazy";
-      thumb.alt = "";
+      // Unselected rows never need editing controls. Keep the entire gallery
+      // and its decoded thumbnails intact during ordinary layout changes.
+      const state = i < 0 ? "off" : JSON.stringify([i, i === selected.length - 1, saving,
+        labelMode.value === "custom", customLabels.get(name)]);
+      if (entry.state === state) continue;
+      entry.state = state;
+      check.checked = i >= 0;
       thumb.draggable = i >= 0 && !saving;
-      const title = document.createElement("span");
       title.textContent = (i < 0 ? "" : (i + 1) + ". ") + name.split("/").pop();
-      label.title = name;
-      label.append(check, thumb, title);
-      row.append(label);
+      while (row.children.length > 1) row.lastChild.remove();
+      thumb.ondragstart = thumb.ondragend = row.ondragover = row.ondragleave = row.ondrop = null;
+      thumb.title = "";
       if (i >= 0) {
         thumb.title = t("paper.drag");
         thumb.ondragstart = event => {
@@ -230,15 +325,14 @@
           field.disabled = saving;
           field.oninput = () => {
             customLabels.set(name, field.value);
-            refresh();
+            refresh("", true);
           };
           field.onchange = remember;
           row.append(field);
         }
       }
-      list.append(row);
-      if (name === focusRel) check.focus();
-    });
+    }
+    if (container !== list) list.append(container);
   }
 
   function loadRecipe(recipe) {
@@ -298,6 +392,7 @@
     const token = ++opening;
     const owner = currentSessionId;
     sessionId = owner;
+    resetEditorView();
     files = paperSourceFiles.slice();
     selected = [];
     customLabels = new Map();
@@ -384,10 +479,21 @@
     } finally { png.disabled = false; }
   }
 
+  function resetEditorView() {
+    clearPreview();
+    request?.abort();
+    request = null;
+    rows.clear();
+    panels.clear();
+    list.replaceChildren();
+    draft.replaceChildren();
+    dragged = null;
+  }
+
   byId("openPaperFigure").onclick = () => window.openPaperFigureEditor();
   byId("paperControls").addEventListener("input", event => {
     if (event.target === labelMode) drawList();
-    refresh();
+    refresh("", event.target.tagName === "INPUT");
   });
   byId("paperControls").addEventListener("change", remember);
   undo.onclick = undoLayout;
@@ -403,7 +509,7 @@
     }
   });
   byId("paperClose").onclick = () => dialog.close();
-  dialog.addEventListener("close", () => { if (!dialog.open) clearPreview(); });
+  dialog.addEventListener("close", () => { if (!dialog.open) resetEditorView(); });
   dialog.addEventListener("cancel", event => { if (saving) event.preventDefault(); });
 
   save.onclick = async () => {
@@ -412,6 +518,7 @@
     const owner = sessionId;
     let savedName;
     saving = true;
+    status.textContent = t("paper.saving");
     save.disabled = byId("paperClose").disabled = true;
     undo.disabled = true;
     controls.forEach(el => { el.disabled = true; });
