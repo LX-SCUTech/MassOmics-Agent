@@ -1579,14 +1579,23 @@ def paper_figure(session_id: str, req: PaperFigureRequest, save: bool = False, p
     if not db_get_session(session_id):
         raise HTTPException(status_code=404, detail="session not found")
     root = session_work_dir(PROJECT_ROOT, resolve_storage_slug(session_id)).resolve()
-    options = req.model_dump(exclude={"sources"}, exclude_none=True)
+    options = req.model_dump(exclude={"sources", "preview_png"}, exclude_none=True)
     try:
         svg, coverage = compose_paper_figure(root, req.sources, options)
         digest = hashlib.sha256(svg).hexdigest()
         if save:
             if preview_hash is not None and preview_hash != digest:
                 raise HTTPException(status_code=409, detail="源图已更新，请重新预览后保存")
-            return save_paper_figure(root, req.sources, options, svg, coverage)
+            png = None
+            if req.preview_png is not None:
+                match = IMAGE_DATA_URL_RE.fullmatch(req.preview_png.strip())
+                if not match:
+                    raise ValueError("保存图片必须是 PNG")
+                try:
+                    png = base64.b64decode("".join(match.group("data").split()), validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise ValueError("保存图片编码无效") from exc
+            return save_paper_figure(root, req.sources, options, svg, coverage, png=png)
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return Response(svg, media_type="image/svg+xml", headers={

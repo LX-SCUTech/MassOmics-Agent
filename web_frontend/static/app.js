@@ -1755,10 +1755,6 @@ function renderOutputImageGallery(files, sessionId) {
   const available = new Set((files || []).map(file => file.name));
   files = (files || []).filter(file => !file.gallery_source || !available.has(file.gallery_source));
   const fileNames = new Set((files || []).map((file) => String(file.name || "")));
-  paperSourceFiles = (files || []).map(file => file.name).filter(name =>
-    isImagePath(name) && !isMergedFigureRel(name)
-    && !(name.toLowerCase().endsWith(".svg") && fileNames.has(name.slice(0, -4) + ".png"))
-  );
   const images = dedupeOutputImagesByBasename(
     (files || []).filter((file) => {
       if (!isImagePath(file.name)) return false;
@@ -1786,6 +1782,7 @@ function renderOutputImageGallery(files, sessionId) {
     return String(a.name || "").localeCompare(String(b.name || ""));
   });
   workspaceOutputImages = images;
+  paperSourceFiles = images.filter(file => !isMergedFigureRel(file.name)).map(file => file.name);
   if (outputImageGalleryWrap) {
     outputImageGalleryWrap.classList.toggle("hidden", images.length === 0);
   }

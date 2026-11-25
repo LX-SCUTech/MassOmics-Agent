@@ -163,3 +163,59 @@ def test_text_annotations_reject_invalid_styles_and_positions(tmp_path, patch):
         svg_file(tmp_path / name, 100, 60)
     with pytest.raises(ValueError):
         compose_paper_figure(tmp_path, ["one.svg", "two.svg"], {"annotations": [annotation]})
+
+
+def test_preserved_png_does_not_switch_to_a_newer_svg_or_restyle_text(tmp_path):
+    import os
+    Image.new("RGB", (240, 180), "#4dbbd5").save(tmp_path / "precursor_mass_diff.png")
+    svg_file(tmp_path / "precursor_mass_diff.svg", 240, 180, "Dense ticks")
+    os.utime(tmp_path / "precursor_mass_diff.svg", (2_000_000_000, 2_000_000_000))
+    svg_file(tmp_path / "other.svg", 240, 180)
+    original = (tmp_path / "precursor_mass_diff.png").read_bytes()
+    data, coverage = compose_paper_figure(tmp_path, ["precursor_mass_diff.png", "other.svg"], {
+        "font_pt": 14, "preserve_sources": ["precursor_mass_diff.png", "other.svg"]})
+    page = ET.fromstring(data)
+    panels = page.findall("s:image", NS)
+    assert panels[0].get(f"{{{XLINK}}}href").startswith("data:image/png;base64,")
+    assert coverage == [False, False]
+    vector = ET.fromstring(base64.b64decode(panels[1].get(f"{{{XLINK}}}href").split(",")[1]))
+    assert vector.find(".//s:text", NS).get("style") == "font:12px serif"
+    assert (tmp_path / "precursor_mass_diff.png").read_bytes() == original
+
+
+def test_saved_png_snapshot_and_editable_svg_match_preview(tmp_path, monkeypatch):
+    import io
+    import math
+    from web_frontend.backend.paper_figure_service import save_paper_figure
+    for name in ["one.svg", "two.svg"]:
+        svg_file(tmp_path / name, 240, 180)
+    sources = ["one.svg", "two.svg"]
+    options = {"preserve_sources": sources, "font_pt": 14}
+    svg, coverage = compose_paper_figure(tmp_path, sources, options)
+    view = list(map(float, ET.fromstring(svg).get("viewBox").split()))
+    width = math.floor(180 * 300 / 25.4 + .5)
+    height = math.floor(width * view[3] / view[2] + .5)
+    output = io.BytesIO()
+    Image.new("RGB", (width, height), "#4dbbd5").save(output, format="PNG")
+    png = output.getvalue()
+    result = save_paper_figure(tmp_path, sources, options, svg, coverage, png=png)
+    assert result["file"]["name"].endswith(".png")
+    assert (tmp_path / result["file"]["name"]).read_bytes() == png
+    assert (tmp_path / result["vector"]["name"]).read_bytes() == svg
+    recipe = json.loads((tmp_path / result["meta"]["name"]).read_text())
+    restored, _ = compose_paper_figure(tmp_path, recipe["sources"], recipe["options"])
+    assert restored == svg
+    with pytest.raises(ValueError, match="有效的 PNG"):
+        save_paper_figure(tmp_path, sources, options, svg, coverage, png=b"invalid")
+    before = set((tmp_path / "merged_figures").iterdir())
+    replace = type(tmp_path).replace
+
+    def fail_png_publish(path, target):
+        if path.name.endswith(".png.tmp"):
+            raise OSError("disk write failed")
+        return replace(path, target)
+
+    monkeypatch.setattr(type(tmp_path), "replace", fail_png_publish)
+    with pytest.raises(OSError):
+        save_paper_figure(tmp_path, sources, options, svg, coverage, png=png)
+    assert set((tmp_path / "merged_figures").iterdir()) == before

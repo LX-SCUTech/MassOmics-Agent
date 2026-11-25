@@ -133,13 +133,13 @@ def _style_vector(root, scale, family, size):
     return changed
 
 
-def _panel(root, rel, cell, family, size):
+def _panel(root, rel, cell, family, size, preserve=False):
     path = (root / rel).resolve()
     if (Path(rel).is_absolute() or ".." in Path(rel).parts or
             not path.is_relative_to(root) or not path.is_file() or path.suffix.lower() not in RASTER | {".svg"}):
         raise ValueError(f"无效的会话图像：{rel}")
     svg = path.with_suffix(".svg").resolve() if path.suffix.lower() != ".svg" else path
-    if (svg.is_relative_to(root) and svg.is_file() and
+    if (not preserve and svg.is_relative_to(root) and svg.is_file() and
             (path == svg or (not path.with_suffix(".editable.json").exists()
                              and svg.stat().st_mtime_ns >= path.stat().st_mtime_ns))):
         try:
@@ -162,6 +162,10 @@ def _panel(root, rel, cell, family, size):
         except (ET.ParseError, ValueError, OverflowError) as exc:
             if path == svg:
                 raise ValueError(f"无法读取 SVG：{rel}") from exc
+    if preserve and path.suffix.lower() == ".svg":
+        doc, w, h = _vector(path)
+        scale = _fit(w, h, cell)
+        return w * scale, h * scale, _data_uri("image/svg+xml", ET.tostring(doc, encoding="utf-8")), False
     if path.stat().st_size > MAX_BYTES:
         raise ValueError(f"源图过大：{rel}")
     with Image.open(path) as source:
@@ -202,13 +206,14 @@ def compose_paper_figure(output_root: Path, sources: list[str], options: dict) -
     ET.SubElement(figure, "rect", {"width": "100%", "height": "100%", "fill": "white"})
     y = margin
     coverage = []
+    preserve = set(options.get("preserve_sources") or [])
     total = 0
     for start in range(0, len(sources), cols):
         row = sources[start:start + cols]
         left = margin + (cols - len(row)) * (cell + gap) / 2
         height = 0
         for j, rel in enumerate(row):
-            w, h, uri, changed = _panel(output_root.resolve(), rel, cell, family, size)
+            w, h, uri, changed = _panel(output_root.resolve(), rel, cell, family, size, rel in preserve)
             total += len(uri)
             if total > MAX_BYTES:
                 raise ValueError("组图过大，请减少子图数量或降低源图分辨率")

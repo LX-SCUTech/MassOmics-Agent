@@ -4269,3 +4269,6 @@ body:has(.shared-banner:not(.hidden)) {
 #paperTextEditor textarea { width: 100%; resize: vertical; }
 #paperTextSize { width: 6rem; }
 #paperTextSelect { max-width: min(260px, 100%); }
+
+.paper-source .paper-source-style { flex-basis: 100%; margin-left: 22px; font-size: .74rem; }
+.paper-source-path { display: block; color: var(--muted); font-size: .68rem; overflow-wrap: anywhere; }

@@ -162,6 +162,8 @@ class PaperFigureRequest(BaseModel):
     label_font_size: float | None = Field(default=None, ge=8, le=400)
     custom_labels: dict[str, str] | None = Field(default=None, max_length=24)
     annotations: list[PaperTextAnnotation] = Field(default_factory=list, max_length=30)
+    preserve_sources: list[str] = Field(default_factory=list, max_length=12)
+    preview_png: str | None = Field(default=None, max_length=48 * 1024 * 1024)
 
 
 class RequestedPlotRequest(BaseModel):
