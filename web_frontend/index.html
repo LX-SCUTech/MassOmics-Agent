@@ -14,7 +14,7 @@
 
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
 
-    <link rel="stylesheet" href="/static/styles.css?v=20261125-paper-controls" />
+    <link rel="stylesheet" href="/static/styles.css?v=20261125-text-editor" />
 
   </head>
 
@@ -1131,23 +1131,35 @@
             </select></label>
             <label><span data-i18n="paper.font">统一文字字体</span><select id="paperFont" aria-describedby="paperTypeHelp">
               <option value="sans" data-i18n="paper.sans">Arial（无衬线）</option><option value="serif" data-i18n="paper.serif">Times New Roman（衬线）</option>
+              <option value="helvetica">Helvetica</option><option value="noto_sans" data-i18n="paper.notoSans">思源黑体 / Noto Sans</option><option value="noto_serif" data-i18n="paper.notoSerif">思源宋体 / Noto Serif</option><option value="mono">Courier New</option>
             </select></label>
-            <label><span data-i18n="paper.size">子图文字字号 (pt)</span><input id="paperSize" aria-describedby="paperTypeHelp" type="number" min="6" max="14" step="any" value="8"></label>
+            <label><span data-i18n="paper.size">统一字号 (pt)</span><input id="paperSize" aria-describedby="paperTypeHelp" type="number" min="6" max="14" step="any" value="8"></label>
             <label><span data-i18n="image.mergeLabels">子图标签</span><select id="paperLabels">
               <option value="upper">A, B, C</option><option value="lower">a, b, c</option><option value="num">1, 2, 3</option><option value="custom" data-i18n="image.mergeLabelCustom">自定义</option><option value="none" data-i18n="image.mergeLabelNone">无</option>
             </select></label>
-            <label><span data-i18n="paper.labelSize">A/B/C 标签字号 (pt)</span><input id="paperLabelSize" aria-describedby="paperTypeHelp" type="number" min="6" max="36" step="any" data-i18n-placeholder="image.mergeColsAuto" placeholder="自动"></label>
             <label><span data-i18n="paper.gap">面板间距 (mm)</span><input id="paperGap" type="number" min="0" max="10.16" step="any" data-i18n-placeholder="image.mergeColsAuto" placeholder="自动"></label>
           </div>
-          <p id="paperTypeHelp" class="paper-note" data-i18n="paper.typeHelp">字体统一应用于子图文字和 A/B/C 标签。子图文字字号用于坐标轴、刻度、图例等，按最终导出尺寸计算。标签字号留空时，比子图文字大 1 pt。</p>
+          <p id="paperTypeHelp" class="paper-note" data-i18n="paper.typeHelp">字体和字号统一应用于可编辑的子图文字及 A/B/C 编号，字号按最终导出尺寸计算。</p>
           <p id="paperImportNote" class="paper-note" hidden data-i18n="paper.importNote">已载入旧拼图的子图顺序和标签。手动位置和自由文字保存在原图中。</p>
+          <div class="paper-text-tools">
+            <button id="paperAddText" type="button" class="secondary-btn" data-i18n="paper.addText">添加文本框</button>
+            <label><span data-i18n="paper.selectText">编辑文本框</span><select id="paperTextSelect" aria-describedby="paperTextHint"></select></label>
+          </div>
+          <fieldset id="paperTextEditor" hidden>
+            <label class="paper-text-content"><span data-i18n="paper.textContent">文字内容</span><textarea id="paperTextContent" rows="2" maxlength="1000"></textarea></label>
+            <label><span data-i18n="paper.textFont">文本框字体</span><select id="paperTextFont"></select></label>
+            <label><span data-i18n="paper.textSize">文本框字号 (pt)</span><input id="paperTextSize" type="number" min="6" max="36" step="any" value="10"></label>
+            <label><span data-i18n="paper.textColor">文字颜色</span><input id="paperTextColor" type="color" value="#222222"></label>
+            <button id="paperDeleteText" type="button" class="secondary-btn" data-i18n="paper.deleteText">删除文本框</button>
+          </fieldset>
+          <p id="paperTextHint" class="paper-note" data-i18n="paper.textHint">添加分组说明或实验条件。点击文本框可编辑，拖动或用方向键调整位置。</p>
           <div class="paper-preview-tools" id="paperZoom" hidden>
             <button type="button" id="paperZoomOut" class="secondary-btn" data-i18n-aria-label="paper.zoomOut" aria-label="缩小">−</button>
             <output id="paperScale">100%</output>
             <button type="button" id="paperZoomIn" class="secondary-btn" data-i18n-aria-label="paper.zoomIn" aria-label="放大">+</button>
             <button type="button" id="paperFit" class="secondary-btn" data-i18n="paper.fit">适应宽度</button>
           </div>
-          <div class="paper-preview"><p id="paperEmpty" data-i18n="paper.empty">选择 2 至 12 张子图以预览</p><div id="paperDraft" hidden aria-hidden="true"></div><img id="paperPreview" hidden data-i18n-aria-label="paper.preview" alt="组图预览"></div>
+          <div class="paper-preview"><p id="paperEmpty" data-i18n="paper.empty">选择 2 至 12 张子图以预览</p><div id="paperCanvas"><div id="paperDraft" hidden aria-hidden="true"></div><img id="paperPreview" hidden data-i18n-aria-label="paper.preview" alt="组图预览"><div id="paperTextLayer"></div></div></div>
           <p class="paper-note" data-i18n="paper.note">组图导出宽度为 180 mm。支持统一可编辑的 SVG 文字。PNG、JPG 等图片以及已转为图形的文字会保留原有样式。</p>
           <p id="paperStatus" role="status" aria-live="polite"></p>
         </section>
@@ -1186,10 +1198,10 @@
     <script src="https://cdn.jsdelivr.net/npm/vega-embed@6"></script>
 
     <script src="https://cdn.jsdelivr.net/npm/markdown-it@14.1.0/dist/markdown-it.min.js"></script>
-    <script src="/static/i18n.js?v=20261125-paper-controls"></script>
-    <script src="/static/app.js?v=20261124-report"></script>
+    <script src="/static/i18n.js?v=20261125-text-editor"></script>
+    <script src="/static/app.js?v=20261125-report-stream"></script>
     <script src="/static/requested_plot.js?v=1"></script>
-    <script src="/static/paper_figure.js?v=20261125-paper-controls"></script>
+    <script src="/static/paper_figure.js?v=20261125-text-editor"></script>
     <script src="/static/lx_gallery_adapter.js?v=20261117-preserved"></script>
 
       <script src="/static/auth_bar.js?v=20261116-preserved"></script>

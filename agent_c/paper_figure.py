@@ -15,6 +15,10 @@ XLINK = "http://www.w3.org/1999/xlink"
 FAMILIES = {
     "sans": "Arial, 'Noto Sans CJK SC', sans-serif",
     "serif": "'Times New Roman', 'Noto Serif CJK SC', serif",
+    "helvetica": "Helvetica, Arial, 'Noto Sans CJK SC', sans-serif",
+    "noto_sans": "'Noto Sans CJK SC', 'Noto Sans', sans-serif",
+    "noto_serif": "'Noto Serif CJK SC', 'Noto Serif', serif",
+    "mono": "'Courier New', 'Noto Sans Mono CJK SC', monospace",
 }
 RASTER = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 WIDTH_PT = 180 * 72 / 25.4
@@ -226,6 +230,33 @@ def compose_paper_figure(output_root: Path, sources: list[str], options: dict) -
             height = max(height, h)
         y += band + height + gap
     height = y - gap + margin
+    annotations = options.get("annotations") or []
+    if not isinstance(annotations, list) or len(annotations) > 30:
+        raise ValueError("最多添加 30 个文本框")
+    for item in annotations:
+        if not isinstance(item, dict):
+            raise ValueError("文本框格式无效")
+        text = item.get("text", "")
+        x, y = float(item.get("x", 0)), float(item.get("y", 0))
+        pt = float(item.get("font_pt", 10))
+        color = item.get("color", "#222222")
+        annotation_family = FAMILIES.get(item.get("font_family", "sans"))
+        if (not isinstance(text, str) or len(text) > 1000 or not annotation_family
+                or not 0 <= x <= 1 or not 0 <= y <= 1 or not 6 <= pt <= 36
+                or not re.fullmatch(r"#[0-9a-fA-F]{6}", color)):
+            raise ValueError("文本框内容、位置或样式无效")
+        node = ET.SubElement(figure, "text", {
+            "x": f"{x * WIDTH_PT:.5f}", "y": f"{y * height:.5f}",
+            "font-family": annotation_family, "font-size": str(pt),
+            "fill": color, "dominant-baseline": "text-before-edge",
+            "{http://www.w3.org/XML/1998/namespace}space": "preserve",
+            "data-paper-annotation": "true",
+        })
+        for line_index, line in enumerate(text.split("\n")):
+            span = ET.SubElement(node, "tspan", {
+                "x": f"{x * WIDTH_PT:.5f}", "dy": "0" if line_index == 0 else "1.2em",
+            })
+            span.text = line or " "
     figure.set("viewBox", f"0 0 {WIDTH_PT:.5f} {height:.5f}")
     figure.set("height", f"{height * 25.4/72:.5f}mm")
     return ET.tostring(figure, encoding="utf-8", xml_declaration=True), coverage

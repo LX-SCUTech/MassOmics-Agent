@@ -140,15 +140,28 @@ class AgentCSessionRunRequest(BaseModel):
     use_llm: bool = False
 
 
+PaperFont = Literal["sans", "serif", "helvetica", "noto_sans", "noto_serif", "mono"]
+
+
+class PaperTextAnnotation(BaseModel):
+    text: str = Field(max_length=1000)
+    x: float = Field(ge=0, le=1, allow_inf_nan=False)
+    y: float = Field(ge=0, le=1, allow_inf_nan=False)
+    font_family: PaperFont = "sans"
+    font_pt: float = Field(default=10, ge=6, le=36, allow_inf_nan=False)
+    color: str = Field(default="#222222", pattern=r"^#[0-9a-fA-F]{6}$")
+
+
 class PaperFigureRequest(BaseModel):
     sources: list[str] = Field(min_length=2, max_length=12)
     cols: int | None = Field(default=None, ge=1, le=99)
     font_pt: float = Field(default=8, ge=6, le=14)
-    font_family: Literal["sans", "serif"] = "sans"
+    font_family: PaperFont = "sans"
     label_mode: Literal["upper", "lower", "num", "none", "custom"] = "upper"
     gap: int | None = Field(default=None, ge=0, le=120)
     label_font_size: float | None = Field(default=None, ge=8, le=400)
     custom_labels: dict[str, str] | None = Field(default=None, max_length=24)
+    annotations: list[PaperTextAnnotation] = Field(default_factory=list, max_length=30)
 
 
 class RequestedPlotRequest(BaseModel):

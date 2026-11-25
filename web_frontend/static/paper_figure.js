@@ -17,13 +17,27 @@
   let previewBlob;
   const controls = [...byId("paperControls").querySelectorAll("select, input")];
   const labelMode = byId("paperLabels");
-  const labelSize = byId("paperLabelSize");
+  const canvas = byId("paperCanvas");
+  const textLayer = byId("paperTextLayer");
+  const textSelect = byId("paperTextSelect");
+  const textEditor = byId("paperTextEditor");
+  const textFields = [...textEditor.querySelectorAll("select, input, textarea, button")];
+  const fonts = {
+    sans: "Arial, 'Noto Sans CJK SC', sans-serif",
+    serif: "'Times New Roman', 'Noto Serif CJK SC', serif",
+    helvetica: "Helvetica, Arial, 'Noto Sans CJK SC', sans-serif",
+    noto_sans: "'Noto Sans CJK SC', 'Noto Sans', sans-serif",
+    noto_serif: "'Noto Serif CJK SC', 'Noto Serif', serif",
+    mono: "'Courier New', 'Noto Sans Mono CJK SC', monospace",
+  };
+  let annotations = [], activeText = -1;
+  byId("paperTextFont").append(...[...byId("paperFont").options].map(option => option.cloneNode(true)));
   const gap = byId("paperGap");
   const undo = byId("paperUndo");
   const png = byId("paperPng");
 
   function remember() {
-    const entry = JSON.stringify([selected, [...customLabels], controls.map(el => el.value)]);
+    const entry = JSON.stringify([selected, [...customLabels], controls.map(el => el.value), annotations]);
     if (entry !== history.at(-1)) {
       history.push(entry);
       if (history.length > 60) history.shift();
@@ -34,7 +48,10 @@
   function undoLayout() {
     if (saving || history.length < 2) return;
     history.pop();
-    const [sources, labels, values] = JSON.parse(history.at(-1));
+    const [sources, labels, values, texts] = JSON.parse(history.at(-1));
+    annotations = texts;
+    activeText = Math.min(activeText, annotations.length - 1);
+    drawTextEditor();
     selected = sources;
     customLabels = new Map(labels);
     controls.forEach((el, i) => { el.value = values[i]; });
@@ -45,7 +62,7 @@
 
   function setZoom(value) {
     zoom = Math.min(300, Math.max(50, value));
-    preview.parentElement.style.setProperty("--paper-zoom", zoom + "%");
+    canvas.style.setProperty("--paper-zoom", zoom + "%");
     byId("paperScale").value = zoom + "%";
     byId("paperZoomOut").disabled = zoom === 50;
     byId("paperZoomIn").disabled = zoom === 300;
@@ -59,6 +76,7 @@
     clearTimeout(timer);
     pendingPreview = null;
     draft.hidden = true;
+    textLayer.replaceChildren();
     revision += 1;
     save.disabled = true;
     preview.hidden = download.hidden = png.hidden = byId("paperZoom").hidden = true;
@@ -80,7 +98,8 @@
       custom_labels: labelMode.value === "custom"
         ? Object.fromEntries(selected.filter(name => customLabels.has(name)).map(name => [name, customLabels.get(name)]))
         : undefined,
-      label_font_size: labelMode.value !== "none" && labelSize.value !== "" ? Number(labelSize.value) * 300 / 72 : undefined,
+      label_font_size: Number(byId("paperSize").value) * 300 / 72,
+      annotations: structuredClone(annotations),
       gap: gap.value !== "" ? Math.round(Number(gap.value) * 300 / 25.4) : undefined,
     };
   }
@@ -114,7 +133,7 @@
     const cellPercent = (innerWidth - (cols - 1) * gutter) / cols / innerWidth * 100;
     draft.style.setProperty("--panel-width", cellPercent + "%");
     draft.style.setProperty("--panel-height", (cellPercent * 1.3) + "cqw");
-    draft.style.fontFamily = body.font_family === "serif" ? "'Times New Roman', serif" : "Arial, sans-serif";
+    draft.style.fontFamily = fonts[body.font_family];
     const pt = body.label_font_size == null ? body.font_pt + 1 : body.label_font_size * 72 / 300;
     draft.style.setProperty("--label-size", (pt / innerWidth * 100) + "cqw");
     for (const [name, panel] of panels) {
@@ -140,7 +159,144 @@
       if (draft.children[i] !== panel) draft.insertBefore(panel, draft.children[i] || null);
     });
     draft.hidden = byId("paperZoom").hidden = false;
+    drawTextLayer();
   }
+
+  function drawTextEditor() {
+    textSelect.replaceChildren(new Option(t("paper.chooseText"), "-1"));
+    annotations.forEach((item, i) => textSelect.add(new Option(
+      `${i + 1}. ${item.text.slice(0, 35) || t("paper.blankText")}`, String(i))));
+    textSelect.value = String(activeText);
+    textSelect.disabled = saving || !annotations.length;
+    byId("paperAddText").disabled = saving || annotations.length >= 30 || !selected.length;
+    textEditor.hidden = activeText < 0;
+    textFields.forEach(field => { field.disabled = saving; });
+    if (activeText < 0) return;
+    const item = annotations[activeText];
+    byId("paperTextContent").value = item.text;
+    byId("paperTextFont").value = item.font_family;
+    byId("paperTextSize").value = item.font_pt;
+    byId("paperTextColor").value = item.color;
+  }
+
+  function selectText(index) {
+    activeText = index;
+    drawTextEditor();
+    drawTextLayer();
+  }
+
+  function drawTextLayer() {
+    const focused = document.activeElement?.closest(".paper-annotation");
+    const focusIndex = focused ? Number(focused.dataset.index) : -1;
+    textLayer.replaceChildren();
+    if (!selected.length) return;
+    annotations.forEach((item, i) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "paper-annotation";
+      button.classList.toggle("selected", i === activeText);
+      button.dataset.index = i;
+      button.textContent = item.text || t("paper.blankText");
+      button.setAttribute("aria-label", t("paper.editText", { n: i + 1 }));
+      button.style.left = item.x * 100 + "%";
+      button.style.top = item.y * 100 + "%";
+      button.style.fontFamily = fonts[item.font_family];
+      button.style.fontSize = (item.font_pt / (180 * 72 / 25.4) * 100) + "cqw";
+      button.style.color = item.color;
+      button.disabled = saving;
+      button.onclick = () => selectText(i);
+      button.onkeydown = event => {
+        const directions = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+        if (!directions[event.key] || saving) return;
+        event.preventDefault();
+        const [dx, dy] = directions[event.key];
+        item.x = Math.min(.98, Math.max(0, item.x + dx * .005));
+        item.y = Math.min(.98, Math.max(0, item.y + dy * .005));
+        activeText = i;
+        remember();
+        refresh();
+        textLayer.children[i]?.focus({ preventScroll: true });
+      };
+      textLayer.append(button);
+    });
+    if (focusIndex >= 0) textLayer.children[focusIndex]?.focus({ preventScroll: true });
+  }
+
+  byId("paperAddText").onclick = () => {
+    if (saving || annotations.length >= 30) return;
+    annotations.push({ text: t("paper.newText"), x: .08, y: .08,
+      font_family: byId("paperFont").value, font_pt: Number(byId("paperSize").value), color: "#222222" });
+    activeText = annotations.length - 1;
+    drawTextEditor();
+    remember();
+    refresh();
+    byId("paperTextContent").focus();
+    byId("paperTextContent").select();
+  };
+  textSelect.onchange = () => selectText(Number(textSelect.value));
+  byId("paperDeleteText").onclick = () => {
+    if (saving || activeText < 0) return;
+    annotations.splice(activeText, 1);
+    activeText = Math.min(activeText, annotations.length - 1);
+    drawTextEditor();
+    remember();
+    refresh();
+  };
+  textEditor.addEventListener("input", () => {
+    if (saving || activeText < 0) return;
+    const size = Number(byId("paperTextSize").value);
+    if (!byId("paperTextSize").checkValidity() || size < 6 || size > 36) {
+      clearPreview();
+      showDraft(payload());
+      status.textContent = t("paper.textInvalid");
+      return;
+    }
+    Object.assign(annotations[activeText], { text: byId("paperTextContent").value,
+      font_family: byId("paperTextFont").value, font_pt: size, color: byId("paperTextColor").value });
+    textSelect.options[activeText + 1].textContent = `${activeText + 1}. ${annotations[activeText].text.slice(0, 35)}`;
+    refresh("", true);
+  });
+  textEditor.addEventListener("change", remember);
+
+  // Capture on the layer so a pointer drag survives replacing the draft nodes.
+  let textDrag;
+  textLayer.addEventListener("pointerdown", event => {
+    const button = event.target.closest(".paper-annotation");
+    if (!button || saving || event.button !== 0) return;
+    event.preventDefault();
+    activeText = Number(button.dataset.index);
+    drawTextEditor();
+    const item = annotations[activeText];
+    const bounds = canvas.getBoundingClientRect();
+    textDrag = { x: event.clientX, y: event.clientY, left: item.x, top: item.y, bounds, moved: false };
+    textLayer.setPointerCapture(event.pointerId);
+  });
+  textLayer.addEventListener("pointermove", event => {
+    if (!textDrag) return;
+    if (!textDrag.moved && Math.hypot(event.clientX - textDrag.x, event.clientY - textDrag.y) < 3) return;
+    if (!textDrag.moved) {
+      textDrag.moved = true;
+      // Disable exports at the first movement, with immediate local feedback.
+      clearPreview();
+      showDraft(payload());
+    }
+    const item = annotations[activeText];
+    item.x = Math.max(0, Math.min(.98, textDrag.left + (event.clientX - textDrag.x) / textDrag.bounds.width));
+    item.y = Math.max(0, Math.min(.98, textDrag.top + (event.clientY - textDrag.y) / textDrag.bounds.height));
+    const button = textLayer.children[activeText];
+    button.style.left = item.x * 100 + "%";
+    button.style.top = item.y * 100 + "%";
+  });
+  function finishTextDrag() {
+    if (!textDrag) return;
+    const moved = textDrag.moved;
+    textDrag = null;
+    drawTextLayer();
+    if (moved) { remember(); refresh(); }
+    textLayer.children[activeText]?.focus({ preventScroll: true });
+  }
+  textLayer.addEventListener("pointerup", finishTextDrag);
+  textLayer.addEventListener("pointercancel", finishTextDrag);
 
   async function renderLatestPreview() {
     if (request || !pendingPreview) return;
@@ -171,6 +327,7 @@
       preview.hidden = download.hidden = png.hidden = byId("paperZoom").hidden = false;
       download.href = url;
       save.disabled = false;
+      drawTextLayer();
       const fixed = (res.headers.get("X-Panel-Text") || "").split(",")
         .flatMap((value, i) => value === "0" ? [body.sources[i].split("/").pop()] : []);
       const description = fixed.length ? t("paper.original", { panels: fixed.join(", ") })
@@ -189,7 +346,7 @@
 
   function refresh(notice = "", typing = false) {
     clearPreview();
-    labelSize.disabled = saving || labelMode.value === "none";
+    byId("paperAddText").disabled = saving || annotations.length >= 30 || !selected.length;
     const body = payload();
     byId("paperEmpty").hidden = selected.length !== 0;
     status.textContent = "";
@@ -198,7 +355,7 @@
       status.textContent = t("paper.tooMany");
       return;
     }
-    if (!gap.checkValidity() || !labelSize.checkValidity()) {
+    if (!gap.checkValidity()) {
       status.textContent = t("paper.spacingInvalid");
       return;
     }
@@ -207,6 +364,11 @@
       return;
     }
     showDraft(body);
+    if (activeText >= 0 && (!byId("paperTextSize").checkValidity()
+        || Number(byId("paperTextSize").value) < 6 || Number(byId("paperTextSize").value) > 36)) {
+      status.textContent = t("paper.textInvalid");
+      return;
+    }
     if (selected.length === 1) {
       status.textContent = t("paper.oneMore");
       return;
@@ -381,8 +543,9 @@
       });
       labelMode.value = "custom";
     }
-    const labelPixels = canvas ? opt.labelFontSize : opt.label_font_size;
-    if (labelPixels != null) labelSize.value = Math.min(36, Math.max(6, Number(labelPixels) * 72 / 300)).toFixed(3);
+    annotations = structuredClone(opt.annotations || []);
+    activeText = -1;
+    drawTextEditor();
     if (opt.gap != null) gap.value = (Number(opt.gap) * 25.4 / 300).toFixed(3);
     byId("paperImportNote").hidden = !canvas;
   }
@@ -396,6 +559,9 @@
     files = paperSourceFiles.slice();
     selected = [];
     customLabels = new Map();
+    annotations = [];
+    activeText = -1;
+    drawTextEditor();
     history = [];
     byId("paperImportNote").hidden = true;
     dialog.querySelector("[data-recipe-option]")?.remove();
@@ -403,7 +569,7 @@
     byId("paperSize").value = 8;
     byId("paperFont").value = "sans";
     labelMode.value = "upper";
-    labelSize.value = gap.value = "";
+    gap.value = "";
     setZoom(100);
     if (asPanel && rel) {
       selected = [rel];
@@ -488,6 +654,8 @@
     list.replaceChildren();
     draft.replaceChildren();
     dragged = null;
+    textLayer.replaceChildren();
+    textDrag = null;
   }
 
   byId("openPaperFigure").onclick = () => window.openPaperFigureEditor();
@@ -522,6 +690,8 @@
     save.disabled = byId("paperClose").disabled = true;
     undo.disabled = true;
     controls.forEach(el => { el.disabled = true; });
+    drawTextEditor();
+    drawTextLayer();
     drawList();
     try {
       const data = await (await post(body, true)).json();
@@ -534,7 +704,8 @@
     } finally {
       saving = byId("paperClose").disabled = false;
       controls.forEach(el => { el.disabled = false; });
-      labelSize.disabled = labelMode.value === "none";
+      drawTextEditor();
+      drawTextLayer();
       undo.disabled = history.length < 2;
       if (dialog.open) {
         save.disabled = !url;
