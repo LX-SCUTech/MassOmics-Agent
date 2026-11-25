@@ -77,6 +77,7 @@ def run_agent_c(
     use_literature: bool = True,
     repro_recipe_id: str | None = None,
     export_publication: bool = True,
+    report_only: bool = False,
 ) -> dict[str, Any]:
     """执行 C：出图并写 ``final_report.md``。
 
@@ -93,6 +94,7 @@ def run_agent_c(
         project_root: 文献 Skill 根目录；空则用包内推断
         use_literature: 首次出图是否套用文献样式（关闭时只用发表级基线）
         repro_recipe_id: 论文复现配方 ID（如 ``duyun_maojian_fochx_2026``）；指定时可用配方替代 plan
+        report_only: 更新报告时复用清单记录的图片及其当前编辑版本。
         export_publication: 默认将本次生成的图打包为科研图册；独立旧图册入口可关闭以避免重复导出。
     """
     from agent_c.paper_reproduction import (
@@ -152,13 +154,17 @@ def run_agent_c(
     parsed.setdefault("reporting_plan", {})["language"] = language
     out = Path(output_dir) if output_dir else results / "agent_c_output"
     out.mkdir(parents=True, exist_ok=True)
+    from agent_c.report_regeneration import load_report_snapshot
+
+    snapshot = load_report_snapshot(results, out) if report_only else None
+    reused_figures = snapshot["figures"] if snapshot is not None else None
 
     if repro_recipe_id:
         repro_checklist = checklist_inventory(recipe, inv)
     meta = metadata_csv or inv.get("metadata_csv") or find_metadata_csv(results)
     from agent_c.scientific_plot_data import PLOT_TYPES, prepare_scientific_views
 
-    if any(f.get("plot_type") in PLOT_TYPES for f in parsed.get("required_visualization", [])):
+    if reused_figures is None and any(f.get("plot_type") in PLOT_TYPES for f in parsed.get("required_visualization", [])):
         scientific_views = prepare_scientific_views(parsed, results, out, meta)
         inv["plottable"].extend(scientific_views["plottable"])
         inv["scientific_view_errors"] = {item["figure_id"]: item["reason"]
@@ -174,42 +180,46 @@ def run_agent_c(
     # 深度报告仍用 LLM 写解读；B 侧 ggplot 只进 existing_figures 附录。
     # 首次出图使用 C 的新版/语义渲染器，不能因为写报告就复制 mixOmics PNG。
 
-    jobs = match_figures(parsed, inv, figure_mode=figure_mode_effective, producer_facts=producer_facts)
     from agent_c.figure_checklist import (
         checklist_from_jobs,
         format_checklist_markdown,
         merge_repro_and_plan_checklist,
     )
 
-    figures = render_jobs(
-        jobs,
-        output_dir=out,
-        metadata_csv=meta,
-        language=language or "zh",
-        figure_language="en",
-        goal_text=goal,
-        project_root=Path(project_root) if project_root else None,
-        use_literature=use_literature,
-        use_existing_when_available=insights_enabled and not use_literature and not generic_only_run,
-        knowledge_context=knowledge_context,
-    )
-    from agent_c.custom_figures import plan_and_render_custom_figures
+    if reused_figures is not None:
+        figures = reused_figures
+        custom_figure_result = {"plan": snapshot.get("figure_plan") or {}, "figures": []}
+    else:
+        jobs = match_figures(parsed, inv, figure_mode=figure_mode_effective, producer_facts=producer_facts)
+        figures = render_jobs(
+            jobs,
+            output_dir=out,
+            metadata_csv=meta,
+            language=language or "zh",
+            figure_language="en",
+            goal_text=goal,
+            project_root=Path(project_root) if project_root else None,
+            use_literature=use_literature,
+            use_existing_when_available=insights_enabled and not use_literature and not generic_only_run,
+            knowledge_context=knowledge_context,
+        )
+        from agent_c.custom_figures import plan_and_render_custom_figures
 
-    custom_figure_result = plan_and_render_custom_figures(
-        plan=parsed,
-        inventory=inv,
-        results_dir=results,
-        output_dir=out,
-        existing_figures=figures,
-        goal_text=goal,
-        knowledge_context=knowledge_context,
-        enabled=insights_enabled,
-        use_literature=use_literature,
-    )
-    figures.extend(custom_figure_result["figures"])
+        custom_figure_result = plan_and_render_custom_figures(
+            plan=parsed,
+            inventory=inv,
+            results_dir=results,
+            output_dir=out,
+            existing_figures=figures,
+            goal_text=goal,
+            knowledge_context=knowledge_context,
+            enabled=insights_enabled,
+            use_literature=use_literature,
+        )
+        figures.extend(custom_figure_result["figures"])
     from agent_c.plan_parser import resolve_plot_type
 
-    for index, requirement in enumerate(parsed.get("figure_requirements") or [], 1):
+    for index, requirement in enumerate([] if reused_figures is not None else (parsed.get("figure_requirements") or []), 1):
         if requirement.get("applicability") != "blocked":
             continue
         blocked_plot_type = resolve_plot_type(requirement.get("chart_type") or "")
@@ -248,7 +258,7 @@ def run_agent_c(
         figures=figures,
         results_dir=results,
     )
-    supplement_mode = "all" if figure_mode_effective in {"available", "plan_then_available"} else "none"
+    supplement_mode = "all" if reused_figures is None and figure_mode_effective in {"available", "plan_then_available"} else "none"
     report_figures, incomplete_figures = prepare_report_figures(
         figures,
         supplement_existing=existing_figures,
@@ -516,6 +526,7 @@ def run_agent_c(
         "output_dir": str(out.resolve()),
         "metadata_csv": str(meta) if meta else None,
         "figure_mode": figure_mode,
+        "report_only": reused_figures is not None,
         "figures": [
             {
                 "figure_id": f.get("figure_id"),
@@ -599,7 +610,7 @@ def run_agent_c(
         "figure_checklist": figure_checklist,
         "figure_checklist_md": figure_checklist_md,
     }
-    if export_publication:
+    if export_publication and reused_figures is None:
         from agent_c.runtime_publication import export_publication as export_current_figures
 
         try:

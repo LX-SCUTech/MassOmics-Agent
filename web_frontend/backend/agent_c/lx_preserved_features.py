@@ -56,9 +56,9 @@ def should_draw_separate_figure_cards(markdown: str) -> bool:
 
 
 def reuse_existing_png_on_failure(item: dict[str, Any], png_path: Path, plot_type: str, exc: Exception) -> bool:
-    """语义渲染失败时，热图以外沿用 B 已有 PNG。热图必须来自当前审核过的渲染。"""
+    """火山图和热图的数据校验失败必须显式报告，避免以旧图片掩盖无效数据。"""
     existing = item.get("existing_png")
-    if plot_type == "heatmap_vip" or not existing or not Path(existing).is_file():
+    if plot_type in {"heatmap_vip", "volcano"} or not existing or not Path(existing).is_file():
         return False
     png_path.write_bytes(Path(existing).read_bytes())
     item["status"] = "copied_existing"

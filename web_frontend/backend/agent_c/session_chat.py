@@ -1,6 +1,7 @@
 """会话内跑 Agent C，或在缺少 B 结果时给出交接说明。"""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -134,6 +135,12 @@ def stream_session_agent_c(
 
     inv = inventory_results(output_root)
     requested = resolve_all_plot_types(user_message)
+    out = output_root / "agent_c_output"
+    report_only = bool(
+        intent == "c_report" and not requested
+        and re.search(r"报告|report", user_message, re.I)
+        and not re.search(r"重新(?:出图|作图|绘图|画图)|重绘|re-?plot|re-?render", user_message, re.I)
+    )
     plottable_types = {str(p.get("plot_type")) for p in (inv.get("plottable") or [])}
     can_plot = bool(inv.get("plottable"))
     if requested:
@@ -172,7 +179,7 @@ def stream_session_agent_c(
     elif intent == "c_from_results" and requested:
         figure_mode = "plan_then_available"
 
-    if not can_plot and figure_mode == "available":
+    if not can_plot and figure_mode == "available" and not (report_only and (out / "agent_c_manifest.json").is_file()):
         if intent == "c_report":
             yield {"error": "当前会话未找到可用于生成报告的分析结果。请先导入已有结果文件，再重新生成报告。"}
             return
@@ -184,7 +191,6 @@ def stream_session_agent_c(
         return
 
     meta = inv.get("metadata_csv") or find_metadata_csv(output_root, upload_root / "metadata.csv")
-    out = output_root / "agent_c_output"
     use_insights = _use_report_insights(user_message, intent)
     from agent_c.figure_vision import vision_enabled
 
@@ -213,7 +219,9 @@ def stream_session_agent_c(
         user_message=goal_text or user_message,
         plan=parsed_for_goal,
     )
-    yield {"delta": "正在渲染图表并组装 `final_report.md`…\n\n"}
+    yield {"delta": ("正在复用已有图表并更新报告…\n\n"
+                     if report_only and (out / "agent_c_manifest.json").is_file()
+                     else "正在渲染图表并组装 `final_report.md`…\n\n")}
     try:
         manifest = run_agent_c(
             plan=plan_src,
@@ -226,6 +234,8 @@ def stream_session_agent_c(
             use_llm=use_insights,
             goal_text=plot_goal,
             project_root=project_root,
+            report_only=report_only,
+            export_publication=False,
         )
     except Exception as exc:
         yield {"error": f"Agent C 失败: {exc}"}
@@ -242,7 +252,7 @@ def stream_session_agent_c(
     report_pdf = (manifest.get("report") or {}).get("pdf") or ""
     yield {
         "delta": (
-            f"**状态**：{status}；完成 {n_ok} 张图"
+            f"**状态**：{status}；" + (f"复用 {n_ok} 张已有图" if manifest.get("report_only") else f"完成 {n_ok} 张图")
             + (f"，{n_bad} 张未完成" if n_bad else "")
             + "。\n\n"
         )
@@ -286,7 +296,7 @@ def stream_session_agent_c(
         except ValueError:
             rel = str(png)
         # 聊天区只预览 C 新渲染图；B 侧已有 PNG 仅在报告/图库中展示
-        if st == "rendered" and rel.startswith("agent_c_output/figures/"):
+        if st == "rendered" and not manifest.get("report_only") and rel.startswith("agent_c_output/figures/"):
             visual.append({"kind": "agent_c", "file": rel})
             yield {"chat_image": {"file": rel, "kind": "agent_c"}}
         cap = (fig.get("caption") or "").strip()

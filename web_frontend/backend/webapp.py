@@ -625,6 +625,39 @@ def _collect_tree_files(root: Path, max_files: int = 800, *, ignore_hidden: bool
     return files
 
 
+def _mark_publication_copies(root: Path, files: list[dict]) -> list[dict]:
+    """Keep export files downloadable while linking image copies to their source."""
+    root = root.resolve()
+    by_name = {item["name"]: item for item in files}
+    for item in files:
+        name = Path(item["name"])
+        if name.name != "publication_manifest.json" or name.parent.name != "publication":
+            continue
+        try:
+            manifest = json.loads((root / name).read_text(encoding="utf-8"))
+            entries = manifest.get("zip_entries") or []
+            if not entries:
+                entries = [{"source": source, "dest": (figure.get("dest") or {}).get(fmt)}
+                           for figure in manifest.get("figures", [])
+                           for fmt, source in (figure.get("source") or {}).items()]
+            for entry in entries:
+                source = Path(entry.get("source") or "")
+                if not source.is_absolute():
+                    source = root / source
+                source = source.resolve()
+                target = (root / name.parent / (entry.get("dest") or "")).resolve()
+                if not source.is_relative_to(root) or not target.is_relative_to(root):
+                    continue
+                original = source.relative_to(root).as_posix()
+                copy = by_name.get(target.relative_to(root).as_posix())
+                if copy and original in by_name and source != target and source.suffix.lower() in {".png", ".svg", ".jpg", ".jpeg", ".webp"}:
+                    copy["gallery_source"] = original
+        except (OSError, ValueError, AttributeError, TypeError):
+            # An incomplete old export must not prevent opening the workspace.
+            continue
+    return files
+
+
 def _serialize_session_inputs(handler):
     @wraps(handler)
     def serialized(session_id: str, *args, **kwargs):
@@ -661,7 +694,7 @@ def get_session_workspace_files(session_id: str) -> dict:
         "inputs_dir": normalize_display_path(upload_root),
         "outputs_dir": normalize_display_path(output_root),
         "inputs": inputs,
-        "outputs": _collect_tree_files(output_root),
+        "outputs": _mark_publication_copies(output_root, _collect_tree_files(output_root)),
     }
 
 

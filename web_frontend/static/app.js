@@ -1752,6 +1752,8 @@ function renderFileTree(listEl, files, emptyMsg, { sessionId = null, excludeImag
 function renderOutputImageGallery(files, sessionId) {
   if (!outputImageGallery) return;
   outputImageGallery.innerHTML = "";
+  const available = new Set((files || []).map(file => file.name));
+  files = (files || []).filter(file => !file.gallery_source || !available.has(file.gallery_source));
   const fileNames = new Set((files || []).map((file) => String(file.name || "")));
   paperSourceFiles = (files || []).map(file => file.name).filter(name =>
     isImagePath(name) && !isMergedFigureRel(name)
