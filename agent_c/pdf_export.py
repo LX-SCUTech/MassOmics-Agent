@@ -1006,6 +1006,17 @@ def markdown_file_to_pdf(
     dest = Path(pdf_path) if pdf_path else src.with_suffix(".pdf")
     text = src.read_text(encoding="utf-8")
     root = Path(results_dir).resolve() if results_dir else _infer_results_dir(src)
+    if src.name == "final_report.md":
+        try:
+            model = json.loads((src.parent / "report_model.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            model = None
+        if isinstance(model, dict) and str(model.get("schema_version", "")).startswith("c-manuscript-report/"):
+            layouts = {u["image"]: u for u in (model.get("figure_layout") or {}).get("units", [])
+                       if isinstance(u, dict) and u.get("image")}
+            return markdown_to_pdf(text, dest, resource_dir=src.parent, results_dir=root,
+                                   language=language or model.get("language"), use_sidecars=False,
+                                   manuscript_style=True, image_layouts=layouts)
     return markdown_to_pdf(text, dest, resource_dir=src.parent, results_dir=root, language=language)
 
 
