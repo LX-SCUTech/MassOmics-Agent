@@ -3,6 +3,9 @@
   const byId = (id) => document.getElementById(id);
   const dialog = byId("paperFigure");
   const list = byId("paperSources");
+  const sourceSearch = byId("paperSourceSearch");
+  const selectionCount = byId("paperSelectionCount");
+  const noSources = byId("paperNoSources");
   let preview = byId("paperPreview");
   const draft = byId("paperDraft");
   const rows = new Map();
@@ -335,7 +338,7 @@
       drawTextLayer();
       const fixed = (res.headers.get("X-Panel-Text") || "").split(",")
         .flatMap((value, i) => value === "0" ? [body.sources[i].split("/").pop()] : []);
-      const description = fixed.length ? t("paper.original", { panels: fixed.join(", ") })
+      const description = fixed.length ? t("paper.originalSummary", { count: selected.length, originalCount: fixed.length })
         : t("paper.ready", { count: selected.length });
       status.textContent = notice ? notice + " " + description : description;
     } catch (err) {
@@ -386,6 +389,18 @@
     }, typing ? 120 : 0);
   }
 
+  function updateSourceView() {
+    const query = sourceSearch.value.trim().toLocaleLowerCase();
+    let visible = 0;
+    for (const [name, entry] of rows) {
+      const matches = name.toLocaleLowerCase().includes(query);
+      entry.row.hidden = !matches;
+      if (matches) visible += 1;
+    }
+    selectionCount.textContent = t("paper.selectedCount", { count: selected.length });
+    noSources.hidden = visible > 0;
+  }
+
   function drawList(focusRel) {
     function movePanel(name, destination) {
       const from = selected.indexOf(name);
@@ -431,6 +446,7 @@
       if (row !== cursor) container.insertBefore(row, cursor);
       cursor = row.nextElementSibling;
       if (name === focusRel) check.focus({ preventScroll: true });
+      row.classList.toggle("is-selected", i >= 0);
       check.disabled = saving || (i < 0 && selected.length >= 12);
       // Unselected rows never need editing controls. Keep the entire gallery
       // and its decoded thumbnails intact during ordinary layout changes.
@@ -522,6 +538,7 @@
       }
     }
     if (container !== list) list.append(container);
+    updateSourceView();
   }
 
   function loadRecipe(recipe) {
@@ -583,6 +600,7 @@
     const token = ++opening;
     const owner = currentSessionId;
     sessionId = owner;
+    sourceSearch.value = "";
     resetEditorView();
     files = paperSourceFiles.slice();
     preserveSources = new Set(files);
@@ -697,6 +715,8 @@
     textDrag = null;
   }
 
+  sourceSearch.addEventListener("input", updateSourceView);
+  window.MassI18n.onLangChange(updateSourceView);
   byId("openPaperFigure").onclick = () => window.openPaperFigureEditor();
   byId("paperControls").addEventListener("input", event => {
     if (event.target === labelMode) drawList();
