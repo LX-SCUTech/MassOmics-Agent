@@ -4205,9 +4205,9 @@ body:has(.shared-banner:not(.hidden)) {
 #paperControls input, #paperControls select { width: auto; min-width: 65px; padding: 5px; }
 #paperFont { max-width: 100%; }
 .paper-preview { background: #eef1f5; border: 1px solid var(--border); padding: 12px; min-height: 235px; max-height: 53vh; overflow: auto; }
-#paperPreview { display: block; margin: 0 auto; width: var(--paper-zoom, 100%); max-width: none; height: auto; background: white; }
+#paperPreview { display: block; margin: 0 auto; width: 100%; max-width: none; height: auto; background: white; }
 #paperDraft {
-  box-sizing: border-box; width: var(--paper-zoom, 100%); margin: 0 auto;
+  box-sizing: border-box; width: 100%; margin: 0 auto;
   background: white; padding: 1.76%; container-type: inline-size;
   display: flex; flex-wrap: wrap; justify-content: center; align-items: flex-start;
   column-gap: var(--panel-gap); row-gap: .4rem;
@@ -4251,3 +4251,21 @@ body:has(.shared-banner:not(.hidden)) {
 #requestedImage { display:block; max-width:100%; max-height:52vh; margin:auto; }
 #requestedCode { max-height:240px; overflow:auto; }
 #requestedResult details { padding:10px 0; }
+
+#paperCanvas { position: relative; width: var(--paper-zoom, 100%); margin: 0 auto; container-type: inline-size; overflow: hidden; }
+#paperTextLayer { position: absolute; inset: 0; pointer-events: none; }
+.paper-annotation {
+  position: absolute; pointer-events: auto; cursor: move; touch-action: none;
+  padding: 0; margin: 0; border: 0; border-radius: 0; background: transparent;
+  font-weight: normal; line-height: 1.2; white-space: pre; text-align: left;
+}
+.paper-annotation.selected, .paper-annotation:focus-visible { outline: 1px dashed var(--accent); outline-offset: 3px; }
+#paperCanvas:has(#paperPreview:not([hidden])) .paper-annotation { color: transparent !important; }
+.paper-text-tools, #paperTextEditor { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 10px 0; }
+.paper-text-tools label, #paperTextEditor label { display: grid; gap: 4px; min-width: 0; max-width: 100%; font-size: .78rem; color: var(--muted); }
+.paper-text-tools select, #paperTextEditor select, #paperTextEditor input, #paperTextEditor textarea { box-sizing: border-box; width: auto; max-width: 100%; padding: 5px; }
+#paperTextEditor { border: 1px solid var(--border); border-radius: 6px; padding: 10px; }
+#paperTextEditor .paper-text-content { flex-basis: 100%; }
+#paperTextEditor textarea { width: 100%; resize: vertical; }
+#paperTextSize { width: 6rem; }
+#paperTextSelect { max-width: min(260px, 100%); }

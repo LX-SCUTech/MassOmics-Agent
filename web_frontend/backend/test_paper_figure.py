@@ -125,3 +125,41 @@ def test_web_preview_save_and_chat_revision_use_same_layout(tmp_path, monkeypatc
     assert edited["file"]["name"] != created["file"]["name"]
     assert json.loads((tmp_path / edited["meta"]["name"]).read_text())["sources"] == sources[::-1]
     assert original.read_bytes() == preview.body
+
+
+def test_text_annotations_export_at_relative_positions_and_escape_content(tmp_path):
+    for name in ["one.svg", "two.svg"]:
+        svg_file(tmp_path / name, 100, 60)
+    annotation = {"text": "Control <A> & B\n实验条件", "x": .2, "y": .3,
+                  "font_family": "noto_sans", "font_pt": 12, "color": "#994422"}
+    request = PaperFigureRequest(sources=["one.svg", "two.svg"], font_family="mono",
+                                annotations=[annotation])
+    options = request.model_dump(exclude={"sources"}, exclude_none=True)
+    data, _ = compose_paper_figure(tmp_path, request.sources, options)
+    page = ET.fromstring(data)
+    width, height = map(float, page.get("viewBox").split()[2:])
+    node = page.find("s:text[@data-paper-annotation='true']", NS)
+    assert float(node.get("x")) == pytest.approx(width * .2, abs=.0001)
+    assert float(node.get("y")) == pytest.approx(height * .3, abs=.0001)
+    assert "Noto Sans CJK SC" in node.get("font-family")
+    assert node.get("font-size") == "12.0"
+    assert node.get("fill") == "#994422"
+    assert [span.text for span in node] == ["Control <A> & B", "实验条件"]
+    from web_frontend.backend.paper_figure_service import save_paper_figure
+    saved = save_paper_figure(tmp_path, request.sources, options, data, [True, True])
+    recipe = json.loads((tmp_path / saved["meta"]["name"]).read_text())
+    restored, _ = compose_paper_figure(tmp_path, recipe["sources"], recipe["options"])
+    assert restored == data
+
+
+@pytest.mark.parametrize("patch", [{"x": float("nan")}, {"y": 2}, {"font_pt": 0},
+                                   {"font_family": "unknown"}, {"color": "url(https://example.org)"}])
+def test_text_annotations_reject_invalid_styles_and_positions(tmp_path, patch):
+    from pydantic import ValidationError
+    annotation = {"text": "Note", "x": .2, "y": .3, **patch}
+    with pytest.raises(ValidationError):
+        PaperFigureRequest(sources=["one.svg", "two.svg"], annotations=[annotation])
+    for name in ["one.svg", "two.svg"]:
+        svg_file(tmp_path / name, 100, 60)
+    with pytest.raises(ValueError):
+        compose_paper_figure(tmp_path, ["one.svg", "two.svg"], {"annotations": [annotation]})
