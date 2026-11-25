@@ -2267,28 +2267,33 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
         return
     try:
         try:
-            metadata_goal = req.user_message
-            if action == "execute":
-                try:
-                    plan_file = Path(_session_metadata_paths(req.session_id)["outputspace"]) / "analysis_plan.json"
-                    saved_plan = json.loads(plan_file.read_text(encoding="utf-8"))
-                    metadata_goal = saved_plan.get("objective") or metadata_goal
-                except (OSError, ValueError, AttributeError):
-                    pass
-            cancelled, metadata_state = await run_bound_executor(
-                lambda: _analysis_metadata_state(req.session_id, metadata_goal),
-                session_id=req.session_id, cancel_event=cancel_event, should_stop=request.is_disconnected,
-            )
-            if cancelled or is_cancelled(cancel_event):
-                return
-            if action == "execute":
-                _check_plan_metadata(req.session_id, metadata_state)
+            metadata_state = None
+            # Reports consume existing results and do not restart analysis.
+            if action != "report":
+                metadata_goal = req.user_message
+                if action == "execute":
+                    try:
+                        plan_file = Path(_session_metadata_paths(req.session_id)["outputspace"]) / "analysis_plan.json"
+                        saved_plan = json.loads(plan_file.read_text(encoding="utf-8"))
+                        metadata_goal = saved_plan.get("objective") or metadata_goal
+                    except (OSError, ValueError, AttributeError):
+                        pass
+                cancelled, metadata_state = await run_bound_executor(
+                    lambda: _analysis_metadata_state(req.session_id, metadata_goal),
+                    session_id=req.session_id, cancel_event=cancel_event, should_stop=request.is_disconnected,
+                )
+                if cancelled or is_cancelled(cancel_event):
+                    return
+                if action == "execute":
+                    _check_plan_metadata(req.session_id, metadata_state)
         except ValueError as exc:
             from web_frontend.backend.legacy_plan_bridge import ReviewedPlanError
             if is_cancelled(cancel_event):
                 return
             db_set_workflow(req.session_id, "WAITING_INPUT")
-            yield _sse_pack({"delta": str(exc), "done": True, "finished": False,
+            message_time = db_append_message(req.session_id, "assistant", str(exc))
+            yield _sse_pack({"delta": str(exc)})
+            yield _sse_pack({"done": True, "finished": False, "time": message_time,
                              "input_required": "plan" if isinstance(exc, ReviewedPlanError) else "metadata",
                              "workflow_status": "WAITING_INPUT"})
             return
@@ -2315,6 +2320,14 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
             sess = db_get_session(req.session_id) or {}
             if sess.get("workflow_status") == REPORTING and not is_cancelled(cancel_event):
                 db_set_workflow(req.session_id, COMPLETED)
+    except Exception as exc:
+        if not is_cancelled(cancel_event):
+            error = f"任务未能完成：{exc}"
+            db_set_workflow(req.session_id, "FAILED")
+            message_time = db_append_message(req.session_id, "assistant", error)
+            yield _sse_pack({"delta": error})
+            yield _sse_pack({"done": True, "finished": False, "error": error,
+                             "time": message_time, "workflow_status": "FAILED"})
     except (asyncio.CancelledError, GeneratorExit):
         await cancel_job(req.session_id, cancel_event)
         raise
@@ -2327,16 +2340,19 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
 async def _stream_agent_c_sse_async(req: ChatStreamRequest, request: Request, *, intent: str, cancel_event):
     """前端 Agent C：出图/报告，或把分析计算交接给 B。不启动 MCP。"""
     from web_frontend.backend.agent_c.session_chat import stream_session_agent_c
+    from web_frontend.backend.web_llm import reset_llm_override
 
     parts: list[str] = []
     final_error = None
     visual_results: list = []
     chat_images: list = []
     agent_c_report: dict | None = None
-    storage_slug = resolve_storage_slug(req.session_id)
+    llm_token = _apply_request_llm_override(req)
 
     try:
-        yield _sse_pack({"delta": ""})
+        storage_slug = resolve_storage_slug(req.session_id)
+        parts.append("正在根据已有结果整理图表和报告…\n\n")
+        yield _sse_pack({"delta": parts[-1]})
         async for event in _thread_events(
             stream_session_agent_c(
                 project_root=PROJECT_ROOT,
@@ -2370,6 +2386,15 @@ async def _stream_agent_c_sse_async(req: ChatStreamRequest, request: Request, *,
 
         if is_cancelled(cancel_event):
             parts.append("\n\n[已终止]")
+        if not is_cancelled(cancel_event):
+            if intent == "c_report" and not agent_c_report and not final_error:
+                final_error = "本次未生成报告，请确认当前会话中有可用的分析结果文件后重试。"
+                parts.append(f"\n❌ {final_error}\n")
+                yield _sse_pack({"delta": parts[-1]})
+            if final_error:
+                db_set_workflow(req.session_id, "FAILED")
+            else:
+                db_set_workflow(req.session_id, "COMPLETED")
         text = "".join(parts) or (final_error or "Agent C 未产生输出")
         chat_files = [
             str(item.get("file") or "").strip()
@@ -2410,7 +2435,10 @@ async def _stream_agent_c_sse_async(req: ChatStreamRequest, request: Request, *,
         yield _sse_pack({"delta": f"\n❌ {err_msg}\n"})
         if parts:
             db_append_message(req.session_id, "assistant", "".join(parts))
-        yield _sse_pack({"done": True, "error": err_msg, "finished": False, "agent_role": "C"})
+        yield _sse_pack({"done": True, "error": err_msg, "finished": False,
+                         "workflow_status": "FAILED", "agent_role": "C"})
+    finally:
+        reset_llm_override(llm_token)
 
 
 async def _stream_agent_sse_async(

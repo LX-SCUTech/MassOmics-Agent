@@ -5860,42 +5860,54 @@ async function consumeSseStream(res, onDelta, onDone, onError, signal, onChatIma
   const reader = res.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
-  while (true) {
-    if (signal?.aborted) {
+  let receivedDone = false;
+
+  async function dispatch(part) {
+    for (const line of part.split(/\r?\n/)) {
+      if (!line.startsWith("data:")) continue;
+      const dataStr = line.slice(5).trim();
+      if (!dataStr) continue;
+      let payload;
       try {
-        await reader.cancel();
+        payload = JSON.parse(dataStr);
       } catch {
-        /* ignore */
+        continue;
       }
-      throw new DOMException("Aborted", "AbortError");
-    }
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split("\n\n");
-    buffer = parts.pop() || "";
-    for (const part of parts) {
-      for (const line of part.split("\n")) {
-        if (!line.startsWith("data:")) continue;
-        const dataStr = line.slice(5).trim();
-        if (!dataStr) continue;
-        let payload;
-        try {
-          payload = JSON.parse(dataStr);
-        } catch {
-          continue;
-        }
-        if (payload?.workflow_status && !payload.done && typeof onStatus === "function") {
-          onStatus(payload.workflow_status);
-        }
-        if (payload?.chat_image && typeof onChatImage === "function") {
-          onChatImage(payload.chat_image);
-        }
-        if (payload?.delta !== undefined) onDelta(payload.delta);
-        else if (payload?.done) await onDone(payload);
-        else if (payload?.error) onError(payload.error);
+      if (receivedDone) continue;
+      if (payload?.workflow_status && !payload.done && typeof onStatus === "function") {
+        onStatus(payload.workflow_status);
+      }
+      if (payload?.chat_image && typeof onChatImage === "function") onChatImage(payload.chat_image);
+      // A terminal event can also carry the final text or a validation message.
+      if (payload?.delta !== undefined) onDelta(payload.delta);
+      if (payload?.done) {
+        receivedDone = true;
+        await onDone(payload);
+      } else if (payload?.error) {
+        onError(payload.error);
       }
     }
+  }
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        await reader.cancel();
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() || "";
+      for (const part of parts) await dispatch(part);
+      if (done) {
+        if (buffer.trim()) await dispatch(buffer);
+        if (!receivedDone) throw new Error(t("err.streamInterrupted"));
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -6012,7 +6024,8 @@ async function runAssistantStream({
           assistantEl.metaEl.textContent = `${t("role.assistant")} · ${displayTime(payload.time)}`;
         }
         if (payload?.error) {
-          setMessageContent(assistantEl.contentEl, assistantText || payload.error, {
+          if (!assistantText.includes(payload.error)) assistantText += "\n\n" + payload.error;
+          setMessageContent(assistantEl.contentEl, assistantText, {
             markdown: true,
             immediate: true,
           });
@@ -6069,7 +6082,8 @@ async function runAssistantStream({
       },
       onError: (msg) => {
         if (!isCurrent()) return;
-        setMessageContent(assistantEl.contentEl, msg, {
+        assistantText = [assistantText, msg].filter(Boolean).join("\n\n");
+        setMessageContent(assistantEl.contentEl, assistantText, {
           markdown: true,
           immediate: true,
         });
@@ -6084,6 +6098,10 @@ async function runAssistantStream({
     if (!isCurrent() || ctrl.signal.aborted) return;
     statusText.className = "status-text status-error";
     setStatus(t("status.failed", { msg: err.message }));
+    setMessageContent(assistantEl.contentEl, [assistantText, err.message].filter(Boolean).join("\n\n"), {
+      markdown: true,
+      immediate: true,
+    });
     try {
       const res = await fetch(`/api/sessions/${sessionId}`);
       if (res.ok) {

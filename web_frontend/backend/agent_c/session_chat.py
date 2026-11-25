@@ -173,6 +173,9 @@ def stream_session_agent_c(
         figure_mode = "plan_then_available"
 
     if not can_plot and figure_mode == "available":
+        if intent == "c_report":
+            yield {"error": "当前会话未找到可用于生成报告的分析结果。请先导入已有结果文件，再重新生成报告。"}
+            return
         yield {"delta": _handoff_message(
             user_message=user_message,
             inventory=inv,
