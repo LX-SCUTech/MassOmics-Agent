@@ -14,7 +14,7 @@
 
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
 
-    <link rel="stylesheet" href="/static/styles.css?v=requested-table-3" />
+    <link rel="stylesheet" href="/static/styles.css?v=paper-original-panels" />
 
   </head>
 
@@ -1170,21 +1170,16 @@
               <label><span data-i18n="paper.columns">列数</span><select id="paperCols">
                 <option value="" data-i18n="image.mergeColsAuto">自动</option><option>1</option><option>2</option><option>3</option><option>4</option>
               </select></label>
-              <label><span data-i18n="paper.font">统一文字字体</span><select id="paperFont" aria-describedby="paperTypeHelp">
-                <option value="sans" data-i18n="paper.sans">Arial（无衬线）</option><option value="serif" data-i18n="paper.serif">Times New Roman（衬线）</option>
-                <option value="helvetica">Helvetica</option><option value="noto_sans" data-i18n="paper.notoSans">思源黑体 / Noto Sans</option><option value="noto_serif" data-i18n="paper.notoSerif">思源宋体 / Noto Serif</option><option value="mono">Courier New</option>
-              </select></label>
-              <label><span data-i18n="paper.size">统一字号 (pt)</span><input id="paperSize" aria-describedby="paperTypeHelp" type="number" min="6" max="14" step="any" value="8"></label>
               <label><span data-i18n="image.mergeLabels">子图标签</span><select id="paperLabels">
                 <option value="upper">A, B, C</option><option value="lower">a, b, c</option><option value="num">1, 2, 3</option><option value="custom" data-i18n="image.mergeLabelCustom">自定义</option><option value="none" data-i18n="image.mergeLabelNone">无</option>
               </select></label>
+              <label><span id="paperLabelFontTitle" data-i18n="paper.font">标签字体</span><select id="paperFont" aria-labelledby="paperLabelFontTitle">
+                <option value="sans" data-i18n="paper.sans">Arial（无衬线）</option><option value="serif" data-i18n="paper.serif">Times New Roman（衬线）</option>
+                <option value="helvetica">Helvetica</option><option value="noto_sans" data-i18n="paper.notoSans">思源黑体 / Noto Sans</option><option value="noto_serif" data-i18n="paper.notoSerif">思源宋体 / Noto Serif</option><option value="mono">Courier New</option>
+              </select></label>
+              <label><span data-i18n="paper.size">标签字号 (pt)</span><input id="paperSize" type="number" min="6" max="14" step="any" value="8"></label>
               <label><span data-i18n="paper.gap">面板间距 (mm)</span><input id="paperGap" type="number" min="0" max="10.16" step="any" data-i18n-placeholder="image.mergeColsAuto" placeholder="自动"></label>
             </div>
-            <details class="paper-font-details">
-              <summary data-i18n="paper.fontHelp">字体说明</summary>
-              <p id="paperTypeHelp" class="paper-note" data-i18n="paper.typeHelp">默认保留子图原样。勾选子图的「应用统一字体」可调整其 SVG 文字。A/B/C 编号使用统一字号。</p>
-              <p class="paper-note" data-i18n="paper.note">PNG、JPG 和转曲文字保留原样。缺失字体使用系统替代字体。</p>
-            </details>
             <p id="paperImportNote" class="paper-note" hidden data-i18n="paper.importNote">已载入旧拼图的子图顺序和标签。手动位置和自由文字保存在原图中。</p>
           </section>
           <section class="paper-setting-section">
@@ -1240,10 +1235,10 @@
     <script src="https://cdn.jsdelivr.net/npm/vega-embed@6"></script>
 
     <script src="https://cdn.jsdelivr.net/npm/markdown-it@14.1.0/dist/markdown-it.min.js"></script>
-    <script src="/static/i18n.js?v=requested-table-3"></script>
+    <script src="/static/i18n.js?v=paper-original-panels"></script>
     <script src="/static/app.js?v=20261125-paper-workspace"></script>
     <script src="/static/requested_plot.js?v=requested-table-3"></script>
-    <script src="/static/paper_figure.js?v=20261125-paper-workspace"></script>
+    <script src="/static/paper_figure.js?v=paper-original-panels"></script>
     <script src="/static/lx_gallery_adapter.js?v=20261117-preserved"></script>
 
       <script src="/static/auth_bar.js?v=20261116-preserved"></script>

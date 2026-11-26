@@ -4191,7 +4191,7 @@ body:has(.shared-banner:not(.hidden)) {
 #paperFigure[open] { display: flex; flex-direction: column; }
 #paperFigure::backdrop { background: #0f172a8c; backdrop-filter: blur(3px); }
 #paperFigure button, #paperFigure input, #paperFigure select, #paperFigure textarea { font-family: inherit; }
-#paperFigure button, #paperFigure a, #paperFigure input, #paperFigure select, #paperFigure textarea, .paper-font-details summary {
+#paperFigure button, #paperFigure a, #paperFigure input, #paperFigure select, #paperFigure textarea {
   transition: border-color .15s, background-color .15s, box-shadow .15s;
 }
 #paperFigure :is(button, a, input, select, textarea, summary):focus-visible {
@@ -4222,8 +4222,6 @@ body:has(.shared-banner:not(.hidden)) {
 .paper-source img[draggable="true"] { cursor: grab; }
 .paper-source.paper-drop { outline: 2px solid var(--accent); outline-offset: 1px; }
 .paper-source span { min-width: 0; overflow-wrap: anywhere; }
-.paper-source .paper-source-style { flex: 1 1 auto; margin-left: 0; gap: 5px; font-size: 11px; color: #5e7090; }
-.paper-source .paper-source-style input { width: 12px; height: 12px; }
 .paper-source-path { display: block; max-width: 140px; margin-top: 2px; overflow: hidden; color: #8491a6; font-size: 10px; white-space: nowrap; text-overflow: ellipsis; }
 .paper-source .paper-custom { box-sizing: border-box; width: 100%; padding: 6px 8px; border: 1px solid #cbdaf1; border-radius: 5px; background: white; font: inherit; }
 #paperFigure .paper-source button { order: 1; padding: 2px 6px; min-width: 23px; height: 23px; border-radius: 5px; font-size: 11px; background: white; }
@@ -4251,10 +4249,7 @@ body:has(.shared-banner:not(.hidden)) {
 #paperControls label, .paper-text-tools label, #paperTextEditor label { display: grid; gap: 6px; min-width: 0; max-width: 100%; color: var(--muted); font-size: 12px; }
 #paperControls input, #paperControls select, .paper-text-tools select, #paperTextEditor select, #paperTextEditor input, #paperTextEditor textarea { box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; padding: 8px 9px; border: 1px solid #dbe3ef; border-radius: 7px; background: white; color: var(--text); font-size: 12px; }
 #paperControls input:hover, #paperControls select:hover { border-color: #b7c8e1; }
-.paper-font-details { margin-top: 15px; color: var(--muted); font-size: 11px; }
-.paper-font-details summary { width: fit-content; cursor: pointer; color: #55709d; }
 .paper-note { color: var(--muted); font-size: 11px; line-height: 1.7; }
-.paper-font-details .paper-note { margin: 9px 0 0; }
 .paper-text-tools { display: grid; gap: 12px; }
 #paperFigure #paperAddText { width: 100%; padding: 9px; border: 1px solid #c5d7f3; border-radius: 7px; background: #eff5ff; color: #245ba9; font-size: 12px; font-weight: 600; }
 #paperAddText::before { content: "+"; margin-right: 6px; font-size: 15px; }
@@ -4309,7 +4304,7 @@ body:has(.shared-banner:not(.hidden)) {
   #paperStatus { font-size: 11px; max-height: 3em; }
 }
 @media (prefers-reduced-motion: reduce) {
-  #paperFigure button, #paperFigure a, #paperFigure input, #paperFigure select, #paperFigure textarea, .paper-font-details summary { transition: none; }
+  #paperFigure button, #paperFigure a, #paperFigure input, #paperFigure select, #paperFigure textarea { transition: none; }
 }
 
 #requestedPlot { width:min(740px,95vw); max-height:90vh; padding:0; border:1px solid var(--border); border-radius:12px; color:var(--text); }

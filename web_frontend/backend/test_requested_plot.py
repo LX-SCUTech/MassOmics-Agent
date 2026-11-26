@@ -71,7 +71,7 @@ def test_web_generates_real_svg_repairs_code_and_round_trips_data(source, tmp_pa
     assert json.loads((svg_path.parent / "source.json").read_text())["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
     (output / "second.svg").write_bytes(svg_path.read_bytes())
     _, coverage = compose_paper_figure(output, [response["figure"], "second.svg"], {})
-    assert coverage == [True, True]
+    assert coverage == [False, False]
 
 
 @pytest.mark.parametrize("invalid", [

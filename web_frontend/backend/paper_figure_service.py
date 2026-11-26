@@ -53,7 +53,7 @@ def save_paper_figure(root: Path, sources: list[str], options: dict, svg: bytes,
     target = folder / f"paper_figure_{uuid4().hex[:12]}.svg"
     meta = target.with_suffix(".merge.json")
     recipe = {"version": 1, "type": "merged_figure", "sources": sources,
-              "options": {**options, "layout": "paper"}, "styled_text": coverage}
+              "options": {**options, "layout": "paper", "preserve_sources": sources}, "styled_text": coverage}
     # Each revision is a new file. Publish the image after its recipe is ready.
     tmp = target.with_suffix(".tmp")
     raster = target.with_suffix(".png")

@@ -1,7 +1,6 @@
 """Paper figure typography, raster fallback, session isolation and chat re-editing."""
 import base64
 import json
-import re
 from xml.etree import ElementTree as ET
 
 from PIL import Image
@@ -24,26 +23,24 @@ def svg_file(path, width, height, word="PC1"):
     )
 
 
-def test_five_panels_have_equal_print_text_size_and_keep_raster(tmp_path):
+def test_label_style_keeps_five_panels_original(tmp_path):
     sources = [f"panel{i}.svg" for i in range(4)] + ["raster.png"]
     for i, name in enumerate(sources[:-1]):
         svg_file(tmp_path / name, (i+1)*100, 120)
     Image.new("RGB", (90, 110), "red").save(tmp_path / sources[-1])
     originals = [(tmp_path / rel).read_bytes() for rel in sources]
     data, coverage = compose_paper_figure(tmp_path, sources, {"cols": 3, "font_pt": 9, "font_family": "serif"})
-    assert coverage == [True, True, True, True, False]
+    assert coverage == [False] * 5
     page = ET.fromstring(data)
     assert page.get("width") == "180mm"
     assert [node.text for node in page.findall("s:text", NS)] == list("ABCDE")
     panels = page.findall("s:image", NS)
     assert len(panels) == 5
-    for panel in panels[:-1]:
+    for i, panel in enumerate(panels[:-1]):
         inner = ET.fromstring(base64.b64decode(panel.get(f"{{{XLINK}}}href").split(",")[1]))
-        view_w = float(inner.get("viewBox").split()[2])
-        style = inner.find(".//s:text", NS).get("style")
-        size = float(re.search(r"font-size:([\d.]+)px !important", style)[1])
-        assert "Times New Roman" in style
-        assert size * 2 * float(panel.get("width")) / view_w == pytest.approx(9, abs=.001)
+        assert inner.get("viewBox") == f"0 0 {(i+1)*100} 120"
+        assert inner.find(".//s:text", NS).get("style") == "font:12px serif"
+    assert all("Times New Roman" in n.get("font-family") for n in page.findall("s:text", NS))
     assert panels[-1].get(f"{{{XLINK}}}href").startswith("data:image/png;base64,")
     assert float(panels[3].get("x")) > float(panels[0].get("x"))
     assert [float(p.get("y")) for p in panels[:3]] == [float(panels[0].get("y"))] * 3
@@ -62,7 +59,7 @@ def test_unusable_vector_keeps_original_lettering(tmp_path, sidecar):
     else:
         (tmp_path / "one.svg").write_text(f'<svg xmlns="{SVG}" viewBox="0 0 10 10"><path d="M0 0L2 3"/></svg>')
     _, coverage = compose_paper_figure(tmp_path, ["one.png", "two.svg"], {})
-    assert coverage == [False, True]
+    assert coverage == [False, False]
 
 
 def test_root_boundary_and_external_resource(tmp_path):
@@ -77,7 +74,7 @@ def test_root_boundary_and_external_resource(tmp_path):
             compose_paper_figure(root, ["valid.svg", invalid], {})
 
 
-def test_new_web_and_agent_c_panels_export_editable_text(tmp_path):
+def test_web_and_agent_c_pngs_keep_selected_raster(tmp_path):
     from agent_c.plotting.plot_renderer import render_degree_hist_png as render_agent_c
     from web_frontend.backend.plot_renderer import render_degree_hist_png as render_web
 
@@ -85,8 +82,10 @@ def test_new_web_and_agent_c_panels_export_editable_text(tmp_path):
     data.write_text("degree\n1\n2\n2\n3\n")
     for render, name in [(render_web, "web.png"), (render_agent_c, "agent.png")]:
         render(data, {}, tmp_path / name)
-    _, coverage = compose_paper_figure(tmp_path, ["web.png", "agent.png"], {})
-    assert coverage == [True, True]
+    svg, coverage = compose_paper_figure(tmp_path, ["web.png", "agent.png"], {})
+    assert coverage == [False, False]
+    assert all(n.get(f"{{{XLINK}}}href").startswith("data:image/png;")
+               for n in ET.fromstring(svg).findall("s:image", NS))
 
 
 def test_web_preview_save_and_chat_revision_use_same_layout(tmp_path, monkeypatch):
@@ -100,7 +99,7 @@ def test_web_preview_save_and_chat_revision_use_same_layout(tmp_path, monkeypatc
     req = PaperFigureRequest(sources=sources, font_pt=8)
     preview = webapp.paper_figure("s", req)
     assert not (tmp_path / "merged_figures").exists()
-    assert preview.headers["X-Panel-Text"] == "1,0"
+    assert preview.headers["X-Panel-Text"] == "0,0"
     with pytest.raises(webapp.HTTPException) as stale:
         webapp.paper_figure("s", req, save=True, preview_hash="old")
     assert stale.value.status_code == 409
@@ -135,7 +134,7 @@ def test_text_annotations_export_at_relative_positions_and_escape_content(tmp_pa
     request = PaperFigureRequest(sources=["one.svg", "two.svg"], font_family="mono",
                                 annotations=[annotation])
     options = request.model_dump(exclude={"sources"}, exclude_none=True)
-    data, _ = compose_paper_figure(tmp_path, request.sources, options)
+    data, coverage = compose_paper_figure(tmp_path, request.sources, options)
     page = ET.fromstring(data)
     width, height = map(float, page.get("viewBox").split()[2:])
     node = page.find("s:text[@data-paper-annotation='true']", NS)
@@ -146,7 +145,7 @@ def test_text_annotations_export_at_relative_positions_and_escape_content(tmp_pa
     assert node.get("fill") == "#994422"
     assert [span.text for span in node] == ["Control <A> & B", "实验条件"]
     from web_frontend.backend.paper_figure_service import save_paper_figure
-    saved = save_paper_figure(tmp_path, request.sources, options, data, [True, True])
+    saved = save_paper_figure(tmp_path, request.sources, options, data, coverage)
     recipe = json.loads((tmp_path / saved["meta"]["name"]).read_text())
     restored, _ = compose_paper_figure(tmp_path, recipe["sources"], recipe["options"])
     assert restored == data
@@ -165,7 +164,8 @@ def test_text_annotations_reject_invalid_styles_and_positions(tmp_path, patch):
         compose_paper_figure(tmp_path, ["one.svg", "two.svg"], {"annotations": [annotation]})
 
 
-def test_preserved_png_does_not_switch_to_a_newer_svg_or_restyle_text(tmp_path):
+@pytest.mark.parametrize("legacy_options", [{}, {"preserve_sources": []}, {"preserve_sources": ["other.svg"]}])
+def test_preserved_png_does_not_switch_to_a_newer_svg_or_restyle_text(tmp_path, legacy_options):
     import os
     Image.new("RGB", (240, 180), "#4dbbd5").save(tmp_path / "precursor_mass_diff.png")
     svg_file(tmp_path / "precursor_mass_diff.svg", 240, 180, "Dense ticks")
@@ -173,7 +173,7 @@ def test_preserved_png_does_not_switch_to_a_newer_svg_or_restyle_text(tmp_path):
     svg_file(tmp_path / "other.svg", 240, 180)
     original = (tmp_path / "precursor_mass_diff.png").read_bytes()
     data, coverage = compose_paper_figure(tmp_path, ["precursor_mass_diff.png", "other.svg"], {
-        "font_pt": 14, "preserve_sources": ["precursor_mass_diff.png", "other.svg"]})
+        "font_pt": 14, **legacy_options})
     page = ET.fromstring(data)
     panels = page.findall("s:image", NS)
     assert panels[0].get(f"{{{XLINK}}}href").startswith("data:image/png;base64,")
