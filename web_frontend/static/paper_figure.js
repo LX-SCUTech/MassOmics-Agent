@@ -3,6 +3,9 @@
   const byId = (id) => document.getElementById(id);
   const dialog = byId("paperFigure");
   const list = byId("paperSources");
+  const sourceSearch = byId("paperSourceSearch");
+  const selectionCount = byId("paperSelectionCount");
+  const noSources = byId("paperNoSources");
   let preview = byId("paperPreview");
   const draft = byId("paperDraft");
   const rows = new Map();
@@ -14,7 +17,8 @@
   let sessionId, files, request, timer, url, revision = 0, saving = false;
   let selected = [];
   let customLabels = new Map(), previewHash = "", history = [], zoom = 100, opening = 0;
-  let previewBlob;
+  let previewBlob, pngSnapshot;
+  let preserveSources = new Set();
   const controls = [...byId("paperControls").querySelectorAll("select, input")];
   const labelMode = byId("paperLabels");
   const canvas = byId("paperCanvas");
@@ -37,7 +41,7 @@
   const png = byId("paperPng");
 
   function remember() {
-    const entry = JSON.stringify([selected, [...customLabels], controls.map(el => el.value), annotations]);
+    const entry = JSON.stringify([selected, [...customLabels], controls.map(el => el.value), annotations, [...preserveSources]]);
     if (entry !== history.at(-1)) {
       history.push(entry);
       if (history.length > 60) history.shift();
@@ -48,7 +52,8 @@
   function undoLayout() {
     if (saving || history.length < 2) return;
     history.pop();
-    const [sources, labels, values, texts] = JSON.parse(history.at(-1));
+    const [sources, labels, values, texts, preserved] = JSON.parse(history.at(-1));
+    preserveSources = new Set(preserved || []);
     annotations = texts;
     activeText = Math.min(activeText, annotations.length - 1);
     drawTextEditor();
@@ -84,7 +89,7 @@
     download.removeAttribute("href");
     if (url) URL.revokeObjectURL(url);
     url = null;
-    previewBlob = null;
+    previewBlob = pngSnapshot = null;
     previewHash = "";
   }
 
@@ -100,6 +105,7 @@
         : undefined,
       label_font_size: Number(byId("paperSize").value) * 300 / 72,
       annotations: structuredClone(annotations),
+      preserve_sources: selected.filter(name => preserveSources.has(name)),
       gap: gap.value !== "" ? Math.round(Number(gap.value) * 300 / 25.4) : undefined,
     };
   }
@@ -234,14 +240,16 @@
     byId("paperTextContent").select();
   };
   textSelect.onchange = () => selectText(Number(textSelect.value));
-  byId("paperDeleteText").onclick = () => {
+  function deleteSelectedText() {
     if (saving || activeText < 0) return;
     annotations.splice(activeText, 1);
     activeText = Math.min(activeText, annotations.length - 1);
     drawTextEditor();
     remember();
     refresh();
-  };
+    (textLayer.children[activeText] || canvas).focus({ preventScroll: true });
+  }
+  byId("paperDeleteText").onclick = deleteSelectedText;
   textEditor.addEventListener("input", () => {
     if (saving || activeText < 0) return;
     const size = Number(byId("paperTextSize").value);
@@ -330,7 +338,7 @@
       drawTextLayer();
       const fixed = (res.headers.get("X-Panel-Text") || "").split(",")
         .flatMap((value, i) => value === "0" ? [body.sources[i].split("/").pop()] : []);
-      const description = fixed.length ? t("paper.original", { panels: fixed.join(", ") })
+      const description = fixed.length ? t("paper.originalSummary", { count: selected.length, originalCount: fixed.length })
         : t("paper.ready", { count: selected.length });
       status.textContent = notice ? notice + " " + description : description;
     } catch (err) {
@@ -381,6 +389,18 @@
     }, typing ? 120 : 0);
   }
 
+  function updateSourceView() {
+    const query = sourceSearch.value.trim().toLocaleLowerCase();
+    let visible = 0;
+    for (const [name, entry] of rows) {
+      const matches = name.toLocaleLowerCase().includes(query);
+      entry.row.hidden = !matches;
+      if (matches) visible += 1;
+    }
+    selectionCount.textContent = t("paper.selectedCount", { count: selected.length });
+    noSources.hidden = visible > 0;
+  }
+
   function drawList(focusRel) {
     function movePanel(name, destination) {
       const from = selected.indexOf(name);
@@ -426,16 +446,23 @@
       if (row !== cursor) container.insertBefore(row, cursor);
       cursor = row.nextElementSibling;
       if (name === focusRel) check.focus({ preventScroll: true });
+      row.classList.toggle("is-selected", i >= 0);
       check.disabled = saving || (i < 0 && selected.length >= 12);
       // Unselected rows never need editing controls. Keep the entire gallery
       // and its decoded thumbnails intact during ordinary layout changes.
       const state = i < 0 ? "off" : JSON.stringify([i, i === selected.length - 1, saving,
-        labelMode.value === "custom", customLabels.get(name)]);
+        labelMode.value === "custom", customLabels.get(name), preserveSources.has(name)]);
       if (entry.state === state) continue;
       entry.state = state;
       check.checked = i >= 0;
       thumb.draggable = i >= 0 && !saving;
       title.textContent = (i < 0 ? "" : (i + 1) + ". ") + name.split("/").pop();
+      if (name.includes("/")) {
+        const folder = document.createElement("small");
+        folder.className = "paper-source-path";
+        folder.textContent = name.slice(0, name.lastIndexOf("/"));
+        title.append(folder);
+      }
       while (row.children.length > 1) row.lastChild.remove();
       thumb.ondragstart = thumb.ondragend = row.ondragover = row.ondragleave = row.ondrop = null;
       thumb.title = "";
@@ -477,6 +504,22 @@
           btn.onclick = () => movePanel(name, dest);
           row.append(btn);
         }
+        const style = document.createElement("label");
+        style.className = "paper-source-style";
+        const uniform = document.createElement("input");
+        uniform.type = "checkbox";
+        uniform.checked = !preserveSources.has(name);
+        uniform.disabled = saving;
+        uniform.setAttribute("aria-label", t("paper.uniformPanel", { file: name }));
+        uniform.onchange = () => {
+          if (uniform.checked) preserveSources.delete(name);
+          else preserveSources.add(name);
+          remember();
+          drawList();
+          refresh();
+        };
+        style.append(uniform, document.createTextNode(t("paper.applyFont")));
+        row.append(style);
         if (labelMode.value === "custom") {
           const field = document.createElement("input");
           field.type = "text";
@@ -495,6 +538,7 @@
       }
     }
     if (container !== list) list.append(container);
+    updateSourceView();
   }
 
   function loadRecipe(recipe) {
@@ -543,6 +587,7 @@
       });
       labelMode.value = "custom";
     }
+    preserveSources = new Set(opt.preserve_sources || []);
     annotations = structuredClone(opt.annotations || []);
     activeText = -1;
     drawTextEditor();
@@ -555,8 +600,10 @@
     const token = ++opening;
     const owner = currentSessionId;
     sessionId = owner;
+    sourceSearch.value = "";
     resetEditorView();
     files = paperSourceFiles.slice();
+    preserveSources = new Set(files);
     selected = [];
     customLabels = new Map();
     annotations = [];
@@ -573,6 +620,7 @@
     setZoom(100);
     if (asPanel && rel) {
       selected = [rel];
+      preserveSources.add(rel);
       if (!files.includes(rel)) files.push(rel);
     } else if (rel) {
       try {
@@ -613,24 +661,33 @@
     return new Blob([blob.slice(0, start), density, blob.slice(end)], { type: "image/png" });
   }
 
+  async function renderPreviewPng() {
+    if (pngSnapshot) return pngSnapshot;
+    const seq = revision;
+    const source = preview;
+    const svg = previewBlob;
+    const output = document.createElement("canvas");
+    output.width = Math.round(180 * 300 / 25.4);
+    const header = await svg.slice(0, 2048).text();
+    const viewBox = header.match(/<svg\b[^>]*\bviewBox="([^"]+)"/)?.[1].trim().split(/\s+/).map(Number);
+    const ratio = viewBox ? viewBox[3] / viewBox[2] : source.naturalHeight / source.naturalWidth;
+    output.height = Math.round(output.width * ratio);
+    if (seq !== revision) throw new DOMException("Preview changed", "AbortError");
+    output.getContext("2d").drawImage(source, 0, 0, output.width, output.height);
+    const blob = await new Promise(resolve => output.toBlob(resolve, "image/png"));
+    if (!blob) throw new Error(t("paper.pngFailed"));
+    const printable = await printPng(blob);
+    if (seq !== revision) throw new DOMException("Preview changed", "AbortError");
+    pngSnapshot = printable;
+    return printable;
+  }
+
   async function downloadPng() {
     if (!url || preview.hidden || png.disabled) return;
     const seq = revision;
     png.disabled = true;
     try {
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.round(180 * 300 / 25.4);
-      // Use the print viewBox, independent of browser zoom and CSS pixels.
-      const header = await previewBlob.slice(0, 2048).text();
-      if (seq !== revision) return;
-      const viewBox = header.match(/<svg\b[^>]*\bviewBox="([^"]+)"/)?.[1].trim().split(/\s+/).map(Number);
-      const ratio = viewBox ? viewBox[3] / viewBox[2] : preview.naturalHeight / preview.naturalWidth;
-      canvas.height = Math.round(canvas.width * ratio);
-      const ctx = canvas.getContext("2d");
-      ctx.drawImage(preview, 0, 0, canvas.width, canvas.height);
-      const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
-      if (!blob) throw new Error(t("paper.pngFailed"));
-      const printable = await printPng(blob);
+      const printable = await renderPreviewPng();
       if (seq !== revision) return;
       const link = document.createElement("a");
       const downloadUrl = URL.createObjectURL(printable);
@@ -641,8 +698,8 @@
       link.remove();
       setTimeout(() => URL.revokeObjectURL(downloadUrl), 30000);
     } catch (err) {
-      if (seq === revision) status.textContent = t("paper.pngFailed");
-    } finally { png.disabled = false; }
+      if (seq === revision && err.name !== "AbortError") status.textContent = t("paper.pngFailed");
+    } finally { png.disabled = saving; }
   }
 
   function resetEditorView() {
@@ -658,6 +715,8 @@
     textDrag = null;
   }
 
+  sourceSearch.addEventListener("input", updateSourceView);
+  window.MassI18n.onLangChange(updateSourceView);
   byId("openPaperFigure").onclick = () => window.openPaperFigureEditor();
   byId("paperControls").addEventListener("input", event => {
     if (event.target === labelMode) drawList();
@@ -670,6 +729,12 @@
   byId("paperZoomIn").onclick = () => setZoom(zoom + 25);
   byId("paperFit").onclick = () => setZoom(100);
   dialog.addEventListener("keydown", event => {
+    if (event.key === "Delete" && !event.repeat && !event.isComposing && activeText >= 0 && !saving
+        && !event.target.closest("input, textarea, select, [contenteditable]")) {
+      event.preventDefault();
+      deleteSelectedText();
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z"
         && !event.shiftKey && !event.target.closest("input, textarea")) {
       event.preventDefault();
@@ -694,6 +759,13 @@
     drawTextLayer();
     drawList();
     try {
+      const snapshot = await renderPreviewPng();
+      body.preview_png = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error(t("paper.pngFailed")));
+        reader.readAsDataURL(snapshot);
+      });
       const data = await (await post(body, true)).json();
       savedName = data.file.name;
       dialog.close();

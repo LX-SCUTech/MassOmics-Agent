@@ -14,7 +14,7 @@ import tempfile
 from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 # 添加项目根目录到Python路径
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -625,6 +625,39 @@ def _collect_tree_files(root: Path, max_files: int = 800, *, ignore_hidden: bool
     return files
 
 
+def _mark_publication_copies(root: Path, files: list[dict]) -> list[dict]:
+    """Keep export files downloadable while linking image copies to their source."""
+    root = root.resolve()
+    by_name = {item["name"]: item for item in files}
+    for item in files:
+        name = Path(item["name"])
+        if name.name != "publication_manifest.json" or name.parent.name != "publication":
+            continue
+        try:
+            manifest = json.loads((root / name).read_text(encoding="utf-8"))
+            entries = manifest.get("zip_entries") or []
+            if not entries:
+                entries = [{"source": source, "dest": (figure.get("dest") or {}).get(fmt)}
+                           for figure in manifest.get("figures", [])
+                           for fmt, source in (figure.get("source") or {}).items()]
+            for entry in entries:
+                source = Path(entry.get("source") or "")
+                if not source.is_absolute():
+                    source = root / source
+                source = source.resolve()
+                target = (root / name.parent / (entry.get("dest") or "")).resolve()
+                if not source.is_relative_to(root) or not target.is_relative_to(root):
+                    continue
+                original = source.relative_to(root).as_posix()
+                copy = by_name.get(target.relative_to(root).as_posix())
+                if copy and original in by_name and source != target and source.suffix.lower() in {".png", ".svg", ".jpg", ".jpeg", ".webp"}:
+                    copy["gallery_source"] = original
+        except (OSError, ValueError, AttributeError, TypeError):
+            # An incomplete old export must not prevent opening the workspace.
+            continue
+    return files
+
+
 def _serialize_session_inputs(handler):
     @wraps(handler)
     def serialized(session_id: str, *args, **kwargs):
@@ -661,7 +694,7 @@ def get_session_workspace_files(session_id: str) -> dict:
         "inputs_dir": normalize_display_path(upload_root),
         "outputs_dir": normalize_display_path(output_root),
         "inputs": inputs,
-        "outputs": _collect_tree_files(output_root),
+        "outputs": _mark_publication_copies(output_root, _collect_tree_files(output_root)),
     }
 
 
@@ -1510,6 +1543,23 @@ def plot_literature_hints(session_id: str, source_rel: str = ""):
     }
 
 
+@app.get("/api/sessions/{session_id}/requested-plot/table")
+def requested_plot_table(session_id: str, source_kind: Literal["input", "output"], source_rel: str):
+    from agent_c.requested_plot import read_plot_table
+
+    if not db_get_session(session_id):
+        raise HTTPException(status_code=404, detail="session not found")
+    slug = resolve_storage_slug(session_id)
+    root = storage_upload_dir(PROJECT_ROOT, slug) if source_kind == "input" else session_work_dir(PROJECT_ROOT, slug)
+    try:
+        frame, _ = read_plot_table(root, source_rel)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"rows": len(frame), "columns": [
+        {"name": name, "numeric": dtype.kind in "iuf"} for name, dtype in frame.dtypes.items()
+    ]}
+
+
 @app.post("/api/sessions/{session_id}/requested-plot")
 def requested_plot(session_id: str, req: RequestedPlotRequest):
     from agent_c.requested_plot import generate_requested_plot
@@ -1546,14 +1596,23 @@ def paper_figure(session_id: str, req: PaperFigureRequest, save: bool = False, p
     if not db_get_session(session_id):
         raise HTTPException(status_code=404, detail="session not found")
     root = session_work_dir(PROJECT_ROOT, resolve_storage_slug(session_id)).resolve()
-    options = req.model_dump(exclude={"sources"}, exclude_none=True)
+    options = req.model_dump(exclude={"sources", "preview_png"}, exclude_none=True)
     try:
         svg, coverage = compose_paper_figure(root, req.sources, options)
         digest = hashlib.sha256(svg).hexdigest()
         if save:
             if preview_hash is not None and preview_hash != digest:
                 raise HTTPException(status_code=409, detail="源图已更新，请重新预览后保存")
-            return save_paper_figure(root, req.sources, options, svg, coverage)
+            png = None
+            if req.preview_png is not None:
+                match = IMAGE_DATA_URL_RE.fullmatch(req.preview_png.strip())
+                if not match:
+                    raise ValueError("保存图片必须是 PNG")
+                try:
+                    png = base64.b64decode("".join(match.group("data").split()), validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise ValueError("保存图片编码无效") from exc
+            return save_paper_figure(root, req.sources, options, svg, coverage, png=png)
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return Response(svg, media_type="image/svg+xml", headers={
