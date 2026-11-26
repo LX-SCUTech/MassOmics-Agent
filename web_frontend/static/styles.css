@@ -4329,6 +4329,7 @@ body:has(.shared-banner:not(.hidden)) {
 #requestedRun { background:var(--accent); color:white; padding:8px 14px; border:0; border-radius:6px; font:inherit; cursor:pointer; }
 #requestedRun:disabled { opacity:.5; }
 #requestedStatus { font-size:.85rem; color:var(--muted); }
+#requestedStatus.is-error { color: var(--danger, #b42318); }
 #requestedImage { display:block; max-width:100%; max-height:52vh; margin:auto; }
 #requestedCode { max-height:240px; overflow:auto; }
 #requestedResult details { padding:10px 0; }

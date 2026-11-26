@@ -35,8 +35,17 @@
 
   function updateActions() {
     run.disabled = !profile || !goal.value.trim() || goal.disabled;
-    use.disabled = !profile || goal.disabled || el("requestedSuggestion").textContent.length > goal.maxLength;
-    use.textContent = t(goal.value.trim() ? "custom.replace" : "custom.apply");
+    const suggestion = el("requestedSuggestion").textContent;
+    const applied = profile && goal.value.trim() === suggestion;
+    use.disabled = !profile || goal.disabled || applied || suggestion.length > goal.maxLength;
+    use.textContent = t(applied ? "custom.applied" : goal.value.trim() ? "custom.replace" : "custom.apply");
+    run.textContent = t(status.classList.contains("is-error") && profile ? "custom.retry" : "custom.run");
+  }
+
+  function showError(err) {
+    status.textContent = err.message;
+    status.classList.add("is-error");
+    updateActions();
   }
 
   function showProfile() {
@@ -64,6 +73,7 @@
     result.hidden = true;
     showProfile();
     updateActions();
+    status.classList.remove("is-error");
     status.textContent = t("custom.reading");
     const [source_kind, source_rel] = JSON.parse(table.value);
     const params = new URLSearchParams({source_kind, source_rel});
@@ -76,7 +86,7 @@
       showProfile();
       status.textContent = "";
       updateActions();
-    } catch (err) { if (current(token)) status.textContent = err.message; }
+    } catch (err) { if (current(token)) showError(err); }
   }
 
   el("openRequestedPlot").onclick = async () => {
@@ -88,6 +98,7 @@
     result.hidden = schema.hidden = true;
     schema.querySelector("details").open = false;
     table.replaceChildren();
+    status.classList.remove("is-error");
     status.textContent = t("custom.loading");
     goal.value = "";
     goal.disabled = false;
@@ -112,14 +123,17 @@
       table.disabled = !table.options.length;
       if (table.disabled) status.textContent = t("custom.none");
       else await readTable();
-    } catch (err) { if (current(token)) status.textContent = err.message; }
+    } catch (err) { if (current(token)) showError(err); }
   };
   el("requestedClose").onclick = () => dialog.close();
   dialog.addEventListener("close", () => { revision++; tableRequest?.abort(); });
   table.onchange = readTable;
   goal.oninput = () => {
     result.hidden = true;
-    if (profile) status.textContent = "";
+    if (profile) {
+      status.classList.remove("is-error");
+      status.textContent = "";
+    }
     updateActions();
   };
   use.onclick = () => {
@@ -136,6 +150,7 @@
     const session = owner;
     const [source_kind, source_rel] = JSON.parse(table.value);
     result.hidden = true;
+    status.classList.remove("is-error");
     table.disabled = goal.disabled = true;
     updateActions();
     status.textContent = t("custom.running");
@@ -156,7 +171,7 @@
       el("requestedCode").textContent = JSON.stringify(data.program, null, 2);
       result.hidden = false;
       status.textContent = t("custom.done", {n: data.rows});
-    } catch (err) { if (current(token)) status.textContent = err.message; }
+    } catch (err) { if (current(token)) showError(err); }
     finally {
       if (current(token)) {
         table.disabled = goal.disabled = false;
