@@ -379,7 +379,7 @@ def agent_edit_merged_figure(
         try:
             options = paper_options(message, meta.get("options"))
             if options == meta.get("options"):
-                raise ValueError("请指定新的列数、字体、字号或标签，例如“改成两列，图内文字 9 pt”。")
+                raise ValueError("请指定新的列数、字体、字号或标签，例如“改成两列，标签字号 9 pt”。")
             return create_paper_figure(output_root, sources, options)
         except ValueError as exc:
             raise ImageMergeError(str(exc)) from exc

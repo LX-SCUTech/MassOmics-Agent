@@ -72,100 +72,18 @@ def _fit(w, h, cell):
     return min(cell / w, 1.3 * cell / h)
 
 
-def _source_size(node):
-    match = re.search(r"(?:font-size\s*:|font\s*:[^;]*?)\s*([\d.]+)px", node.get("style", ""))
-    return float(match[1]) if match else None
-
-
-def _space_matplotlib_text(root, target_size, w, h):
-    """Move axis captions outward and resize framed legends with their labels."""
-    ns = {"s": SVG}
-    for group in root.iter(f"{{{SVG}}}g"):
-        gid = group.get("id", "")
-        if gid.startswith("matplotlib.axis_"):
-            vertical = any(n.get("id", "").startswith("ytick_") for n in group)
-            for caption in group.findall("s:g", ns):
-                node = caption.find("s:text", ns)
-                if node is None or not caption.get("id", "").startswith("text_"):
-                    continue
-                extra = max(0, target_size - (_source_size(node) or target_size))
-                x, y = float(node.get("x", 0)), float(node.get("y", 0))
-                dx = (1 if x > w / 2 else -1) * extra * 1.5 if vertical else 0
-                dy = 0 if vertical else (1 if y > h / 2 else -1) * extra
-                if dx or dy:
-                    caption.set("transform", f"translate({dx:.4f} {dy:.4f}) " + caption.get("transform", ""))
-        if gid.startswith("legend_"):
-            frame = group.find("s:g/s:path", ns)
-            text = group.find(".//s:text", ns)
-            if frame is None or text is None or not _source_size(text):
-                continue
-            path = frame.get("d", "")
-            if re.search(r"[A-Za-z]", re.sub("[MLQz]", "", path)):
-                continue
-            coords = [float(v) for v in re.findall(r"-?[\d.]+", path)]
-            if len(coords) < 4 or len(coords) % 2:
-                continue
-            xs, ys = coords[::2], coords[1::2]
-            x = max(xs) if min(xs) + max(xs) > w else min(xs)
-            y = max(ys) if min(ys) + max(ys) > h else min(ys)
-            factor = target_size / _source_size(text)
-            group.set("transform", f"translate({x} {y}) scale({factor}) translate({-x} {-y})")
-
-
-def _style_vector(root, scale, family, size):
-    """Compensate for the SVG viewBox and scaled groups in scientific plots."""
-    changed = 0
-    stack = [(root, scale)]
-    while stack:
-        node, local_scale = stack.pop()
-        for name, args in re.findall(r"([a-zA-Z]+)\s*\(([^)]*)\)", node.get("transform", "")):
-            values = [float(x) for x in re.findall(r"[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[Ee][-+]?\d+)?", args)]
-            if name == "scale" and values:
-                local_scale *= math.sqrt(abs(values[0] * values[-1]))
-            elif name == "matrix" and len(values) == 6:
-                a, b, c, d = values[:4]
-                local_scale *= math.sqrt(abs(a * d - b * c))
-        if node.tag in (f"{{{SVG}}}text", f"{{{SVG}}}tspan") and local_scale > 0:
-            style = node.get("style", "").rstrip("; ")
-            node.set("style", f"{style};font-family:{family} !important;font-size:{size/local_scale:.5f}px !important")
-            changed += 1
-        stack.extend((child, local_scale) for child in node)
-    return changed
-
-
-def _panel(root, rel, cell, family, size, preserve=False):
+def _panel(root, rel, cell):
     path = (root / rel).resolve()
     if (Path(rel).is_absolute() or ".." in Path(rel).parts or
             not path.is_relative_to(root) or not path.is_file() or path.suffix.lower() not in RASTER | {".svg"}):
         raise ValueError(f"无效的会话图像：{rel}")
-    svg = path.with_suffix(".svg").resolve() if path.suffix.lower() != ".svg" else path
-    if (not preserve and svg.is_relative_to(root) and svg.is_file() and
-            (path == svg or (not path.with_suffix(".editable.json").exists()
-                             and svg.stat().st_mtime_ns >= path.stat().st_mtime_ns))):
+    if path.suffix.lower() == ".svg":
         try:
-            doc, w, h = _vector(svg)
-            # Add print-space breathing room for labels that grow on assembly.
-            pad_pt = min(1.8 * size, cell * 0.15)
-            ox, oy = map(float, doc.get("viewBox").replace(",", " ").split()[:2])
-            scale = min((cell - 2 * pad_pt) / w, (1.3 * cell - 2 * pad_pt) / h)
-            pad = pad_pt / scale
-            _space_matplotlib_text(doc, size / scale, w, h)
-            doc.set("viewBox", f"{ox-pad} {oy-pad} {w+2*pad} {h+2*pad}")
-            doc.set("width", str(w + 2 * pad))
-            doc.set("height", str(h + 2 * pad))
-            w, h = w + 2 * pad, h + 2 * pad
-            changed = _style_vector(doc, scale, family, size)
-            # Each nested SVG is an image document. Its clip paths, CSS and IDs
-            # stay local even when several Matplotlib exports use identical IDs.
-            data = _data_uri("image/svg+xml", ET.tostring(doc, encoding="utf-8"))
-            return w * scale, h * scale, data, bool(changed)
+            doc, w, h = _vector(path)
         except (ET.ParseError, ValueError, OverflowError) as exc:
-            if path == svg:
-                raise ValueError(f"无法读取 SVG：{rel}") from exc
-    if preserve and path.suffix.lower() == ".svg":
-        doc, w, h = _vector(path)
+            raise ValueError(f"无法读取 SVG：{rel}") from exc
         scale = _fit(w, h, cell)
-        return w * scale, h * scale, _data_uri("image/svg+xml", ET.tostring(doc, encoding="utf-8")), False
+        return w * scale, h * scale, _data_uri("image/svg+xml", ET.tostring(doc, encoding="utf-8"))
     if path.stat().st_size > MAX_BYTES:
         raise ValueError(f"源图过大：{rel}")
     with Image.open(path) as source:
@@ -177,7 +95,7 @@ def _panel(root, rel, cell, family, size, preserve=False):
     img.thumbnail((max(1, math.ceil(w * 300 / 72)), max(1, math.ceil(h * 300 / 72))), Image.Resampling.LANCZOS)
     out = io.BytesIO()
     img.save(out, format="PNG")
-    return w, h, _data_uri("image/png", out.getvalue()), False
+    return w, h, _data_uri("image/png", out.getvalue())
 
 
 def paper_columns(count, cols):
@@ -186,7 +104,7 @@ def paper_columns(count, cols):
 
 
 def compose_paper_figure(output_root: Path, sources: list[str], options: dict) -> tuple[bytes, list[bool]]:
-    """Return a self-contained 180 mm SVG and editable-text coverage in panel order."""
+    """Return a self-contained 180 mm SVG and legacy per-panel restyling flags."""
     if not 2 <= len(sources) <= 12 or len(sources) != len(set(sources)):
         raise ValueError("请选择 2 至 12 张不同的子图")
     family = FAMILIES.get(options.get("font_family", "sans"))
@@ -205,19 +123,16 @@ def compose_paper_figure(output_root: Path, sources: list[str], options: dict) -
     figure = ET.Element("svg", {"xmlns": SVG, "width": "180mm"})
     ET.SubElement(figure, "rect", {"width": "100%", "height": "100%", "fill": "white"})
     y = margin
-    coverage = []
-    preserve = set(options.get("preserve_sources") or [])
     total = 0
     for start in range(0, len(sources), cols):
         row = sources[start:start + cols]
         left = margin + (cols - len(row)) * (cell + gap) / 2
         height = 0
         for j, rel in enumerate(row):
-            w, h, uri, changed = _panel(output_root.resolve(), rel, cell, family, size, rel in preserve)
+            w, h, uri = _panel(output_root.resolve(), rel, cell)
             total += len(uri)
             if total > MAX_BYTES:
                 raise ValueError("组图过大，请减少子图数量或降低源图分辨率")
-            coverage.append(changed)
             x = left + j * (cell + gap)
             i = start + j
             if mode != "none":
@@ -264,4 +179,4 @@ def compose_paper_figure(output_root: Path, sources: list[str], options: dict) -
             span.text = line or " "
     figure.set("viewBox", f"0 0 {WIDTH_PT:.5f} {height:.5f}")
     figure.set("height", f"{height * 25.4/72:.5f}mm")
-    return ET.tostring(figure, encoding="utf-8", xml_declaration=True), coverage
+    return ET.tostring(figure, encoding="utf-8", xml_declaration=True), [False] * len(sources)

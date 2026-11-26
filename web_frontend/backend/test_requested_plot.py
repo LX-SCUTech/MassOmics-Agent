@@ -71,12 +71,15 @@ def test_web_generates_real_svg_repairs_code_and_round_trips_data(source, tmp_pa
     assert json.loads((svg_path.parent / "source.json").read_text())["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
     (output / "second.svg").write_bytes(svg_path.read_bytes())
     _, coverage = compose_paper_figure(output, [response["figure"], "second.svg"], {})
-    assert coverage == [True, True]
+    assert coverage == [False, False]
 
 
 @pytest.mark.parametrize("invalid", [
     {"data": {"url": "https://example.org/data.csv"}},
     {"data": {"values": [{"area": 3}]}},
+    {"layer": [{"data": {"url": "other.csv"}, "mark": "circle"}]},
+    {"datasets": {"table": [{"area": 3}]}},
+    {"encoding": {"x": {"datum": {"expr": "2"}}}},
     {"transform": [{"filter": {"and": ["datum.area === 2"]}}]},
     {"transform": [{"filter": {"field": "area", "gt": 1000}}]},
     {"transform": [{"density": "area", "steps": 100000000, "as": ["x", "y"]}]},
@@ -130,3 +133,54 @@ def test_table_guide_uses_selected_root_and_same_headers_as_render(source, tmp_p
     with pytest.raises(webapp.HTTPException) as err:
         webapp.requested_plot_table("s", "input", "../results/" + source.name)
     assert err.value.status_code == 400
+
+
+def test_vip_lollipop_rebinds_table_and_renders_only_top_15(tmp_path):
+    from random import Random
+
+    folder = tmp_path / "mixOmics" / "结果"
+    folder.mkdir(parents=True)
+    table = folder / "vip_scores.csv"
+    indices = list(range(993))
+    Random(42).shuffle(indices)
+    table.write_text("Feature,VIP\n" + "".join(f"FT{i:04d},{i / 300:.6f}\n" for i in indices))
+    model = Model({
+        "data": {"url": table.name, "format": {"type": "csv"}},
+        "transform": [
+            {"window": [{"op": "row_number", "as": "rank"}], "sort": [{"field": "VIP", "order": "descending"}]},
+            {"filter": "datum.rank <= 15"},
+        ],
+        "encoding": {"y": {"field": "Feature", "type": "nominal", "sort": "-x"},
+                     "x": {"field": "VIP", "type": "quantitative"}},
+        "layer": [
+            {"data": {"name": "table"}, "mark": "rule", "encoding": {"x2": {"datum": 0}}},
+            {"data": {"values": []}, "mark": "circle"},
+        ],
+    })
+    result = generate_requested_plot(table_root=tmp_path, source_rel=table.relative_to(tmp_path).as_posix(),
+                                     source_kind="output", output_root=tmp_path, instruction="前15个VIP的水平棒棒糖图",
+                                     client=model)
+    assert len(model.calls) == 1
+    saved = json.loads((tmp_path / result["code"]).read_text())
+    assert len(saved["data"]["values"]) == 993
+    assert all("data" not in layer for layer in saved["layer"])
+    assert saved["transform"][1] == {"filter": {"field": "rank", "lte": 15}}
+    svg = ET.parse(tmp_path / result["figure"])
+    marks = next(g for g in svg.iter() if "mark-symbol role-mark" in g.get("class", ""))
+    expected = [f"FT{i:04d}" for i in range(992, 977, -1)]
+    assert len(marks) == len(expected)
+    # Check the rendered dots in screen order, independent of CSV row order.
+    dots = sorted(marks, key=lambda dot: float(dot.attrib["transform"].split(",")[1].split(")")[0]))
+    for dot, feature in zip(dots, expected):
+        assert feature in dot.attrib["aria-label"]
+
+
+@pytest.mark.parametrize("declaration", [None, {}, {"name": "source"}, {"values": []},
+                                          {"url": "mixOmics/结果/vip_scores.csv"}])
+def test_normalizes_standard_single_table_placeholders(declaration):
+    import pandas as pd
+    from agent_c.requested_plot import _program
+
+    raw = {"data": declaration, "mark": "circle", "encoding": {"x": {"field": "VIP", "type": "quantitative"}}}
+    spec = _program(json.dumps(raw), pd.DataFrame({"VIP": [1.5]}), "mixOmics/结果/vip_scores.csv")
+    assert spec["data"] == {"values": []}

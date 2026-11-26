@@ -89,10 +89,7 @@ def stream_chat_image_merge_deltas(
         summary = "；".join(summary_parts) if summary_parts else ("已重排" if is_edit else "已合并")
 
         if opts.get("layout") == "paper":
-            original = [chr(65 + i) for i, styled in enumerate(result["styled_text"]) if not styled]
-            summary = f"印刷宽度 180 mm，可编辑文字 {opts['font_pt']:g} pt"
-            if original:
-                summary += "；保留原字的面板：" + "、".join(original)
+            summary = "印刷宽度 180 mm，保留子图原有文字样式"
         action = "更新" if is_edit and opts.get("layout") != "paper" else "写入"
         yield {
             "delta": (

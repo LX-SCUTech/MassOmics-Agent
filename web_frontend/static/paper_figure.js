@@ -18,7 +18,6 @@
   let selected = [];
   let customLabels = new Map(), previewHash = "", history = [], zoom = 100, opening = 0;
   let previewBlob, pngSnapshot;
-  let preserveSources = new Set();
   const controls = [...byId("paperControls").querySelectorAll("select, input")];
   const labelMode = byId("paperLabels");
   const canvas = byId("paperCanvas");
@@ -41,7 +40,7 @@
   const png = byId("paperPng");
 
   function remember() {
-    const entry = JSON.stringify([selected, [...customLabels], controls.map(el => el.value), annotations, [...preserveSources]]);
+    const entry = JSON.stringify([selected, [...customLabels], controls.map(el => el.value), annotations]);
     if (entry !== history.at(-1)) {
       history.push(entry);
       if (history.length > 60) history.shift();
@@ -52,8 +51,7 @@
   function undoLayout() {
     if (saving || history.length < 2) return;
     history.pop();
-    const [sources, labels, values, texts, preserved] = JSON.parse(history.at(-1));
-    preserveSources = new Set(preserved || []);
+    const [sources, labels, values, texts] = JSON.parse(history.at(-1));
     annotations = texts;
     activeText = Math.min(activeText, annotations.length - 1);
     drawTextEditor();
@@ -105,7 +103,7 @@
         : undefined,
       label_font_size: Number(byId("paperSize").value) * 300 / 72,
       annotations: structuredClone(annotations),
-      preserve_sources: selected.filter(name => preserveSources.has(name)),
+      preserve_sources: selected.slice(),
       gap: gap.value !== "" ? Math.round(Number(gap.value) * 300 / 25.4) : undefined,
     };
   }
@@ -126,7 +124,6 @@
     return res;
   }
 
-  // This layout uses the original panels while the server applies print fonts.
   // Keep their image nodes alive when labels or panel order change.
   function showDraft(body) {
     const count = body.sources.length;
@@ -231,7 +228,7 @@
   byId("paperAddText").onclick = () => {
     if (saving || annotations.length >= 30) return;
     annotations.push({ text: t("paper.newText"), x: .08, y: .08,
-      font_family: byId("paperFont").value, font_pt: Number(byId("paperSize").value), color: "#222222" });
+      font_family: "sans", font_pt: 10, color: "#222222" });
     activeText = annotations.length - 1;
     drawTextEditor();
     remember();
@@ -336,10 +333,7 @@
       download.href = url;
       save.disabled = false;
       drawTextLayer();
-      const fixed = (res.headers.get("X-Panel-Text") || "").split(",")
-        .flatMap((value, i) => value === "0" ? [body.sources[i].split("/").pop()] : []);
-      const description = fixed.length ? t("paper.originalSummary", { count: selected.length, originalCount: fixed.length })
-        : t("paper.ready", { count: selected.length });
+      const description = t("paper.ready", { count: body.sources.length });
       status.textContent = notice ? notice + " " + description : description;
     } catch (err) {
       if (seq === revision && err.name !== "AbortError") status.textContent = err.message;
@@ -451,7 +445,7 @@
       // Unselected rows never need editing controls. Keep the entire gallery
       // and its decoded thumbnails intact during ordinary layout changes.
       const state = i < 0 ? "off" : JSON.stringify([i, i === selected.length - 1, saving,
-        labelMode.value === "custom", customLabels.get(name), preserveSources.has(name)]);
+        labelMode.value === "custom", customLabels.get(name)]);
       if (entry.state === state) continue;
       entry.state = state;
       check.checked = i >= 0;
@@ -504,22 +498,6 @@
           btn.onclick = () => movePanel(name, dest);
           row.append(btn);
         }
-        const style = document.createElement("label");
-        style.className = "paper-source-style";
-        const uniform = document.createElement("input");
-        uniform.type = "checkbox";
-        uniform.checked = !preserveSources.has(name);
-        uniform.disabled = saving;
-        uniform.setAttribute("aria-label", t("paper.uniformPanel", { file: name }));
-        uniform.onchange = () => {
-          if (uniform.checked) preserveSources.delete(name);
-          else preserveSources.add(name);
-          remember();
-          drawList();
-          refresh();
-        };
-        style.append(uniform, document.createTextNode(t("paper.applyFont")));
-        row.append(style);
         if (labelMode.value === "custom") {
           const field = document.createElement("input");
           field.type = "text";
@@ -587,7 +565,6 @@
       });
       labelMode.value = "custom";
     }
-    preserveSources = new Set(opt.preserve_sources || []);
     annotations = structuredClone(opt.annotations || []);
     activeText = -1;
     drawTextEditor();
@@ -603,7 +580,6 @@
     sourceSearch.value = "";
     resetEditorView();
     files = paperSourceFiles.slice();
-    preserveSources = new Set(files);
     selected = [];
     customLabels = new Map();
     annotations = [];
@@ -620,7 +596,6 @@
     setZoom(100);
     if (asPanel && rel) {
       selected = [rel];
-      preserveSources.add(rel);
       if (!files.includes(rel)) files.push(rel);
     } else if (rel) {
       try {
