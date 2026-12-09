@@ -799,8 +799,9 @@ def _step3_qc_rlsc(frame, samples, params, out_dir, step, log):
 
 
 # ============================================================ 步骤 3（批内比例）
-def _step3_batch_ratio(frame, samples, params, out_dir, step, log):
-    """步骤 3（batch）：声明乘性批次效应后调用共享 ``batch_ratio_correct``。"""
+def _batch_design_precondition(samples, params):
+    """Read the existing batch design prerequisites without a matrix or input mutation."""
+    step = {"parameters": {}, "audit": {}, "reason": ""}
     batches = params["batch_values"]
     groups = params["group_values"]
     step["parameters"].update(
@@ -820,7 +821,7 @@ def _step3_batch_ratio(frame, samples, params, out_dir, step, log):
     )
     if not batches:
         _mark(step, "blocked", "缺少批次标签（batch_column 无有效值）")
-        return None
+        return step
     batch_ids = [str(batches[s]) for s in samples]
     if len(set(batch_ids)) < 2:
         _mark(
@@ -828,21 +829,21 @@ def _step3_batch_ratio(frame, samples, params, out_dir, step, log):
             "blocked",
             f"只有单一批次 {sorted(set(batch_ids))}：批间乘性校正在本数据上不可估计",
         )
-        return None
+        return step
     if params["group_column"] is None:
         _mark(
             step,
             "blocked",
             "未提供 group_column：无法核验“批次与生物分组不完全混杂”，不按批次中位数降级",
         )
-        return None
+        return step
     if not groups:
         _mark(step, "blocked", "group_column 没有有效分组值；无法核验设计可比性")
-        return None
+        return step
     biological = [sample for sample in samples if params.get("role_by_col", {}).get(sample) == "sample"]
     if not biological:
         _mark(step, "blocked", "缺少明确生物样本角色，无法核验批次与生物分组混杂")
-        return None
+        return step
     contingency: dict[str, dict[str, int]] = {str(batch): {} for batch in batch_ids}
     for sample in biological:
         group = str(groups[sample])
@@ -886,7 +887,7 @@ def _step3_batch_ratio(frame, samples, params, out_dir, step, log):
             f"分组 {confounded_groups} 的样本集中在单一批次（完全混杂）：乘性校正会同时"
             "抹去生物信号，拒绝执行",
         )
-        return None
+        return step
     if confounded_batches:
         _mark(
             step,
@@ -894,10 +895,22 @@ def _step3_batch_ratio(frame, samples, params, out_dir, step, log):
             f"批次与分组混杂：批次 {confounded_batches} 只含一个有效生物分组，"
             "批间校正无法与分组效应分离",
         )
-        return None
+        return step
     if design_rank < design.shape[1]:
         _mark(step, "blocked", "生物分组与批次设计矩阵不满秩（完全混杂），拒绝抹去生物信号")
+        return step
+    return step
+
+
+def _step3_batch_ratio(frame, samples, params, out_dir, step, log):
+    """步骤 3（batch）：声明乘性批次效应后调用共享 ``batch_ratio_correct``。"""
+    design = _batch_design_precondition(samples, params)
+    step["parameters"].update(design["parameters"])
+    step["audit"].update(design["audit"])
+    if design.get("status") == "blocked":
+        _mark(step, "blocked", design["reason"])
         return None
+    batch_ids = [str(params["batch_values"][s]) for s in samples]
     # batch_ratio_correct also takes sample-major values; transpose back only
     # when restoring the persisted feature-major table below.
     values = frame[samples].to_numpy(dtype=float).T

@@ -423,7 +423,7 @@ def _score_spec(
 
 
 def _volcano_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]:
-    frame = pd.read_csv(data_dir / "volcano_results.csv")
+    frame = read_plot_frame(data_dir, "volcano_results.csv")
     frame, y_title, p_cut, fc_cut = prepare_volcano_frame(frame, plot_config)
     channel = str(plot_config.get("color_channel") or "").strip()
     color_type = str(plot_config.get("color_type") or "nominal")

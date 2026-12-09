@@ -185,7 +185,7 @@ def _score_spec(
     )
     single_component = scores.ndim == 2 and scores.shape[1] == 1 and plot_type == "plsda"
     if single_component:
-        x_index, y_index = 0, None
+        x_index, y_index = score_component_indices(scores, plot_config)
     else:
         x_index, y_index = score_component_indices(scores, plot_config)
     legend_title, color_type = score_color_meta(plot_config)

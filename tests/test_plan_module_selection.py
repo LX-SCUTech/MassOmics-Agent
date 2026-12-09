@@ -88,7 +88,7 @@ def test_pre_statistics_recipe_does_not_mix_recipes_or_statistics_module():
     assert any("不能放在同一步" in item["note"] for item in mixed_modules)
 
 
-def test_statistics_identification_and_pathway_modules_allow_multiple_tools():
+def test_only_identification_and_pathway_modules_allow_multiple_tools():
     plans = [
         {"goal": "g", "steps": [_step(1, "statistical_analysis", [
             "statistics_unsupervised_pca", "statistics_unsupervised_hca",
@@ -105,7 +105,9 @@ def test_statistics_identification_and_pathway_modules_allow_multiple_tools():
         tool: {"contrast_id": "A_vs_B"} for tool in plans[0]["steps"][0]["tools"]
     }
 
-    for plan in plans:
+    statistics_errors = _selection_errors(plans[0])
+    assert any("03" in item["note"] and "一次" in item["note"] for item in statistics_errors)
+    for plan in plans[1:]:
         assert _selection_errors(plan) == []
 
     compiled = compile_semantic_plan(plans[1])
@@ -183,12 +185,71 @@ def test_two_02_recipes_are_rejected_even_without_statistics():
     assert any("最多选择一个" in item["note"] for item in errors)
 
 
+def test_00_and_03_each_allow_only_one_tool_execution():
+    conversion_a = _step(1, "data_conversion", ["msconvert"])
+    conversion_b = _step(2, "data_conversion", ["ThermoRawFileParser"])
+    conversion_b.update(input_filename="output_1", output_filename="output_2")
+    conversion_errors = _selection_errors({"goal": "g", "tool_selection_version": 1,
+                                           "steps": [conversion_a, conversion_b]})
+    assert any("00" in item["note"] and "一次" in item["note"] for item in conversion_errors)
+
+    statistics = _step(1, "statistical_analysis", [
+        "statistics_unsupervised_pca", "statistics_unsupervised_hca",
+    ], mode="comparison")
+    statistics["tool_parameters"] = {
+        "statistics_unsupervised_pca": {"contrast_id": "A_vs_B"},
+        "statistics_unsupervised_hca": {"contrast_id": "A_vs_B"},
+    }
+    statistics_errors = _selection_errors({"goal": "g", "tool_selection_version": 1,
+                                           "steps": [statistics]})
+    assert any("03" in item["note"] and "一次" in item["note"] for item in statistics_errors)
+
+
+def test_01_to_02_is_valid_and_02_is_one_six_step_pipeline_call():
+    feature = _feature_step()
+    recipe = _recipe_step("features")
+    statistics = _statistics_step("prepared")
+
+    assert _selection_errors({"goal": "g", "tool_selection_version": 1,
+                              "steps": [feature, recipe, statistics]}) == []
+
+
+def test_01_to_04_and_03_plus_04_to_05_dependencies_are_valid():
+    conversion = _step(1, "data_conversion", ["msconvert"])
+    conversion.update(input_filename="raw", output_filename="converted")
+    feature = _feature_step()
+    feature["step_number"] = 2
+    feature["input_filename"] = "converted"
+    identification = _step(2, "library_matching", ["identification_sirius"])
+    identification["step_number"] = 3
+    identification.update(input_filename="features", output_filename="annotations")
+    recipe = _recipe_step("features")
+    recipe["step_number"] = 4
+    statistics = _statistics_step("prepared")
+    statistics["step_number"] = 5
+    pathway = _step(5, "enrichment_analysis", ["pathway_enrichment_gsea"])
+    pathway["step_number"] = 6
+    pathway.update(input_filename=["statistics", "annotations"], output_filename="pathways")
+
+    assert _selection_errors({"goal": "g", "tool_selection_version": 1,
+                              "steps": [conversion, feature, identification, recipe, statistics, pathway]}) == []
+
+
+def test_fixed_flow_prompt_states_cardinality_and_legal_dependencies():
+    from plan.planner import Planner
+
+    prompt = Planner._preprocessing_operation_ctx()
+    for required in ("00", "01", "02", "03", "04", "05", "一次", "01→02", "03+04→05", "六步"):
+        assert required in prompt
+
+
 def test_same_statistics_submodule_still_requires_contrast_id():
     step = _step(1, "statistical_analysis", [
         "statistics_unsupervised_pca", "statistics_unsupervised_hca"], mode="comparison")
     errors = _selection_errors({"goal": "g", "tool_selection_version": 1,
                                 "steps": [step]})
-    assert len(errors) == 1 and "contrast_id" in errors[0]["note"]
+    assert any("contrast_id" in item["note"] for item in errors)
+    assert any("03" in item["note"] and "一次" in item["note"] for item in errors)
 
 
 def test_legacy_plan_remains_legacy_after_repeated_compile_and_schema_round_trip():

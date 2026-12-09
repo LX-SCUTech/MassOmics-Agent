@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -69,8 +68,12 @@ def _install_fake_retrieval(monkeypatch, *, chroma_path: Path):
     retrieval_module = ModuleType("plan.retrieval")
     retrieval_module.HybridRetriever = FakeRetriever
     retrieval_module.RetrievalRequest = _FakeRequest
-    monkeypatch.setitem(sys.modules, "config", config_module)
-    monkeypatch.setitem(sys.modules, "plan.retrieval", retrieval_module)
+    from agent_c.compat import knowledge
+    monkeypatch.setattr(knowledge, "read_run_knowledge_context", config_module.read_run_knowledge_context)
+    monkeypatch.setattr(knowledge, "prepare_knowledge_index", config_module.prepare_knowledge_index)
+    from agent_c.compat import retrieval
+    monkeypatch.setattr(retrieval, "HybridRetriever", retrieval_module.HybridRetriever)
+    monkeypatch.setattr(retrieval, "RetrievalRequest", retrieval_module.RetrievalRequest)
     literature_rag.clear_retriever_cache()
     return created, requests
 
@@ -127,8 +130,12 @@ def test_retrieve_literature_degrades_when_curated_rag_is_unavailable(
     retrieval_module = ModuleType("plan.retrieval")
     retrieval_module.HybridRetriever = BrokenRetriever
     retrieval_module.RetrievalRequest = _FakeRequest
-    monkeypatch.setitem(sys.modules, "config", config_module)
-    monkeypatch.setitem(sys.modules, "plan.retrieval", retrieval_module)
+    from agent_c.compat import knowledge
+    monkeypatch.setattr(knowledge, "read_run_knowledge_context", config_module.read_run_knowledge_context)
+    monkeypatch.setattr(knowledge, "prepare_knowledge_index", config_module.prepare_knowledge_index)
+    from agent_c.compat import retrieval
+    monkeypatch.setattr(retrieval, "HybridRetriever", retrieval_module.HybridRetriever)
+    monkeypatch.setattr(retrieval, "RetrievalRequest", retrieval_module.RetrievalRequest)
     literature_rag.clear_retriever_cache()
 
     payload = literature_rag.retrieve_literature("PCA styling", purpose="figure")
@@ -143,7 +150,10 @@ def test_retrieve_literature_degrades_when_curated_rag_is_unavailable(
 def test_resource_root_is_used_by_standalone_agent_c(monkeypatch, tmp_path):
     monkeypatch.delenv("MOA_CURATED_CHROMA_PATH", raising=False)
     monkeypatch.setenv("MOA_RESOURCE_ROOT", str(tmp_path))
-    monkeypatch.delitem(sys.modules, "config", raising=False)
+    import config
+    from agent_c.compat import knowledge
+    monkeypatch.setattr(config, "RESOURCE_ROOT", tmp_path)
+    monkeypatch.setattr(knowledge, "CURATED_CHROMA_PATH", str(config._default_curated_chroma()))
 
     profile = tmp_path / "knowledge.json"
     profile.write_text(json.dumps({"policies": {}}))
@@ -164,7 +174,8 @@ def test_manifest_change_at_same_path_invalidates_retriever_cache(monkeypatch, t
 def test_c_disabled_rag_is_distinct_from_unavailable(monkeypatch):
     config = ModuleType("config")
     config.read_run_knowledge_context = lambda *_: {"curated_chroma_path": ""}
-    monkeypatch.setitem(sys.modules, "config", config)
+    from agent_c.compat import knowledge
+    monkeypatch.setattr(knowledge, "read_run_knowledge_context", config.read_run_knowledge_context)
     payload = literature_rag.retrieve_literature("PCA")
     assert payload["status"] == payload["mode"] == "disabled"
     assert payload["error"] is None
@@ -272,6 +283,7 @@ def test_report_context_degrades_to_facts_when_interpretation_rag_fails(
         "mode": "empty",
         "sources": [],
         "error": "index unavailable",
+        "supplied_errors": [],
     }
 
 
@@ -299,7 +311,14 @@ def test_runner_preserves_report_literature_sources(monkeypatch, tmp_path):
         "agent_c.figure_vision.attach_vision_to_figures",
         lambda *_args, **_kwargs: None,
     )
-    monkeypatch.setattr(runner, "markdown_file_to_pdf", lambda *_args, **_kwargs: None)
+    from agent_c import pdf_export
+    export = pdf_export.report_model_to_pdf
+    exported = []
+    def export_pdf(*args, **kwargs):
+        path = export(*args, **kwargs)
+        exported.append(path)
+        return path
+    monkeypatch.setattr(pdf_export, "report_model_to_pdf", export_pdf)
 
     manifest = runner.run_agent_c(
         plan={"goal": "compare groups", "steps": [], "visualizations": []},
@@ -308,6 +327,7 @@ def test_runner_preserves_report_literature_sources(monkeypatch, tmp_path):
         use_literature=True,
     )
 
+    assert exported and exported[0].read_bytes().startswith(b"%PDF-")
     assert captured["use_literature"] is True
     assert manifest["report"]["literature_evidence"] == evidence
 
@@ -347,10 +367,17 @@ def test_report_retries_incomplete_json_with_original_scientific_context(tmp_pat
             calls.append(list(messages))
             if len(calls) == 1:
                 return '{"summary":"Known observations","next_steps":[]'
-            return '{"summary":"Known observations","key_findings":["No paired assays"]}'
+            return json.dumps({"summary": "Known observations", "key_findings": ["No paired assays"],
+                "manuscript_sections": {
+                    "abstract": "No paired assays.", "introduction": "Assay scope is limited.",
+                    "methods": "Observed supplied results.", "discussion": "Further assays are needed.",
+                    "conclusion": "No paired assays.", "results": [{"title": "Assay scope",
+                        "text": "No paired assays.", "figure_ids": ["Figure 1"],
+                        "evidence_refs": ["figure:Figure 1/data_narrative"]}]}})
     result = report_insights.generate_report_insights(
         plan={'objective': 'Only supported findings'}, inventory={'results_dir': str(tmp_path)},
-        figures=[], llm_client=FakeClient(), use_literature=False)
+        figures=[{'figure_id': 'Figure 1', 'status': 'rendered', 'facts': ['No paired assays']}],
+        llm_client=FakeClient(), use_literature=False)
     assert len(calls) == 2 and 'error' not in result
     assert result['key_findings'] == ['No paired assays']
     assert calls[1][:2] == calls[0]
@@ -400,7 +427,10 @@ def test_real_curated_index_keeps_figure_and_interpretation_domains_separate(tmp
     config.prepare_knowledge_index = lambda path: path
     config.read_run_knowledge_context = lambda *_: {
         "curated_chroma_path": str(index), "knowledge_policy": "legacy"}
-    monkeypatch.setitem(sys.modules, "config", config)
+    from agent_c.compat import knowledge
+    monkeypatch.setattr(knowledge, "read_run_knowledge_context", config.read_run_knowledge_context)
+    if hasattr(config, "prepare_knowledge_index"):
+        monkeypatch.setattr(knowledge, "prepare_knowledge_index", config.prepare_knowledge_index)
     figure = literature_rag.retrieve_literature("PCA metabolomics figure guidance", purpose="figure")
     interpretation = literature_rag.retrieve_literature("PCA metabolomics interpretation", purpose="interpretation")
     assert figure["mode"] == interpretation["mode"] == "curated"

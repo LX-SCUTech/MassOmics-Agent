@@ -196,3 +196,153 @@ def test_b_rejects_missing_roles_even_when_upstream_peak_table_does_not_exist(tm
     metadata.to_csv(meta, index=False)
     with pytest.raises(ValueError, match="role|角色|SampleType"):
         prepare_execution_plan(plan(meta), data_path=str(acquisitions(tmp_path)), metadata_path=str(meta))
+
+
+def _batch_preflight_plan(tmp_path, invalid=None):
+    metadata = pd.DataFrame({"Sample": ["A1", "A2", "B1", "B2"],
+                             "Role": ["sample"] * 4, "Group": ["A", "A", "B", "B"],
+                             "Batch": ["first", "second", "first", "second"]})
+    values = {"contrast_id": "A_vs_B", "batch_column": "Batch", "group_column": "Group",
+              "batch_effect_assumption": "multiplicative", "batch_effect_evidence": "observed batch shift"}
+    if invalid == "missing_role":
+        metadata = metadata.drop(columns="Role")
+    elif invalid == "unknown_role":
+        metadata.loc[0, "Role"] = "unknown"
+    elif invalid == "missing_batch_column":
+        values["batch_column"] = "absent"
+    elif invalid == "missing_group_column":
+        values["group_column"] = "absent"
+    elif invalid == "missing_batch_label":
+        metadata.loc[0, "Batch"] = None
+    elif invalid == "missing_group_label":
+        metadata.loc[0, "Group"] = None
+    elif invalid == "single_batch":
+        metadata["Batch"] = "first"
+    elif invalid == "confounded":
+        metadata["Batch"] = metadata["Group"]
+    elif invalid == "missing_evidence":
+        values["batch_effect_evidence"] = " "
+    meta = tmp_path / "batch_metadata.csv"
+    metadata.to_csv(meta, index=False)
+    name = "pre_statistics_batch_pipeline"
+    values["metadata_csv"] = str(meta)
+    document = {"goal": "Prepare an explicit batch design", "steps": [{
+        "step_number": 1, "stage": "statistical_analysis", "tools": [name],
+        "input_filename": ["future_features", str(meta)], "output_filename": "prepared",
+        "tool_parameters": {name: values}}]}
+    return document, meta
+
+
+@pytest.mark.parametrize("invalid", ["missing_role", "unknown_role", "missing_batch_column",
+    "missing_group_column", "missing_batch_label", "missing_group_label", "single_batch",
+    "confounded", "missing_evidence"])
+@pytest.mark.parametrize("boundary", ["a", "b"])
+def test_batch_metadata_prerequisites_are_checked_by_a_and_b(tmp_path, invalid, boundary):
+    from copy import deepcopy
+    from plan.validate_tools import _metadata_role_errors
+
+    document, meta = _batch_preflight_plan(tmp_path, invalid)
+    before = deepcopy(document)
+    if boundary == "a":
+        errors = _metadata_role_errors(document, {"sample_roles": {"source": str(meta)}})
+        assert errors, (invalid, errors)
+    else:
+        with pytest.raises(ValueError):
+            prepare_execution_plan(document, metadata_path=str(meta))
+    assert document == before
+
+
+@pytest.mark.parametrize("include_blank", [False, True])
+def test_valid_batch_design_passes_a_and_b_without_a_materialized_matrix(tmp_path, include_blank):
+    from copy import deepcopy
+    from plan.validate_tools import _metadata_role_errors
+
+    document, meta = _batch_preflight_plan(tmp_path)
+    if include_blank:
+        metadata = pd.read_csv(meta)
+        metadata = pd.concat([metadata, pd.DataFrame({"Sample": ["Blank1"], "Role": ["blank"],
+            "Group": ["Blank"], "Batch": ["blank_only"]})], ignore_index=True)
+        metadata.to_csv(meta, index=False)
+    before_metadata = meta.read_bytes()
+    before = deepcopy(document)
+    assert _metadata_role_errors(document, {"sample_roles": {"source": str(meta)}}) == []
+    prepared, _ = prepare_execution_plan(document, metadata_path=str(meta))
+    assert prepared["steps"] == document["steps"]
+    assert document == before
+    assert meta.read_bytes() == before_metadata
+
+
+@pytest.mark.parametrize("invalid", ["missing_order", "nonfinite_order", "duplicate_order",
+    "uncovered_start", "uncovered_end", "multiple_batches", "missing_batch_column"])
+def test_qc_existing_preflight_rejects_metadata_prerequisites(tmp_path, invalid):
+    from copy import deepcopy
+
+    _, _, _, meta = inputs(tmp_path)
+    metadata = pd.read_csv(meta)
+    metadata = pd.concat([metadata, pd.DataFrame({
+        "Sample": ["Q2", "Q3"], "Group": ["QC", "QC"], "Role": ["qc", "qc"],
+        "InjectionOrder": [6, 7]})], ignore_index=True)
+    if invalid == "missing_order":
+        metadata = metadata.drop(columns="InjectionOrder")
+    elif invalid == "nonfinite_order":
+        metadata["InjectionOrder"] = metadata["InjectionOrder"].astype(float)
+        metadata.loc[0, "InjectionOrder"] = float("inf")
+    elif invalid == "duplicate_order":
+        metadata.loc[0, "InjectionOrder"] = 1
+    elif invalid == "uncovered_start":
+        metadata.loc[0, "InjectionOrder"] = 0
+    elif invalid == "uncovered_end":
+        metadata.loc[0, "InjectionOrder"] = 8
+    elif invalid == "multiple_batches":
+        metadata["Batch"] = ["first"] * (len(metadata) - 1) + ["second"]
+    metadata.to_csv(meta, index=False)
+    document = plan(meta)
+    if invalid in {"multiple_batches", "missing_batch_column"}:
+        document["steps"][1]["tool_parameters"]["pre_statistics_qc_pipeline"]["batch_column"] = "Batch"
+    before = deepcopy(document)
+    with pytest.raises(ValueError, match="QC-RLSC metadata_precondition"):
+        prepare_execution_plan(document, metadata_path=str(meta))
+    assert document == before
+
+
+@pytest.mark.parametrize("invalid", ["missing_role", "unknown_role"])
+def test_a_qc_metadata_roles_are_required_with_default_parameters(tmp_path, invalid):
+    from plan.validate_tools import _metadata_role_errors
+
+    _, metadata, _, meta = inputs(tmp_path)
+    if invalid == "missing_role":
+        metadata = metadata.drop(columns="Role")
+    else:
+        metadata.loc[0, "Role"] = "unknown"
+    metadata.to_csv(meta, index=False)
+    assert _metadata_role_errors(plan(meta), {"sample_roles": {"source": str(meta)}})
+
+
+@pytest.mark.parametrize("tool", ["pre_statistics_qc_pipeline", "pre_statistics_batch_pipeline"])
+@pytest.mark.parametrize("parameter,value", [
+    ("recipe", "other_v1"), ("zero_policy", "add_constant"), ("scaling", "pareto"),
+    ("presence_scope", "unknown"), ("missing_value_policy", "unknown"), ("contrast_id", " "),
+])
+@pytest.mark.parametrize("boundary", ["a", "mcp", "b"])
+def test_six_step_recipe_parameters_rejected_before_execution(tmp_path, tool, parameter, value, boundary):
+    from copy import deepcopy
+    from plan.validate_tools import validate_plan, validate_mcp_plan
+
+    document, meta = _batch_preflight_plan(tmp_path)
+    if tool == "pre_statistics_qc_pipeline":
+        _, metadata, _, meta = inputs(tmp_path)
+        metadata = pd.concat([metadata, pd.DataFrame({"Sample": ["Q2", "Q3"],
+            "Role": ["qc", "qc"], "Group": ["QC", "QC"], "InjectionOrder": [6, 7]})], ignore_index=True)
+        metadata.to_csv(meta, index=False)
+        document = plan(meta)
+        document["steps"] = [document["steps"][1]]
+    document["steps"][0]["tool_parameters"][tool][parameter] = value
+    before = deepcopy(document)
+    if boundary == "b":
+        with pytest.raises(ValueError):
+            prepare_execution_plan(document, metadata_path=str(meta))
+    else:
+        validate = validate_plan if boundary == "a" else validate_mcp_plan
+        errors = validate(document, data_profile={"sample_roles": {"source": str(meta)}})
+        assert any(row.get("parameter") == parameter for row in errors), errors
+    assert document == before

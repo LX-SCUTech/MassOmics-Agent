@@ -32,6 +32,18 @@ class WebLLMClient(DeploymentClient):
         started = time.monotonic()
         try:
             result = super().think_complete(messages, temperature=temperature, max_tokens=max_tokens)
+            if self.last_finish_reason == "length":
+                truncated = result
+                truncated_metadata = dict(self.last_response_metadata)
+                truncated_metadata["token_budget"] = dict(self.last_response_metadata["token_budget"])
+                result = self._invoke_text(
+                    messages, temperature=temperature, max_tokens=max_tokens * 2,
+                    extra_body={"enable_thinking": False},
+                )
+                if not result:
+                    result = truncated
+                    self.last_response_metadata = truncated_metadata
+                    self.last_finish_reason = "length"
         except Exception:
             self.last_response_metadata["status"] = "failed"
             raise

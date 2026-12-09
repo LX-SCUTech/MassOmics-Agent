@@ -757,6 +757,7 @@
       },
       "backend": "R/ropls multi-response PLS2 adapter",
       "limitations": [
+        "科学选项写在 parameters 对象内；名称、类型、默认值与适用条件由实际适配器和后端签名提供；input_dir/output_dir/metadata_csv 只允许外层声明",
         "需要真实 Rscript/ropls 运行证据；无 Python 降级",
         "折内验证只在显式 validation_scope=fold_preprocessing 时进行"
       ],
@@ -802,6 +803,7 @@
       },
       "backend": "R/ropls OPLS-DA adapter",
       "limitations": [
+        "科学选项写在 parameters 对象内；名称、类型、默认值与适用条件由实际适配器和后端签名提供；input_dir/output_dir/metadata_csv 只允许外层声明",
         "需要真实 Rscript/ropls 运行证据；无 Python 降级",
         "只支持两组、固定矩阵；不支持折内验证"
       ],

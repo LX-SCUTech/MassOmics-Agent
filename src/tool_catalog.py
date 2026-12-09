@@ -215,13 +215,31 @@ def producer_parameter_contracts(entry: dict[str, Any]) -> list[dict[str, Any]]:
     for route in routes:
         implementation = route["implementation"]
         signature = _producer_signature(implementation["module"], implementation["callable"])
+        supervised = entry["keyword"] in {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}
+        parameters = dict(signature.parameters)
+        if supervised:
+            # These adapters enforce a finite whitelist around **parameters.
+            # Read defaults/types from the real backend, then apply explicit
+            # adapter arguments (including its fixed validation defaults).
+            adapter = importlib.import_module(implementation["module"])
+            module, function = adapter.EXISTING_IMPLEMENTATION.rsplit(".", 1)
+            forwarded = _producer_signature(module, function)
+            parameters = {name: parameter for name, parameter in forwarded.parameters.items()
+                          if name in adapter.FORWARDED_PARAMETERS}
+            parameters.update({name: parameter for name, parameter in signature.parameters.items()
+                               if parameter.kind not in {
+                                   inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}})
+            # The PLS backend leaves this annotation implicit; its shared
+            # metadata mapping reader accepts a mapping or serialized mapping.
+            if "group_mapping" in parameters:
+                parameters["group_mapping"] = parameters["group_mapping"].replace(annotation="dict | str | None")
         endpoints = [route.get("primary_input", {}), route.get("primary_output", {}),
                      *(route.get("additional_inputs") or [])]
         reserved = {endpoint.get("parameter") for endpoint in endpoints}
         reserved.update(route.get("required_parameters") or [])
         reserved.discard(None)
         fields = {}
-        for name, parameter in signature.parameters.items():
+        for name, parameter in parameters.items():
             if name in reserved or parameter.kind in {
                     inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
                 continue
@@ -238,8 +256,17 @@ def producer_parameter_contracts(entry: dict[str, Any]) -> list[dict[str, Any]]:
         result.append({"when": dict(route.get("when") or {}),
                        "producer": f"{implementation['module']}.{implementation['callable']}",
                        "parameters": fields, "reserved_parameters": sorted(reserved),
-                       "accepts_extra_parameters": any(
+                       "accepts_extra_parameters": not supervised and any(
                            p.kind is inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())})
+        if supervised:
+            from src.tool_capabilities import capability_contract
+
+            result[-1]["conditions"] = {
+                "model_identity": adapter.METHOD,
+                "shared_capability": capability_contract("statistical_analysis_simca"),
+                "adapter_limitations": list(adapter.LIMITATIONS),
+                "resource_fields": "input_dir/output_dir/metadata_csv are outer arguments only",
+            }
     return result
 
 

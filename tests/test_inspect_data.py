@@ -4,6 +4,7 @@ from plan.inspect_data import (
     _sniff_file,
     acquisition_sample_facts,
     detect,
+    quantitative_matrix_facts,
     recommend,
     write_acquisition_samples_csv,
 )
@@ -113,4 +114,24 @@ def test_acquisition_samples_csv_is_written_as_provenance(tmp_path: Path):
     assert Path(path).parent.name == "_provenance"
     text = Path(path).read_text(encoding="utf-8")
     assert "S1" in text.splitlines()[1]
+
+
+def test_quantitative_matrix_facts_handles_empty_and_whitespace_csv(tmp_path: Path):
+    for name, contents in (("empty.csv", ""), ("blank.csv", " \n\t\n")):
+        source = tmp_path / name
+        source.write_text(contents, encoding="utf-8")
+        facts = quantitative_matrix_facts(str(source))["matrix_mapping"]
+        assert facts["status"] == "invalid_input"
+        assert facts["reason"] == "matrix input is empty or has no header"
+
+
+def test_quantitative_matrix_facts_reports_empty_metadata_without_index_error(tmp_path: Path):
+    source = tmp_path / "matrix.csv"
+    source.write_text("Feature,S1,S2\nf1,1,2\n", encoding="utf-8")
+    metadata = tmp_path / "metadata.csv"
+    metadata.write_text("", encoding="utf-8")
+
+    facts = quantitative_matrix_facts(str(source), str(metadata))["matrix_mapping"]
+    assert facts["status"] == "invalid_input"
+    assert facts["reason"] == "metadata input is empty or has no header"
 

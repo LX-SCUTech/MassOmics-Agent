@@ -632,10 +632,28 @@ def preprocessing_state_precondition_issues(parameters=None, *, state_facts=None
 
 
 
-def pre_statistics_recipe_precondition_issues(parameters=None, *, state_facts=None) -> list[dict]:
+def pre_statistics_recipe_precondition_issues(parameters=None, *, state_facts=None, tool_name=None) -> list[dict]:
     """Apply current 02 recipes' evidence requirements before tool execution."""
     parameters = parameters or {}
     issues = preprocessing_state_precondition_issues(parameters, state_facts=state_facts)
+    if tool_name in {"pre_statistics_qc_pipeline", "pre_statistics_batch_pipeline"}:
+        recipe = ("qc_rlsc_v1" if tool_name == "pre_statistics_qc_pipeline" else "batch_ratio_v1")
+        # Mirror run_qc_pipeline/run_batch_pipeline's pre-allocation choices
+        # and _pipeline's constants, keeping this shared rule module pure.
+        domains = {"recipe": (recipe, (recipe,)),
+                   "presence_basis": ("legacy_finite", ("legacy_finite", "detected", "detected_or_gapfilled")),
+                   "zero_policy": ("error", ("error",)),
+                   "scaling": ("uv", ("uv", "auto")),
+                   "presence_scope": ("all_samples", ("all_samples", "any_group")),
+                   "missing_value_policy": ("preserve_zero", ("preserve_zero", "zero_as_missing"))}
+        for name, (default, allowed) in domains.items():
+            if parameters.get(name, default) not in allowed:
+                issues.append({"status": "data_precondition", "parameter": name,
+                               "note": f"{name} must be one of {allowed}"})
+        contrast = parameters.get("contrast_id")
+        if not isinstance(contrast, str) or not contrast.strip():
+            issues.append({"status": "data_precondition", "parameter": "contrast_id",
+                           "note": "contrast_id is required and must be a non-empty string"})
     basis = parameters.get("missing_value_basis")
     if parameters.get("missing_value_policy") == "zero_as_missing" and not (
         isinstance(basis, str) and basis.strip()

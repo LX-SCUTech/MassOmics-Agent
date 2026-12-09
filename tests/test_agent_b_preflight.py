@@ -37,6 +37,40 @@ def _stats(number, input_name, output_name="statistics"):
     return step
 
 
+@pytest.mark.parametrize("tool", ["statistics_supervised_pls_da", "statistics_supervised_opls_da"])
+@pytest.mark.parametrize("resource", ["input_dir", "output_dir", "metadata_csv"])
+@pytest.mark.parametrize("outer_declared", [False, True])
+def test_supervised_preflight_rejects_nested_resource_bindings(tmp_path, tool, resource, outer_declared):
+    metadata = tmp_path / "metadata.csv"
+    metadata.write_text("Sample,Group,Role\nA1,A,sample\nA2,A,sample\nB1,B,sample\nB2,B,sample\n")
+    step = _step(1, "statistical_analysis", tool, "future_matrix", "statistics")
+    values = {"parameters": {"use_fc_threshold": False, resource: "nested_resource"}}
+    if outer_declared:
+        values[resource] = "outer_resource"
+    step["tool_parameters"] = {tool: values}
+    source = _plan(step)
+    before = copy.deepcopy(source)
+    with pytest.raises(ValueError, match="parameters must not repeat.*" + resource):
+        prepare_execution_plan(source, metadata_path=str(metadata))
+    assert source == before
+
+
+@pytest.mark.parametrize("tool", ["statistics_supervised_pls_da", "statistics_supervised_opls_da"])
+def test_supervised_preflight_keeps_outer_resources_and_nested_science(tool):
+    from agent_b.preflight import _statistical_tool_parameters
+
+    step = _step(1, "statistical_analysis", tool, "future_matrix", "statistics")
+    outer = {"input_dir": "features", "output_dir": "results", "metadata_csv": "metadata.csv",
+             "parameters": {"pred_components": 1, "use_fc_threshold": False}}
+    step["tool_parameters"] = {tool: outer}
+    before = copy.deepcopy(step)
+    effective = _statistical_tool_parameters(step, tool)
+    assert all(effective[name] == outer[name] for name in ("input_dir", "output_dir", "metadata_csv"))
+    assert effective["pred_components"] == 1
+    assert effective["use_fc_threshold"] is False
+    assert step == before
+
+
 def test_defers_unknown_matrix_without_inserting_knn_or_mutating_source(tmp_path):
     source = _plan(
         _xcms(),

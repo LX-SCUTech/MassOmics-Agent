@@ -603,6 +603,10 @@ def _module_selection_errors(plan: dict[str, Any]) -> list[dict[str, Any]]:
     errors: list[dict[str, Any]] = []
     feature_tools: list[tuple[dict[str, Any], str]] = []
     pre_statistics_tools: list[tuple[dict[str, Any], str]] = []
+    restricted_module_tools: dict[str, list[tuple[dict[str, Any], str]]] = {
+        "00_data_conversion": [],
+        "03_statistics": [],
+    }
     submodule_tools: dict[str, list[tuple[dict[str, Any], str, dict[str, Any]]]] = {}
     unprepared_outputs: dict[str, bool] = {}
     for step in plan.get("steps", []):
@@ -632,6 +636,9 @@ def _module_selection_errors(plan: dict[str, Any]) -> list[dict[str, Any]]:
         if declared and inferred and declared != inferred:
             add(f"声明模块 {declared} 与实际模块 {inferred} 不一致。")
         for tool, entry in zip(tools, entries):
+            module = _module_for_entry(entry)
+            if module in restricted_module_tools:
+                restricted_module_tools[module].append((step, tool))
             if entry and entry.get("stage") == "feature_detection":
                 feature_tools.append((step, tool))
             if entry and entry.get("module") == "02_pre_statistics":
@@ -676,6 +683,16 @@ def _module_selection_errors(plan: dict[str, Any]) -> list[dict[str, Any]]:
             "tool": ", ".join(tool for _, tool in pre_statistics_tools),
             "note": "02 统计分析前预处理最多选择一个六步配方。",
         })
+    for module, rows in restricted_module_tools.items():
+        if len(rows) > 1:
+            phase = module[:2]
+            errors.append({
+                "step": rows[1][0].get("step_number"),
+                "status": "error",
+                "type": "module_selection",
+                "tool": ", ".join(tool for _, tool in rows),
+                "note": f"{phase} 阶段只能选择一个工具并执行一次。",
+            })
     for submodule, methods in submodule_tools.items():
         if len(methods) < 2:
             continue
@@ -2049,7 +2066,7 @@ def _explicit_statistical_request_errors(plan: dict) -> list[dict]:
 
 def _metadata_role_errors(plan: dict, data_profile: dict[str, Any] | None) -> list[dict]:
     """Check the same semantic metadata prerequisites used by B and kNN."""
-    from src.metadata_roles import validate_preprocessing_roles
+    from src.metadata_roles import validate_preprocessing_roles, validate_batch_preprocessing_metadata
     from src.table_contracts import read_table
 
     source = ((data_profile or {}).get("sample_roles") or {}).get("source")
@@ -2057,14 +2074,20 @@ def _metadata_role_errors(plan: dict, data_profile: dict[str, Any] | None) -> li
     for step in plan.get("steps", []):
         for tool in step.get("tools", []):
             entry = type_repair.find_entry(step.get("stage", ""), tool)
-            if not entry or entry.get("keyword") not in {"kNN", "pre_statistics_qc_pipeline"}:
+            if not entry or entry.get("keyword") not in {"kNN", "pre_statistics_qc_pipeline", "pre_statistics_batch_pipeline"}:
                 continue
             parameters = type_repair.step_params(step, entry)
             path = parameters.get("metadata_csv") or source
             if not path or not Path(path).is_file():
                 continue
             try:
-                validate_preprocessing_roles(read_table(path), parameters)
+                role_parameters = ({**parameters, "neighbor_scope": "sample_only"}
+                                   if entry.get("keyword") == "pre_statistics_qc_pipeline" else parameters)
+                metadata = read_table(path)
+                if entry.get("keyword") == "pre_statistics_batch_pipeline":
+                    validate_batch_preprocessing_metadata(metadata, parameters)
+                else:
+                    validate_preprocessing_roles(metadata, role_parameters)
             except ValueError as exc:
                 errors.append({"step": step.get("step_number"), "status": "error",
                                "type": "metadata_role_contract", "tool": tool, "note": str(exc)})
@@ -2143,7 +2166,10 @@ def _presence_count_claim_errors(step: dict, data_profile: dict | None) -> list[
     errors = []
     for tool, values in (step.get('tool_parameters') or {}).items():
         entry = type_repair.find_entry(step.get('stage', ''), tool)
-        if not entry or 'preprocess_feature_matrix' not in entry.get('mcp_tools', []) or not isinstance(values, dict):
+        if not entry or not isinstance(values, dict):
+            continue
+        if not ({'preprocess_feature_matrix', 'pre_statistics_qc_pipeline', 'pre_statistics_batch_pipeline'}
+                & set(entry.get('mcp_tools', []))) or not values.get('presence_filter', True):
             continue
         facts = feature_presence_facts(values, data_profile)
         if facts['scope'] != 'any_group' or not facts['minimum_present']:
@@ -2789,9 +2815,10 @@ def _preprocessing_state_errors(step, data_profile=None, prior_outputs=()):
             guard = preprocessing_state_precondition_issues
         values = _parameter_values_for(step.get("tool_parameters") or {}, entry["keyword"], entry, name) or {}
         facts = bound_preprocessing_state_facts(step, values, data_profile, prior_outputs=prior_outputs)
+        issues = (guard(values, state_facts=facts, tool_name=name) if current_recipe
+                  else guard(values, state_facts=facts))
         errors.extend({**issue, "step": step.get("step_number"), "status": "error",
-                       "type": "data_precondition", "tool": tool}
-                      for issue in guard(values, state_facts=facts))
+                       "type": "data_precondition", "tool": tool} for issue in issues)
     return errors
 
 

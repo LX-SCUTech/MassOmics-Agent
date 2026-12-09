@@ -142,3 +142,34 @@ def test_current_opls_planning_requires_the_actual_explicit_fc_policy(declared):
     errors = validate_tools._statistical_parameter_errors(
         step, {'biological_groups': ['A', 'B']})
     assert any(error.get('parameter') == 'use_fc_threshold' for error in errors) is (declared is None)
+
+
+@pytest.mark.parametrize('tool', ['statistics_supervised_pls_da', 'statistics_supervised_opls_da'])
+def test_supervised_discovery_exposes_every_accepted_option(tool, monkeypatch):
+    from src.tool_catalog import producer_parameter_contracts
+    from src.tool_registry import get_tool_registry
+    from plan import runtime_capabilities
+
+    entry = next(entry for entry in TOOL_CATALOG['tools'] if entry['keyword'] == tool)
+    contract, = producer_parameter_contracts(entry)
+    accepted = validate_tools._supervised_parameter_names(tool)
+    assert set(contract['parameters']) == accepted
+    assert not contract['accepts_extra_parameters']
+    for name, field in contract['parameters'].items():
+        assert field.get('annotation'), name
+        assert 'default' in field, name
+    assert contract['parameters']['pred_components']['default'] == 1
+    assert contract['parameters']['n_permutations']['default'] == 100
+    assert set(contract['reserved_parameters']) == {'input_dir', 'output_dir', 'metadata_csv'}
+    assert contract['conditions']
+    description = get_tool_registry()[tool]['description']
+    assert all('"' + name + '"' in description for name in accepted)
+
+    monkeypatch.setattr(runtime_capabilities, 'inspect_tool', lambda name, **kwargs:
+        runtime_capabilities.Capability(name, 'fixture', None, 'unknown'))
+    planner = Planner.__new__(Planner)
+    planner._data_profile = {'biological_groups': ['A', 'B']}
+    facts = planner._tool_capability_facts(tool)
+    assert facts['nested_defaults']['pred_components'] == 1
+    assert facts['nested_defaults']['n_permutations'] == 100
+    assert set(facts['nested_parameter_contract']['parameters']) == accepted

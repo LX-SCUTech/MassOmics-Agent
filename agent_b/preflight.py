@@ -60,6 +60,9 @@ def _statistical_tool_parameters(step, tool):
         nested = supplied.get("parameters", {})
         if not isinstance(nested, dict):
             raise ValueError("statistical_analysis parameters must be an object")
+        repeated = {"input_dir", "output_dir", "metadata_csv"} & set(nested)
+        if repeated:
+            raise ValueError(f"parameters must not repeat resource fields: {sorted(repeated)}")
         return {**supplied, **nested}
     return supplied
 
@@ -85,6 +88,18 @@ def _validate_preprocessing_roles(steps, catalog, metadata_path):
     for step in steps:
         for tool in step.get("tools") or []:
             entry = index.get((step.get("stage"), tool)) or {}
+            if "pre_statistics_batch_pipeline" in entry.get("mcp_tools", []):
+                from plan.type_repair import step_params
+                from src.metadata_roles import validate_batch_preprocessing_metadata
+
+                parameters = step_params(step, entry)
+                inputs = step.get("input_filename") or []
+                inputs = inputs if isinstance(inputs, list) else [inputs]
+                path = parameters.get("metadata_csv") or (inputs[1] if len(inputs) > 1 else metadata_path)
+                if not path or not Path(path).is_file():
+                    raise ValueError("batch metadata_role_contract: metadata CSV is required before execution")
+                validate_batch_preprocessing_metadata(read_table(path), parameters)
+                continue
             if "pre_statistics_qc_pipeline" in entry.get("mcp_tools", []):
                 from plan.type_repair import step_params
                 from src.metadata_roles import resolve_metadata_roles
@@ -1074,7 +1089,8 @@ def prepare_execution_plan(
                         facts = matrix_measurement_state_facts(
                             table, metadata_path=parameters.get("metadata_csv") or metadata_path,
                             parameters=parameters)
-                issues = pre_statistics_recipe_precondition_issues(parameters, state_facts=facts)
+                issues = pre_statistics_recipe_precondition_issues(
+                    parameters, state_facts=facts, tool_name=entry["mcp_tools"][0])
                 if issues:
                     raise ValueError("preprocessing data_precondition: " + str(issues))
                 continue

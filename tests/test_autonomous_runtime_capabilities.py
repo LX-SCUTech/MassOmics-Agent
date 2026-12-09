@@ -14,12 +14,12 @@ def test_metnormalizer_observed_loadability_uses_production_library_resolution(m
     monkeypatch.setattr(runtime, '_run_metnormalizer_load_probe', run, raising=False)
     if hasattr(runtime, '_metnormalizer_loadability'):
         runtime._metnormalizer_loadability.cache_clear()
-    result = inspect_tool('batch_effect_correction_metnormalizer')
+    result = inspect_tool('MetNormalizer')
     assert result.status == 'available'
     assert result.backend == 'R/MetNormalizer'
     assert result.executable == '/fixture/Rscript'
     assert any('not executed' in r for r in result.reasons)
-    inspect_tool('batch_effect_correction_metnormalizer')
+    inspect_tool('MetNormalizer')
     assert len(calls) == 1
     assert '/fixture/rlib' in calls[0][0][-1]
     assert calls[0][1]['timeout'] <= 15
@@ -39,11 +39,13 @@ def test_metnormalizer_load_probe_timeout_is_unknown_not_success(monkeypatch):
 
 
 def test_absent_conversion_dependencies_are_unavailable(monkeypatch):
+    monkeypatch.setattr("src.platform_utils.resolve_msconvert", lambda: None)
     monkeypatch.setattr("plan.runtime_capabilities.shutil.which", lambda name: None)
     assert inspect_tool("msconvert").status == "unavailable"
 
 
 def test_docker_binary_is_not_vendor_reader_proof(monkeypatch):
+    monkeypatch.setattr("src.platform_utils.resolve_msconvert", lambda: None)
     monkeypatch.setattr("plan.runtime_capabilities.shutil.which", lambda name: "/docker" if name == "docker" else None)
     assert inspect_tool("msconvert").status == "unknown"
 
@@ -67,6 +69,7 @@ def test_new_plan_cannot_send_missing_dependency_to_executor(monkeypatch):
     refresh_tool_decisions(plan)
     plan["method_trace"]["tool_decisions"][0].update(
         decision_reason="Candidate requires supported input and vendor conversion", evidence_sufficiency="limited")
+    monkeypatch.setattr("src.platform_utils.resolve_msconvert", lambda: None)
     monkeypatch.setattr("plan.runtime_capabilities.shutil.which", lambda name: None)
     with pytest.raises(ValueError, match="运行条件"):
         adapt_massomics_plan(plan, data_path="/raw", registry={

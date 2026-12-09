@@ -68,6 +68,7 @@ def build_echarts_option(
     plot_config: dict[str, Any],
 ) -> dict[str, Any]:
     """生成 ECharts option，供前端轻量预览（不依赖 Plotly）。"""
+    x_idx, y_idx = score_component_indices(scores, plot_config)
     language = pl.language_of(plot_config)
     if scores.ndim == 2 and scores.shape[1] == 1 and str(plot_config.get("plot_type") or "").casefold() == "plsda":
         palette = plot_config.get("palette") or {}
@@ -101,8 +102,6 @@ def build_echarts_option(
             "yAxis": {"type": "category", "name": group_axis_title, "data": groups_order},
             "series": series,
         }
-    x_idx, y_idx = score_component_indices(scores, plot_config)
-
     palette = plot_config.get("palette") or {}
     legend_title, color_type = score_color_meta(plot_config)
     ordered_groups: list[str] = []

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -69,6 +70,14 @@ def _plot_path(output_dir: str, filename: str) -> Path:
 
 def register_statistics(mcp) -> list[str]:
     """把 03 独立方法注册到给定 FastMCP 实例，返回注册的工具名。"""
+    from src.tool_catalog import CATALOG_ENTRIES, producer_parameter_contracts
+
+    supervised_contracts = {
+        entry["keyword"]: "\nparameters 内层选项（名称、类型、默认值与适用条件；资源字段只在外层声明）："
+        + json.dumps(producer_parameter_contracts(entry), ensure_ascii=False)
+        for entry in CATALOG_ENTRIES
+        if entry["keyword"] in {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}
+    }
 
     @mcp.tool(
         name="statistics_univariate_two_group",
@@ -355,7 +364,7 @@ def register_statistics(mcp) -> list[str]:
     03 PLS-DA：调用真实 R/ropls 适配器 run_pls_da；参数对象会由适配器逐项校验。
     支持多类别 PLS2。折内验证仅在 validation_scope='fold_preprocessing' 时启用，
     使用已有训练范围内重拟合实现。没有 R/ropls 或成功运行证据时明确失败，
-    不用 Python 模型替代。注册不证明当前环境已有 R/ropls。""",
+    不用 Python 模型替代。注册不证明当前环境已有 R/ropls。""" + supervised_contracts["statistics_supervised_pls_da"],
     )
     async def statistics_supervised_pls_da_tool(
         input_dir: str,
@@ -380,7 +389,7 @@ def register_statistics(mcp) -> list[str]:
         description="""[Category: statistical_analysis]
     03 OPLS-DA：调用真实 R/ropls OPLS-DA 适配器；只接受两组、固定矩阵和固定预测分量。
     不提供折内验证，也不接受 Python 近似模型。额外参数放入 parameters 对象并由适配器
-    校验；R/ropls 运行证据缺失时明确失败。""",
+    校验；R/ropls 运行证据缺失时明确失败。""" + supervised_contracts["statistics_supervised_opls_da"],
     )
     async def statistics_supervised_opls_da_tool(
         input_dir: str,

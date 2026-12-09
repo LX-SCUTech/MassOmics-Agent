@@ -96,3 +96,35 @@ def validate_preprocessing_roles(metadata, parameters=None):
         biological = metadata[sample_col].map(sample_name).map(roles).eq("sample")
         if metadata.loc[biological, "Group"].isna().any():
             raise ValueError("presence_scope=any_group requires nonmissing biological groups")
+
+
+def validate_batch_preprocessing_metadata(metadata, parameters):
+    """Reuse the batch producer's metadata decisions before a matrix exists."""
+    from copy import deepcopy
+    from src.tools.pre_statistics.batch_pipeline import BATCH_ASSUMPTIONS, prepare_batch_recipe
+    from src.tools.pre_statistics._pipeline import _batch_design_precondition
+
+    validate_preprocessing_roles(metadata, {**parameters, "neighbor_scope": "sample_only"})
+    for name in ("batch_column", "batch_effect_evidence"):
+        if not isinstance(parameters.get(name), str) or not parameters[name].strip():
+            raise ValueError(f"{name} is required and must be a non-empty string")
+    if parameters.get("batch_effect_assumption") not in BATCH_ASSUMPTIONS:
+        raise ValueError(f"batch_effect_assumption must be one of {BATCH_ASSUMPTIONS}")
+    if parameters.get("batch_effect_assumption") == "multiplicative" and not (
+        isinstance(parameters.get("group_column"), str) and parameters["group_column"].strip()
+    ):
+        raise ValueError("batch_effect_assumption='multiplicative' requires group_column")
+    roles, sample_column, _ = resolve_metadata_roles(
+        metadata, [], role_column=parameters.get("role_column"))
+    indexed = metadata.copy()
+    indexed[sample_column] = indexed[sample_column].map(sample_name)
+    indexed = indexed.set_index(sample_column)
+    samples = list(indexed.index)
+    context = {"group_column": None, **deepcopy(parameters), "samples": samples,
+               "role_by_col": roles, "effective_parameters": {}}
+    result = prepare_batch_recipe(context, None, samples, indexed, roles)
+    if result.get("blocked"):
+        raise ValueError("batch metadata_precondition: " + result["blocked"]["reason"])
+    design = _batch_design_precondition(context["effective_parameters"]["step2_sample_ids"], context)
+    if design.get("status") == "blocked":
+        raise ValueError("batch metadata_precondition: " + design["reason"])

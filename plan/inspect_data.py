@@ -332,6 +332,9 @@ def quantitative_matrix_facts(data_path: str, metadata_path: str = "") -> dict:
         with open(source, encoding="utf-8-sig", newline="") as stream:
             sample = stream.read(4096)
             stream.seek(0)
+            if not sample.strip():
+                return {"matrix_mapping": {"status": "invalid_input", "source": source,
+                                           "reason": "matrix input is empty or has no header"}}
             sep = "\t" if "\t" in sample.splitlines()[0] else ","
             rows = [row for row in csv.reader(stream, delimiter=sep) if row]
         if len(rows) < 2:
@@ -346,6 +349,9 @@ def quantitative_matrix_facts(data_path: str, metadata_path: str = "") -> dict:
                                        "reason": "explicit matrix_schema required; no unique metadata file"}}
         with open(meta_file, encoding="utf-8-sig", newline="") as stream:
             text = stream.read()
+        if not text.strip():
+            return {"matrix_mapping": {"status": "invalid_input", "source": meta_file,
+                                       "reason": "metadata input is empty or has no header"}}
         sep = "\t" if "\t" in text.splitlines()[0] else ","
         metadata = list(csv.DictReader(text.splitlines(), delimiter=sep))
         sample_keys = [key for key in (metadata[0] if metadata else {})

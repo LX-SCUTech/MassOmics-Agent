@@ -43,26 +43,32 @@ def test_presence_boundary_two_of_three_is_not_point_67(tmp_path):
     (.67, '要求3/3；并不代表至少2/3', True, False),
     (.67, '要求至少在某一等级组内3个重复中检出2个', False, False),
 ])
-def test_presence_count_claim_matches_effective_filter(threshold, rationale, observed, rejected):
+@pytest.mark.parametrize("tool", ["pre_statistics_qc_pipeline", "pre_statistics_batch_pipeline"])
+@pytest.mark.parametrize("presence_filter", [True, False])
+def test_presence_count_claim_matches_effective_filter(threshold, rationale, observed, rejected, tool, presence_filter):
     from copy import deepcopy
     from plan.validate_tools import validate_plan, validate_mcp_plan
 
     plan = {'goal': 'Preserve the declared presence decision', 'steps': [{
-        'step_number': 1, 'stage': 'missing_value_imputation', 'description': 'Matrix preparation',
-        'tools': ['preprocess_feature_matrix'], 'input_filename': 'matrix', 'output_filename': 'prepared',
-        'tool_parameters': {'preprocess_feature_matrix': {'intensity_scale': 'linear',
-                            'min_presence': threshold, 'presence_scope': 'any_group'}},
+        'step_number': 1, 'stage': 'statistical_analysis', 'description': 'Matrix preparation',
+        'tools': [tool], 'input_filename': ['matrix', 'metadata.csv'], 'output_filename': 'prepared',
+        'tool_parameters': {tool: {'contrast_id': 'G',
+                            'min_presence': threshold, 'presence_scope': 'any_group', 'presence_filter': presence_filter}},
         'parameter_evidence': [{'tool': 'Explicit matrix preprocessing', 'parameter': 'min_presence',
                                'value': threshold, 'source_kind': 'inferred', 'source': 'observed sample counts',
                                'rationale': rationale}],
     }]}
+    if tool == "pre_statistics_batch_pipeline":
+        plan['steps'][0]['tool_parameters'][tool].update(
+            batch_column="Batch", group_column="Group", batch_effect_assumption="multiplicative",
+            batch_effect_evidence="observed batch shift")
     before = deepcopy(plan)
     profile = {'stage': 'table', 'biological_groups': ['G'], 'replicates': {
         'status': 'observed' if observed else 'unavailable', 'value': {'G': 3}}}
     for validate in (validate_plan, validate_mcp_plan):
         failures = [row for row in validate(plan, data_profile=profile)
                     if row.get('type') == 'presence_count_claim']
-        assert bool(failures) is rejected
+        assert bool(failures) is (rejected and presence_filter)
     assert plan == before
 
 

@@ -205,7 +205,7 @@ def test_model_type_is_rejected_for_current_entries(tool):
 
 @pytest.mark.parametrize("tool", [PLS, OPLS])
 def test_explicit_invalid_parameters_survive_for_fail_closed_validation(tool):
-    from plan.validate_tools import to_mcp_plan, validate_mcp_plan
+    from plan.validate_tools import UnsupportedToolParameterError, to_mcp_plan, validate_mcp_plan
     parameters = {"contrast_id": "A_vs_B", "ghost": 10}
     source = {"steps": [_stat(1, parameters, tool=tool)]}
     before = deepcopy(source)
@@ -217,13 +217,12 @@ def test_explicit_invalid_parameters_survive_for_fail_closed_validation(tool):
     assert source == before
     assert compile_semantic_plan(compiled) == compiled
 
-    # to_mcp_plan only validates the top-level shape (tools, the executor-bound
-    # input_dir/output_dir/metadata_csv keys and their domains); the scientific
-    # ``parameters`` object is passed through unchanged. It must therefore keep
-    # the illegal nested name verbatim rather than reject or sanitize it.
-    converted = to_mcp_plan(compiled)
-    assert converted["steps"][0]["tools"] == [tool]
-    assert converted["steps"][0]["tool_parameters"] == {tool: {"parameters": parameters}}
+    # Conversion also enforces the adapter's finite nested contract. Reject
+    # the invalid request without changing the compiled scientific decision.
+    compiled_before = deepcopy(compiled)
+    with pytest.raises(UnsupportedToolParameterError, match="unaccepted nested producer parameters.*ghost"):
+        to_mcp_plan(compiled)
+    assert compiled == compiled_before
 
     # The adapters accept **parameters, then enforce FORWARDED_PARAMETERS.
     # Planning must apply that actual finite contract before execution.

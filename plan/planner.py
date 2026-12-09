@@ -1543,12 +1543,19 @@ class Planner:
                 }
             return facts
         if mcp_name in {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}:
+            from src.tool_catalog import producer_parameter_contracts
+            from plan.validate_tools import _find_any_supported
+
+            contract, = producer_parameter_contracts(_find_any_supported(mcp_name))
+            facts["nested_parameter_contract"] = contract
+            facts["nested_defaults"] = {name: spec["default"] for name, spec in contract["parameters"].items()
+                                        if "default" in spec}
             supplied = deepcopy(parameters or {})
             explicit = supplied.get("parameters", {}) if isinstance(supplied, dict) else {}
             if not isinstance(explicit, dict):
                 explicit = {}
             model = "plsda" if mcp_name == "statistics_supervised_pls_da" else "oplsda"
-            effective = {**facts["registered_defaults"], **explicit, "model_type": model}
+            effective = {**facts["nested_defaults"], **explicit, "model_type": model}
             # Both public adapters delegate to the shared ropls capability
             # contract; expose those limits without changing the tool identity.
             facts["conditional_capability"] = capability_contract("statistical_analysis_simca")
@@ -2167,6 +2174,9 @@ class Planner:
     @staticmethod
     def _preprocessing_operation_ctx() -> str:
         return (
+            "固定流程阶段数量约束：00数据转换、01特征提取、02统计前预处理、03统计分析，每阶段只能选择一个工具/处理方式并执行一次；"
+            "仅04结构鉴定和05通路分析允许多个工具对照。合法依赖包括00→01→02→03、01→04、03+04→05；"
+            "01→02是特征提取产物进入统计前预处理的正常依赖，不是重复预处理。02由所选单个完整六步配方脚本一次完成，不拆成多个计划步骤。"
             "当前02已注册两个完整六步脚本（stage=statistical_analysis）："
             "pre_statistics_qc_pipeline(recipe=qc_rlsc_v1)与"
             "pre_statistics_batch_pipeline(recipe=batch_ratio_v1)。"

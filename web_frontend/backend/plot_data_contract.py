@@ -73,6 +73,18 @@ PLOT_DATA_CONTRACT: tuple[PlotDataContract, ...] = (
         "B 不写二部图表，C 从 spectra_motif_scores.csv 派生",
     ),
     PlotDataContract(
+        "feature_group_plot", "derived", ("statistical_analysis_mixomics",),
+        "从已有差异丰度表或 top VIP 矩阵呈现组别值；样本分组依赖 metadata",
+    ),
+    PlotDataContract(
+        "ordered_group_trend", "derived", ("statistical_analysis_mixomics",),
+        "从已有差异丰度表或 top VIP 矩阵呈现有序组别趋势，不新做统计",
+    ),
+    PlotDataContract(
+        "class_subset_bar", "derived", ("molnetenhancer",),
+        "从已有化学类别表计数；仅有特征标识匹配时使用 VIP 或差异表限定子集",
+    ),
+    PlotDataContract(
         "constituent_bar",
         "paper_or_upload",
         ("agent_c.fixtures.duyun_maojian",),
