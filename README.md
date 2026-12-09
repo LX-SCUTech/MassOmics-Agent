@@ -6,7 +6,30 @@ MOA Complete 将三个智能体放在同一仓库：
 - **B 分析执行智能体**：`src/`、`agent_b/`，按 B 的工具目录执行分析，登记产物并写运行摘要。
 - **C 可视化与报告智能体**：`agent_c/`，独立消费计划和 B 结果，生成图、图注、Markdown/PDF 报告。
 
+Agent A 的 `plan/agents/` 包含知识检索、核心规划、独立科学审查及图表报告四个角色，
+由 `plan/orchestrator.py` 统一编排。修订使用 `plan/patch.py` 原子补丁，
+`plan/citations.py` 管理保存到计划与日志的文献引用。默认规划模型为
+`deepseek-reasoner`，输出上限 `32768` tokens、参考资料预算 `120000` 字符；
+分角色配置和兼容模式见 [plan/README.md](plan/README.md)。
+
 ## Python Environment
+
+本机使用独立 Conda 环境 `moa`（`/public/home/luxiang/.conda/envs/moa`）。
+环境定义在根目录 `environment.yml`，包含 Python 3.11、R 4.4、常用分析 R 包与项目 Python 依赖。
+从项目根目录创建及使用：
+
+```bash
+conda env create -f environment.yml
+conda activate moa
+python -m pip check
+python run_web.py --check
+python run_web.py
+```
+
+本机 Conda 命令位于 `/public/software/anaconda3/bin/conda`；如尚未启用 shell 函数，
+先执行 `source /public/software/anaconda3/etc/profile.d/conda.sh`。
+模型凭据仍从本机 `.env` 加载。谱库另行下载，不随 Conda 环境或 Git 仓库分发。
+`environment.yml`、`.codex/TASK.md` 分别记录环境定义与本次配置任务；`.codex/README.md` 说明任务目录用途。
 
 要求 Python >= 3.10。依赖统一声明在 `pyproject.toml`；在专用虚拟环境中从项目根目录安装：
 
@@ -82,8 +105,11 @@ OPLS 通过 `statistical_analysis_simca(model_type="oplsda", comparison_groups=[
 
 `python main.py` 的规划器会列出已安装且文件齐全的 `database_file/*.json` 谱库清单，
 由智能体按离子模式、目标、文献及用户选择设置 `library_match_cosine.reference_path`。
-正离子公共五库清单为 `database_file/public_lcms_positive.json`（NIH、GNPS、MassBank、MassBankEU、ReSpect）。
-需要明确指定时，可在分析要求中提供该清单路径；已有单个MSP/MGF用法仍可用，不全局强制五库。
+本机公开联合谱库清单为 `database_file/public_gnps_massbank_positive.json`、
+`public_gnps_massbank_negative.json` 和 `public_gnps_massbank_any.json`，
+包括 GNPS NIH Round 2 正/负离子谱库及 MassBank 2026.11。
+下载来源、文件校验值和实际谱图数量记录在 `database_file/download_provenance.json`。
+需要明确指定时，可在分析要求中提供相应离子模式的清单路径；已有单个 MSP/MGF 用法仍可用。
 
 清单模式执行严格模式过滤和完全重复谱去重，`top_k` 为联合库全局候选数。
 结果仍为 `library_match_cosine_result.csv`，附 `ref_library/ref_accession/ref_sources`；
@@ -312,3 +338,44 @@ python -m pytest -m integration        # 单独准备依赖和测试资源后运
 ## Web/C compatibility update (2026-11-16)
 
 The updated Web UI uses the existing account authentication and per-account databases. Agent C is shared by CLI and Web. `agent_c/compat/` contains C-only data/knowledge contract compatibility; existing A/B implementation, config.py and deployment configuration remain unchanged. Target `nature_distill` journal export and authentication assets are retained.
+
+### Native msconvert in the local moa environment
+
+This machine also has the official self-contained Linux ProteoWizard
+`4.0.26337-e0e1b9e` distribution in `$CONDA_PREFIX/opt/proteowizard-4.0.26337-e0e1b9e`,
+with a launcher at `$CONDA_PREFIX/bin/msconvert`. Activate `moa` before use.
+It is an external binary installation, not a Conda package; recreating
+`environment.yml` alone does not install it. Its bundled .NET runtime leaves the
+existing Python/R dependency versions unchanged.
+
+MOA resolves native msconvert from `MOA_MSCONVERT_PATH`, the selected Python
+interpreter's directory, the active Conda environment, and PATH. It uses Docker
+when no native executable is found. Native RAW inputs are resolved to actual
+absolute paths because the Thermo reader rejected symbolic-link inputs in this
+verification. A failed conversion is not automatically retried with a different
+backend.
+
+A real Thermo `DY-1-1.raw` conversion preserved 3,646 MS1 and 3,640 MS2 spectra,
+including centroid peak data. **Current downstream limitation:** the installed
+`mzR 2.40.0` rejects the generated `MS:1002993` instrument term (Q Exactive Focus).
+Native conversion is verified, but these outputs are not yet accepted by the
+existing mzR/XCMS input path. Do not treat this installation as full-analysis
+acceptance or rerun the failed workflow without resolving that incompatibility.
+Docker is absent; the current user lacks subordinate UID/GID mappings required
+for standard rootless Docker. A Podman probe also reported unsupported overlay
+storage on the home filesystem. No system configuration was changed.
+
+Installation and verification evidence is in
+`outputspace/20261204_170652_852829/`, including the official archive, its SHA256,
+conversion logs, mzML files, regression results and downstream read failure.
+
+
+### RAW conversion before B preprocessing (2026-12-07)
+
+The public registry now contains two conversion tools plus the existing 26 five-module
+B tools: `convert_raw_to_mzml_msconvert` and `convert_raw_to_mzml_ThermoRawFileParser`.
+RAW input goes through `00_data_conversion` before `01_ms_preprocessing`; existing mzML
+skips conversion. The current OpenMS pipeline also starts from mzML and exports MGF
+inside its processing chain. To preserve its required profile input, use converter
+option `peak_picking=false`. Conversion failures and incomplete mzML now raise errors;
+existing target outputs are protected. Other retired B tools remain unregistered.

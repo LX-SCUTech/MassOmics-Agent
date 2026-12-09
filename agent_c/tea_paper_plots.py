@@ -39,18 +39,14 @@ def _grade_sort_key(label: str) -> int:
 
 
 def _save_fig(fig: plt.Figure, output_path: Path) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    from fontTools.ttLib import TTFont
-    from matplotlib import font_manager
+    from agent_c.plotting.journal_export import export_matplotlib_figure
 
-    font_path = font_manager.findfont(font_manager.FontProperties())
-    with TTFont(font_path, fontNumber=0, lazy=True) as font:
-        pdf_type = 3 if "CFF " in font or "CFF2" in font else 42
-    with matplotlib.rc_context({"svg.fonttype": "none", "pdf.fonttype": pdf_type}):
-        fig.savefig(output_path, dpi=300, bbox_inches="tight", facecolor="white")
-        fig.savefig(output_path.with_suffix(".svg"), bbox_inches="tight", facecolor="white")
-        fig.savefig(output_path.with_suffix(".pdf"), bbox_inches="tight", facecolor="white")
-    plt.close(fig)
+    try:
+        report = export_matplotlib_figure(fig, output_path)
+        if report.get("svg"):
+            output_path.with_suffix(".svg").write_bytes(Path(report["svg"]).read_bytes())
+    finally:
+        plt.close(fig)
 
 
 def _title_from_config(plot_config: dict[str, Any], default: str) -> str:

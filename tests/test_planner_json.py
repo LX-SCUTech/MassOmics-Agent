@@ -63,14 +63,15 @@ def test_chat_json_reports_exhausted_parse_retries():
         planner._chat_json("prompt")
 
 
-def test_chat_json_falls_back_when_provider_rejects_response_format():
+def test_chat_json_propagates_unsupported_provider_without_downgrading():
     planner = object.__new__(Planner)
     completions = _RejectingResponseFormatCompletions(['{"goal": "fallback"}'])
     planner.client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
 
-    assert planner._chat_json("prompt") == {"goal": "fallback"}
-    assert len(completions.calls) == 2
-    assert "response_format" not in completions.calls[1]
+    with pytest.raises(ValueError, match='unsupported parameter: response_format'):
+        planner._chat_json("prompt")
+    assert len(completions.calls) == 1
+    assert completions.calls[0]['response_format'] == {'type': 'json_object'}
 
 
 def test_planning_model_is_separate_and_actual_response_model_is_audited(monkeypatch):
@@ -110,7 +111,7 @@ def test_model_specific_thinking_budget_is_sent_and_audited_without_truncating_a
     assert planner._chat_json('test') == {'ok': True}
     call = planner.client.chat.completions.calls[0]
     assert call['extra_body'] == options
-    assert 'max_tokens' not in call
+    assert call['max_tokens'] == cfg.MOA_PLANNING_MAX_TOKENS
     assert planner.prompt_audit[0]['request_parameters']['extra_body'] == options
     call['extra_body']['thinking_budget'] = 1
     assert options['thinking_budget'] == 8192
@@ -140,6 +141,22 @@ def test_chat_json_plan_parse_exhaustion_is_controlled():
     assert raised.value.attempts == 3
     assert raised.value.candidate is None
     assert raised.value.violations[0]["type"] == "json_parse"
+
+
+def test_null_steps_is_rejected_within_the_plan_retry_budget():
+    from plan.validate_tools import PlanConstraintError
+
+    planner = _planner(['{"steps": null}'] * 3)
+    planner._data_profile = {"biological_groups": ["A", "B"]}
+    with pytest.raises(PlanConstraintError) as raised:
+        planner._chat_plan("Return a valid plan", phase="initial",
+                           prepare_candidate=lambda raw: planner._build_plan_candidate(raw, phase="initial"))
+
+    assert len(planner.client.chat.completions.calls) == 3
+    assert raised.value.attempts == 3
+    assert raised.value.candidate["steps"] is None
+    assert any(item["type"] == "plan_schema" and item["path"] == "steps"
+               for item in raised.value.violations)
 
 
 def test_sanitize_plan_normalizes_report_field_types():

@@ -44,6 +44,30 @@ def test_score_plot_writes_to_explicit_output(namespace, tmp_path):
         image.verify()
 
 
+def test_web_score_renderer_preserves_explicit_method_and_metadata(tmp_path, monkeypatch):
+    from agent_c.plotting import plot_renderer as shared
+    from web_frontend.backend import plot_renderer as backend
+
+    captured = {}
+    output = tmp_path / "plsda.png"
+    metadata = tmp_path / "metadata.csv"
+
+    def render(**kwargs):
+        captured.update(kwargs)
+        return kwargs["output_path"]
+
+    monkeypatch.setattr(shared, "render_score_plot_png", render)
+    result = backend.render_score_plot_png(
+        scores=np.array([[0.1, -0.3], [-0.2, 0.15]]),
+        groups=["A", "B"], sample_names=["S1", "S2"],
+        axis_names=["PC1", "PC2"], plot_config={"plot_type": "pca"},
+        output_path=output, plot_type="plsda", metadata_csv=metadata,
+    )
+    assert result == output
+    assert captured["plot_type"] == "plsda"
+    assert captured["metadata_csv"] == metadata
+
+
 def test_cli_environment_and_web_session_paths_use_same_roots(tmp_path, monkeypatch):
     import config
     from web_frontend.backend import session_storage

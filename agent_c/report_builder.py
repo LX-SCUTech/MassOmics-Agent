@@ -314,15 +314,20 @@ def build_report_markdown(
     ]
     intro_lines += _analysis_scope_lines(plan, inventory, zh=zh)
 
-    methods_lines = [
-        f"## {'Methods' if not zh else '方法'}",
-        "",
-        (plan.get("tools_required") or "").strip()
-        or ("见方案工作流；本报告不补充未在方案中出现的工具参数。" if zh else "See the planned workflow. No extra tool parameters are invented here."),
-        "",
-    ]
+    from agent_c.report_insights import format_planned_conflict_notes, format_execution_method_table
 
-    workflow_lines = [f"## {'Analysis Workflow' if not zh else '分析流程'}", ""]
+    methods_lines = [f"## {'Methods' if not zh else '方法'}", ""]
+    methods_lines += format_execution_method_table(method_facts or {}, zh=zh)
+
+    if method_facts:
+        conflict_notes = format_planned_conflict_notes(method_facts, zh=zh)
+        if conflict_notes:
+            methods_lines += ["**计划值与实际执行审计的差异（计划不视为已应用）：**" if zh
+                              else "**Planned vs actual execution differences (plan not applied):**", ""]
+            methods_lines += conflict_notes + [""]
+    planned_tools = (plan.get("tools_required") or "").strip()
+
+    workflow_lines = [f"### {'Analysis Workflow' if not zh else '分析流程'}", ""]
     workflow = plan.get("workflow") or []
     if workflow:
         for step in workflow:
@@ -423,39 +428,32 @@ def build_report_markdown(
         figures_lines.append("")
 
     if ff:
-        lines = intro_lines + figures_lines + methods_lines + workflow_lines + results_lines
+        lines = intro_lines + figures_lines + methods_lines + results_lines
     else:
-        lines = intro_lines + methods_lines + workflow_lines + results_lines + figures_lines
+        lines = intro_lines + methods_lines + results_lines + figures_lines
 
     lines += [f"## {'Scientific Interpretation' if not zh else '科学解读'}", ""]
+    planned_lines = ["### " + ("方案中的计划（计划，未证明已执行）" if zh
+                                    else "Planned intent (not proven executed)"), ""]
+    if planned_tools:
+        planned_lines += [planned_tools, ""]
+    planned_lines += workflow_lines
     guide = (plan.get("interpretation_guideline") or "").strip()
     if guide:
-        lines.append("> " + (
+        planned_lines.append("> " + (
             "以下为**方案计划指南（执行前意图）**，不证明已实际应用；实际执行方法与阈值以"
-            "「执行、方法与结果可比性」中的实际方法事实表为准。"
+            "「方法」中的实际方法事实表为准。"
             if zh else
             "The following is the **planned guideline (intent before execution)** and does not prove "
-            "it was applied; see the actual method facts table in the method-comparability section."))
-        lines.append("")
-        lines.append(guide)
-        lines.append("")
-    from agent_c.report_insights import format_planned_conflict_notes, format_execution_method_table
-
-    if method_facts:
-        conflict_notes = format_planned_conflict_notes(method_facts, zh=zh)
-        if conflict_notes:
-            lines.append("**计划值与实际执行审计的差异（计划不视为已应用）：**" if zh
-                         else "**Planned vs actual execution differences (plan not applied):**")
-            lines += conflict_notes
-            lines.append("")
-        method_table = format_execution_method_table(method_facts, zh=zh)
-        if method_table:
-            lines += method_table
+            "it was applied; see the actual method facts table in Methods."))
+        planned_lines.append("")
+        planned_lines.append(guide)
+        planned_lines.append("")
     interps = plan.get("interpretations") or []
     if interps:
-        lines.append("### " + ("方案解读要点（计划，未证明已执行）" if zh
+        planned_lines.append("### " + ("方案解读要点（计划，未证明已执行）" if zh
                                else "Planned interpretation items (not proven executed)"))
-        lines.append("")
+        planned_lines.append("")
         for it in interps:
             if isinstance(it, dict):
                 target = str(it.get("target") or "").strip()
@@ -463,16 +461,16 @@ def build_report_markdown(
                 note = str(it.get("note") or "").strip()
                 body = "；".join(p for p in (criteria, note) if p)
                 if target and body:
-                    lines.append(f"- **{target}**：{body}")
+                    planned_lines.append(f"- **{target}**：{body}")
                 elif body:
-                    lines.append(f"- {body}")
+                    planned_lines.append(f"- {body}")
             else:
-                lines.append(f"- {it}")
-        lines.append("")
+                planned_lines.append(f"- {it}")
+        planned_lines.append("")
     decision = str(rp.get("decision_to_report") or "").strip()
     if decision:
-        lines.append(("**结论导出（方案）**：" if zh else "**Decision to report (plan)**: ") + decision)
-        lines.append("")
+        planned_lines.append(("**结论导出（方案）**：" if zh else "**Decision to report (plan)**: ") + decision)
+        planned_lines.append("")
     lines.append(
         "以下区分方案中的**预期观察**与结果文件中的**可核对事实**。未在结果文件出现的数值一律不写。"
         if zh
@@ -514,6 +512,8 @@ def build_report_markdown(
     lines.append("")
 
     lines += [f"## {'Appendix' if not zh else '附录'}", ""]
+
+    lines += planned_lines
 
     # 质量审计章节（新增）
     quality_audit = _build_quality_audit_section(figures, zh)

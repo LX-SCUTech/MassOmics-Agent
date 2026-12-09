@@ -17,6 +17,11 @@ metadata:
 
 # MetDNA：代谢反应网络递归注释（2019）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`metdna`
 > 版本（文中）：MetDNA（Metabolite annotation and Dysregulated Network Analysis）；文中未写死小版本号
@@ -94,7 +99,7 @@ metadata:
 | 果蝇案例 P 截断 | 通路 | — | FDR 校正 **P < 0.01**；网页示例 Cutoff of P value **0.01** | 该实验，不是通用默认 | literature_example |
 | 通路检验 | 通路 | — | **hypergeometric**；KEGG，**16** 个物种 | MetDNA 自带通路，不是仓库 mummichog | literature_example |
 
-MCP 工具 `metdna_annotation_impl` **只有** `input_dir` / `output_dir`（受限未实现）。上表全部是论文方法参数，不是 MCP 签名里的可调项。
+Python 实现函数 `metdna_annotation_impl` **只有** `input_dir` / `output_dir`（受限未实现）。上表全部是论文方法参数，不是 MCP 签名里的可调项。
 
 ## 模块与参数
 
@@ -116,7 +121,7 @@ MCP 工具 `metdna_annotation_impl` **只有** `input_dir` / `output_dir`（受�
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`metdna_annotation`（`metdna_annotation_impl`，受限未实现）。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`metdna_annotation`（`metdna_annotation_impl`，受限未实现）。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -136,7 +141,7 @@ Agent B 工具：`metdna_annotation`（`metdna_annotation_impl`，受限未实�
 - 来源定位：Methods / data input, seed/neighbor annotation, isotope/adduct scoring, ranking。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/shen-2019-metdna.xml`；SHA-256 `8dc9933da3f3edbfaeff8d601a6a8b3b0da64b84091768b93d46e38909db7b0a`（primary_article）。
 - 仍缺：SI Table5完整加合物名单仍缺；Round3已核主文 p12 QSRR 完整步骤，最终 ntree/mtry 与 KNN k 未报告；当前MCP不能执行上述数值步骤。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`metdna_annotation`（`input_dir`,`output_dir`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`metdna_annotation`（`input_dir`,`output_dir`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

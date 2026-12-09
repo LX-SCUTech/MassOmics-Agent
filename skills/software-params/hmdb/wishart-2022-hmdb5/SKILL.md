@@ -16,6 +16,22 @@ metadata:
 
 # HMDB 5.0：人类代谢组数据库（2022）
 
+## 当前执行接口与历史备份
+
+当前入口仅声明路线；输入/输出资产与资源路径需由本次计划绑定，参数表里的未知值不自动注入。
+
+```yaml
+pathway_enrichment_ora:
+  backend: clusterprofiler
+  database: hmdb
+  parameters: {}
+```
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前 ORA 入口为 `pathway_enrichment_ora`，显式 backend=clusterprofiler、database=hmdb；顶层 input_dir/output_dir，hmdb_pathway_tsv 与统计选项放在 parameters。核对 HMDB/可映射标识，缺少映射不生成假阴性结果。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`hmdb`
 > 版本（文中）：**HMDB 5.0**（https://hmdb.ca）
@@ -96,7 +112,7 @@ MetaboCard：结构 / 名称 / 描述 / ChemFOnt / 反应 / 通路 / MS·GC–MS
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`pathway_analysis_hmdb`（离线 ORA + `database_file/hmdb_pathway.tsv`）。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`pathway_analysis_hmdb`（离线 ORA + `database_file/hmdb_pathway.tsv`）。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -115,7 +131,7 @@ Agent B 工具：`pathway_analysis_hmdb`（离线 ORA + `database_file/hmdb_path
 - 来源定位：HMDB5.0 improvements / metabolite and observable counts; PathBank。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/wishart-2022-hmdb5.xml`；SHA-256 `d23187ab702a74a396668d4e247cc5dcb6d7801b28a55402f3f16f90d664bd5b`（primary_article）。
 - 仍缺：MCP离线PathBank表版本与原文快照需独立记录；不能由数据库规模推导富集阈值。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`pathway_analysis_hmdb`（`input_dir`,`output_dir`,`pvalue_cutoff`,`padj_method`,`qvalue_cutoff`,`min_gs`,`max_gs`,`top_n`,`hmdb_pathway_tsv`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`pathway_analysis_hmdb`（`input_dir`,`output_dir`,`pvalue_cutoff`,`padj_method`,`qvalue_cutoff`,`min_gs`,`max_gs`,`top_n`,`hmdb_pathway_tsv`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

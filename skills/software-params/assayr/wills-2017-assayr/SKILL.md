@@ -16,6 +16,11 @@ metadata:
 
 # AssayR：靶向代谢物与稳定同位素示踪（2017）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`assayr`
 > 版本（文中）：R 包 AssayR（GitLab `jimiwills/assay.R`）；文中未写死小版本号
@@ -93,7 +98,7 @@ config .tsv（化合物名、mz、ppm、同位素开关、RT 窗、Mexican hat �
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`isotope_identification_assayr`。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`isotope_identification_assayr`。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -113,7 +118,7 @@ Agent B 工具：`isotope_identification_assayr`。
 - 来源定位：Config File; Extracted Ion Chromatogram Generation and Peak Detection; Fig.2。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/wills-2017-assayr.xml`；SHA-256 `e4e899234c69c1c45f9981526983218f247d61b1e813263dc1fc8a3fba79a7b6`（primary_article）。
 - 当前边界：Round2已逐格读取Figure2数值；rt.min/rt.max未明确RT单位（min可能是minimum），单位保持unknown，不映射MCP rt_tol秒；mz_tol_ppm10/rt_tol30/c13_max3仍不是论文通用值。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`isotope_identification_assayr`（`input_dir`,`output_dir`,`charge`,`mz_tol_ppm`,`rt_tol`,`corr_threshold`,`config_csv`,`raw_data_dir`,`c13_max`,`n15_max`,`h2_max`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`isotope_identification_assayr`（`input_dir`,`output_dir`,`charge`,`mz_tol_ppm`,`rt_tol`,`corr_threshold`,`config_csv`,`raw_data_dir`,`c13_max`,`n15_max`,`h2_max`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。
@@ -134,7 +139,7 @@ Agent B 工具：`isotope_identification_assayr`。
 | C13/N15/H2 | Glucose6/0/0；Pyruvate3/0/0 | 同初始 | 最大同位素设置，按目标分子式；不是全任务c13_max=3 |
 | interactive | yes | yes | 交互更新RT/seconds/threshold是流程核心 |
 
-本地 `isotope_identification_assayr` 的 `mz_tol_ppm` 若选5须记录图2示例身份与本地算法差异；相关RT/滤波/阈值不能凭同名近似直接映射。
+本地 Python 备份（未注册 MCP）：`isotope_identification_assayr` 的 `mz_tol_ppm` 若选5须记录图2示例身份与本地算法差异；相关RT/滤波/阈值不能凭同名近似直接映射。
 
 ### Round2审核绑定的实际来源字节
 

@@ -16,6 +16,13 @@ metadata:
 
 # MZmine：MZmine 2 模块与对齐（2010）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前完整 MZmine 流程入口为 `ms_preprocessing_mzmine`：顶层 input_dir/output_dir，workflow/export_ms2/gap_filling 等生产者设置放在 parameters；部分算法与版本兼容能力仍须按真实生产者核查。
+
+
 > 类型：`software_params`（单篇文献参数）
 > 软件：`mzmine`
 > 版本（文中）：MZmine 2
@@ -102,8 +109,8 @@ metadata:
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
-| Join aligner | `align_features_mzmine_joint_aligner` |
-| 峰检测模块 | `data_preprocessing_mzmine`（默认legacy为GridMass；official为ADAP/Local minimum组件，不等于2010各模块已验证等价） |
+| Join aligner | Python 备份（未注册 MCP）：`align_features_mzmine_joint_aligner` |
+| 峰检测模块 | Python 备份（未注册 MCP）：`data_preprocessing_mzmine`（默认legacy为GridMass；official为ADAP/Local minimum组件，不等于2010各模块已验证等价） |
 | 签名未在本文出现 | `min_height`, `mz_tolerance`, `min_peak_width`, `max_peak_width`, `smoothing_time`, `smoothing_mz`, `false_positive_ratio`, `ignore_times`, `ms1_noise_level`, `ms2_noise_level`, `align_mz_tol`, `align_rt_tol`, `align_mz_ppm_tol`, `weight_mz`, `weight_rt`, `require_same_charge`, `require_same_id`, `compare_isotope_pattern`, `compare_spectra_similarity` |
 
 ## 参考

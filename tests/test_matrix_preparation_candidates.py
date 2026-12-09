@@ -1,4 +1,14 @@
-"""Host matrix observations are not executable normalization operations."""
+"""Host matrix observations are not executable normalization operations.
+
+These tests exercise the private synthetic-candidate review algorithm in
+``plan.type_repair`` (``normalize_quantitative_matrix`` candidate screening),
+which is generic matrix-catalog logic. The retired public "Internal-standard
+ratio" catalog entry is NOT restored: each test injects one synthetic
+catalog entry purely as input data, and every scientific decision
+(capability gate, source facts, schema resolution, input/downstream
+compatibility) is still computed by the real ``choose_tool`` /
+``evaluate_candidate`` / ``normalization_source_facts`` code.
+"""
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -7,6 +17,36 @@ import pytest
 
 from plan.inspect_data import recommend, statistical_numeric_facts
 from plan import type_repair
+
+
+DISPLAY_NAME = "Internal-standard ratio"
+MCP_TOOL = "normalize_quantitative_matrix"
+
+
+def _catalog_entry():
+    """Synthetic catalog row for the generic matrix-normalization algorithm.
+
+    Fields mirror a real ``src/tool_catalog.json`` entry:
+      stage matrix_normalization; mcp_tools contains the real private-candidate
+      gate marker ``normalize_quantitative_matrix``; primary_input/output are
+      ``quantitative_matrix``; required_parameters are the real call ports.
+    """
+    return {
+        "keyword": DISPLAY_NAME,
+        "stage": "matrix_normalization",
+        "support_status": "supported",
+        "mcp_tools": [MCP_TOOL],
+        "aliases": [],
+        "primary_input": {"parameter": "input_dir", "artifact_type": "quantitative_matrix"},
+        "primary_output": {"parameter": "output_dir", "artifact_type": "quantitative_matrix"},
+        "required_parameters": ["input_dir", "output_dir"],
+    }
+
+
+@pytest.fixture(autouse=True)
+def synthetic_matrix_catalog(monkeypatch):
+    """Inject only the directory lookup; the algorithm itself is untouched."""
+    monkeypatch.setattr(type_repair, "catalog_entries", lambda: [_catalog_entry()])
 
 
 def _source(tmp_path, *, standard=True, quantity="peak_area", scale="linear"):
@@ -26,13 +66,14 @@ def _source(tmp_path, *, standard=True, quantity="peak_area", scale="linear"):
                "input_type": "quantitative_matrix"}
     binding = type_repair.bind_profile_source(str(source), {"quantitative_matrix"}, mapping)
     step = {"step_number": 1, "stage": "matrix_normalization",
-            "tools": ["Internal-standard ratio"], "input_filename": str(source),
-            "output_filename": "ratios", "tool_parameters": {"Internal-standard ratio": {}}}
+            "tools": [DISPLAY_NAME], "input_filename": str(source),
+            "output_filename": "ratios",
+            "tool_parameters": {DISPLAY_NAME: {"method": "internal_standard_ratio"}}}
     return source, mapping, binding, step
 
 
 def _choice(step, bindings, *, steps=None, position=0):
-    return type_repair.choose_tool(steps or [step], position, ["Internal-standard ratio"],
+    return type_repair.choose_tool(steps or [step], position, [DISPLAY_NAME],
                                    source_bindings=bindings)
 
 
@@ -50,7 +91,7 @@ def test_real_declared_linear_standard_remains_available(tmp_path):
     source, _mapping, bindings, step = _source(tmp_path)
     before = source.read_bytes()
     choice = _choice(step, bindings)
-    assert choice["tool"] == "Internal-standard ratio"
+    assert choice["tool"] == DISPLAY_NAME
     assert not choice["requires_source_validation"]
     assert choice["source_facts"]["internal_standard_ids"] == ["IS"]
     assert choice["source_facts"]["quantity"] == "peak_area"
@@ -75,8 +116,9 @@ def test_future_producer_does_not_inherit_unrelated_original_absence_of_standard
         Path(future).mkdir()
         _source(Path(future))
     producer = {"step_number": 1, "stage": "matrix_normalization",
-                "tools": ["Internal-standard ratio"], "input_filename": step["input_filename"],
-                "output_filename": future, "tool_parameters": {}}
+                "tools": [DISPLAY_NAME], "input_filename": step["input_filename"],
+                "output_filename": future,
+                "tool_parameters": {DISPLAY_NAME: {"method": "internal_standard_ratio"}}}
     consumer = {**step, "step_number": 2, "input_filename": future}
     choice = _choice(consumer, bindings, steps=[producer, consumer], position=1)
     assert choice["tool"] is None and choice["status"] == "unresolved"
@@ -93,9 +135,10 @@ def test_multiple_declared_standards_require_an_exact_explicit_choice(tmp_path):
     Path(mapping["source"]).write_text(json.dumps(mapping["matrix_schema"]))
     bindings = type_repair.bind_profile_source(str(source), {"quantitative_matrix"}, mapping)
     assert not _choice(step, bindings)["candidates"]
-    step["tool_parameters"]["Internal-standard ratio"] = {"internal_standard_id": "IS2"}
+    step["tool_parameters"][DISPLAY_NAME] = {"method": "internal_standard_ratio",
+                                             "internal_standard_id": "IS2"}
     choice = _choice(step, bindings)
-    assert choice["tool"] == "Internal-standard ratio"
+    assert choice["tool"] == DISPLAY_NAME
     assert choice["params"]["internal_standard_id"] == "IS2"
 
 
@@ -113,7 +156,7 @@ def test_observed_producer_uses_its_own_schema(tmp_path):
     producer = {**original, "output_filename": alias}
     consumer = {**step, "step_number": 2, "input_filename": alias}
     choice = _choice(consumer, bindings, steps=[producer, consumer], position=1)
-    assert choice["tool"] == "Internal-standard ratio"
+    assert choice["tool"] == DISPLAY_NAME
     assert choice["source_facts"]["internal_standard_ids"] == ["IS"]
 
 
@@ -129,7 +172,8 @@ def test_explicit_conflicting_schema_remains_rejected(tmp_path):
     _source_path, mapping, bindings, step = _source(tmp_path)
     conflicting = deepcopy(mapping["matrix_schema"])
     conflicting["feature_roles"]["IS"] = "measurement"
-    step["tool_parameters"]["Internal-standard ratio"] = {"matrix_schema": conflicting}
+    step["tool_parameters"][DISPLAY_NAME] = {"method": "internal_standard_ratio",
+                                             "matrix_schema": conflicting}
     choice = _choice(step, bindings)
     assert not choice["candidates"]
     assert "MatrixContractError" in " ".join(choice["rejected_reasons"])

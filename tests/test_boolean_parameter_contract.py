@@ -25,8 +25,8 @@ def test_nullable_boolean_keeps_null_and_rejects_fraction():
 
 
 def test_fractional_switch_is_not_replaced_with_default_and_cannot_compile():
-    tool = "feature_filtering_and_missing_value_imputation_knn"
-    step = {"step_number": 4, "stage": "missing_value_imputation", "description": "impute",
+    tool = "pre_statistics_qc_pipeline"
+    step = {"step_number": 4, "stage": "statistical_analysis", "description": "impute",
             "tools": [tool], "input_filename": "features", "output_filename": "imputed",
             "tool_parameters": {tool: {"presence_filter": 0.5, "min_presence": 0.8}}}
     changes = type_repair.sanitize_tool_parameters([step])
@@ -36,8 +36,13 @@ def test_fractional_switch_is_not_replaced_with_default_and_cannot_compile():
         validate_tools.to_mcp_plan({"goal": "impute missing values", "steps": [step]})
 
 
-def test_planner_lists_boolean_type_alongside_switch_name():
+def test_planner_lists_boolean_type_alongside_switch_name(tmp_path):
+    from plan.inspect_data import metadata_facts
+
+    metadata = tmp_path / "metadata.csv"
+    metadata.write_text("Sample,Group,SampleType\nS1,A,sample\nQ1,QC,qc\n")
     planner = object.__new__(Planner)
-    planner._data_profile = {"stage": "table", "kinds": ["feature_table"]}
+    planner._data_profile = {"stage": "table", "kinds": ["table_peak"],
+                             **metadata_facts(str(metadata))}
     context = planner._tool_catalog_ctx()
     assert "presence_filter（类型: boolean" in context

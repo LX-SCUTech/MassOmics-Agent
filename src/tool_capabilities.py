@@ -268,7 +268,15 @@ def statistical_metadata_groups(metadata_path: str) -> tuple[list[str], list[str
     return [group for group, role in zip(groups, roles) if role == "sample"], groups
 
 
-def capability_contract(mcp_tool: str) -> dict:
+def capability_contract(mcp_tool: str, parameters: dict | None = None) -> dict:
+    from src.tool_catalog import CATALOG_ENTRIES, resolve_dispatch_route
+
+    entry = next((entry for entry in CATALOG_ENTRIES if mcp_tool in entry["mcp_tools"]), None)
+    if entry and entry.get("dispatch"):
+        route = resolve_dispatch_route(entry, parameters, strict=False)
+        if route is None:
+            return {}
+        mcp_tool = route["legacy_tool"]
     contracts = {"statistical_analysis_simca": _SIMCA,
                  "molecular_networking_fbmn": {
                      "parameter_semantics": {
@@ -509,13 +517,28 @@ def feature_matrix_chain_issues(steps, data_profile=None) -> list[dict]:
     inputs still undergo the ordinary numerical checks at runtime.
     """
     from src.table_contracts import bound_statistical_numeric_facts, statistical_primary_input
+    from src.tool_catalog import CATALOG_ENTRIES
 
+    recipe_names = {name for entry in CATALOG_ENTRIES if entry.get("module") == "02_pre_statistics"
+                    for name in [entry["keyword"], *entry.get("mcp_tools", []), *entry.get("aliases", [])]}
     issues = []
     prior = {}
     profile = data_profile or {}
     for step in steps or []:
         names = step.get("tools") or []
         parameters = step.get("tool_parameters") or {}
+        # Current recipes bind the primary feature table at input port zero;
+        # their metadata can occupy the second port without obscuring lineage.
+        inputs = step.get("input_filename")
+        source = inputs[0] if isinstance(inputs, list) and inputs else inputs
+        producer = prior.get(source) if isinstance(source, str) else None
+        if (recipe_names.intersection(names) and producer
+                and recipe_names.intersection(producer.get("tools") or [])):
+            issues.append({"step": step.get("step_number"), "status": "error",
+                           "type": "data_precondition", "parameter": "input_filename",
+                           "tool": next(name for name in names if name in recipe_names),
+                           "note": "02_pre_statistics recipes cannot consume another 02 recipe output; "
+                                   "select one complete recipe for the upstream feature table."})
         if step.get("mode", "sequential") == "sequential":
             for position, name in enumerate(names):
                 if name not in {"preprocess_feature_matrix", "Explicit matrix preprocessing"}:
@@ -605,6 +628,20 @@ def preprocessing_state_precondition_issues(parameters=None, *, state_facts=None
                         f"provenance_status={facts.get('provenance_status')}, state_counts={evidence.get('state_counts')}, "
                         f"available_basis={evidence.get('available_basis', ['legacy_finite'])}. "
                         "Unknown is not detected-negative; A must select an applicable scientific operation without silently changing basis or thresholds. KNN preserves finite zeros and cannot guarantee log10 positivity."})
+    return issues
+
+
+
+def pre_statistics_recipe_precondition_issues(parameters=None, *, state_facts=None) -> list[dict]:
+    """Apply current 02 recipes' evidence requirements before tool execution."""
+    parameters = parameters or {}
+    issues = preprocessing_state_precondition_issues(parameters, state_facts=state_facts)
+    basis = parameters.get("missing_value_basis")
+    if parameters.get("missing_value_policy") == "zero_as_missing" and not (
+        isinstance(basis, str) and basis.strip()
+    ):
+        issues.append({"status": "data_precondition", "parameter": "missing_value_basis",
+                       "note": "zero_as_missing requires missing_value_basis evidence or explicit assumption"})
     return issues
 
 
@@ -796,6 +833,18 @@ def statistical_capability_issues(parameters: dict | None, *, group_count: int |
                         ("test_method", "test_methods"), ("effect_size_method", "effect_size_methods")):
         if key in p and p[key] not in _SIMCA[domain]:
             fail(key, f"{key}={p[key]!r} is unsupported; allowed={_SIMCA[domain]}")
+    # The real ropls backend accepts exactly these values; a non-string (e.g. None,
+    # False) is not a legal selector. Omitted keeps its registered default.
+    if "validation_scope" in p:
+        scope = p["validation_scope"]
+        allowed = ropls_validation_scopes()
+        if isinstance(scope, str) and scope in allowed:
+            pass
+        elif not isinstance(scope, str):
+            fail("validation_scope", f"validation_scope={scope!r} is unsupported; "
+                                     f"a string selector is required, allowed={allowed}")
+        else:
+            fail("validation_scope", f"validation_scope={scope!r} is unsupported; allowed={allowed}")
     model = resolve_statistical_model(p, group_count=group_count)
     if p.get("comparison_groups") is not None:
         pair = p["comparison_groups"]
@@ -847,6 +896,12 @@ def statistical_capability_issues(parameters: dict | None, *, group_count: int |
     issues.extend(statistical_data_precondition_issues(p, group_count=group_count,
         numeric_facts=numeric_facts, transform_constraints=transform_constraints))
     return issues
+
+
+def ropls_validation_scopes() -> list[str]:
+    """Read the real R backend's validation_scope domain (its parameter contract)."""
+    from src.tools.statistics.supervised._ropls import _VALIDATION_SCOPES
+    return sorted(_VALIDATION_SCOPES)
 
 
 def require_statistical_capability(parameters: dict | None, *, group_count: int | None = None) -> None:

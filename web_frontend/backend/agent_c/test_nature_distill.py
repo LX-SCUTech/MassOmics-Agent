@@ -210,6 +210,13 @@ class NatureDistillCaptionTest(unittest.TestCase):
             ]
         )
         self.assertNotIn("显著富集", blob)
+        self.assertIn("Manuscript contract", out["error"])
+        self.assertEqual(out["markdown"], "")
+        for key in ("summary", "key_findings", "figure_interpretations", "manuscript_sections"):
+            self.assertNotIn(key, out)
+        self.assertIn("context_snapshot", out)
+        self.assertEqual(out["content_review"]["status"], "partial")
+        self.assertEqual(len(out["model_calls"]), 2)
         user_prompt = mock.think_complete.call_args[0][0][1]["content"]
         self.assertIn("标缺", user_prompt)
 

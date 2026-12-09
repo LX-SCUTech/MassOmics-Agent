@@ -2,7 +2,7 @@
 
 供 M3（工具名解析/存在性校验）、M11（LLM 兜底）使用。数据源：
 - 工具名 + 参数签名 + 默认值：从 FastMCP ToolManager 实际注册表读取（唯一权威来源）；
-- 类别：从 `prompt.py` 静态解析 `_TOOL_CATEGORY_MAP`；缺失时回退 "unknown"（M3 会告警）。
+- 类别：优先从 `tool_catalog.json` 的 stage 定义读取，未登记的旧兼容入口沿用 prompt 映射。
 """
 
 from __future__ import annotations
@@ -56,15 +56,25 @@ def _get_category_map() -> dict[str, str]:
         for node in module.body:
             if not isinstance(node, ast.Assign):
                 continue
-            if any(isinstance(target, ast.Name) and target.id == "_TOOL_CATEGORY_MAP"
+            if any(isinstance(target, ast.Name) and target.id == "_LEGACY_TOOL_CATEGORY_MAP"
                    for target in node.targets):
                 value = ast.literal_eval(node.value)
                 if not isinstance(value, dict):
-                    raise ValueError("_TOOL_CATEGORY_MAP must be a dictionary literal")
+                    raise ValueError("_LEGACY_TOOL_CATEGORY_MAP must be a dictionary literal")
                 _category_cache = {str(name): str(category) for name, category in value.items()}
                 break
         else:
-            raise ValueError(f"_TOOL_CATEGORY_MAP not found in {prompt_path}")
+            raise ValueError(f"_LEGACY_TOOL_CATEGORY_MAP not found in {prompt_path}")
+        from src.tool_catalog import load_tool_catalog
+
+        catalog = load_tool_catalog()
+        stages = catalog["stages"]
+        for entry in catalog["tools"]:
+            if entry["support_status"] != "supported":
+                continue
+            category = stages[entry["stage"]]["mcp_category"]
+            for name in entry["mcp_tools"]:
+                _category_cache[name] = category
     return _category_cache
 
 

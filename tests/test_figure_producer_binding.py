@@ -135,11 +135,54 @@ def test_report_generation_applies_selection_guard_without_an_api(tmp_path):
 
     class Client:
         def think_complete(self, *args, **kwargs):
-            return json.dumps({"summary": "联合筛选得到3个差异特征。", "key_findings": ["VIP-only有3个特征。"]})
+            sections = {key: "Observed evidence." for key in (
+                "abstract", "introduction", "methods", "discussion", "conclusion")}
+            sections["results"] = [{"title": "Observed result", "text": "Observed evidence.",
+                "figure_ids": ["Figure 1"], "evidence_refs": ["figure:Figure 1/data_narrative"]}]
+            return json.dumps({"summary": "联合筛选得到3个差异特征。",
+                "key_findings": ["VIP-only有3个特征。"], "manuscript_sections": sections})
 
-    result = generate_report_insights(plan={}, inventory={"results_dir": str(tmp_path)}, figures=[],
+    result = generate_report_insights(plan={}, inventory={"results_dir": str(tmp_path)},
+                                     figures=[{"figure_id": "Figure 1"}],
                                      use_literature=False, llm_client=Client())
     assert "error" not in result
     assert "最终联合集合 2" in result["summary"]
     assert "abs(difference of transformed means) >= 0.58" in result["markdown"]
     assert result["statistical_selection_corrections"]
+
+
+def test_selection_guard_accepts_separate_threshold_and_joint_counts(tmp_path):
+    facts = _selection(tmp_path)['statistical_selections']
+    facts[0]['differential_statistics']['use_fc_threshold'] = False
+    parsed = {'summary': '仅按VIP≥1.0筛选得到3个特征；联合筛选得到2个特征。'}
+    assert apply_statistical_selection_fallback(parsed, facts) == []
+    parsed = {'summary': 'VIP≥1.0的特征为3个，联合选集包含2个特征。'}
+    assert apply_statistical_selection_fallback(parsed, facts) == []
+
+
+def test_selection_guard_rejects_wrong_joint_count_despite_vip_only_clause(tmp_path):
+    facts = _selection(tmp_path)['statistical_selections']
+    parsed = {'summary': 'VIP-only集合有3个特征；联合筛选得到3个差异特征。'}
+    assert apply_statistical_selection_fallback(parsed, facts)
+
+
+def test_manuscript_distinguishes_statistical_selection_from_heatmap_scope():
+    from agent_c.report_manuscript import validate_sections
+    sections = {key: 'Observed evidence.' for key in ('abstract','introduction','methods','discussion','conclusion')}
+    sections['results'] = [{'title':'Selection and display',
+        'text':'联合选集包含2个特征。热图使用VIP-only集合中的3个特征（图1）。',
+        'figure_ids':['Figure 1'],'evidence_refs':['figure:Figure 1/data_narrative']}]
+    figures = [{'figure_id':'Figure 1','plot_type':'heatmap','selection':'vip_only','n_selected':3}]
+    assert not any('selection_scope' in error for error in validate_sections(sections, figures, {}))
+    sections['results'][0]['text'] = '热图使用联合筛选的3个特征（图1）。'
+    assert any('selection_scope' in error for error in validate_sections(sections, figures, {}))
+
+
+def test_heatmap_pronoun_keeps_previous_selection_claim_in_scope():
+    from agent_c.report_manuscript import validate_sections
+    sections = {key:'Observed evidence.' for key in ('abstract','introduction','methods','discussion','conclusion')}
+    sections['results'] = [{'title':'Selection',
+        'text':'联合筛选得到3个特征。热图展示这些特征的丰度（图1）。',
+        'figure_ids':['Figure 1'],'evidence_refs':['figure:Figure 1/data_narrative']}]
+    figures = [{'figure_id':'Figure 1','selection':'vip_only','n_selected':3}]
+    assert any('selection_scope' in error for error in validate_sections(sections, figures, {}))

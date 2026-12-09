@@ -1,5 +1,4 @@
-"""Registry → A validation → B handoff → real statistical consumer boundary."""
-import asyncio
+"""Current public 02/03 contracts and explicitly isolated Python backup numerics."""
 from copy import deepcopy
 import json
 
@@ -46,7 +45,7 @@ def source(tmp_path):
     return path, metadata, frame, samples
 
 
-def chain(path, output):
+def backup_chain(path, output):
     return {"goal": "Explicit evidence-bound conditional preprocessing and OPLS", "steps": [
         {"step_number": 1, "stage": "missing_value_imputation", "tools": [TOOL],
          "description": "Declared conditional interpretation; not original detection",
@@ -61,32 +60,59 @@ def chain(path, output):
              "pca_sample_scope": "sample_qc", "ncomp_pca": 3}}}]}
 
 
+PUBLIC_TOOL = "pre_statistics_qc_pipeline"
+PUBLIC_PARAMETERS = {"contrast_id": "A_vs_B", "missing_value_policy": "zero_as_missing",
+                     "missing_value_basis": PARAMETERS["missing_value_basis"],
+                     "min_presence": .8, "presence_scope": "any_group"}
+
+
+def public_source(tmp_path):
+    path, meta, frame, samples = source(tmp_path)
+    frame["QC3"] = frame[["QC1", "QC2"]].mean(axis=1)
+    frame.to_csv(path, index=False)
+    metadata = pd.read_csv(meta)
+    metadata.loc[len(metadata)] = {"Sample": "QC3", "Group": "QC", "SampleType": "qc"}
+    # Three real QC samples cover both ends, with no fabricated injection ranking.
+    metadata["InjectionOrder"] = list(range(2, 20)) + [1, 11.5, 20]
+    metadata.to_csv(meta, index=False)
+    return path, meta, frame, samples + ["QC3"]
+
+
+def public_chain(path, output, metadata=None):
+    return {"goal": "One complete QC recipe followed by its scaled PCA consumer", "steps": [
+        {"step_number": 1, "stage": "statistical_analysis", "tools": [PUBLIC_TOOL],
+         "description": "Filter and impute before total-area normalization, log2 and UV scaling",
+         "input_filename": [str(path), str(metadata or "metadata.csv")], "output_filename": str(output),
+         "tool_parameters": {PUBLIC_TOOL: deepcopy(PUBLIC_PARAMETERS)}},
+        {"step_number": 2, "stage": "statistical_analysis", "tools": ["statistics_unsupervised_pca"],
+         "description": "Consume the already scaled model view without preprocessing again",
+         "input_filename": str(output), "output_filename": "statistics",
+         "tool_parameters": {"statistics_unsupervised_pca": {"view": "scaled", "n_components": 2}}}]}
+
+
 def test_registry_type_graph_defaults_and_source_bound_planner(tmp_path):
-    path, meta, _, _ = source(tmp_path)
+    path, meta, _, _ = public_source(tmp_path)
     registry = get_tool_registry()
-    assert registry[TOOL]["category"] == "missing_value_imputation"
-    assert registry[TOOL]["defaults"]["min_presence"] is None
-    assert registry[TOOL]["defaults"]["imputation_method"] == "none"
-    assert registry[TOOL]["defaults"]["normalization_method"] == "none"
-    assert registry["feature_filtering_and_missing_value_imputation_knn"]["defaults"]["min_intensity"] == 1000.
-    assert registry["normalize_quantitative_matrix"]["defaults"]["method"] == "internal_standard_ratio"
-    assert registry["statistical_analysis_simca"]["defaults"]["transform_method"] == "log2p1"
+    assert set(registry) == {name for entry in CATALOG_ENTRIES for name in entry["mcp_tools"]}
+    assert TOOL not in registry and "statistical_analysis_simca" not in registry
+    assert registry[PUBLIC_TOOL]["category"] == "statistical_analysis"
+    assert registry[PUBLIC_TOOL]["defaults"]["min_presence"] == .8
+    assert registry[PUBLIC_TOOL]["defaults"]["presence_basis"] == "legacy_finite"
+    assert registry[PUBLIC_TOOL]["defaults"]["missing_value_policy"] == "preserve_zero"
+    assert registry[PUBLIC_TOOL]["defaults"]["zero_policy"] == "error"
     graph = TypePlanner(CATALOG_ENTRIES)
-    assert "Explicit matrix preprocessing" in graph.available({"feature_table_directory"})
-    assert "Explicit matrix preprocessing" not in graph.available({"quantitative_matrix"})
-    assert "SIMCA" in graph.available({"preprocessed_feature_table_directory"})
+    assert PUBLIC_TOOL in graph.available({"feature_table_directory", "sample_metadata_csv"})
+    assert PUBLIC_TOOL not in graph.available({"quantitative_matrix", "sample_metadata_csv"})
+    assert "statistics_unsupervised_pca" in graph.available({"preprocessed_feature_table_directory"})
     planner = object.__new__(Planner)
     planner._data_profile = {"kinds": ["table_peak"], "biological_groups": ["A", "B"]}
-    facts = planner._tool_capability_facts(TOOL, PARAMETERS)
-    assert not facts["issues"]
-    assert "min_fraction" in facts["conditional_capability"]["imputation_methods"]
-    assert "preprocess_feature_matrix" in planner._tool_catalog_ctx()
+    assert PUBLIC_TOOL in planner._tool_catalog_ctx()
     from src.executor import _assemble_parameters
-    bound = _assemble_parameters(TOOL, {"input_dir": str(path), **PARAMETERS}, registry, str(meta))
+    bound = _assemble_parameters(PUBLIC_TOOL, {"input_dir": str(path), "metadata_csv": str(meta), **PUBLIC_PARAMETERS}, registry, str(meta))
     assert bound["metadata_csv"] == str(meta)
 
 
-def test_planner_receives_distinct_presence_fill_and_missing_reference_semantics():
+def test_python_backup_retains_distinct_presence_fill_and_missing_reference_semantics():
     planner = object.__new__(Planner)
     planner._data_profile = {}
     facts = planner._tool_capability_facts(TOOL, PARAMETERS)["conditional_capability"]
@@ -102,12 +128,12 @@ def test_planner_receives_distinct_presence_fill_and_missing_reference_semantics
     }
 
 
-def test_a_rejects_normalization_before_deferred_knn_without_finite_input(tmp_path):
+def test_python_backup_rejects_normalization_before_deferred_knn_without_finite_input(tmp_path):
     from src.tool_capabilities import feature_matrix_chain_issues
 
     path, meta, _, _ = source(tmp_path)
     knn = "feature_filtering_and_missing_value_imputation_knn"
-    plan = chain(path, tmp_path / "processed")
+    plan = backup_chain(path, tmp_path / "processed")
     step = plan["steps"][0]
     step.update(tools=[TOOL, knn], mode="sequential", selected_output_tool=knn)
     step["tool_parameters"] = {TOOL: {"intensity_scale": "linear",
@@ -117,9 +143,9 @@ def test_a_rejects_normalization_before_deferred_knn_without_finite_input(tmp_pa
         "matrix_numeric_facts": matrix_numeric_facts(path, metadata_path=meta)}
     before = deepcopy(plan)
     assert any("precedes KNN" in issue.get("note", "")
-               for issue in validate_plan(plan, profile))
+               for issue in feature_matrix_chain_issues(plan["steps"], profile))
     assert any("precedes KNN" in issue.get("note", "")
-               for issue in validate_mcp_plan(to_mcp_plan(plan), profile))
+               for issue in feature_matrix_chain_issues(to_mcp_plan(plan)["steps"], profile))
     assert plan == before
     # Unmaterialized peak-extraction output is not evidence of a finite matrix.
     step["input_filename"] = "not_materialized_mzmine_output"
@@ -139,53 +165,66 @@ def test_a_rejects_normalization_before_deferred_knn_without_finite_input(tmp_pa
 
 
 @pytest.mark.parametrize("name", [TOOL, "Explicit matrix preprocessing", "Feature matrix preprocessing", "min-fraction/TIC"])
-def test_compiled_planstep_uses_new_basis_domain_and_keeps_knn_domain(name):
+def test_python_backup_planstep_keeps_distinct_presence_basis_domains(name):
     from plan.schema import PlanStep
     from plan.param_domains import check_param
 
-    parsed = PlanStep.model_validate({"step_number": 1, "stage": "missing_value_imputation",
+    payload = {"step_number": 1, "stage": "missing_value_imputation",
         "description": "independent declared computational presence", "tools": [name],
         "input_filename": "source.csv", "output_filename": "processed",
-        "tool_parameters": {name: deepcopy(PARAMETERS)}})
-    assert parsed.tool_parameters[name]["presence_basis"] == "declared"
+        "tool_parameters": {name: deepcopy(PARAMETERS)}}
+    # Retired aliases have no public domain. The canonical private mathematical
+    # implementation owns declared presence semantics; aliases must not restore it.
+    if name == TOOL:
+        parsed = PlanStep.model_validate(payload)
+        assert parsed.tool_parameters[name]["presence_basis"] == "declared"
+    else:
+        with pytest.raises(ValueError, match="presence_basis"):
+            PlanStep.model_validate(payload)
+    from src.tool_capabilities import feature_matrix_preprocessing_issues
+    assert not feature_matrix_preprocessing_issues(PARAMETERS)
     assert check_param("feature_filtering_and_missing_value_imputation_knn", "presence_basis", "declared")
-    assert check_param(name, "presence_basis", "legacy_finite")
+    assert check_param(TOOL, "presence_basis", "legacy_finite")
 
 
 def test_semantic_mcp_and_b_preflight_preserve_valid_chain_and_reject_invalid_policy(tmp_path):
-    path, meta, _, _ = source(tmp_path)
-    output = tmp_path / "processed"
-    plan = chain(path, output)
+    path, meta, _, _ = public_source(tmp_path)
+    plan = public_chain(path, tmp_path / "processed", meta)
     profile = {"stage": "table", "kinds": ["table_peak"], "biological_groups": ["A", "B"],
-               "matrix_numeric_facts": matrix_numeric_facts(path, metadata_path=meta)}
+               "matrix_numeric_facts": matrix_numeric_facts(path, metadata_path=meta),
+               "sample_roles": {"source": str(meta)}}
     before = deepcopy(plan)
-    assert not [i for i in validate_plan(plan, profile) if i.get("status") == "error"]
+    errors = [i for i in validate_plan(plan, profile) if i.get("status") == "error"]
+    assert not errors, errors
     mcp = to_mcp_plan(plan)
-    assert mcp["steps"][0]["tools"] == [TOOL]
+    assert mcp["steps"][0]["tools"] == [PUBLIC_TOOL]
     assert not [i for i in validate_mcp_plan(mcp, profile) if i.get("status") == "error"]
     execution, changes = prepare_execution_plan(mcp, data_path=str(path), metadata_path=str(meta), data_profile=profile)
-    assert execution["steps"][0]["tool_parameters"][TOOL] == PARAMETERS
+    assert execution["steps"][0]["tool_parameters"][PUBLIC_TOOL] == PUBLIC_PARAMETERS
     assert any(change["type"] == "defer_boundary_check" for change in changes)
     assert plan == before
     invalid = deepcopy(plan)
-    invalid["steps"][0]["tool_parameters"][TOOL]["missing_value_basis"] = None
-    assert any(i.get("type") == "data_precondition" for i in validate_plan(invalid, profile))
-    with pytest.raises(ValueError, match="data_precondition"):
+    invalid["steps"][0]["tool_parameters"][PUBLIC_TOOL]["missing_value_basis"] = None
+    assert any(i.get("status") == "error" for i in validate_plan(invalid, profile))
+    with pytest.raises(ValueError, match="missing_value_basis"):
         prepare_execution_plan(invalid, data_path=str(path), metadata_path=str(meta), data_profile=profile)
-    impossible = deepcopy(plan)
-    impossible["steps"][0]["tool_parameters"][TOOL]["missing_value_policy"] = "preserve_zero"
-    assert any("positivity" in i.get("note", "") for i in validate_mcp_plan(impossible, profile))
-    with pytest.raises(ValueError, match="positivity"):
-        prepare_execution_plan(impossible, data_path=str(path), metadata_path=str(meta), data_profile=profile)
+    for declared_input in (str(tmp_path / "processed"), [str(tmp_path / "processed"), str(meta)]):
+        impossible = deepcopy(plan)
+        impossible["steps"][1] = deepcopy(impossible["steps"][0])
+        impossible["steps"][1].update(step_number=2, input_filename=declared_input, output_filename="twice")
+        assert any(i.get("status") == "error" for i in validate_mcp_plan(impossible, profile))
+        with pytest.raises(ValueError):
+            prepare_execution_plan(impossible, data_path=str(path), metadata_path=str(meta), data_profile=profile)
 
 
-def processed_handoff(tmp_path):
-    from src.mcp_server.server import preprocess_feature_matrix_tool
+def backup_processed_handoff(tmp_path):
+    # Private Python backup: this numerical contract is deliberately not public MCP.
+    from src.tools.shared.preprocessing.feature_matrix import preprocess_feature_matrix_impl
+    from src.mcp_server.server import _format_tool_result
     path, meta, original, samples = source(tmp_path)
     out = tmp_path / "processed"
-    args = prepare_tool_args(TOOL, {"input_dir": str(path), "output_dir": str(out),
-                             "metadata_csv": str(meta), **PARAMETERS}, run_output_dir=str(tmp_path / "run"))
-    structured = json.loads(asyncio.run(preprocess_feature_matrix_tool(**args)))
+    result = preprocess_feature_matrix_impl(input_dir=str(path), output_dir=str(out), metadata_csv=str(meta), **PARAMETERS)
+    structured = json.loads(_format_tool_result(TOOL, [str(out)], extra_metrics=result))
     assert structured["success"] and not structured["errors"]
     manifest = ArtifactManifest()
     manifest.publish(["processed"], producer_stage="missing_value_imputation", tool_name=TOOL,
@@ -207,24 +246,24 @@ def processed_handoff(tmp_path):
     return stats, frame, samples, meta
 
 
-def test_mcp_manifest_bridge_reads_actual_processed_output(tmp_path):
-    processed_handoff(tmp_path)
+def test_python_backup_manifest_bridge_reads_actual_processed_output(tmp_path):
+    backup_processed_handoff(tmp_path)
 
 
 def test_unknown_detected_is_rejected_in_a_b_without_changing_legacy_basis(tmp_path):
     from src.tool_capabilities import capability_contract
 
-    path, meta, _, _ = source(tmp_path)
-    plan = chain(path, tmp_path / "processed")
-    plan["steps"][0]["tool_parameters"][TOOL]["presence_basis"] = "detected"
-    profile = {"kinds": ["table_peak"], "biological_groups": ["A", "B"],
+    path, meta, _, _ = public_source(tmp_path)
+    plan = public_chain(path, tmp_path / "processed", meta)
+    plan["steps"][0]["tool_parameters"][PUBLIC_TOOL]["presence_basis"] = "detected"
+    profile = {"kinds": ["table_peak"], "biological_groups": ["A", "B"], "sample_roles": {"source": str(meta)},
                "matrix_numeric_facts": matrix_numeric_facts(path, metadata_path=meta)}
-    assert any("known biological measurement states" in i.get("note", "")
-               for i in validate_plan(plan, profile))
-    assert any("known biological measurement states" in i.get("note", "")
-               for i in validate_mcp_plan(plan, profile))
-    with pytest.raises(ValueError, match="known biological measurement states"):
+    before = deepcopy(plan)
+    assert any(i.get("status") == "error" for i in validate_plan(plan, profile))
+    assert any(i.get("status") == "error" for i in validate_mcp_plan(plan, profile))
+    with pytest.raises(ValueError):
         prepare_execution_plan(plan, data_path=str(path), metadata_path=str(meta), data_profile=profile)
+    assert plan == before
     legacy = capability_contract("feature_filtering_and_missing_value_imputation_knn")
     assert legacy["presence_basis"] == ["legacy_finite", "detected", "detected_or_gapfilled"]
 
@@ -236,29 +275,29 @@ def test_existing_method_requirements_bind_new_entry_without_inventing_unknown_o
         return {"value": value, "requirement": "required", "evidence_kind": kind,
                 "method_relation": relation, "source_id": source_id, "source_locator": "methods"}
 
-    declarations = {TOOL: {
-        "min_presence": requirement(.8), "imputation_method": requirement("min_fraction"),
-        "min_fraction": requirement(.2), "normalization_method": requirement("total_area"),
+    declarations = {PUBLIC_TOOL: {
+        "min_presence": requirement(.8), "presence_scope": requirement("any_group"),
+        "missing_value_policy": requirement("zero_as_missing"), "contrast_id": requirement("A_vs_B"),
         "imputation_reference_scope": requirement("not_reported", kind="not_reported"),
         "qc_rsd_max": requirement(.3, "later-protocol", "protocol_start", "related_method"),
         "author_peak_identity_map": requirement("unavailable", kind="inferred"),
     }}
     evidence = "```json\n" + json.dumps(declarations) + "\n```"
-    plan = chain("source.csv", "processed")
+    plan = public_chain("source.csv", "processed")
     before = deepcopy(plan["steps"])
     result = inject_skill_parameters(plan, "external-method-evidence", evidence)
     assert len(result["steps"]) == len(before)
     assert result["steps"][0]["tool_parameters"] == before[0]["tool_parameters"]
     records = {r["parameter"]: r for r in result["method_trace"]["method_requirements"]}
-    for name in ("min_presence", "imputation_method", "min_fraction", "normalization_method"):
+    for name in ("min_presence", "presence_scope", "missing_value_policy", "contrast_id"):
         assert records[name]["status"] == "planned" and records[name]["step_number"] == 1
         assert records[name]["source_id"] == "main-paper"
     assert records["imputation_reference_scope"]["status"] == "not_reported"
     assert records["qc_rsd_max"]["status"] == "reference_only"
     assert records["qc_rsd_max"]["source_id"] == "later-protocol"
     assert records["author_peak_identity_map"]["status"] == "unsupported"
-    assert "qc_rsd_max" not in result["steps"][0]["tool_parameters"][TOOL]
-    absent = chain("source.csv", "processed")
+    assert "qc_rsd_max" not in result["steps"][0]["tool_parameters"][PUBLIC_TOOL]
+    absent = public_chain("source.csv", "processed")
     absent["steps"] = absent["steps"][1:]
     omitted = inject_skill_parameters(absent, "external-method-evidence", evidence)
     assert len(omitted["steps"]) == 1
@@ -268,9 +307,9 @@ def test_existing_method_requirements_bind_new_entry_without_inventing_unknown_o
 @pytest.mark.integration
 def test_real_ropls_consumes_preprocessing_once_without_mock_or_skip(tmp_path):
     from src.tools.step8_statistical_analysis import statistical_analysis_simca_impl
-    args, frame, samples, meta = processed_handoff(tmp_path)
+    args, frame, samples, meta = backup_processed_handoff(tmp_path)
     out = tmp_path / "statistics"
-    params = chain("source", "processed")["steps"][1]["tool_parameters"]["statistical_analysis_simca"]
+    params = backup_chain("source", "processed")["steps"][1]["tool_parameters"]["statistical_analysis_simca"]
     statistical_analysis_simca_impl(**args, output_dir=str(out), **params)
     assert (out / "ropls_model.rds").stat().st_size > 0
     canonical = pd.read_csv(out / "_canonical_inputs" / "opls_pca_input.csv").set_index("feature_id")

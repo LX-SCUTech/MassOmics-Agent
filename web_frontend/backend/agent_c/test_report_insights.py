@@ -1,6 +1,8 @@
 """Agent C 报告深度解读单测（不调用真实 LLM）。"""
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -21,10 +23,40 @@ from web_frontend.backend.agent_c.report_insights import (
 from web_frontend.backend.agent_c.session_chat import _use_report_insights, _wants_deep_report
 
 
+def _complete_report_fixture() -> tuple[dict, dict]:
+    """Synthetic supplied figure facts and a complete manuscript; no model call."""
+    observation = "合成图件提供样本概览记录。"
+    figure = {
+        "figure_id": "Figure 1", "plot_type": "pca", "status": "copied_existing",
+        "data_narrative": {"bullets": [observation]},
+    }
+    response = {
+        "summary": "Mock 总结：" + observation,
+        "key_findings": [observation],
+        "figure_interpretations": [{"figure_id": "Figure 1", "what_it_shows": observation,
+                                    "caveats": "仅用于内容合同测试。"}],
+        "manuscript_sections": {
+            "abstract": "本例核对提供的合成样本概览记录。",
+            "introduction": "背景证据未提供。",
+            "methods": "依据提供的合成图件记录整理样本概览。",
+            "results": [{"title": "合成样本概览", "text": observation,
+                         "figure_ids": ["Figure 1"],
+                         "evidence_refs": ["figure:Figure 1/data_narrative"]}],
+            "discussion": "该记录仅用于内容合同测试，未验证科学推论。",
+            "conclusion": "当前内容覆盖提供的合成样本概览记录。",
+        },
+        "analysis_role": "整理已提供的记录。", "scientific_value": "本例不评价科学准确性。",
+        "application_value": "仅用于合同测试。", "limitations": ["仅提供合成图件记录。"],
+        "next_steps": ["另行核验真实样本。"],
+    }
+    return figure, response
+
+
 class ReportInsightsTest(unittest.TestCase):
     def test_should_enable_insights(self) -> None:
         self.assertTrue(should_enable_insights(use_llm=True, repro_recipe_id=None))
-        self.assertFalse(should_enable_insights(use_llm=True, repro_recipe_id="duyun_maojian_fochx_2026"))
+        self.assertTrue(should_enable_insights(use_llm=True, repro_recipe_id="duyun_maojian_fochx_2026"))
+        self.assertFalse(should_enable_insights(use_llm=False, repro_recipe_id="duyun_maojian_fochx_2026"))
         self.assertFalse(should_enable_insights(use_llm=False, repro_recipe_id=None))
 
     def test_wants_deep_report_trigger(self) -> None:
@@ -113,7 +145,7 @@ class ReportInsightsTest(unittest.TestCase):
             )
             self.assertIn("### 未完成图表（方案）", md)
             self.assertIn("enhanced_nodes.csv", md)
-            fig_section = md.split("## 图表")[1].split("## 方法")[0]
+            fig_section = md.split("\n## 图表\n", 1)[1].split("\n## ", 1)[0]
             self.assertEqual(fig_section.count("### Figure"), 2)
             self.assertNotIn("enhanced_nodes", fig_section)
 
@@ -209,24 +241,74 @@ class ReportInsightsTest(unittest.TestCase):
         self.assertIn("## 科学解读", merged)
 
     def test_generate_with_mock_llm(self) -> None:
+        figure, response = _complete_report_fixture()
         mock = MagicMock()
-        mock.think_complete.return_value = """{
-            "summary": "Mock 总结",
-            "key_findings": ["k1"],
-            "analysis_role": "role",
-            "scientific_value": "sci",
-            "application_value": "app",
-            "limitations": ["lim"],
-            "next_steps": ["next"]
-        }"""
-        out = generate_report_insights(
-            plan={"objective": "o"},
-            inventory={"results_dir": str(Path.cwd()), "files": []},
-            figures=[],
-            llm_client=mock,
-        )
+        mock.think_complete.return_value = json.dumps(response, ensure_ascii=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = generate_report_insights(
+                plan={"objective": "合成记录合同测试"},
+                inventory={"results_dir": tmp, "files": []},
+                figures=[figure], llm_client=mock, use_literature=False,
+            )
         self.assertIn("Mock 总结", out.get("markdown") or "")
         self.assertNotIn("error", out)
+        self.assertEqual(out["content_review"]["status"], "pass")
+        self.assertEqual(out["manuscript_sections"], response["manuscript_sections"])
+        self.assertEqual(out["figure_interpretations"], response["figure_interpretations"])
+        self.assertEqual(mock.think_complete.call_count, 1)
+
+    def test_invalid_manuscript_preserves_audit_without_publishing_model_prose(self) -> None:
+        from web_frontend.backend.agent_c.report_insights import figure_interpretations_index
+
+        figure, response = _complete_report_fixture()
+        response["manuscript_sections"]["results"][0]["evidence_refs"] = ["unknown.fact"]
+        response.update(error=None, content_review={"status": "pass"}, markdown="未经校验稿件")
+        mock = MagicMock()
+        mock.think_complete.return_value = json.dumps(response, ensure_ascii=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = generate_report_insights(
+                plan={"objective": "合成记录合同测试"},
+                inventory={"results_dir": tmp, "files": []},
+                figures=[figure], llm_client=mock, use_literature=False,
+            )
+            base = build_report_markdown(
+                plan={"objective": "合成记录合同测试"},
+                inventory={"results_dir": tmp, "files": []}, figures=[], language="zh",
+            )
+        self.assertIn("unknown evidence", out["error"])
+        self.assertEqual(out["markdown"], "")
+        for key in ("summary", "key_findings", "figure_interpretations", "manuscript_sections",
+                    "analysis_role", "scientific_value", "application_value"):
+            self.assertNotIn(key, out)
+        self.assertEqual(out["content_review"]["status"], "partial")
+        self.assertTrue(out["content_review"]["errors"])
+        self.assertIn("context_snapshot", out)
+        self.assertEqual(len(out["model_calls"]), 2)
+        self.assertEqual(len(out["manuscript_reviews"]), 2)
+        self.assertEqual(mock.think_complete.call_count, 2)
+        self.assertEqual(figure_interpretations_index(out), {})
+        self.assertEqual(merge_insights_into_report(base, out["markdown"], zh=True), base)
+
+    def test_invalid_first_draft_can_retry_to_complete_valid_manuscript(self) -> None:
+        figure, response = _complete_report_fixture()
+        mock = MagicMock()
+        mock.think_complete.side_effect = [
+            json.dumps({"summary": "不完整初稿", "key_findings": ["初稿记录"]}, ensure_ascii=False),
+            json.dumps(response, ensure_ascii=False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = generate_report_insights(
+                plan={"objective": "合成记录合同测试"},
+                inventory={"results_dir": tmp, "files": []},
+                figures=[figure], llm_client=mock, use_literature=False,
+            )
+        self.assertNotIn("error", out)
+        self.assertEqual(out["summary"], response["summary"])
+        self.assertEqual(out["content_review"]["status"], "pass")
+        self.assertIn("Mock 总结", out["markdown"])
+        self.assertNotIn("不完整初稿", out["markdown"])
+        self.assertEqual(mock.think_complete.call_count, 2)
+        self.assertEqual(len(out["model_calls"]), 2)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 import builtins
 import importlib
 import io
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -38,3 +40,33 @@ def test_stdio_redirects_and_restores_print(monkeypatch, capsys, raises):
     assert captured.out == ""
     assert captured.err == "tool log\n"
     assert explicit_stream.getvalue() == "explicit\n"
+
+
+def test_stdio_launch_uses_current_environment_and_existing_bootstrap(monkeypatch):
+    from src.platform_utils import mcp_stdio_parameters
+
+    monkeypatch.setattr('shutil.which', lambda name: '/different/environment/bin/python')
+    params = mcp_stdio_parameters('verification', debug=True)
+    assert params['command'] == sys.executable
+    assert Path(params['args'][0]).is_file()
+    assert params['args'][1:] == ['--label', 'verification', '--verbose']
+
+
+def test_bootstrap_import_logs_stay_off_protocol_stdout(monkeypatch, capsys):
+    from src import mcp_stdio_bootstrap
+    from types import SimpleNamespace
+
+    calls = []
+
+    def import_server(name):
+        assert name == 'src.mcp_server.server'
+        print('dependency import log')
+        return SimpleNamespace(_run_stdio_server=lambda: calls.append(sys.stdout))
+
+    monkeypatch.setattr(mcp_stdio_bootstrap.importlib, 'import_module', import_server)
+    original = sys.stdout
+    assert mcp_stdio_bootstrap.main(['--label', 'verification', '--verbose']) == 0
+    assert calls == [original]
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert 'dependency import log' in captured.err

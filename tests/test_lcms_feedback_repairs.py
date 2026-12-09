@@ -132,18 +132,21 @@ def test_explicit_background_subtraction_can_precede_knn_without_recipe(tmp_path
         target / "feature_filtering_and_missing_value_imputation_summary.txt").read_text()
 
 
-def test_selected_candidates_include_original_group_direction_and_stats(tmp_path):
+@pytest.mark.parametrize("input_layout", ["canonical", "ropls"])
+def test_selected_candidates_include_original_group_direction_and_stats(tmp_path, input_layout):
     from agent_c.report_insights import collect_annotation_intersections
     stat = tmp_path / "stats"
     stat.mkdir()
     selected = pd.DataFrame({"Feature": ["001"], "VIP": [1.2], "pvalue": [.01]})
     selected.to_csv(stat / "vip_selected_features.csv", index=False)
-    inputs = stat / "_ropls_inputs"
+    inputs = stat / ("_canonical_inputs" if input_layout == "canonical" else "_ropls_inputs")
     inputs.mkdir()
+    feature_name = "statistical_input_features.csv" if input_layout == "canonical" else "ropls_features.csv"
+    metadata_name = "statistical_input_metadata.csv" if input_layout == "canonical" else "ropls_metadata.csv"
     features = pd.DataFrame({"feature_id": ["001"], "mz": [100], "rt_med": [10],
                              "A1": [3], "B1": [1], "Q1": [100]})
-    features.to_csv(inputs / "ropls_features.csv", index=False)
-    (inputs / "ropls_metadata.csv").write_text(
+    features.to_csv(inputs / feature_name, index=False)
+    (inputs / metadata_name).write_text(
         "Sample,OriginalGroup,Role\nA1,GradeA,sample\nB1,GradeB,sample\nQ1,QC,qc\n")
     candidates = pd.DataFrame({"feature_id": ["001"], "match": ["L-Tyrosine"],
                                "ref_smiles": ["N[C@@H](Cc1ccc(O)cc1)C(O)=O"],
@@ -159,6 +162,9 @@ def test_selected_candidates_include_original_group_direction_and_stats(tmp_path
     assert row["highest_original_group"] == "GradeA"
     assert row["lowest_original_group"] == "GradeB"
     assert "mean_QC" not in row.index
+    assert row["mean_GradeA"] == 3
+    assert row["mean_GradeB"] == 1
+    assert not any(column.endswith(("_x", "_y")) for column in row.index)
     assert row["chemical_class"]
     assert row["precursor_delta_ppm"] == pytest.approx(.5492, rel=.01)
 

@@ -49,6 +49,15 @@ FEATURE_VIEW_KINDS: tuple[str, ...] = (
     "statistics_input",
     "vip_selected",
     "joint_selected",
+    # 五模块视图（契约 §5.2）。附加字段（contrast_id/transform_history/identity_key）
+    # 一律经 ``build_feature_view(extra=...)`` 传入，不新增构造参数。
+    # 这些 kind 不参与 ms1/ms2 唯一计数（见 ``feature_view_counts``）。
+    "preprocessing_linear",        # 02 步骤 3 输出，线性正值
+    "preprocessing_model",         # 02 步骤 5 输出，已 log2 一次
+    "statistics_full",             # 03 全量统计背景
+    "statistics_significant",      # 03 显著子集
+    "annotation_candidates",       # 04 候选长表（extra: identity_key="inchikey27"）
+    "statistics_annotation_join",  # 03+04 关联长表
 )
 
 EVENT_COLUMNS: tuple[str, ...] = (
@@ -699,6 +708,8 @@ def feature_view_counts(views: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
     双视图（full MS1 + paired MS2）不能相加：唯一 MS1 计数只取可确定的 full view；
     存在多个/跨 namespace 的 full view 时返回 unavailable，而不是求和。
+    只有 ``ms1_full`` / ``ms2_paired`` 参与计数；其余 kind（含 §5.2 新 kind）只被忽略，
+    既不累加也不进入 ``ms2_subset_of_full``。``cross_namespace`` 仍按全部视图报告。
     """
     views = list(views or [])
     unique_full, full_status = _unique_view_count(views, "ms1_full")

@@ -1,20 +1,24 @@
 """Default model coverage and the real pairwise input boundary (no model fitting)."""
 from copy import deepcopy
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
 from plan import validate_tools
+from src.run_directories import create_run_directory
 from src.tools import step8_statistical_analysis as s8
 
 
 def _step(number, model, pair=None):
-    params = {"model_type": model, "pred_components": 1,
-              "ortho_components": 0 if model == "plsda" else 1}
+    name = "statistics_supervised_pls_da" if model == "plsda" else "statistics_supervised_opls_da"
+    params = {"pred_components": 1, "use_fc_threshold": False}
+    if model == "oplsda":
+        params["ortho_components"] = 1
     if pair is not None:
         params["comparison_groups"] = pair
     return {"step_number": number, "stage": "statistical_analysis", "mode": "sequential",
-            "tools": ["SIMCA"], "tool_parameters": {"SIMCA": params},
+            "tools": [name], "tool_parameters": {name: {"parameters": params}},
             "input_filename": "normalized", "output_filename": f"model_{number}"}
 
 
@@ -211,7 +215,7 @@ def test_duplicate_missing_and_nested_pairs_are_rejected():
     assert _errors(_plan(base[:-1]))
 
     nested = deepcopy(base)
-    nested[1]["tool_parameters"]["SIMCA"]["comparison_groups"] = [["A", "B"], ["A", "C"]]
+    nested[1]["tool_parameters"]["statistics_supervised_opls_da"]["parameters"]["comparison_groups"] = [["A", "B"], ["A", "C"]]
     errors = _errors(_plan(nested))
     assert errors
     assert any("二维" in row["note"] for row in errors)
@@ -252,7 +256,7 @@ def test_model_reference_draft_or_requirements_cannot_cancel():
 def test_pair_parameters_use_pair_count_in_planning():
     step = _step(1, "oplsda", ["A", "C"])
     assert validate_tools._statistical_parameter_errors(step, {"biological_groups": ["A", "B", "C"]}) == []
-    step["tool_parameters"]["SIMCA"]["comparison_groups"] = ["A", "QC"]
+    step["tool_parameters"]["statistics_supervised_opls_da"]["parameters"]["comparison_groups"] = ["A", "QC"]
     assert validate_tools._statistical_parameter_errors(step, {"biological_groups": ["A", "B", "QC"]})
 
 
@@ -298,17 +302,70 @@ def test_pair_r_input_really_excludes_other_groups_and_controls(tmp_path, input_
 
 
 def test_runtime_dispatch_uses_pair_count_and_filtered_frame(tmp_path, monkeypatch):
+    """Actual public wrapper/adapter/filtering; stubbed R execution proves no fitted values."""
+    import asyncio
+    import json
+    from src.mcp_server.server import mcp
     metadata = _inputs(tmp_path)
+    before = metadata.read_bytes()
+    output = Path(create_run_directory(tmp_path))
     calls = []
     scripts = []
-    monkeypatch.setattr(s8, "_run_r_script_code", lambda script: scripts.append(script) or 0)
+
+    def capture_r_script(script):
+        scripts.append(script)
+        (output / "ropls_plsda.log").write_text("# fixture R execution; exit_code=0\n")
+        (output / "ropls_runtime_info.txt").write_text("ropls_version=fixture-not-a-model-fit\n")
+        return 0
+
+    monkeypatch.setattr(s8, "_run_r_script_code", capture_r_script)
     monkeypatch.setattr(s8, "_complete_ropls_opls_outputs", lambda frame, *a, **kw: calls.append(frame))
-    result = s8.statistical_analysis_simca_impl(str(tmp_path), str(tmp_path / "out"),
-        metadata_csv=str(metadata), model_type="oplsda", comparison_groups=["A", "C"], n_permutations=0,
-        cv_folds=2)
-    assert result["backend"] == "R/ropls"
+    raw = asyncio.run(mcp._tool_manager._tools["statistics_supervised_opls_da"].fn(
+        str(tmp_path), str(output), metadata_csv=str(metadata),
+        parameters={"comparison_groups": ["A", "C"], "n_permutations": 0,
+                    "cv_folds": 2, "use_fc_threshold": False}))
+    result = json.loads(raw)
+    assert result["tool"] == "statistics_supervised_opls_da"
+    assert result["result"]["backend"] == "R/ropls"
     assert calls[0].attrs["sample_columns"] == ["a1", "a2", "c1", "c2"]
     assert "crossvalI = 2," in scripts[0]
+    matrix = pd.read_csv(output / "_canonical_inputs" / "statistical_input_features.csv")
+    roles = pd.read_csv(output / "_canonical_inputs" / "statistical_input_metadata.csv")
+    assert set(matrix.columns) == {"feature_id", "mz", "rt_med", "a1", "a2", "c1", "c2"}
+    assert set(roles.Group) == {"A", "C"}
+    assert metadata.read_bytes() == before
+    audit = json.loads((output / "statistics_supervised_adapter.json").read_text())
+    assert audit["method"] == "oplsda" and audit["comparison_groups"] == ["A", "C"]
+    assert audit["backend_identity"] == "R/ropls"
+
+
+@pytest.mark.parametrize("invalid", [None, ["A", "missing"], ["A", "QC"], ["A", "A"],
+                                     [["A", "B"], ["A", "C"]]])
+def test_current_opls_runtime_rejects_invalid_pair_before_r(tmp_path, monkeypatch, invalid):
+    import asyncio
+    from src.mcp_server.server import mcp
+    metadata = _inputs(tmp_path)
+    monkeypatch.setattr(s8, "_run_r_script_code", lambda *_: pytest.fail("invalid pair must not run R"))
+    output = create_run_directory(tmp_path)
+    with pytest.raises(ValueError):
+        asyncio.run(mcp._tool_manager._tools["statistics_supervised_opls_da"].fn(
+            str(tmp_path), str(output), metadata_csv=str(metadata),
+            parameters={"comparison_groups": invalid, "use_fc_threshold": False}))
+
+
+def test_current_opls_requires_both_declared_groups_in_matrix(tmp_path, monkeypatch):
+    import asyncio
+    from src.mcp_server.server import mcp
+    metadata = _inputs(tmp_path)
+    path = tmp_path / "feature_table.csv"
+    frame = pd.read_csv(path).drop(columns=["c1", "c2"])
+    frame.to_csv(path, index=False)
+    monkeypatch.setattr(s8, "_run_r_script_code", lambda *_: pytest.fail("absent pair samples must not run R"))
+    output = create_run_directory(tmp_path)
+    with pytest.raises(ValueError):
+        asyncio.run(mcp._tool_manager._tools["statistics_supervised_opls_da"].fn(
+            str(tmp_path), str(output), metadata_csv=str(metadata),
+            parameters={"comparison_groups": ["A", "C"], "use_fc_threshold": False}))
 
 
 def test_reserved_controls_are_not_biological_even_when_labelled_sample(tmp_path):
@@ -340,15 +397,67 @@ def test_pair_volcano_is_not_pruned_by_full_group_pls(tmp_path):
     plan = {"steps": [_step(1, "plsda"), _step(2, "oplsda", ["A", "C"])],
             "visualizations": [{"name": "Global volcano", "chart_type": "volcano", "source_step": 1},
                                {"name": "Pair volcano", "chart_type": "volcano", "source_step": 2}]}
+    # Retained private legacy-plan input; public workflow coverage is tested above.
+    for step, model in zip(plan["steps"], ("plsda", "oplsda")):
+        values = step["tool_parameters"][step["tools"][0]]["parameters"]
+        step["tools"] = ["SIMCA"]
+        step["tool_parameters"] = {"SIMCA": {**values, "model_type": model}}
     _prune_inapplicable_visualizations(plan, metadata_path=str(metadata))
     assert [item["source_step"] for item in plan["visualizations"]] == [2]
 
 
-def test_registered_mcp_forwards_pair_selection(monkeypatch):
+def test_registered_mcp_forwards_pair_selection(tmp_path, monkeypatch):
     import asyncio
-    from src.mcp_server import server
+    import json
+    from src.mcp_server.server import mcp
+    from src.tools.statistics.supervised import opls_da
     captured = []
-    monkeypatch.setattr(server, "statistical_analysis_simca_impl", lambda **kw: captured.append(kw))
-    monkeypatch.setattr(server, "_format_tool_result", lambda *a, **kw: kw)
-    asyncio.run(server.statistical_analysis_simca_tool("features", "out", comparison_groups=["A", "C"]))
+    monkeypatch.setattr(opls_da, "run_opls_da", lambda **kw: captured.append(kw) or {"status": "ok"})
+    output = create_run_directory(tmp_path)
+    raw = asyncio.run(mcp._tool_manager._tools["statistics_supervised_opls_da"].fn(
+        str(tmp_path), str(output),
+        parameters={"comparison_groups": ["A", "C"], "use_fc_threshold": False}))
     assert captured[0]["comparison_groups"] == ["A", "C"]
+    assert "model_type" not in captured[0]
+    assert json.loads(raw)["tool"] == "statistics_supervised_opls_da"
+
+
+@pytest.mark.parametrize("alias", ["PLS-DA", "OPLS-DA"])
+def test_current_catalog_aliases_keep_fixed_model_identity(alias):
+    model = "plsda" if alias == "PLS-DA" else "oplsda"
+    step = _step(1, model)
+    old = step["tools"][0]
+    step["tools"] = [alias]
+    step["tool_parameters"] = {alias: step["tool_parameters"][old]}
+    text = "只做PLS-DA" if model == "plsda" else "比较所有生物组的差异"
+    plan = _plan([step], text)
+    assert _errors(plan, ("A", "B")) == []
+    models = validate_tools._statistical_workflow_models(plan, ["A", "B"])
+    assert [(row["model"], row["scope"]) for row in models] == [(model, frozenset({"A", "B"}))]
+    assert "model_type" not in step["tool_parameters"][alias]["parameters"]
+
+
+@pytest.mark.parametrize("invalid", [None, ["A", "missing"], ["A", "QC"], ["A", "A"],
+                                     [["A", "B"], ["A", "C"]]])
+def test_current_opls_rejects_missing_unknown_control_or_nested_pairs(invalid):
+    steps = _full_plan(["A", "B", "C"])
+    options = steps[1]["tool_parameters"]["statistics_supervised_opls_da"]["parameters"]
+    options["comparison_groups"] = invalid
+    assert _errors(_plan(steps))
+
+
+@pytest.mark.parametrize("model", ["plsda", "oplsda"])
+def test_public_model_identity_cannot_be_injected(model):
+    step = _step(1, model)
+    options = step["tool_parameters"][step["tools"][0]]["parameters"]
+    options["model_type"] = "oplsda" if model == "plsda" else "plsda"
+    plan = _plan([step], "不做监督分析")
+    assert _errors(plan, ("A", "B"))
+    assert validate_tools._statistical_parameter_errors(step, {"biological_groups": ["A", "B"]})
+
+
+def test_both_compilation_validators_accept_current_complete_coverage():
+    plan = _plan(_full_plan(["A", "B", "C"]))
+    for validate in (validate_tools.validate_plan, validate_tools.validate_mcp_plan):
+        report = validate(plan, {"biological_groups": ["A", "B", "C"]})
+        assert not [row for row in report if row.get("type") == "default_statistical_workflow"], report

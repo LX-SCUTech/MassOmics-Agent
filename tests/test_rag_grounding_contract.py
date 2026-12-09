@@ -23,8 +23,8 @@ def _reviewed_reground_fixture(tmp_path, *, forged=False, dict_reference=False, 
     response = {}
     planner = Planner(kb, completion=lambda messages: json.dumps(response))
     base = _plan()
-    base.steps[0].tools = ['XCMS-Centwave']
-    base.steps[0].tool_parameters = {'XCMS-Centwave': {'ppm': 15}}
+    base.steps[0].tools = ['ms_preprocessing_xcms']
+    base.steps[0].tool_parameters = {'ms_preprocessing_xcms': {'parameters': {'ppm': 15}}}
     plan = planner.reground(base, base.goal, 'mzML', {'platform': 'lcms'})
     if forged:
         plan.steps[0].evidence_refs.append(plan.steps[0].evidence_refs[0].model_copy(
@@ -64,7 +64,7 @@ def test_reground_does_not_resurrect_sources_after_invalidating_changes(tmp_path
     planner, plan, state, retrieve = _reviewed_reground_fixture(tmp_path)
     state['chunk'] = 'chunk-2'
     if change == 'parameters':
-        next(iter(plan.steps[0].tool_parameters.values()))['ppm'] = 25
+        next(iter(plan.steps[0].tool_parameters.values()))['parameters']['ppm'] = 25
     elif change == 'index':
         planner.kb._retriever = SimpleNamespace(retrieve=retrieve)
     elif change == 'unavailable':
@@ -97,7 +97,7 @@ def test_reground_invalidates_approval_when_source_review_changes_in_place(tmp_p
 def _plan():
     return PlanDocument(goal="LC-MS feature detection", steps=[{
         "step_number": 1, "stage": "feature_detection", "description": "centWave",
-        "tools": ["XCMS"], "tool_parameters": {"XCMS": {"ppm": 15}},
+        "tools": ["ms_preprocessing_xcms"], "tool_parameters": {"ms_preprocessing_xcms": {"parameters": {"ppm": 15}}},
     }])
 
 
@@ -314,8 +314,16 @@ def test_web_uses_shared_generation_and_constraint_check(monkeypatch, tmp_path):
 
     class LLM:
         def think_complete(self, messages, **kwargs):
-            assert "tools contract" in messages[-1]["content"]
-            return '{"goal":"test","steps":[]}'
+            role = kwargs.get("role")
+            if role == "knowledge":
+                return '{"action":"finalize","brief":{}}'
+            if role == "core_planner":
+                assert json.loads(messages[1]["content"])["tool_catalog"] == "tools contract"
+                return '{"goal":"test","steps":[]}'
+            if role == "scientific_reviewer":
+                return '{"verdict":"pass","tool_decisions":[]}'
+            assert role == "visualization_report"
+            return '{}'
 
     _, plan, meta = web.run_massomics_planning(
         user_message="test", goal="test", data_list="mzML", paths={"upload": str(tmp_path)},
@@ -344,17 +352,46 @@ def test_web_and_cli_apply_same_evidence_revision(monkeypatch, tmp_path):
     monkeypatch.setattr(validate_tools, "plan_with_tool_check", lambda planner, kb_path, goal, path, desc, **kw:
                         (planner.generate(path, desc, goal, **kw), []))
     initial = _plan().model_dump()
-    revised = _plan().model_dump()
-    revised["steps"][0]["tool_parameters"]["XCMS"]["ppm"] = 12
-
     class LLM:
         def __init__(self):
-            self.responses = [initial, revised]
             self.prompts = []
+            self.reviews = 0
+            self.generated = False
 
         def think_complete(self, messages, **kwargs):
-            self.prompts.append(messages[-1]["content"])
-            return json.dumps(self.responses.pop(0))
+            role = kwargs.get("role")
+            inputs = json.loads(messages[1]["content"])
+            self.prompts.append((role, inputs))
+            if role == "knowledge":
+                return '{"action":"finalize","brief":{}}'
+            if role == "core_planner" and not self.generated:
+                self.generated = True
+                return json.dumps(initial)
+            if role == "core_planner":
+                assert inputs["scientific_concerns"]
+                return json.dumps({"patch_reason": "Review centWave mass tolerance", "operations": [{
+                    "op": "update_tool_parameters", "step_number": 1,
+                    "tool": "ms_preprocessing_xcms", "set_parameters": {"parameters": {"ppm": 12}},
+                }]})
+            if role == "scientific_reviewer":
+                self.reviews += 1
+                assert inputs["step_evidence"]["1"][0]["chunk_id"] == "chunk-1"
+                if self.reviews == 1:
+                    return json.dumps({"verdict": "revise", "scientific_concerns": [{
+                        "step_number": 1, "field": "tool_parameters", "reason": "Review ppm using evidence",
+                        "suggested_fix": "Set ppm to 12",
+                    }]})
+                from plan.tool_decisions import refresh_tool_decisions
+                payload = inputs["plan"]
+                payload["method_trace"]["tool_decisions"] = []
+                refresh_tool_decisions(payload)
+                rows = payload["method_trace"]["tool_decisions"]
+                for row in rows:
+                    row.update(decision_reason="Use reviewed LC-MS mass tolerance", evidence_sufficiency="limited",
+                               review_reason="Reviewed retrieved centWave evidence", knowledge_refs=["chunk-1"])
+                return json.dumps({"verdict": "pass", "tool_decisions": rows})
+            assert role == "visualization_report"
+            return '{}'
 
     cli_llm = LLM()
     cli = Planner(kb, completion=cli_llm.think_complete)
@@ -364,7 +401,8 @@ def test_web_and_cli_apply_same_evidence_revision(monkeypatch, tmp_path):
         user_message="feature detection", goal="feature detection", data_list="mzML",
         paths={"upload": str(tmp_path)}, registered_tools=[], llm_client=web_llm,
     )
-    assert len(cli_llm.prompts) == len(web_llm.prompts) == 2
-    assert "chunk_id=chunk-1" in web_llm.prompts[1]
-    assert actual["steps"][0]["tool_parameters"] == expected.steps[0].tool_parameters == {"XCMS": {"ppm": 12}}
+    expected_roles = ["knowledge", "core_planner", "scientific_reviewer", "core_planner",
+                      "scientific_reviewer", "visualization_report"]
+    assert [role for role, _ in cli_llm.prompts] == [role for role, _ in web_llm.prompts] == expected_roles
+    assert actual["steps"][0]["tool_parameters"] == expected.steps[0].tool_parameters == {"ms_preprocessing_xcms": {"parameters": {"ppm": 12}}}
     assert actual["steps"][0]["evidence_refs"] == [r.model_dump() for r in expected.steps[0].evidence_refs]

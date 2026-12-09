@@ -3,6 +3,7 @@ from copy import deepcopy
 
 import pytest
 
+from agent_c.contract import STANDARD_RESULT_FILES
 from agent_c.plan_parser import parse_plan
 from plan.figure_requirements import (
     FIGURE_CAPABILITIES,
@@ -10,14 +11,20 @@ from plan.figure_requirements import (
     validate_figure_dependencies,
 )
 
+# Current certified B identity is the registered catalog tool itself; the
+# retired SIMCA `model_type` switch must not be used to name a method here.
+TOOLS = {"plsda": "statistics_supervised_pls_da", "oplsda": "statistics_supervised_opls_da"}
+
 
 def _plan(name="OPLS-DA Score Plot", chart="OPLS-DA", model="oplsda"):
+    tool = TOOLS[model]
     return {"goal": "compare HF and controls", "steps": [{
         "step_number": 1, "stage": "statistical_analysis",
-        "tools": ["statistical_analysis_simca"], "output_filename": "statistics",
-        "tool_parameters": {"statistical_analysis_simca": {
-            "model_type": model, "pred_components": 1 if model == "oplsda" else 2,
-            "ortho_components": 1 if model == "oplsda" else 0, "n_permutations": 200}}}],
+        "tools": [tool], "output_filename": "statistics",
+        "tool_parameters": {tool: {"parameters": {
+            "pred_components": 1 if model == "oplsda" else 2,
+            "ortho_components": 1 if model == "oplsda" else 0,
+            "n_permutations": 200}}}}],
         "visualizations": [{"name": name, "chart_type": chart, "source_step": 1,
                             "description": "展示实际模型得分。"}]}
 
@@ -132,7 +139,12 @@ def test_report_semantics_keep_opls_separate_from_pls():
     assert _plot_semantic_key("Figure_1__plsda_plot") == "plsda"
     assert STANDARD_RESULT_FILES["oplsda_scores.csv"] == ("oplsda_scores.csv",)
     assert "oplsda_scores.csv" not in STANDARD_RESULT_FILES["embeddings.csv"]
-    assert STANDARD_RESULT_FILES["oplsda_permutation.csv"] == ("statistical_analysis_simca_permutation.csv",)
+    # Historical compatibility: reports must keep consuming the older
+    # SIMCA-named permutation table. Only the current planning fixture above
+    # moves to statistics_supervised_*; this logical alias is intentionally
+    # NOT renamed to a current tool output filename.
+    assert STANDARD_RESULT_FILES["oplsda_permutation.csv"] == (
+        "statistical_analysis_simca_permutation.csv",)
 
 
 def test_report_hints_count_native_original_row_separately(tmp_path):

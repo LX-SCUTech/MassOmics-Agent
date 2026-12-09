@@ -16,6 +16,11 @@ metadata:
 
 # MS2LDA：无监督提取碎片与中性丢失主题（2016）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`ms2lda`
 > 版本（文中）：Python 实现，含 collapsed Gibbs 与 variational Bayes；MS2LDAvis 浏览
@@ -105,7 +110,7 @@ mzXML（全扫描）+ mzML（碎裂）
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`molecular_networking_ms2lda`。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`molecular_networking_ms2lda`。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -128,7 +133,7 @@ Agent B 工具：`molecular_networking_ms2lda`。
 - 来源定位：Methods / MS2LDA inference; Results / beer and library validation。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/vanderhooft-2016-ms2lda.html`；SHA-256 `3f43d0180e94e8b22f6f9ad7c4d4132d131b2e6a0e0707f60b726043f48ec0b6`（primary_article）。
 - 仍缺：SI S1分箱容差/迭代次数/过滤细节未取得；工程min_spectra不源于原文。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`molecular_networking_ms2lda`（`input_mgf`,`output_dir`,`n_motifs`,`fragment_tol`,`min_fragment_intensity`,`n_iterations`,`random_seed`,`use_neutral_losses`,`min_peaks_per_spectrum`,`max_peaks_per_spectrum`,`neutral_loss_tol`,`min_spectra_hard_limit`,`warn_min_spectra`,`auto_annotate`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`molecular_networking_ms2lda`（`input_mgf`,`output_dir`,`n_motifs`,`fragment_tol`,`min_fragment_intensity`,`n_iterations`,`random_seed`,`use_neutral_losses`,`min_peaks_per_spectrum`,`max_peaks_per_spectrum`,`neutral_loss_tol`,`min_spectra_hard_limit`,`warn_min_spectra`,`auto_annotate`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。
@@ -139,6 +144,6 @@ Agent B 工具：`molecular_networking_ms2lda`。
 
 逐项定位与决策：p2全扫描mzXML/碎裂mzML经XCMS/mzMatch及RMassBank配谱，fragment/loss行×spectra列矩阵，强度量化整数counts但量化细节SI S1未知；Python collapsed Gibbs或variational Bayes，输出motifs及各MS1谱主题分配，可解释元素式；MS2LDAvis人工查看degree≥10。p2每啤酒文件300与p3库各500是不同literature_example；90%库匹配对照阈值不是LDA超参；p3啤酒人工注释motifs固定，其它主题继续学习，probability.1为迁移验证口径，覆盖率结果不作目标。p5 DDA已展示，DIA仅在正确把碎片归属MS1时提出可用；PLAGE差异分析是另一步骤。
 
-本地注册molecular_networking_ms2lda只输入MGF、输出目录及工程超参；owner step12_molecular_networking.py用sklearn LatentDirichletAllocation批量VB近似，并用本地丢失字典自动注释，无Gibbs选择与固定motifs迁移机制。因此对当前MCP为component_method；主题数与fragment/loss概念可映射，不能宣称作者推断全等价。.005Da/.01/1000/42/3–100峰/10硬限/20警告只属tool_default，作者值not_reported。annotation_tol和max_annotations_per_motif仅owner参数未注册MCP；原表对应仅为内部实现可能映射，不能通过MCP声明。
+未注册 Python 备份 molecular_networking_ms2lda只输入MGF、输出目录及工程超参；owner step12_molecular_networking.py用sklearn LatentDirichletAllocation批量VB近似，并用本地丢失字典自动注释，无Gibbs选择与固定motifs迁移机制。因此该内部实现仅能作为 component_method 参考；主题数与fragment/loss概念可映射，不能宣称作者推断全等价。.005Da/.01/1000/42/3–100峰/10硬限/20警告只属tool_default，作者值not_reported。annotation_tol和max_annotations_per_motif仅owner参数未注册MCP；原表对应仅为内部实现可能映射，不能通过MCP声明。
 
 本轮来源：/data3/luxiang/Documents/Papers/MS2LDA.pdf；DOI 10.1073/pnas.1608041113；6页；PNAS主文6页，不含独立SI。 SHA-256 8392d72033420d5b3fe9bf7bd4ce52023d2d415e0f8d7063b18f31b7d54df1ca。核查定位：p2 mzXML/mzML/XCMS/mzMatch/RMassBank、fragment+loss计数、Gibbs/VB、300motifs、degree≥10与90%库对照；p3 500motifs、固定啤酒motifs、probability.1；p5 DIA仅提出正确配谱前提。剩余：SI Appendix S1强度整数化/分箱/过滤/迭代细节缺；.005/.01/1000/42/3–100及10/20是本地工程默认；本地sklearn批量VB和字典注释不等于作者全部实现，无fixed motifs/Gibbs选择器。 reference_execution/transfer_evaluation保持unverified；不代表SI全量批准。

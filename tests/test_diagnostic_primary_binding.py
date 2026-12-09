@@ -33,19 +33,19 @@ def _case(tmp_path, *, fault=None):
     logical = str(tmp_path / 'approved_output')
     files = [str(p) for p in (full, ms1, paired)]
     manifest = {'artifacts': [{'logical_name': logical, 'producer_stage': 'feature_detection:2:XCMS',
-        'tool_name': 'data_preprocessing_xcms', 'output_dir': str(root), 'files': files,
+        'tool_name': 'ms_preprocessing_xcms', 'output_dir': str(root), 'files': files,
         'feature_views': [view]}]}
     diagnostic = build_scientific_diagnostic(run_id='r', phase_id='phase_1', artifacts=files,
                                             artifact_manifest=manifest)
     steps = [dict(step_number=2, phase='phase_1', stage='feature_detection',
-                  tools=['data_preprocessing_xcms'], input_filename='converted', output_filename=logical),
-             dict(step_number=3, phase='phase_2', stage='missing_value_imputation',
-                  tools=['feature_filtering_and_missing_value_imputation_knn'], input_filename=logical,
+                  tools=['ms_preprocessing_xcms'], input_filename='converted', output_filename=logical),
+             dict(step_number=3, phase='phase_2', stage='statistical_analysis',
+                  tools=['pre_statistics_qc_pipeline'], input_filename=logical,
                   output_filename='future_imputed', tool_parameters={
-                      'feature_filtering_and_missing_value_imputation_knn': {'impute_missing': True}}),
+                      'pre_statistics_qc_pipeline': {'recipe': 'qc_rlsc_v1', 'knn_neighbors': 5}}),
              dict(step_number=4, phase='phase_2', stage='statistical_analysis',
-                  tools=['statistical_analysis_simca'], input_filename='future_imputed', output_filename='stats',
-                  tool_parameters={'statistical_analysis_simca': {'model_type': 'plsda'}})]
+                  tools=['statistics_supervised_pls_da'], input_filename='future_imputed', output_filename='stats',
+                  tool_parameters={'statistics_supervised_pls_da': {'parameters': {'contrast_id': 'A_vs_B', 'comparison_groups': ['A', 'B']}}})]
     return full, ms1, paired, logical, diagnostic, steps
 
 
@@ -125,7 +125,7 @@ def test_alias_never_combines_unrelated_or_ambiguous_matrices(tmp_path, fault):
 def test_manifest_failure_fact_survives_observation_and_blocks_binding(tmp_path, field, value):
     full, ms1, paired, logical, _, steps = _case(tmp_path)
     manifest = {'artifacts': [{'logical_name': logical, 'output_dir': str(full.parent),
-        'producer_stage': 'feature_detection:2:XCMS', 'tool_name': 'data_preprocessing_xcms',
+        'producer_stage': 'feature_detection:2:XCMS', 'tool_name': 'ms_preprocessing_xcms',
         'files': [str(full), str(ms1), str(paired)], field: value,
         'feature_views': [{'path': str(full), 'kind': 'statistics_input',
             'feature_ids': ['001', '002'], 'sample_ids': ['S1', 'S2'],

@@ -50,6 +50,13 @@ receipts/
 *.swp
 *.swo
 *~
+.codex/
+temporary_script/
+web_frontend/data/userdbs/
+docs/plans/20261205-b-five-module-refactor-execution.md
+docs/plans/20261205-b-five-module-refactor.md
+docs/plans/20261205-b-module-contracts.md
+docs/plans/README.md
 
 # 不上传的内容
 database_file

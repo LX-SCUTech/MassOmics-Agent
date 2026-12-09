@@ -16,6 +16,11 @@ metadata:
 
 # ChemRICH：化学相似性富集（2017）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`chemrich`
 > 版本（文中）：R 包 + web-app（chemrich.fiehnlab.ucdavis.edu）；文中未写死小版本号
@@ -96,7 +101,7 @@ metadata:
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`enrichment_analysis_chemrich`。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`enrichment_analysis_chemrich`。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -119,7 +124,7 @@ Agent B 工具：`enrichment_analysis_chemrich`。
 - 来源定位：Methods / Chemical similarity calculation; enrichment analysis; Fig.3。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/barupal-2017-chemrich.xml`；SHA-256 `4fbc23f9cea761e3ec6a4a2e7c239e7b1d8fbe2435fc4ab2739e6549c43b23f7`（primary_article）。
 - 仍缺：本地分类/指纹来源是否完整与原ChemRICH一致未执行验证；p.adjust未点名BH。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`enrichment_analysis_chemrich`（`input_dir`,`output_dir`,`pvalue_cutoff`,`padj_method`,`min_cluster_size`,`mz_window_da`,`mz_window_ppm`,`category_col`,`use_network_kegg`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`enrichment_analysis_chemrich`（`input_dir`,`output_dir`,`pvalue_cutoff`,`padj_method`,`min_cluster_size`,`mz_window_da`,`mz_window_ppm`,`category_col`,`use_network_kegg`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

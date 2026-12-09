@@ -120,6 +120,7 @@ class MethodTrace(BaseModel):
     """Optional provenance shared by planning, execution, and reporting."""
 
     applied_skill: str | None = None
+    applied_skills: List[str] = Field(default_factory=list)
     tool_decisions: List[Dict[str, Any]] = Field(default_factory=list)
     selection_basis: List[str] = Field(default_factory=list)
     execution_transformations: List[MethodTransformation] = Field(default_factory=list)
@@ -153,6 +154,15 @@ STAGED_EXECUTION_STRATEGY = "staged_autonomous_replanning"
 class PlanStep(BaseModel):
     step_number: int
     stage: str = ""
+    module: Literal[
+        "",
+        "00_data_conversion",
+        "01_ms_preprocessing",
+        "02_pre_statistics",
+        "03_statistics",
+        "04_identification",
+        "05_pathway_enrichment",
+    ] = Field(default="", description="转换前置步骤或五模块归属；与执行 phase 和旧 stage 字段分开")
     phase: str = ""
     description: str
     input_filename: Union[str, List[str]] = ""
@@ -414,6 +424,8 @@ class PlanDocument(BaseModel):
         for s in self.steps:
             md.append(f"### Step {s.step_number}: {s.description}")
             md.append("")
+            if s.module:
+                md.append(f"- **模块**: {s.module}")
             md.append(f"- **输入**: `{s.input_filename or '-'}`")
             md.append(f"- **输出**: `{s.output_filename or '-'}`")
             md.append(f"- **工具**: {', '.join(s.tools) or '-'}")

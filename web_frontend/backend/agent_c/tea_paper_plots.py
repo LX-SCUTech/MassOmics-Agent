@@ -82,12 +82,14 @@ def _panel_letter(ax, letter: str) -> None:
 
 
 def _save_fig(fig: plt.Figure, output_path: Path) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=300, bbox_inches="tight", facecolor="white")
-    if output_path.suffix.lower() == ".png":
-        with plt.rc_context({"svg.fonttype": "none"}):
-            fig.savefig(output_path.with_suffix(".svg"), bbox_inches="tight", facecolor="white")
-    plt.close(fig)
+    from agent_c.plotting.journal_export import export_matplotlib_figure
+
+    try:
+        report = export_matplotlib_figure(fig, output_path)
+        if report.get("svg"):
+            output_path.with_suffix(".svg").write_bytes(Path(report["svg"]).read_bytes())
+    finally:
+        plt.close(fig)
 
 
 def _title_from_config(plot_config: dict[str, Any], default: str) -> str:

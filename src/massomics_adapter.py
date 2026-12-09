@@ -8,12 +8,14 @@ from typing import Any
 
 from src.artifact_manifest import ARTIFACT_URI_PREFIX
 from src.plan_parser import Stage
+from src.module_handoff import (
+    COLLECTION_INPUTS, MATRIX_DERIVED_PARAMETERS, executor_owned_parameters, file_input_parameters,
+)
 from src.tool_catalog import get_catalog_entry
 from src.tool_registry import get_tool_registry
 from plan.param_domains import check_params_against_schema
 
 _MODES = {"sequential", "comparison"}
-_EXECUTOR_OWNED_PARAMETERS = {"output_dir", "metadata_csv"}
 _PLOT_REQUIRED_FIELDS = {
     "volcano": {"x", "y"},
     "scatter": {"x", "y"},
@@ -130,6 +132,32 @@ def _names(value: Any, field: str, step_number: int) -> list[str]:
     return names
 
 
+#: Catalog stage -> five-module label, used only when a step declares no module.
+#: Kept in sync with ``plan.validate_tools._MODULE_BY_STAGE``.
+_MODULE_BY_STAGE = {
+    "data_conversion": "01_ms_preprocessing",
+    "feature_detection": "01_ms_preprocessing",
+    "redundant_filtering": "01_ms_preprocessing",
+    "isotope_analysis": "01_ms_preprocessing",
+    "peak_alignment": "01_ms_preprocessing",
+    "missing_value_imputation": "02_pre_statistics",
+    "batch_correction": "02_pre_statistics",
+    "matrix_normalization": "02_pre_statistics",
+    "statistical_analysis": "03_statistics",
+    "differential_feature_extraction": "03_statistics",
+    "library_matching": "04_identification",
+    "unknown_identification": "04_identification",
+    "network_analysis": "04_identification",
+    "enrichment_analysis": "05_pathway_enrichment",
+    "pathway_analysis": "05_pathway_enrichment",
+}
+
+
+def _entry_module(entry: dict[str, Any]) -> str:
+    """The module a resolved catalog entry belongs to (record module, else stage)."""
+    return str(entry.get("module") or _MODULE_BY_STAGE.get(str(entry.get("stage") or "")) or "")
+
+
 def _resolve_entry(stage: str, keyword: str, step_number: int) -> dict[str, Any]:
     try:
         entry = get_catalog_entry(stage, keyword)
@@ -158,7 +186,11 @@ def adapt_massomics_plan(
     # and callers; do not silently replace it with the live MCP registry.
     registry = get_tool_registry() if registry is None else registry
     from plan.tool_decisions import decision_errors
+    from plan.validate_tools import _module_rules_enabled, _module_selection_errors
+
     errors = decision_errors(document, registry)
+    if _module_rules_enabled(document):
+        errors.extend(_module_selection_errors(document))
     if errors:
         raise ValueError("; ".join(error["note"] for error in errors))
     steps = document["steps"]
@@ -195,8 +227,10 @@ def adapt_massomics_plan(
         entries = [_resolve_entry(stage, keyword, step_number) for keyword in tools]
         if document.get("tool_selection_version"):
             from plan.runtime_capabilities import inspect_tool
-            for entry in entries:
-                capability = inspect_tool(entry["keyword"])
+            for requested, entry in zip(tools, entries):
+                step_parameters = raw_step.get("tool_parameters") or {}
+                capability = inspect_tool(entry["keyword"], parameters=step_parameters.get(
+                    requested, step_parameters.get(entry["keyword"], {})))
                 if capability.status == "unavailable":
                     raise ValueError(f"步骤 {step_number} 的候选运行条件不满足: "
                                      + "; ".join(capability.reasons))
@@ -277,19 +311,34 @@ def adapt_massomics_plan(
             allowed = set(trial_config["candidates"])
             stage_entries = [(requested, entry) for requested, entry in stage_entries
                              if entry["keyword"] in allowed]
+        declared_module = str(raw_step.get("module") or "").strip()
         for tool_index, (requested_keyword, entry) in enumerate(stage_entries):
             keyword = entry["keyword"]
             mcp_tool = entry["mcp_tools"][0]
+            module = declared_module or _entry_module(entry)
             if mcp_tool not in registry:
                 raise ValueError(f"步骤 {step_number} 映射的 MCP 工具未注册: {mcp_tool}")
             configured = tool_parameters.get(requested_keyword, tool_parameters.get(keyword, {}))
             if not isinstance(configured, dict):
                 raise ValueError(f"步骤 {step_number} 工具 {keyword} 的参数必须是对象")
             params = dict(configured)
+            from src.type_planner import effective_entry
+
+            entry = effective_entry(entry, params)
             primary_input = entry["primary_input"]["parameter"]
-            required = list(registry[mcp_tool].get("required", []))
-            forbidden = _EXECUTOR_OWNED_PARAMETERS | {primary_input}
-            forbidden.update(name for name in required if name != "output_dir")
+            required = list(dict.fromkeys([*registry[mcp_tool].get("required", []),
+                                           *entry.get("required_parameters", [])]))
+            file_inputs = file_input_parameters(entry, registry[mcp_tool], params)
+            forbidden = executor_owned_parameters(entry, registry[mcp_tool], params)
+            nested = params.get("parameters") or {}
+            if not isinstance(nested, dict):
+                raise ValueError(f"步骤 {step_number} 的生产者 parameters 必须是对象")
+            missing_science = [name for name in entry.get("parameters_required", []) if name not in nested]
+            if missing_science:
+                raise ValueError(f"步骤 {step_number} 缺少显式科学参数: {missing_science}")
+            if (metadata_path and "metadata_csv" in entry.get("resource_parameters", [])
+                    and "parameters" in registry[mcp_tool].get("params", {})):
+                params["parameters"] = {"metadata_csv": metadata_path, **nested}
             controlled = sorted(forbidden.intersection(params))
             if controlled:
                 raise ValueError(
@@ -322,7 +371,12 @@ def adapt_massomics_plan(
                 source = source_for_input(input_names[0])
             else:
                 raise ValueError(f"步骤 {step_number} 缺少可解析的 input_filename")
-            params[primary_input] = source
+            input_binding = None
+            if primary_input in COLLECTION_INPUTS:
+                input_binding = {"parameter": primary_input, "source": source,
+                                 "requires_rows": "rows" in required}
+            else:
+                params[primary_input] = source
 
             # Bind additional required file inputs from the remaining logical input names.
             # output_dir is executor-owned; metadata_csv is injected from the CLI.
@@ -330,7 +384,7 @@ def adapt_massomics_plan(
                 params.setdefault("metadata_csv", metadata_path)
             remaining_inputs = [name for name in input_names[1:]]
             for required_name in required:
-                if required_name in {primary_input, "output_dir", "metadata_csv"}:
+                if required_name in {primary_input, "output_dir", "metadata_csv"} or required_name not in file_inputs:
                     continue
                 if required_name in params:
                     continue
@@ -340,9 +394,18 @@ def adapt_massomics_plan(
                     )
                 params[required_name] = source_for_input(remaining_inputs.pop(0))
 
+            for endpoint in entry.get("additional_inputs", []):
+                name = endpoint["parameter"]
+                if remaining_inputs and name not in params:
+                    params[name] = source_for_input(remaining_inputs.pop(0))
+            deferred = {primary_input} if input_binding else set()
+            if primary_input == "table":
+                deferred.update(MATRIX_DERIVED_PARAMETERS)
+            elif primary_input == "labels":
+                deferred.add("samples")
             missing_required = [
                 name for name in required
-                if name != "output_dir" and name not in params
+                if name != "output_dir" and name not in params and name not in deferred
                 and "default" not in registry[mcp_tool].get("params", {}).get(name, {})
             ]
             if missing_required:
@@ -380,10 +443,15 @@ def adapt_massomics_plan(
                     "massomics_stage": stage,
                     "massomics_mode": mode,
                     "massomics_tool": keyword,
+                    "module": module,
+                    "module_method": entry.get("entry_kind") == "module_method",
+                    "submodule": str(entry.get("submodule") or ""),
                     "tool_selection_version": int(document.get("tool_selection_version") or 0),
                     "publish_artifacts": list(dict.fromkeys(publish)),
                 },
             ))
+            if input_binding:
+                adapted[-1].extra["module_input_binding"] = input_binding
             if trial_config is not None:
                 adapted[-1].extra["trial"] = {
                     **trial_config,

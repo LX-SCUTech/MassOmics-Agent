@@ -11,11 +11,35 @@ from agent_c.results_inventory import inventory_results
 from src.plot_contract import normalize_visualization_method_identities
 
 
+# The explicit models are the current catalog tools; the retired shared
+# statistical_analysis_simca name is no longer a current auto producer.
+_CURRENT_TOOLS = {
+    "oplsda": "statistics_supervised_opls_da",
+    "plsda": "statistics_supervised_pls_da",
+}
+_AUTO_TOOL = "statistical_analysis_simca"
+
+
 def _plan(model):
+    """Explicit models use their own current tool; auto keeps the legacy/method-unknown boundary.
+
+    The legacy statistical_analysis_simca tool is only kept for the unresolved
+    ``auto`` case: that request must stay method-unknown instead of inventing a
+    current public auto capability.
+    """
+    if model in _CURRENT_TOOLS:
+        tool = _CURRENT_TOOLS[model]
+        return {"goal": "Inspect the declared supervised model", "steps": [{
+            "step_number": 2, "stage": "statistical_analysis",
+            "tools": [tool], "output_filename": "statistics",
+            "tool_parameters": {tool: {"parameters": {"n_permutations": 100}}}}],
+            "visualizations": [{"name": "置换检验图", "chart_type": "scatter", "source_step": 2,
+                                "description": "展示实际模型的置换结果。"}]}
+    assert model == "auto"
     return {"goal": "Inspect the declared supervised model", "steps": [{
         "step_number": 2, "stage": "statistical_analysis",
-        "tools": ["statistical_analysis_simca"], "output_filename": "statistics",
-        "tool_parameters": {"statistical_analysis_simca": {
+        "tools": [_AUTO_TOOL], "output_filename": "statistics",
+        "tool_parameters": {_AUTO_TOOL: {
             "model_type": model, "n_permutations": 100}}}],
         "visualizations": [{"name": "置换检验图", "chart_type": "scatter", "source_step": 2,
                             "description": "展示实际模型的置换结果。"}]}
@@ -82,7 +106,11 @@ def test_runtime_auto_binds_unique_real_audit_and_native_files_without_parameter
     assert job["status"] == "ready"
     assert Path(job["data_dir"]) == tmp_path / "producer_1"
     assert original == before
-    assert original["steps"][0]["tool_parameters"]["statistical_analysis_simca"]["model_type"] == "auto"
+    # The unresolved auto request keeps its legacy parameter dict verbatim;
+    # no current public auto model is fabricated.
+    assert original["steps"][0]["tools"] == [_AUTO_TOOL]
+    assert original["steps"][0]["tool_parameters"][_AUTO_TOOL] == {
+        "model_type": "auto", "n_permutations": 100}
 
 
 @pytest.mark.parametrize("artifact,expected", [("stats_1", "oplsda"), ("stats_2", "plsda")])
@@ -126,8 +154,13 @@ def test_explicit_reverse_method_still_rejects_instead_of_relabelling(tmp_path, 
 
 def test_explicit_statistical_method_cannot_be_overridden_by_runtime_audit(tmp_path):
     inventory = _inventory(tmp_path, ["oplsda"])
+    # The explicit declaration is the current PLS-DA tool, not a retired
+    # model_type switch that C no longer reads from a current producer.
+    plan = _plan("plsda")
+    before = deepcopy(plan)
     with pytest.raises(ValueError, match="身份矛盾"):
-        parse_plan(_plan("plsda"), producer_facts=supervised_producer_facts(inventory))
+        parse_plan(plan, producer_facts=supervised_producer_facts(inventory))
+    assert plan == before
 
 
 def test_same_directory_two_native_models_without_audit_is_ambiguous(tmp_path):
@@ -269,7 +302,9 @@ def test_future_auto_source_keeps_generic_intent_without_accessing_unmaterialize
     plan = _plan("auto")
     plan["steps"][0]["input_filename"] = "future_feature_matrix"
     compiled = normalize_visualization_method_identities(plan)
-    assert compiled["steps"][0]["tool_parameters"]["statistical_analysis_simca"]["model_type"] == "auto"
+    assert compiled["steps"][0]["tools"] == [_AUTO_TOOL]
+    assert compiled["steps"][0]["tool_parameters"][_AUTO_TOOL] == {
+        "model_type": "auto", "n_permutations": 100}
     assert compiled["visualizations"][0]["chart_type"] == "scatter"
     assert compiled["visualizations"][0]["plot_config_hint"]["supervised_view_intent"] == "permutation"
 
@@ -290,8 +325,10 @@ def test_declared_two_method_step_can_bind_one_real_artifact_without_collapsing_
     inventory = _inventory(tmp_path, ["oplsda", "plsda"])
     plan = _plan("oplsda")
     step = plan["steps"][0]
-    step["tools"].append("statistical_analysis_mixomics")
-    step["tool_parameters"]["statistical_analysis_mixomics"] = {"n_permutations": 100}
+    # A second real declared supervised tool keeps both model identities (the
+    # step is not collapsed onto the single model named by the artifact).
+    step["tools"].append(_CURRENT_TOOLS["plsda"])
+    step["tool_parameters"][_CURRENT_TOOLS["plsda"]] = {"parameters": {"n_permutations": 100}}
     plan["visualizations"][0]["plot_config_hint"] = {"source_artifact": "stats_1"}
     facts = supervised_producer_facts(inventory)
     parsed = parse_plan(plan, producer_facts=facts)

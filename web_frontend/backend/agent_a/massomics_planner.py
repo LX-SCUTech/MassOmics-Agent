@@ -142,12 +142,55 @@ def _load_memory(knowledge_policy: str | None = None):
     return Memory(isolated=knowledge_policy_is_generic_only(policy))
 
 
+def _knowledge_audit_snapshot(kb):
+    """Return admitted skill IDs and citation-only retrieval audit metadata."""
+    try:
+        allowed_skills = sorted({str(name) for name in kb.available_skills() if str(name)})
+    except (AttributeError, TypeError, ValueError):
+        allowed_skills = []
+    retrieval_audit = []
+    for row in getattr(kb, "retrieval_audit", []) or []:
+        if not isinstance(row, dict):
+            continue
+        sources = []
+        for source in row.get("sources", []) or []:
+            if not isinstance(source, dict):
+                continue
+            sources.append({key: source[key] for key in (
+                "source_id", "source_path", "chunk_id", "source_type", "evidence_kind", "content_hash"
+            ) if key in source})
+        retrieval_audit.append({key: row[key] for key in ("knowledge_policy", "purpose") if key in row}
+                               | {"sources": sources})
+    return {"allowed_skills": allowed_skills, "retrieval_audit": retrieval_audit}
+
+
+def _completion_adapter(llm_client, *, temperature=0.0):
+    """Create Agent A's role-aware adapter while keeping WebLLMClient the transport owner."""
+    default_temperature = temperature
+    def completion(messages, *, max_tokens=None, temperature=None, model=None, role=None):
+        import config as cfg
+        selected_role = role or "core_planner"
+        settings = cfg.planning_role_config(selected_role)
+        return llm_client.think_complete(
+            messages,
+            temperature=temperature if temperature is not None else default_temperature,
+            max_tokens=settings["max_tokens"] if max_tokens is None else max_tokens,
+            return_metadata=True,
+            model=model or settings["model"],
+            role=selected_role,
+        )
+    return completion
+
+
 def save_knowledge_policy(
     output_dir: Path,
     *,
     knowledge_policy: str | None = None,
     memory_isolated: bool | None = None,
     knowledge_context: dict[str, Any] | None = None,
+    kb: Any = None,
+    allowed_skills: list[str] | None = None,
+    retrieval_audit: list[dict[str, Any]] | None = None,
     analysis_context: str = "expert",
 ) -> Path:
     """Record the active policy for Agent C and the Web review UI."""
@@ -155,6 +198,18 @@ def save_knowledge_policy(
               else normalize_knowledge_policy(knowledge_policy))
     import config as cfg
     context = knowledge_context or cfg.knowledge_context(policy, analysis_context=analysis_context)
+    context = dict(context)
+    snapshot = _knowledge_audit_snapshot(kb) if kb is not None else {}
+    if allowed_skills is not None:
+        snapshot["allowed_skills"] = sorted({str(name) for name in allowed_skills if str(name)})
+    if retrieval_audit is not None:
+        snapshot["retrieval_audit"] = retrieval_audit
+    # Older call sites already pass the plan result's context. Preserve its
+    # knowledge audit fields when serializing that same task record.
+    for key in ("allowed_skills", "retrieval_audit"):
+        if key in context and key not in snapshot:
+            snapshot[key] = context[key]
+    context.update(snapshot)
     policy = context["knowledge_policy"]
     isolated = (knowledge_policy_is_generic_only(policy) if memory_isolated is None
                 else bool(memory_isolated))
@@ -263,14 +318,9 @@ def run_massomics_planning(
     # Web auto-matched application snippets lack an exact reviewed source identity.
     # Generic tasks consume SkillLibrary admission instead of trusting this prose.
     skill_txt = "" if knowledge_policy == "generic_only" else (skill_context or "").strip()
-    if len(skill_txt) > 7000:
-        skill_txt = skill_txt[:7000] + "\n…(skill 已截断)"
     # Reuse CLI's generation, evidence revision and tool/data contract validation.
     # Only the model transport belongs to Web.
-    def completion(messages):
-        return llm_client.think_complete(
-            messages, temperature=temperature, max_tokens=8192,
-        )
+    completion = _completion_adapter(llm_client, temperature=temperature)
 
     planner = Planner(kb, memory=memory, completion=completion, analysis_context=analysis_context)
     data_profile = None
@@ -304,6 +354,8 @@ def run_massomics_planning(
     registered = set(registered_tools)
     tasks = plan_document_to_tasks(plan_dict, paths=paths, registered=registered)
 
+    knowledge_audit = _knowledge_audit_snapshot(kb)
+    kb.knowledge_context = {**dict(getattr(kb, "knowledge_context", {}) or {}), **knowledge_audit}
     meta = {
         "backend": "massomics",
         "knowledge_context": kb.knowledge_context,
@@ -352,10 +404,7 @@ def build_massomics_planner(
 
     completion = None
     if llm_client is not None:
-        def completion(messages):
-            return llm_client.think_complete(
-                messages, temperature=temperature, max_tokens=8192,
-            )
+        completion = _completion_adapter(llm_client, temperature=temperature)
 
     planner = Planner(kb, memory=memory, completion=completion, analysis_context=analysis_context)
     return planner, kb, memory, policy, root
@@ -426,7 +475,7 @@ def run_staged_massomics_plan(
         try:
             save_knowledge_policy(target, knowledge_policy=policy,
                                   memory_isolated=memory.isolated,
-                                  knowledge_context=getattr(_kb, "knowledge_context", None))
+                                  knowledge_context=getattr(_kb, "knowledge_context", None), kb=_kb)
         except OSError:
             continue
     outcome["knowledge_policy"] = policy

@@ -211,12 +211,20 @@ def test_conflicting_capacity_aliases_stay_visible_and_error():
     assert conflicting["pred_components"] == 2
     assert conflicting["ncomp_plsda"] == 4
 
+    # Current PLS-DA reads a nested ``parameters`` object, not ``model_type``.
+    nested = _current_pls_plan({'pred_components': 2, 'ncomp_plsda': 4})
     errors = validate_tools._statistical_parameter_errors(
-        {"step_number": 1, "tools": ["SIMCA"], "tool_parameters": {"SIMCA": dict(conflicting)}},
-        {"biological_groups": ["A", "B"]},
-    )
-    assert any(item.get("parameter") == "pred_components"
-               and "ncomp_plsda" in item.get("note", "") for item in errors)
+        nested["steps"][0], {"biological_groups": ["A", "B"]})
+
+    def note(item):
+        return str(item.get("note", "")) + " " + str(item.get("parameter_errors") or "")
+
+    assert any("ncomp_plsda" in note(item) for item in errors)
+    assert any("unaccepted nested producer parameters" in note(item) for item in errors)
+    # The conflicting explicit capacity is reported unchanged, not rewritten.
+    params = nested["steps"][0]["tool_parameters"]["statistics_supervised_pls_da"]["parameters"]
+    assert params["pred_components"] == 2
+    assert params["ncomp_plsda"] == 4
 
 
 def test_opls_mapping_remains_unsupported():
@@ -239,28 +247,22 @@ def test_review_exposes_actual_preprocessing_operations_without_duplicate_source
     review = planner._scientific_review_payload(plan)
     assert planner._task_reference_context not in json.dumps(review)
     assert plan.to_json() == before  # persisted source record remains intact
-    facts = planner._tool_capability_facts("preprocess_feature_matrix", {
-        "intensity_scale": "linear", "normalization_method": "total_area", "qc_rsd_max": .3,
-    })["effective_operations"]
-    assert facts["normalization_method"] == "total_area"
-    assert facts["constant_background_subtraction"] is False
-    assert facts["qc_zero_ratio_filter"] is False
-    assert facts["qc_response_correction"] is False
-    assert facts["qc_rsd_filter"] == .3
-    fixed = planner._tool_capability_facts("feature_filtering_and_missing_value_imputation_knn", {
-        "preprocessing_mode": "fixed_background_qc", "background_subtract": 250.,
-        "qc_zero_ratio_max": .2, "presence_filter": False, "intensity_filter": False,
-        "background_ratio_filter": False, "impute_missing": False,
-    })["effective_operations"]
-    assert fixed["constant_background_subtraction"] == 250.
-    assert fixed["qc_zero_ratio_filter"] == .2
-    assert fixed["knn_imputation"] is False
-    assert fixed["total_area_normalization"] is False
-    # Review alternatives remain available without repeating all registered schemas.
+    from src.tools.pre_statistics._pipeline import STEP_METHODS
+    from src.tools.pre_statistics.qc_pipeline import RECIPE as QC_RECIPE
+    current_step = {"step_number": 1, "stage": "statistical_analysis",
+        "tools": ["pre_statistics_qc_pipeline"],
+        "tool_parameters": {"pre_statistics_qc_pipeline": {"recipe": QC_RECIPE}},
+        "description": "执行固定背景扣除。"}
+    errors = validate_tools._scientific_operation_errors({"steps": [current_step]})
+    assert [item["parameter"] for item in errors] == ["constant_background_subtraction"]
+    current_step["description"] = "不采用文献中的固定背景扣除，仅执行QC-RLSC漂移校正。"
+    assert validate_tools._scientific_operation_errors({"steps": [current_step]}) == []
+    assert STEP_METHODS[QC_RECIPE][3] == "qc_rlsc_lowess_v1"
+    # Review alternatives come from current public producers, not retired tools.
     catalog = planner._scientific_review_catalog()
-    assert "feature_filtering_and_missing_value_imputation_knn" in catalog
-    assert "batch_effect_correction_metnormalizer" in catalog
-    assert "fixed_background_qc" in catalog
+    assert "pre_statistics_qc_pipeline" in catalog
+    assert "pre_statistics_batch_pipeline" in catalog
+    assert "statistics_supervised_pls_da" in catalog
 
 
 # --------------------------------------------------------------------------- #
@@ -375,16 +377,37 @@ def test_model_authored_replan_fact_or_input_name_is_not_observed_grouping_evide
     assert _mapping_error(plan,mapping) is not None
 
 
+# --------------------------------------------------------------------------- #
+# Current supervised PLS-DA contract: nested ``parameters``, no ``model_type``
+# --------------------------------------------------------------------------- #
+# The shared ``_plan_document`` stays SIMCA-keyed for the group-mapping tests.
+# These local helpers build/bind the same step on the current PLS-DA entry.
+
+
+def _current_pls_plan(parameters=None):
+    return {'steps': [{'step_number': 1, 'stage': 'statistical_analysis',
+        'tools': ['statistics_supervised_pls_da'],
+        'tool_parameters': {'statistics_supervised_pls_da': {'parameters': dict(parameters or {})}}}]}
+
+
+def _to_current_pls(plan):
+    """Rebind the single statistical step to the current PLS-DA nested contract."""
+    step = plan['steps'][0]
+    step['tools'] = ['statistics_supervised_pls_da']
+    step['tool_parameters'] = {'statistics_supervised_pls_da': {'parameters': {}}}
+    return step['tool_parameters']['statistics_supervised_pls_da']['parameters']
+
+
 def test_explicit_vip_operator_and_capacity_cannot_fall_back_to_tool_defaults():
     plan = _plan_document({}, provenance=[{'kind':'user_input','source':'user',
         'text':'固定4个预测成分、200次置换，以严格VIP>1.2筛选'}])
     payload=json.loads(plan.to_json())
+    parameters=_to_current_pls(payload)
     errors=validate_tools._explicit_statistical_request_errors(payload)
     assert {row['parameter'] for row in errors} == {'pred_components','n_permutations','vip_threshold','vip_strict'}
-    payload['steps'][0]['tool_parameters']['SIMCA'].update(
-        pred_components=4,n_permutations=200,vip_threshold=1.2,vip_strict=True)
+    parameters.update(pred_components=4,n_permutations=200,vip_threshold=1.2,vip_strict=True)
     assert validate_tools._explicit_statistical_request_errors(payload)==[]
-    payload['steps'][0]['tool_parameters']['SIMCA']['vip_strict']=False
+    parameters['vip_strict']=False
     assert [row['parameter'] for row in validate_tools._explicit_statistical_request_errors(payload)]==['vip_strict']
 
 
@@ -434,48 +457,45 @@ def test_background_claim_variants_and_explicit_method_alternative_are_checked()
 
 
 def test_explicit_fixed_background_and_independent_qc_correction_support_claims():
-    steps = [{"step_number": 1, "stage": "missing_value_imputation",
-        "description": "执行固定背景扣除与QC零比例过滤。随后使用MetNormalizer进行QC响应校正。",
-        "tools": ["feature_filtering_and_missing_value_imputation_knn"],
-        "tool_parameters": {"feature_filtering_and_missing_value_imputation_knn": {
-            "preprocessing_mode": "fixed_background_qc", "background_subtract": 250.,
-            "presence_filter": False, "intensity_filter": False,
-            "background_ratio_filter": False, "impute_missing": False}}},
-        {"step_number": 2, "stage": "batch_correction", "description": "QC校正",
-         "tools": ["batch_effect_correction_metnormalizer"], "tool_parameters": {}}]
+    steps = [{"step_number": 1, "stage": "statistical_analysis",
+        "description": "执行QC-RLSC响应漂移校正。",
+        "tools": ["pre_statistics_qc_pipeline"],
+        "tool_parameters": {"pre_statistics_qc_pipeline": {"recipe": "qc_rlsc_v1"}}}]
     assert validate_tools._scientific_operation_errors({'steps': steps}) == []
-    steps.pop()
-    assert [e['parameter'] for e in validate_tools._scientific_operation_errors({'steps': steps})] == ['qc_response_correction']
+    steps[0]["description"] = "执行固定背景扣除，并执行QC-RLSC响应漂移校正。"
+    assert [e['parameter'] for e in validate_tools._scientific_operation_errors({'steps': steps})] == ['constant_background_subtraction']
 
 
 def test_plan_vip_claim_checks_effective_operator_without_forcing_a_threshold():
-    plan = {'steps': [{'step_number': 1, 'stage': 'statistical_analysis',
-        'description': '筛选VIP>1.7的候选', 'tools': ['statistical_analysis_simca'],
-        'tool_parameters': {'statistical_analysis_simca': {'model_type': 'plsda', 'vip_threshold': 1.7}}}]}
+    plan = _current_pls_plan()
+    plan['steps'][0]['description'] = '筛选VIP>1.7的候选'
+    params = plan['steps'][0]['tool_parameters']['statistics_supervised_pls_da']['parameters']
+    params['vip_threshold'] = 1.7
     error = validate_tools._scientific_operation_errors(plan)[0]
     assert error['parameter'] == 'vip_strict'
     assert 'vip_strict=False' in error['note']
     assert 'VIP>1.7' in error['note'] and 'vip_strict=true' in error['note']
-    plan['steps'][0]['tool_parameters']['statistical_analysis_simca']['vip_strict'] = True
+    params['vip_strict'] = True
     assert validate_tools._scientific_operation_errors(plan) == []
     plan['steps'][0]['description'] = '按有依据的参数进行候选筛选'
-    plan['steps'][0]['tool_parameters']['statistical_analysis_simca']['vip_strict'] = False
-    plan['steps'][0]['parameter_evidence'] = [{'tool': 'SIMCA', 'parameter': 'vip_threshold',
+    params['vip_strict'] = False
+    plan['steps'][0]['parameter_evidence'] = [{'tool': 'statistics_supervised_pls_da', 'parameter': 'vip_threshold',
         'value': 1.7, 'source_kind': 'literature', 'rationale': '本方案使用VIP>1.7筛选'}]
-    assert validate_tools._scientific_operation_errors(plan)[0]['parameter'] == 'vip_strict'
+    assert [row['parameter'] for row in validate_tools._scientific_operation_errors(plan)] == ['vip_strict']
 
 
 def test_adopted_vip_source_operator_is_checked_without_forcing_source_adoption():
-    plan = {'steps': [{'step_number': 1, 'stage': 'statistical_analysis',
-        'description': '按有依据的口径筛选候选', 'tools': ['statistical_analysis_simca'],
-        'tool_parameters': {'statistical_analysis_simca': {'vip_threshold': 1.7}},
-        'parameter_evidence': [{'tool': 'SIMCA', 'parameter': 'vip_threshold', 'value': 1.7,
-            'source_kind': 'literature', 'source': '参考原文 VIP>1.7',
-            'rationale': '沿用参考候选筛选口径；零命中为合法结果'}]}]}
+    plan = _current_pls_plan({'vip_threshold': 1.7})
+    plan['steps'][0]['description'] = '按有依据的口径筛选候选'
+    plan['steps'][0]['parameter_evidence'] = [{'tool': 'statistics_supervised_pls_da',
+        'parameter': 'vip_threshold', 'value': 1.7,
+        'source_kind': 'literature', 'source': '参考原文 VIP>1.7',
+        'rationale': '沿用参考候选筛选口径；零命中为合法结果'}]
+    params = plan['steps'][0]['tool_parameters']['statistics_supervised_pls_da']['parameters']
     assert validate_tools._scientific_operation_errors(plan)[0]['parameter'] == 'vip_strict'
-    plan['steps'][0]['tool_parameters']['statistical_analysis_simca']['vip_strict'] = True
+    params['vip_strict'] = True
     assert validate_tools._scientific_operation_errors(plan) == []
-    plan['steps'][0]['tool_parameters']['statistical_analysis_simca']['vip_strict'] = False
+    params['vip_strict'] = False
     plan['steps'][0]['parameter_evidence'][0]['rationale'] = '不同于参考，本次使用VIP>=1.7，保留边界特征供探索'
     assert validate_tools._scientific_operation_errors(plan) == []
 
@@ -489,18 +509,18 @@ def test_operation_retry_retains_original_constraints_source_and_registered_alte
     planner = _planner_for_groups()
     planner._input_constraints = '原始用户目标：保留所有标签；只做PLS'
     planner._task_reference_context = '原文方法，带来源定位，不能替换成执行答案'
-    candidate = {'steps': [{'step_number': 1, 'stage': 'missing_value_imputation',
-        'tools': ['preprocess_feature_matrix'], 'tool_parameters': {}}]}
+    candidate = {'steps': [{'step_number': 1, 'stage': 'statistical_analysis',
+        'tools': ['pre_statistics_qc_pipeline'],
+        'tool_parameters': {'pre_statistics_qc_pipeline': {'recipe': 'qc_rlsc_v1'}}}]}
     candidate['steps'].append({'step_number': 2, 'stage': 'statistical_analysis',
-                              'tools': ['statistical_analysis_simca']})
+                              'tools': ['statistics_supervised_pls_da']})
     context = planner._operation_repair_context(candidate, [{'step': 1}])
     assert planner._input_constraints in context
     assert planner._task_reference_context in context
-    assert 'feature_filtering_and_missing_value_imputation_knn' in context
-    assert 'background_subtract' in context and 'fixed_background_qc' in context
-    assert 'preprocess_feature_matrix' in context
+    assert 'pre_statistics_qc_pipeline' in context
+    assert 'pre_statistics_batch_pipeline' in context
+    assert 'preprocess_feature_matrix' not in context
     assert 'statistical_analysis_dl' not in context  # unrelated stage's full schema omitted
-    assert 'statistical_analysis_simca' not in context
     assert '"background_subtract": 1000' not in context  # no paper-specific recipe bound
 
 
@@ -571,12 +591,12 @@ def test_scientific_retry_accepts_complete_plan_and_keeps_shared_budget():
 
 
 def test_literature_vip_source_operator_requires_consistent_rule_or_explained_deviation():
-    plan = {'steps': [{'step_number': 1, 'stage': 'statistical_analysis',
-        'description': '使用本次候选筛选规则', 'tools': ['statistical_analysis_simca'],
-        'tool_parameters': {'statistical_analysis_simca': {'vip_threshold': 1.7}},
-        'parameter_evidence': [{'tool': 'SIMCA', 'parameter': 'vip_threshold', 'value': 1.7,
-            'source_kind': 'literature', 'source': '参考正文 VIP>1.7',
-            'rationale': '文献阈值用于候选差异成分筛选'}]}]}
+    plan = _current_pls_plan({'vip_threshold': 1.7})
+    plan['steps'][0]['description'] = '使用本次候选筛选规则'
+    plan['steps'][0]['parameter_evidence'] = [{'tool': 'statistics_supervised_pls_da',
+        'parameter': 'vip_threshold', 'value': 1.7,
+        'source_kind': 'literature', 'source': '参考正文 VIP>1.7',
+        'rationale': '文献阈值用于候选差异成分筛选'}]
     assert validate_tools._scientific_operation_errors(plan)[0]['parameter'] == 'vip_strict'
     plan['steps'][0]['parameter_evidence'][0]['rationale'] = '不同于原文，本次采用VIP>=1.7作为探索性边界'
     assert validate_tools._scientific_operation_errors(plan) == []
@@ -594,23 +614,16 @@ def test_qc_zero_contract_feedback_explains_finite_zero_counterexample():
 
 def test_zero_background_is_not_an_automatic_subtraction_or_registered_default():
     plan = {'steps': [{'step_number': 1, 'stage': 'missing_value_imputation',
-        'description': '执行固定背景减法', 'tools': ['feature_filtering_and_missing_value_imputation_knn'],
-        'tool_parameters': {'feature_filtering_and_missing_value_imputation_knn': {
-            'preprocessing_mode': 'fixed_background_qc', 'background_subtract': 0}},
-        'parameter_evidence': [
-            {'tool': 'kNN', 'parameter': 'background_subtract', 'value': 0, 'source_kind': 'tool_default'},
-            {'tool': 'kNN', 'parameter': 'preprocessing_mode', 'value': 'fixed_background_qc',
-             'source_kind': 'tool_default'}]}]}
+        'description': '执行固定背景减法', 'tools': ['pre_statistics_qc_pipeline'],
+        'tool_parameters': {'pre_statistics_qc_pipeline': {'recipe': 'qc_rlsc_v1'}}}]}
     errors = validate_tools._scientific_operation_errors(plan)
-    assert {'background_subtract', 'preprocessing_mode', 'constant_background_subtraction'} <= {
+    assert {'constant_background_subtraction'} <= {
         e['parameter'] for e in errors}
-    plan['steps'][0]['description'] = '不执行固定背景减法，常数0保留强度。'
-    for evidence in plan['steps'][0]['parameter_evidence']:
-        evidence['source_kind'] = 'inferred'
+    plan['steps'][0]['description'] = '不执行固定背景减法，保留原始强度。'
     assert validate_tools._scientific_operation_errors(plan) == []
-    plan['steps'][0]['tool_parameters']['feature_filtering_and_missing_value_imputation_knn']['background_subtract'] = -2.
-    assert any(e['parameter'] == 'background_subtract'
-               for e in validate_tools._scientific_operation_errors(plan))
+    registry = validate_tools._runtime_registry()
+    assert 'background_subtract' not in registry['pre_statistics_qc_pipeline']['params']
+    assert 'preprocess_feature_matrix' not in registry
 
 
 def test_thermo_parser_runtime_probe_reports_observed_launcher(monkeypatch):
@@ -621,4 +634,6 @@ def test_thermo_parser_runtime_probe_reports_observed_launcher(monkeypatch):
     assert result.status == 'available'
     assert result.executable == '/env/bin/ThermoRawFileParser'
     monkeypatch.setattr(rc.shutil, 'which', lambda _: None)
+    # A project SDK launcher can exist outside PATH (notably in Conda).
+    monkeypatch.setattr('src.platform_utils.resolve_thermo_rawfile_parser', lambda: None)
     assert rc.inspect_tool('ThermoRawFileParser').status == 'unavailable'

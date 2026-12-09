@@ -38,20 +38,49 @@ def step(source, parameters):
         "mode": "sequential", "tool_parameters": {name: parameters}}
 
 
+def current_recipe_fixture(tmp_path, states):
+    """Current 02 recipe input; independent of the private KNN fixtures below."""
+    source, meta = fixture(tmp_path)
+    frame = pd.read_csv(source)
+    frame["Q3"] = [6., 7.]
+    frame.to_csv(source, index=False)
+    meta.write_text("Sample,Group,SampleType,InjectionOrder\n"
+                    "Q1,QC,qc,1\nS1,A,sample,2\nQ2,QC,qc,3\n"
+                    "S2,B,sample,4\nQ3,QC,qc,5\n")
+    if states is not None:
+        sf = pd.DataFrame([row + ["unknown"] for row in states],
+                          index=frame.feature_id, columns=["S1", "S2", "Q1", "Q2", "Q3"])
+        write_measurement_provenance(frame, list(sf.columns), tmp_path,
+            source_path=str(source), states=sf, namespace="native")
+    return source, meta
+
+
 @pytest.mark.parametrize("states", [None, [["unknown"] * 4] * 2])
 def test_unknown_rejected_at_a_b_runtime_without_changing_values(tmp_path, states):
-    source, meta = fixture(tmp_path, states)
+    from src.tools.pre_statistics.qc_pipeline import run_qc_pipeline
+
+    source, meta = current_recipe_fixture(tmp_path, states)
     before = source.read_bytes()
-    p = {"presence_basis": "detected", "intensity_filter": False}
+    p = {"presence_basis": "detected", "contrast_id": "A_vs_B"}
+    name = "pre_statistics_qc_pipeline"
+    current = {"step_number": 1, "stage": "statistical_analysis", "tools": [name],
+        "input_filename": [str(source), str(meta)], "output_filename": "filtered",
+        "mode": "sequential", "tool_parameters": {name: p}}
     profile = statistical_numeric_facts(str(source), str(meta))
     facts = profile["measurement_state"]
     assert facts["scopes"]["biological"]["state_counts"]["unknown"] == 4
     assert preprocessing_state_precondition_issues(p, state_facts=facts)[0]["status"] == "data_precondition"
-    assert _preprocessing_state_errors(step(source, p), profile)[0]["type"] == "data_precondition"
+    assert _preprocessing_state_errors(current, profile)[0]["type"] == "data_precondition"
+    result = run_qc_pipeline(str(source), str(tmp_path / "out"), metadata_csv=str(meta), **p)
+    expected_status = "blocked" if states is None else "failed"
+    assert result["status"] == expected_status, result
+    assert result["failure"]["step"] == 1
+    reason = "sidecar" if states is None else "data_precondition"
+    assert reason in result["failure"]["reason"]
+    assert not result["feature_views"] and not result["model_view"] and not result["linear_view"]
+    assert source.read_bytes() == before
     with pytest.raises(ValueError, match="data_precondition"):
-        prepare_execution_plan({"steps": [step(source, p)]}, data_path=str(source), metadata_path=str(meta))
-    with pytest.raises(ValueError, match="data_precondition"):
-        knn(str(source), str(tmp_path / "out"), metadata_csv=str(meta), **p)
+        prepare_execution_plan({"steps": [current]}, data_path=str(source), metadata_path=str(meta))
     assert source.read_bytes() == before
 
 

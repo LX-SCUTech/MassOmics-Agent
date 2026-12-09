@@ -18,7 +18,9 @@ gsea_fgsea,chemrich}_official_facts.md + step13_impl_changes.md
 
 import importlib.util
 import inspect
+import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -204,6 +206,24 @@ class TestChemRICH:
         res = pd.read_csv(out / "enrichment_analysis_chemrich_result.csv")
         assert "cluster" in res.columns
         assert any(str(c).startswith("pathway:") for c in res["cluster"])
+
+    def test_impl_empty_category_column_uses_kegg_fallback(self, tmp_path, monkeypatch):
+        # A column with no usable classes is equivalent to an absent category column.
+        in_dir = tmp_path / "in"
+        in_dir.mkdir()
+        pd.DataFrame({
+            "Feature": ["f1", "f2", "f3"],
+            "pvalue": [0.01, 0.02, 0.03],
+            "chemical_class": [None, "NA", ""],
+            "kegg_id": ["C00001", "C00001", "C00001"],
+        }).to_csv(in_dir / "differential_feature_table.csv", index=False)
+        monkeypatch.setattr(s13, "_load_compound_pathway", lambda: (
+            {"C00001": {"path:test"}}, {"path:test": {"C00001"}}
+        ))
+        out = tmp_path / "out"
+        enrichment_analysis_chemrich_impl(str(in_dir), str(out))
+        res = pd.read_csv(out / "enrichment_analysis_chemrich_result.csv")
+        assert list(res["cluster"]) == ["pathway:path:test"]
 
     def test_empty_result_keeps_official_columns(self, tmp_path):
         df = pd.DataFrame({
@@ -395,14 +415,69 @@ class TestGSEA:
     def _force_python_fallback(self, monkeypatch):
         monkeypatch.setattr(s13, "_run_r_script", lambda *a, **k: False)
 
+    def test_r_script_failure_is_not_converted_to_python_fallback(self, monkeypatch):
+        monkeypatch.setattr(s13, "_get_rscript", lambda: "/fake/Rscript")
+        monkeypatch.setattr(
+            s13.subprocess, "run",
+            lambda *args, **kwargs: SimpleNamespace(
+                returncode=1, stdout="", stderr="unused argument pvalueType=Nominal"
+            ),
+        )
+        with pytest.raises(RuntimeError, match="unused argument pvalueType=Nominal"):
+            s13._run_r_script("stop('bad call')")
+
+    def test_fgsea_multilevel_uses_complete_ranking_and_supported_arguments(self, tmp_path, monkeypatch):
+        df = pd.DataFrame({
+            "feature_id": ["F1", "F2", "F3"],
+            "log2FC": [2.0, -0.5, 1.0],
+            "kegg_id": ["C101", "C102", "C103"],
+        })
+        monkeypatch.setattr(s13, "_read_differential_table", lambda _, **kwargs: (df, "input.csv"))
+        monkeypatch.setattr(
+            s13, "_feature_kegg_ids",
+            lambda *args, **kwargs: {"F1": {"C101"}, "F2": {"C102"}, "F3": {"C103"}},
+        )
+        monkeypatch.setattr(
+            s13, "_load_compound_pathway",
+            lambda: ({"C101": {"P1"}, "C102": {"P1"}, "C103": {"P2"}},
+                     {"P1": {"C101", "C102"}, "P2": {"C103"}}),
+        )
+        seen = {}
+
+        def capture_r_script(script):
+            seen["script"] = script
+            ranks_path = re.search(r'read.table\("([^\"]*gsea_ranks\.tsv)"', script).group(1)
+            seen["ranks"] = pd.read_csv(ranks_path, sep="\t")
+            version_path = re.search(r'writeLines\(as.character\(packageVersion\("fgsea"\)\), "([^\"]+)"', script).group(1)
+            Path(version_path).write_text("9.8.7-fixture")
+            result_path = re.search(r'write.csv\(fgsea_res, "([^\"]+)"', script).group(1)
+            pd.DataFrame(columns=["pathway", "size", "ES", "NES", "pvalue", "padj"]).to_csv(
+                result_path, index=False
+            )
+            return True
+
+        monkeypatch.setattr(s13, "_run_r_script", capture_r_script)
+        enrichment_analysis_gsea_impl(str(tmp_path), str(tmp_path / "out"), n_perm=10,
+                                      min_gs=1, max_gs=10)
+        assert "fgseaMultilevel(" in seen["script"]
+        summary = (tmp_path / "out" / "enrichment_analysis_gsea_summary.txt").read_text()
+        assert "R fgsea 9.8.7-fixture (fgseaMultilevel)" in summary
+        assert "Bioconductor 1.32.4" not in summary
+        assert "pvalueType" not in seen["script"]
+        assert "nperm =" not in seen["script"]
+        assert seen["ranks"]["feature"].tolist() == ["F1", "F3", "F2"]
+        assert seen["ranks"]["log2fc"].tolist() == [2.0, 1.0, -0.5]
+
     @pytest.mark.integration
     def test_impl_r_fgsea_integration(self, tmp_path):
-        # R 官方路径（conda MOA fgsea 1.32.4 fgseaMultilevel）
+        # R 官方路径，版本由实际 packageVersion 记录
         out = tmp_path / "out"
         enrichment_analysis_gsea_impl(
             _copy_input(tmp_path, IN_SYNTHETIC), str(out), n_perm=500)
         summary = (out / "enrichment_analysis_gsea_summary.txt").read_text()
         assert "fgseaMultilevel" in summary
+        actual_version = (out / "gsea_backend_version.txt").read_text().strip()
+        assert actual_version and f"R fgsea {actual_version} (fgseaMultilevel)" in summary
         res = pd.read_csv(out / "enrichment_analysis_gsea_result.csv")
         cols = [c.lower() for c in res.columns]
         assert "pval" in cols and "padj" in cols and "nes" in cols and "es" in cols
@@ -468,7 +543,7 @@ class TestRegistration:
             assert f'"{tool}": "enrichment_analysis"' in src
 
     def test_server_registration(self):
-        src = (ROOT / "src" / "mcp_server" / "server.py").read_text(encoding="utf-8")
+        src = (ROOT / "src" / "mcp_server" / "registrations" / "compatibility.py").read_text(encoding="utf-8")
         assert 'name="enrichment_analysis_metaboanalyst"' in src
         assert 'name="enrichment_analysis_mummichog"' in src
         assert 'name="enrichment_analysis_gsea"' in src

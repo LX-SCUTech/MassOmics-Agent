@@ -14,6 +14,9 @@ from src.tool_catalog import CATALOG_ENTRIES
 from src.type_planner import artifact_compatible, output_artifacts
 
 MATRIX_FILES = {
+    "ms_preprocessing_xcms": "feature_table.csv",
+    "ms_preprocessing_mzmine": "feature_table_mzmine_mzmine_grouped_gapfilled.csv",
+    "ms_preprocessing_openms": "feature_table.csv",
     "XCMS-Centwave": "feature_table.csv",
     "XCMS-Obiwarp": "feature_table.csv",
     "OpenMS-PeakGroup": "feature_table.csv",
@@ -104,7 +107,7 @@ def make_feature_output(directory, producer, context):
         pd.DataFrame({"compound": ids, "main_peak_mz": frame.mz, "main_peak_rt": frame.rt_med}).to_csv(
             directory / "ramclust_compound_spectra.csv", index=False)
         return
-    if producer in {"MZMine-JointAligner", "MZMine-Pipeline"}:
+    if producer in {"MZMine-JointAligner", "MZMine-Pipeline", "ms_preprocessing_mzmine"}:
         frame = frame.rename(columns={"feature_id": "id", "rt_med": "rt",
                                       **{f"S{i}": f"datafile:S{i}.mzML:area" for i in range(1, 5)}})
         frame["rt"] /= 60
@@ -152,11 +155,52 @@ def test_catalog_feature_edge_reads_producer_output(tmp_path, producer, context,
     elif stage == "batch_correction":
         frame, samples = s7._load_feature_table(s7._find_input_csv(directory))
         assert len(frame) == 3 and samples == ["S1", "S2", "S3", "S4"]
+    elif entry.get("module") == "02_pre_statistics":
+        from src.tools.pre_statistics._pipeline import _load_matrix, _resolve_source
+
+        frame, samples = _load_matrix(_resolve_source(directory))
+        assert samples == ["S1", "S2", "S3", "S4"]
+        expected_ids = ["C0001", "C0002", "C0003"] if producer == "RAMClust" else ["001", "002", "003"]
+        assert frame.feature_id.tolist() == expected_ids
+        assert frame[samples].to_numpy().tolist() == [[10., 20., 30., 40.],
+                                                     [20., 30., 40., 50.],
+                                                     [30., 40., 50., 60.]]
+    elif stage == "differential_feature_extraction" and entry.get("module") == "03_statistics":
+        from src.tools.statistics.differential.feature_selection import select_differential_features
+
+        metadata = tmp_path / "metadata.csv"
+        metadata.write_text("Sample,Group,Role\nS1,A,sample\nS2,A,sample\nS3,B,sample\nS4,B,sample\n")
+        output = tmp_path / "selection"
+        audit = select_differential_features(directory, str(output), metadata_csv=str(metadata),
+            contrast_id="B_vs_A", contrast="B versus A", fc_definition="log2_mean_ratio",
+            fdr_method="benjamini_hochberg", test_method="welch_t", use_fdr=True,
+            use_fc_threshold=True, pvalue_threshold=.05, padj_threshold=.05,
+            log2fc_threshold=1., intensity_scale="linear peak area")
+        full = read_table(audit["outputs"]["statistics"])
+        selected = read_table(audit["outputs"]["selected"])
+        expected_ids = ["C0001", "C0002", "C0003"] if producer == "RAMClust" else ["001", "002", "003"]
+        assert full.feature_id.tolist() == expected_ids
+        assert full.pvalue.notna().all() and full.padj.notna().all()
+        assert full.contrast_id.unique().tolist() == ["B_vs_A"]
+        assert selected.feature_id.tolist() == full.loc[full.selected, "feature_id"].tolist()
+        assert audit["comparison_samples"] == ["S1", "S2", "S3", "S4"]
+        assert audit["n_features_total"] == 3
+        assert audit["step9_spectrum_extraction_performed"] is False
     elif stage == "statistical_analysis":
         metadata = tmp_path / "metadata.csv"
         metadata.write_text("Sample,Group\nS1,A\nS2,A\nS3,B\nS4,B\n")
         matrix, groups, info = s8._prepare_data(directory, str(metadata))
         assert matrix.shape == (3, 4) and len(groups) == 4 and len(info) == 3
+        if entry.get("module") == "03_statistics":
+            # The real supervised backend uses this loader before its R boundary.
+            frame = s8._load_feature_table(directory, "feature_table", None, str(metadata))
+            samples = frame.attrs["sample_columns"]
+            expected_ids = ["C0001", "C0002", "C0003"] if producer == "RAMClust" else ["001", "002", "003"]
+            assert frame.feature_id.tolist() == expected_ids
+            assert samples == ["S1", "S2", "S3", "S4"]
+            assert frame[samples].to_numpy().tolist() == [[10., 20., 30., 40.],
+                                                         [20., 30., 40., 50.],
+                                                         [30., 40., 50., 60.]]
     else:
         pytest.fail(f"Unimplemented edge proof for {consumer}")
     assert original == {p.name: p.read_bytes() for p in source.iterdir()}
@@ -178,17 +222,23 @@ def test_feature_edge_matrix_covers_every_catalog_table_producer():
 def test_real_redundancy_writer_preserves_its_declared_output_role(tmp_path, tool, context):
     from src.tools import step3_redundant_feature_filtering as s3
     from src.tools import step6_missing_value_imputation as s6
+    from src.tool_registry import get_tool_registry
 
     original = tmp_path / "input"
     make_feature_output(original, "XCMS-Centwave" if context == "matrix" else "KPIC", context)
-    prepared = prepare_tool_args(BY_NAME[tool]["mcp_tools"][0], {"input_dir": str(original)},
-                                 run_output_dir=str(tmp_path / "run"))
-    output = tmp_path / "redundancy"
+    # Exercise the retained private Python producer and artifact bridge; these
+    # identifiers are deliberately absent from the public MCP registry.
     fn = (s3.redundant_feature_filtering_camera_impl if tool == "CAMERA"
           else s3.redundant_feature_filtering_mzannotation_impl)
+    private_tool = fn.__name__.removesuffix("_impl")
+    assert private_tool not in get_tool_registry()
+    prepared = prepare_tool_args(private_tool, {"input_dir": str(original)},
+                                 run_output_dir=str(tmp_path / "run"))
+    output = tmp_path / "redundancy"
     fn(prepared["input_dir"], str(output), engine="python")
     downstream_tool = ("feature_filtering_and_missing_value_imputation_knn" if context == "matrix"
                        else "peak_alignment_fft")
+    assert downstream_tool not in get_tool_registry()
     downstream = prepare_tool_args(downstream_tool, {"input_dir": str(output)},
                                    run_output_dir=str(tmp_path / "next"))
     if context == "matrix":

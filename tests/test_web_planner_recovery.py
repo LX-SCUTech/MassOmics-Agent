@@ -13,6 +13,12 @@ from web_frontend.backend.agent_a import massomics_planner as web
 
 @pytest.mark.parametrize("recovers", [True, False])
 def test_web_shared_candidate_recovery(tmp_path, monkeypatch, recovers):
+    # This regression explicitly exercises the fixed-response compatibility
+    # facade. The four-role path is covered by test_planning_multi_integration.
+    original_init = Planner.__init__
+    def compatibility_init(self, *args, **kwargs):
+        original_init(self, *args, **{**kwargs, 'multi_agent': False})
+    monkeypatch.setattr(Planner, '__init__', compatibility_init)
     knowledge = tmp_path / "workflows.json"
     knowledge.write_text("[]", encoding="utf-8")
     kb = KnowledgeBase(str(knowledge), skills_dir=str(tmp_path / "no-skills"))

@@ -15,6 +15,13 @@ metadata:
 
 # OpenMS：框架与 TOPP（2008）
 
+## 当前执行接口与历史备份
+
+当前完整 OpenMS 路线为 `ms_preprocessing_openms`：顶层 input_dir/output_dir，生产者设置放在 parameters；单独 FeatureFinder/PeakPicker 算法备份与完整流程不自动等价。
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数）
 > 软件：`openms`
 > 版本（文中）：OpenMS（2008 框架论文）；未对应今日 OpenMS 3 命令行默认值
@@ -89,7 +96,7 @@ metadata:
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
-| PeakPicker / FeatureFinder | `peak_picking_openms`、`feature_detection_openms`（工具族对应，参数集已变） |
+| PeakPicker / FeatureFinder | Python 备份（未注册 MCP）：`peak_picking_openms`、Python 备份（未注册 MCP）：`feature_detection_openms`（工具族对应，参数集已变） |
 | 签名未在本文出现 | `input_format`, `output_format`, `mgf_compact`, `signal_to_noise`, `spacing_difference_gap`, `spacing_difference`, `missing`, `ms_levels` |
 
 ## 参考
@@ -103,7 +110,7 @@ metadata:
 - 来源定位：Methods / data processing framework; signal-processing example Fig4。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/sturm-2008-openms.xml`；SHA-256 `3b68852ecba132c19856694de2539823f5560eb00f483ffe93926cf9700afe25`（primary_article）。
 - 仍缺：当前PeakPickerHiRes与原例CWT不同；平台论文不支持每算法数值。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`peak_picking_openms`（`input_dir`,`output_dir`,`file_pattern`,`signal_to_noise`,`spacing_difference_gap`,`spacing_difference`,`missing`,`ms_levels`,`threads`,`openms_path`）; `data_preprocessing_openms`（`input_dir`,`output_dir`,`threads`,`mass_error_ppm`,`openms_path`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`peak_picking_openms`（`input_dir`,`output_dir`,`file_pattern`,`signal_to_noise`,`spacing_difference_gap`,`spacing_difference`,`missing`,`ms_levels`,`threads`,`openms_path`）; Python 备份（未注册 MCP）：`data_preprocessing_openms`（`input_dir`,`output_dir`,`threads`,`mass_error_ppm`,`openms_path`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

@@ -19,6 +19,16 @@ metadata:
 
 
 # 乌龙茶–白桑叶体外消化方法边界
+
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前完整 MZmine 流程入口为 `ms_preprocessing_mzmine`：顶层 input_dir/output_dir，workflow/export_ms2/gap_filling 等生产者设置放在 parameters；部分算法与版本兼容能力仍须按真实生产者核查。
+- 当前同类完整 XCMS 流程入口为 `ms_preprocessing_xcms`：顶层 input_dir/output_dir，检测与分组设置放在 parameters；AutoTuner、Credentialing 与独立 Obiwarp 参数不因此获得支持。
+- 当前同一局部 FBMN 生产者通过 `identification_gnps` 的 operation=fbmn 调用；顶层 input_mgf/input_feature_table/output_dir，构网阈值放在 parameters。需要 CSV 与 MGF 的 feature ID 对应；这是本地 GNPS-derived 方法，无远程提交声明。
+- 旧 SIMCA 包装器保留为未注册 Python 备份，不能机械改为当前 PLS-DA/OPLS-DA。当前 03 方法需另行选择与验证 view、metadata、样本/特征身份及后端；开源算法不证明商业 SIMCA 项目复现。
+
 ## 当前来源覆盖
 
 官方SI已取得，核查定位：mmc1.docx TablesS1–S8; mmc2.docx FigS1–S2。身份核对：官方PII S0308814626015852的有效附件，S1–S8内容明确OWM与O体外模拟消化；mmc2图注明确CGA/NCGA/CCGA与酶对接，主题与正确摘要一致。没有完整题名页，身份仅限正确PII及内容交叉一致，不声称主文已读。 仍缺：完整消化协议、MRM离子对/采集、BI定义、对接软件/设置未在所得SI报告；S6化合物身份冲突待原文/作者修订解释。本卡source_check限定上述局部范围，不代表全文方法已核。
@@ -49,7 +59,7 @@ metadata:
 
 ## 本地工具能力（软件事实）
 
-现有入口与后端以`src/mcp_server/server.py`对应签名为准，不能承诺原论文软件全链已实现。LC-MS可评估`data_preprocessing_mzmine`/`data_preprocessing_xcms`、`statistical_analysis_simca`及`molecular_networking_fbmn`适用子步骤；统计simca入口明确commercial_software=False，开源ropls/Python路线不等于商业SIMCA项目。FBMN需可对应的feature ID与MGF；不能从只有靶向浓度表生成不存在的MS2网络。靶向MRM积分、标准曲线/LOD/LOQ、测序、湿实验、对接及私有库能力未由这些入口证明。
+现有入口与后端以`src/mcp_server/server.py`对应签名为准，不能承诺原论文软件全链已实现。LC-MS可评估 `ms_preprocessing_mzmine` / `ms_preprocessing_xcms` 的适用完整流程（生产者参数置于 parameters）与 `identification_gnps` 的 operation=fbmn（顶层 input_mgf/input_feature_table/output_dir，网络参数置于 parameters）；旧 SIMCA 组合入口仅作未注册 Python 备份，当前统计方法必须另行选择并核对科学输入与后端。FBMN需可对应的feature ID与MGF；不能从只有靶向浓度表生成不存在的MS2网络。靶向MRM积分、标准曲线/LOD/LOQ、测序、湿实验、对接及私有库能力未由这些入口证明。
 
 ## 参数证据与尚缺资料
 

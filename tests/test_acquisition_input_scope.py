@@ -105,7 +105,7 @@ def test_acquisition_stage_does_not_treat_a_stale_table_as_its_input(tmp_path):
     (tmp_path / "feature_table.csv").write_text("feature_id,mz,rt_med,FOREIGN\nf,100,1,2\n")
     meta = _metadata(tmp_path / "metadata.csv", [("S1", "sample")])
     plan = {"goal": "convert selected acquisitions", "steps": [{"step_number": 1,
-        "stage": "data_conversion", "tools": ["data_transformation_proteowizard"],
+        "stage": "data_conversion", "tools": ["convert_raw_to_mzml_msconvert"],
         "input_filename": str(tmp_path), "output_filename": "future_converted",
         "mode": "sequential"}]}
     before = deepcopy(plan)

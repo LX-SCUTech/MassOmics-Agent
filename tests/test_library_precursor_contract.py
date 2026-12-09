@@ -19,11 +19,12 @@ def test_explicit_precursor_constraint_excludes_unverifiable_records(missing):
 @pytest.mark.parametrize("options,expected_precursor", [({}, 0.02), ({"precursor_mz_tol_da": None}, None)])
 def test_registered_cosine_defaults_reach_implementation(monkeypatch, tmp_path, options, expected_precursor):
     from src.mcp_server import server
+    from src.mcp_server.registrations import compatibility
     from src.tools.step10_library_matching import library_match_cosine_impl
 
     captured = {}
-    monkeypatch.setattr(server, "library_match_cosine_impl", lambda **kwargs: captured.update(kwargs))
-    monkeypatch.setattr(server, "_format_tool_result", lambda *args: {"success": True})
+    monkeypatch.setattr(compatibility, "library_match_cosine_impl", lambda **kwargs: captured.update(kwargs))
+    monkeypatch.setattr(compatibility, "_format_tool_result", lambda *args: {"success": True})
     registered = server.mcp._tool_manager._tools["library_match_cosine"]
     schema = registered.parameters["properties"]
     defaults = inspect.signature(library_match_cosine_impl).parameters

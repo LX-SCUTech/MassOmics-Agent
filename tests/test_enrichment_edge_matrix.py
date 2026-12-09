@@ -9,6 +9,8 @@ or external statistical/identification model accuracy is claimed by these fixtur
 """
 
 import importlib.util
+import hashlib
+import json
 import re
 import socket
 import subprocess
@@ -108,40 +110,32 @@ def test_native_annotation_smiles_reaches_hmdb_when_external_structure_mapping_e
 
 
 @pytest.mark.parametrize("producer", (*LIBRARIES, "sirius"))
-def test_native_precursor_mass_alias_reaches_kegg_mapping(tmp_path, monkeypatch, producer):
-    """The mapping fixture observes actual query m/z; it does not perform an online lookup."""
+def test_native_precursor_mass_alias_requires_explicit_kegg_mapping(tmp_path, monkeypatch, producer):
+    """Measured m/z stays intact; mass-only inputs cannot trigger online ID guessing."""
     raw_dir = tmp_path / "raw_annotation"
     _annotation_output(producer, raw_dir)
-    lookup_masses = []
-    received = []
+    native = resolve_result_table(raw_dir, role="annotation")
+    original = Path(native).read_bytes()
+    frame = normalize_annotations(read_table(native))
+    mz_column = pathway._detect_precursor_mz_column(frame)
+    assert mz_column is not None
+    assert set(pd.to_numeric(frame[mz_column])) == {300.}
 
-    def synthetic_mass_lookup(mass, ppm):
-        lookup_masses.append(mass)
-        return (["C00001"] if mass == 300. else []), True
-
-    class ReachedRBoundary(Exception):
-        pass
-
-    def observe_r_input(cmd, **kwargs):
-        script = Path(cmd[1]).read_text()
-        compound_file = re.search(r'compound_file <- "([^"]+)"', script).group(1)
-        received.extend(Path(compound_file).read_text().splitlines())
-        raise ReachedRBoundary
+    def forbidden_lookup(*args, **kwargs):
+        raise AssertionError("Unconfirmed mass-only inputs must not invoke a KEGG lookup")
 
     mapping = tmp_path / "external_kegg_pathways.tsv"
     mapping.write_text("cpd:C00001\tpath:TEST_PATHWAY\n")
-    monkeypatch.setattr(pathway, "_mass_to_kegg_ids", synthetic_mass_lookup)
+    monkeypatch.setattr(pathway, "_mass_to_kegg_ids", forbidden_lookup)
     monkeypatch.setattr(pathway, "_get_rscript", lambda: "Rscript-fixture")
-    monkeypatch.setattr(pathway.subprocess, "run", observe_r_input)
     args = prepare_tool_args("pathway_analysis_kegg", {
         "input_dir": str(raw_dir), "output_dir": str(tmp_path / "out"),
         "compound_pathway_tsv": str(mapping), "min_gs": 1,
     }, run_output_dir=str(tmp_path / "run"))
-    with pytest.raises(ReachedRBoundary):
+    with pytest.raises(ValueError, match="固定本地资源.*离子模式.*物种"):
         pathway.pathway_analysis_kegg_impl(**args)
-    assert 300. in lookup_masses
-    assert set(lookup_masses) == {300., 300. - 1.007276}
-    assert received == ["C00001"]
+    assert Path(native).read_bytes() == original
+    assert not (tmp_path / "out" / "pathway_analysis_kegg_result.csv").exists()
 
 
 @pytest.mark.parametrize("producer", ["cfm_id", "deepmass"])
@@ -173,6 +167,7 @@ def test_annotation_pathway_conditional_matrix(tmp_path, monkeypatch, producer, 
     if consumer == "reactome":
         args["use_online"] = False
     if has_external_mapping:
+        args["observed_universe"] = compound_ids
         feature_ids = normalize_annotations(read_table(native))["feature_id"].drop_duplicates().tolist()
         mapping = tmp_path / "external_identification_mapping.csv"
         pd.DataFrame({"feature_id": feature_ids, id_column: compound_ids}).to_csv(mapping, index=False)
@@ -183,6 +178,12 @@ def test_annotation_pathway_conditional_matrix(tmp_path, monkeypatch, producer, 
         pathways.write_text("".join(f"cpd:{cid}\tpath:TEST_PATHWAY\n" for cid in compound_ids))
         parameter = "compound_pathway_tsv" if consumer == "kegg" else f"{consumer}_pathway_tsv"
         args[parameter] = str(pathways)
+        if consumer == "reactome":
+            # Explicitly synthetic mapping identity, checked by the real validator.
+            Path(str(pathways) + ".manifest.json").write_text(json.dumps({
+                "species": "Homo sapiens", "release": "synthetic-edge-fixture",
+                "sha256": hashlib.sha256(pathways.read_bytes()).hexdigest(),
+            }))
         calls = []
 
         def r_boundary_fixture(cmd, **kwargs):
@@ -191,6 +192,8 @@ def test_annotation_pathway_conditional_matrix(tmp_path, monkeypatch, producer, 
             compound_file = re.search(r'compound_file <- "([^"]+)"', script).group(1)
             observed = Path(compound_file).read_text().splitlines()
             assert set(observed) == set(compound_ids)
+            universe_file = re.search(r'universe_file <- "([^"]+)"', script).group(1)
+            assert set(Path(universe_file).read_text().splitlines()) == set(compound_ids)
             calls.append(observed)
             result_path = re.search(r'result_out <- "([^"]+)"', script).group(1)
             # Fixture output tests downstream parsing, not the R enrichment algorithm.
@@ -207,7 +210,7 @@ def test_annotation_pathway_conditional_matrix(tmp_path, monkeypatch, producer, 
     handoff = prepare_tool_args(tool_name, args, run_output_dir=str(run))
     implementation = getattr(pathway, f"{tool_name}_impl")
     if not has_external_mapping:
-        with pytest.raises(ValueError, match="ID|标识|smiles|m/z"):
+        with pytest.raises(ValueError, match="ID|标识|smiles|m/z|KEGG 质量映射缺少固定本地资源"):
             implementation(**handoff)
         assert not (out / f"{tool_name}_result.csv").exists()
     else:

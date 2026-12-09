@@ -447,7 +447,7 @@ def render_ggplot_score_png(
                 size_legend.get_title().set_fontproperties(_font(float(fs.get("legend", 12)), bold=True))
 
     fig.tight_layout()
-    save_figure_png_svg(fig, out, dpi=300, write_svg=bool(write_svg) or svg_path is not None)
+    save_figure_png_svg(fig, out, dpi=600, write_svg=bool(write_svg) or svg_path is not None)
     if svg_path is not None and Path(svg_path) != out.with_suffix(".svg"):
         source = out.with_suffix(".svg")
         if source.is_file():

@@ -17,6 +17,13 @@ metadata:
 
 # GNPS：全球天然产物社交分子网络（2016）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前本地经典构网通过 `identification_gnps` 的 operation=classical_network 调用；顶层 input_mgf/output_dir，构网阈值放在 parameters。它不执行远程 GNPS 作业。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`gnps`
 > 版本（文中）：GNPS 网页平台（gnps.ucsd.edu）；文中未写死软件小版本号
@@ -113,7 +120,7 @@ MS/MS 谱图（query）
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`molecular_networking_gnps`（`molecular_networking_gnps_impl`）。本地实现，不调用 GNPS 网页。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`molecular_networking_gnps`（`molecular_networking_gnps_impl`）。本地实现，不调用 GNPS 网页。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -136,7 +143,7 @@ Agent B 工具：`molecular_networking_gnps`（`molecular_networking_gnps_impl`�
 - 来源定位：Online Methods / spectral library matching and molecular networks; Fig.4。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/wang-2016-gnps.html`；SHA-256 `cb29e077598a9cbfe0635c8ef6695b2c24c38f72e7337285bc5e1e7fcd537c99`（primary_article）。
 - 仍缺：SI Table8/11未逐表读；平台与本地网络等价性未执行。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`molecular_networking_gnps`（`input_mgf`,`output_dir`,`min_cosine`,`min_matched_peaks`,`fragment_tol`,`top_k`,`precursor_ppm`,`precursor_tol_da`,`max_connected_size`,`filter_precursor_window`,`min_fragment_intensity`,`allow_shifted_fragment_matching`,`max_precursor_shift`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`molecular_networking_gnps`（`input_mgf`,`output_dir`,`min_cosine`,`min_matched_peaks`,`fragment_tol`,`top_k`,`precursor_ppm`,`precursor_tol_da`,`max_connected_size`,`filter_precursor_window`,`min_fragment_intensity`,`allow_shifted_fragment_matching`,`max_precursor_shift`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

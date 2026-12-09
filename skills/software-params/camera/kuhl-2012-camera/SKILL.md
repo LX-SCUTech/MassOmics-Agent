@@ -17,6 +17,13 @@ metadata:
 
 # CAMERA：化合物谱提取与加合物注释（2012）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前同类完整 XCMS 流程入口为 `ms_preprocessing_xcms`：顶层 input_dir/output_dir，检测与分组设置放在 parameters；AutoTuner、Credentialing 与独立 Obiwarp 参数不因此获得支持。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`camera`
 > 版本（文中）：Bioconductor CAMERA，自 2009 release 2.4 起；本文未写死小版本号
@@ -119,7 +126,7 @@ MM39 评价：`snthresh=6, ppm=30, peakwidth=(5,12), prefilter=(2,200)`；`group
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`redundant_feature_filtering_camera`（`CAMERA` / `redundant_feature_filtering_camera_impl`）。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`redundant_feature_filtering_camera`（`CAMERA` / `redundant_feature_filtering_camera_impl`）。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -128,7 +135,7 @@ Agent B 工具：`redundant_feature_filtering_camera`（`CAMERA` / `redundant_fe
 | 正/负离子模式 | `polarity` |
 | 加合物相对误差（文中无数字） | `ppm`, `mzabs` |
 | 未写 | `sigma`, `maxcharge`, `maxiso`, `max_peaks_per_pcgroup`, `filter_by_ips`, `engine`, `raw_dir` |
-| 同文 XCMS 数字 | **不要**写入 CAMERA；应对 `data_preprocessing_xcms` |
+| 同文 XCMS 数字 | **不要**写入 CAMERA；应对 Python 备份（未注册 MCP）：`data_preprocessing_xcms` |
 
 ## 参考
 
@@ -142,7 +149,7 @@ Agent B 工具：`redundant_feature_filtering_camera`（`CAMERA` / `redundant_fe
 - 来源定位：Methods / Compound spectrum grouping and isotope/adduct annotation; Results。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/kuhl-2012-camera.html`；SHA-256 `4c058c99c367be0000342c4377e688c038c4ab75db6bc15b966984b869ca11a0`（primary_article）。
 - 仍缺：同位素比细节在SI S1未核查；ppm/mzabs/maxcharge/maxiso等未知。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`redundant_feature_filtering_camera`（`input_dir`,`output_dir`,`file_pattern`,`polarity`,`ppm`,`mzabs`,`perfwhm`,`cor_eic_th`,`sigma`,`maxcharge`,`maxiso`,`filter_by_ips`,`max_peaks_per_pcgroup`,`engine`,`raw_dir`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`redundant_feature_filtering_camera`（`input_dir`,`output_dir`,`file_pattern`,`polarity`,`ppm`,`mzabs`,`perfwhm`,`cor_eic_th`,`sigma`,`maxcharge`,`maxiso`,`filter_by_ips`,`max_peaks_per_pcgroup`,`engine`,`raw_dir`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

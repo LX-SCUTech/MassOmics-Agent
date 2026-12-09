@@ -112,7 +112,10 @@ def _ocr(source, blocks, cache_dir=None):
     return records
 
 
-def prepare_reference(path, *, goal='', data_desc='', max_chars=50000, cache_dir=None):
+def prepare_reference(path, *, goal='', data_desc='', max_chars=None, cache_dir=None):
+    if max_chars is None:
+        import config as cfg
+        max_chars = cfg.MOA_REFERENCE_MAX_CHARS
     source = Path(path).expanduser()
     audit = {'source_path': str(source), 'budget_chars': max_chars, 'budget_is_tokens': False, 'model_context_limit': 'unknown', 'blocks': [], 'images': []}
     try:
@@ -167,7 +170,10 @@ def prepare_reference(path, *, goal='', data_desc='', max_chars=50000, cache_dir
     return body, audit
 
 
-def prepare_references(references, *, goal='', data_desc='', max_chars=50000, cache_dir=None):
+def prepare_references(references, *, goal='', data_desc='', max_chars=None, cache_dir=None):
+    if max_chars is None:
+        import config as cfg
+        max_chars = cfg.MOA_REFERENCE_MAX_CHARS
     if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
         raise ValueError('reference budget must be a positive integer')
     text = (references or '').strip()

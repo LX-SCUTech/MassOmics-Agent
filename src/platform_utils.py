@@ -52,7 +52,7 @@ def mcp_stdio_parameters(agent_label: str = "", debug: bool = False) -> dict[str
     agent_label 仅用于日志，传给 --label；若为空则不传。
     debug=True 时会加 --verbose，本地运行时开启便于定位问题。
     """
-    cmd = shutil.which("python") or shutil.which("python3") or sys.executable
+    cmd = sys.executable
     bootstrap = PROJECT_ROOT / "src" / "mcp_stdio_bootstrap.py"
     args = [str(bootstrap)]
     if agent_label:
@@ -90,6 +90,19 @@ def resolve_rscript() -> str | None:
 def resolve_docker() -> str | None:
     """返回 docker 可执行文件路径，找不到时返回 None。"""
     return shutil.which("docker")
+
+
+def resolve_msconvert() -> str | None:
+    """Find native msconvert in the configured path or selected Python environment."""
+    configured = os.environ.get("MOA_MSCONVERT_PATH", "").strip()
+    candidates = [Path(configured)] if configured else []
+    candidates.append(Path(sys.executable).resolve().parent / "msconvert")
+    if prefix := os.environ.get("CONDA_PREFIX", "").strip():
+        candidates.append(Path(prefix) / "bin" / "msconvert")
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which("msconvert")
 
 
 def docker_daemon_accessible() -> bool:
@@ -157,6 +170,12 @@ def preferred_raw_converter() -> dict[str, str | None]:
             "tool": "convert_raw_to_mzml_ThermoRawFileParser",
             "reason": "Linux 已检测到 ThermoRawFileParser",
             "fallback": fallback,
+        }
+    if resolve_msconvert():
+        return {
+            "tool": "convert_raw_to_mzml_msconvert",
+            "reason": "已检测到原生 msconvert；厂商格式支持以实际转换验证为准",
+            "fallback": None,
         }
     if docker_daemon_accessible():
         return {

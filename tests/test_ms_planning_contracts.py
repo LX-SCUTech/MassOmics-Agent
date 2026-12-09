@@ -9,6 +9,10 @@ from src.tool_capabilities import statistical_capability_issues
 from src.type_planner import TypePlanner
 from src.tool_catalog import TOOL_CATALOG
 
+# Current public OPLS entry: identity comes from the tool name and scientific
+# parameters live in the nested ``parameters`` object.
+OPLS_DA = "statistics_supervised_opls_da"
+
 
 def test_opls_name_does_not_insert_pls_capacity():
     _, params = _stat_tools_and_parameters([{"stage": "statistical_analysis", "tools": ["SIMCA"],
@@ -18,21 +22,28 @@ def test_opls_name_does_not_insert_pls_capacity():
 
 
 def test_review_binds_single_snapshot_but_keeps_explicit_conflicts():
+    reviewed = {"use_fc_threshold": False}
     plan = {"tool_selection_version": 1, "steps": [{"step_number": 1, "stage": "statistical_analysis",
-        "tools": ["SIMCA"], "tool_parameters": {"SIMCA": {"model_type": "oplsda"}},
+        "tools": [OPLS_DA], "tool_parameters": {OPLS_DA: {"parameters": reviewed}},
         "input_filename": "source", "output_filename": "stats"}]}
     refresh_tool_decisions(plan)
     row = plan["method_trace"]["tool_decisions"][0]
-    row.update(decision_reason="real scientific review", review_reason="accepted actual OPLS contract", evidence_sufficiency="limited",
-               replacement={"commercial_software": False, "backend": "R/ropls", "method_correspondence": "real OPLS",
-                            "validation": "fixed matrix native", "differences": "not commercial SIMCA"})
+    row.update(decision_reason="real scientific review", review_reason="accepted actual OPLS contract",
+               evidence_sufficiency="limited")
     row.pop("parameters")
     bind_review_contracts(plan)
-    assert row["parameters"] == row["replacement"]["parameters"] == {"model_type": "oplsda"}
-    assert decision_errors(plan, {"statistical_analysis_simca": {}}) == []
-    row["parameters"] = {"model_type": "plsda"}
+    assert row["parameters"] == {"parameters": reviewed}
+    from src.tool_registry import get_tool_registry
+    assert decision_errors(plan, get_tool_registry()) == []
+    # An explicit conflicting copy must not be overwritten; the original
+    # executable configuration stays untouched and the contradiction is reported.
+    row["parameters"] = {"parameters": {**reviewed, "use_fc_threshold": True}}
+    plan["steps"][0]["tool_parameters"][OPLS_DA] = {"parameters": reviewed}
     bind_review_contracts(plan)
-    assert any("contradict" in error["note"] for error in decision_errors(plan, {"statistical_analysis_simca": {}}))
+    assert row["parameters"] == {"parameters": {**reviewed, "use_fc_threshold": True}}
+    assert plan["steps"][0]["tool_parameters"][OPLS_DA] == {"parameters": reviewed}
+    assert any("contradict" in error["note"]
+               for error in decision_errors(plan, get_tool_registry()))
 
 
 def test_shared_capability_validates_conditional_not_union_domains():
@@ -47,9 +58,27 @@ def test_shared_capability_validates_conditional_not_union_domains():
 def test_quantitative_artifact_not_admitted_to_peak_consumers():
     graph = TypePlanner(TOOL_CATALOG["tools"])
     available = graph.available({"quantitative_matrix"})
-    assert "SIMCA" in available
-    assert "scikit-learn" not in available
-    assert "IsoXpress" not in available
+    # Reachability comes from the actual catalog: the quantitative matrix keeps
+    # its real consumers, while the current PLS/OPLS entries read
+    # feature_table_directory and peak-stage tools never consume the matrix.
+    matrix_consumers = {
+        entry["keyword"] for entry in TOOL_CATALOG["tools"]
+        if entry.get("support_status") == "supported"
+        and entry.get("primary_input", {}).get("artifact_type") == "quantitative_matrix"
+    }
+    assert available == matrix_consumers
+    peak_entries = [
+        entry for entry in TOOL_CATALOG["tools"]
+        if entry.get("stage") in {"feature_detection", "peak_alignment", "redundant_filtering"}
+        and entry.get("support_status") == "supported"
+    ]
+    assert peak_entries
+    for entry in peak_entries:
+        assert entry["keyword"] not in available
+        if entry.get("mcp_tools"):
+            assert not (set(entry["mcp_tools"]) & available)
+    assert "statistics_supervised_pls_da" not in available
+    assert OPLS_DA not in available
     assert _profile_artifacts({"stage": "table", "kinds": ["table_quantitative_matrix"]}) == {"quantitative_matrix"}
     assert _profile_artifacts({"stage": "table", "kinds": ["table_matrix"],
         "matrix_mapping": {"status": "declared", "input_type": "quantitative_matrix"}}) == {"quantitative_matrix"}
@@ -166,6 +195,13 @@ def test_new_matrix_fc_contract_is_front_loaded():
 
 def test_auto_binary_ortho_zero_keeps_pls_fold_capacity_guard():
     from plan.validate_tools import _statistical_sample_capacity_errors
-    step = {"stage": "statistical_analysis", "tools": ["SIMCA"],
-            "tool_parameters": {"SIMCA": {"model_type": "auto", "ortho_components": 0, "cv_folds": 3}}}
-    assert _statistical_sample_capacity_errors(step, {"replicates": {"status": "observed", "value": {"A": 2, "B": 4}}})
+    from src.tool_capabilities import resolve_statistical_model
+    # The legacy ``auto`` identity with ortho_components=0 is still PLS-DA ...
+    assert resolve_statistical_model({"model_type": "auto", "ortho_components": 0}, group_count=2) == "plsda"
+    # ... and the current public PLS entry keeps the stratified-fold guard:
+    # cv_folds=3 cannot cover the smallest observed group (n=2).
+    step = {"stage": "statistical_analysis", "tools": ["statistics_supervised_pls_da"],
+            "tool_parameters": {"statistics_supervised_pls_da": {
+                "parameters": {"ortho_components": 0, "cv_folds": 3}}}}
+    errors = _statistical_sample_capacity_errors(step, {"replicates": {"status": "observed", "value": {"A": 2, "B": 4}}})
+    assert [error["type"] for error in errors] == ["statistical_sample_capacity"]

@@ -440,6 +440,66 @@ def test_complete_permutation_budget_yields_declared_pvalue(tmp_path):
     assert "pQ2=" in audit
 
 
+def test_subject_permutation_broadcasts_one_label_per_subject():
+    samples = ["S1", "S2", "S3", "S4"]
+    subjects = {"S1": "P1", "S2": "P1", "S3": "P2", "S4": "P2"}
+    labels = np.array(["A", "A", "B", "B"], dtype=object)
+    permuted = pv._permute_subject_labels(labels, samples, subjects, 123)
+    assert permuted[0] == permuted[1]
+    assert permuted[2] == permuted[3]
+    assert sorted(permuted.tolist()) == sorted(labels.tolist())
+
+
+def test_paired_subject_folds_and_permutation_keep_subject_blocks():
+    samples = [f"S{i}" for i in range(8)]
+    subjects = {sample: f"P{i // 2}" for i, sample in enumerate(samples)}
+    labels = np.array(["A", "B"] * 4, dtype=object)
+    # Set context subject mapping without constructing unrelated pipeline fields.
+    ctx = pv._PlanContext.__new__(pv._PlanContext)
+    ctx.subject_of_sample = subjects
+    ctx.seed = 123
+    folds = pv._folds_for_samples(ctx, samples, labels, 2)
+    for subject in set(subjects.values()):
+        assert len({folds[i] for i, sample in enumerate(samples) if subjects[sample] == subject}) == 1
+    permuted = pv._permute_subject_labels(labels, samples, subjects, 123)
+    for i in range(0, len(samples), 2):
+        assert sorted(permuted[i:i + 2].tolist()) == ["A", "B"]
+
+
+def test_subject_permutation_eligibility_blocks_undeclared_or_mixed_patterns():
+    samples = ["a1", "a2", "b1", "b2"]
+    labels = np.array(["A", "B", "A", "B"], dtype=object)
+    paired = {"a1": "a", "a2": "a", "b1": "b", "b2": "b"}
+    assert pv._subject_permutation_eligibility(labels, samples, paired, False)["status"] == "blocked"
+    assert pv._subject_permutation_eligibility(labels, samples, paired, True)["status"] == "applicable"
+    mixed_labels = np.array(["A", "B", "A", "A"], dtype=object)
+    assert pv._subject_permutation_eligibility(
+        mixed_labels, samples, paired, True
+    )["status"] == "not_applicable"
+
+
+def test_unpermitted_subject_permutations_are_reported_blocked(tmp_path):
+    groups = ["A", "B"] * 6
+    pre_path, metadata, feature_ids = _write_case(tmp_path, groups=groups)
+    meta = pd.read_csv(metadata)
+    meta["Subject"] = [f"P{i // 2}" for i in range(len(meta))]
+    meta.to_csv(metadata, index=False)
+    preprocessor = _FakePreprocessor(feature_ids)
+    sample_group = dict(zip(BIOS, groups))
+    summary = pv.run_fold_preprocessing_validation(
+        str(tmp_path / "out"), input_dir=str(tmp_path), metadata_csv=metadata,
+        preprocessing_input_dir=pre_path, pred_components=2, cv_folds=2, inner_folds=2,
+        n_permutations=2, subject_column="Subject",
+        fit_preprocessor=preprocessor.fit, transform_preprocessor=preprocessor.transform,
+        state_loader=_state_loader, backend=_perfect_backend(sample_group),
+    )
+    rows = pd.read_csv(tmp_path / "out" / "plsda_fold_permutation.csv")
+    assert rows["status"].tolist() == ["blocked", "blocked"]
+    assert rows["Q2_global"].isna().all()
+    assert summary["pQ2"] is None
+    assert summary["subject_permutation_eligibility"]["status"] == "blocked"
+
+
 # ===================== VIP stability denominator =====================
 
 def test_vip_stability_denominator_never_turns_missing_into_zero(tmp_path):

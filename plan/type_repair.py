@@ -21,7 +21,7 @@ from typing import Any
 
 import config as cfg
 from plan.param_domains import check_value_type, normalize_param
-from src.type_planner import artifact_compatible, output_artifacts
+from src.type_planner import artifact_compatible, effective_entry, output_artifacts
 
 MATRIX_TYPES = frozenset({
     "feature_table_directory",
@@ -72,7 +72,17 @@ def find_entry(stage: str, name: str) -> dict[str, Any] | None:
 
 
 def endpoints(entry: dict[str, Any], parameters: dict | None = None) -> list[dict[str, Any]]:
-    result = [dict(entry["primary_input"]), *(entry.get("additional_inputs") or [])]
+    dispatched = bool(entry.get("dispatch"))
+    try:
+        entry = effective_entry(entry, parameters)
+    except ValueError:
+        return []
+    additional = entry.get("additional_inputs") or []
+    if dispatched:
+        additional = [item for item in additional
+                      if item["parameter"] in entry.get("required_parameters", [])
+                      or (parameters or {}).get(item["parameter"]) is not None]
+    result = [dict(entry["primary_input"]), *additional]
     if ((parameters or {}).get("input_type") == "quantitative_matrix"
             and "quantitative_matrix" in result[0].get("alternative_artifact_types", [])):
         result[0]["artifact_type"] = "quantitative_matrix"
@@ -378,9 +388,19 @@ def _params_enabling_conditional_outputs(
             continue
         # A chooses the scientific workflow; output completion may only enable
         # exports for an already selected workflow, never switch its algorithm.
-        if "workflow" in when and base.get("workflow") != when["workflow"]:
+        from copy import deepcopy
+        from src.type_planner import _parameter_value
+
+        workflow_key = next((key for key in when if key.split(".")[-1] == "workflow"), None)
+        if workflow_key and _parameter_value(base, workflow_key) != when[workflow_key]:
             continue
-        candidate = {**base, **when}
+        candidate = deepcopy(base)
+        for key, value in when.items():
+            target = candidate
+            parts = key.split(".")
+            for part in parts[:-1]:
+                target = target.setdefault(part, {})
+            target[parts[-1]] = value
         if _requirements_met(output_artifacts(entry, candidate, input_artifacts=input_types), requirements)[0]:
             return candidate
     return None
@@ -720,6 +740,7 @@ def sanitize_tool_parameters(steps: list[dict[str, Any]]) -> list[dict[str, Any]
                     continue  # 无可用默认值 → 留给 validator 报错
                 values[key] = fallback
                 retyped[key] = {"from": value, "to": fallback}
+
             if numeric_strings:
                 changes.append({"type": "normalize_parameter_values", "step": step.get("step_number"),
                                 "tool": entry.get("keyword"), "normalized": numeric_strings})

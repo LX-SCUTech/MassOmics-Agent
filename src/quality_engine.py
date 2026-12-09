@@ -18,6 +18,9 @@
 
 from __future__ import annotations
 
+import csv
+import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -49,6 +52,21 @@ _DEFAULT_MIN_ROWS = 1
 # **不能**回退到全量统计表 `differential_feature_table.csv`。
 _MIXOMICS_TOOL = "statistical_analysis_mixomics"
 _MUMMICHOG_TOOL = "enrichment_analysis_mummichog"
+_PUBLIC_MUMMICHOG_TOOL = "pathway_enrichment_mummichog"
+_DIFFERENTIAL_TOOL = "statistics_differential_selection"
+_DIFFERENTIAL_SELECTED = "differential_selection_selected.csv"
+_DIFFERENTIAL_STATISTICS = "differential_selection_statistics.csv"
+_DIFFERENTIAL_AUDIT = "differential_selection_audit.json"
+_DIFFERENTIAL_COLUMNS = frozenset({
+    "feature_id", "pvalue", "padj", "fc", "significant", "selection_status",
+    "selected", "contrast_id", "fc_definition", "fdr_method",
+})
+_MUMMICHOG_SUMMARY_NAME = "enrichment_analysis_mummichog_summary.txt"
+_MUMMICHOG_DIAGNOSTIC_NAME = "mummichog_sig_mz.txt"
+_MUMMICHOG_RESULT_COLUMNS = frozenset({
+    "pathway", "pathway_size", "overlap_size", "overlap_ratio", "pvalue", "padj",
+    "overlap_empirical_compounds", "overlap_features",
+})
 _MIXOMICS_SELECTED_ALIAS_SET = frozenset(a.lower() for a in MIXOMICS_SELECTED_ALIASES)
 _MIXOMICS_SELECTED_SUBSET_SET = frozenset(MIXOMICS_SELECTED_SUBSET_NAMES)
 _FULL_STATISTICS_SET = frozenset(FULL_STATISTICS_NAMES)
@@ -121,7 +139,7 @@ def _is_selected_statistics(structured_result: dict, rel: str) -> bool:
 
 def _is_mummichog_result(structured_result: dict, rel: str) -> bool:
     """仅当产物来自 mummichog 生产工具时，才把该文件名当富集结果角色。"""
-    return (str(structured_result.get("tool") or "") == _MUMMICHOG_TOOL
+    return (str(structured_result.get("tool") or "") in {_MUMMICHOG_TOOL, _PUBLIC_MUMMICHOG_TOOL}
             and os.path.basename(str(rel)) == MUMMICHOG_RESULT_NAME)
 
 
@@ -164,6 +182,171 @@ def _locate_real_file(structured_result: dict, name: str) -> str | None:
     return None
 
 
+def _published_method_file(structured_result: dict, name: str, output_dir: str) -> Path | None:
+    """Resolve one actual, consistently recorded file in this execution root."""
+    try:
+        root = Path(output_dir).resolve()
+        entries = [entry for entry in structured_result.get("files_created") or []
+                   if Path(str(entry.get("path") or "")).name == name]
+        if not root.is_dir() or len(entries) != 1:
+            return None
+        entry = entries[0]
+        if not entry.get("directory") or Path(entry["directory"]).resolve() != root:
+            return None
+        path = (root / entry["path"]).resolve()
+        if path.parent != root or path.name != name or not path.is_file():
+            return None
+        if entry.get("relative_path", name) != name:
+            return None
+        if entry.get("size_bytes") != path.stat().st_size:
+            return None
+        if entry.get("sha256") is not None:
+            if entry["sha256"] != hashlib.sha256(path.read_bytes()).hexdigest():
+                return None
+        return path
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _published_mummichog_file(structured_result: dict, name: str) -> Path | None:
+    result = structured_result.get("result")
+    if not isinstance(result, dict) or not result.get("output_dir"):
+        return None
+    return _published_method_file(structured_result, name, result["output_dir"])
+
+
+def _published_differential_file(structured_result: dict, name: str) -> Path | None:
+    result = structured_result.get("result")
+    audit = result.get("audit") if isinstance(result, dict) else None
+    if not isinstance(audit, dict) or not audit.get("output_dir"):
+        return None
+    return _published_method_file(structured_result, name, audit["output_dir"])
+
+
+def _differential_selection_evidence(structured_result: dict) -> tuple[Path, int] | None:
+    """Verify the actual selected subset against its full background and audit."""
+    if structured_result.get("tool") != _DIFFERENTIAL_TOOL:
+        return None
+    selected_path = _published_differential_file(structured_result, _DIFFERENTIAL_SELECTED)
+    background_path = _published_differential_file(structured_result, _DIFFERENTIAL_STATISTICS)
+    audit_path = _published_differential_file(structured_result, _DIFFERENTIAL_AUDIT)
+    if selected_path is None or background_path is None or audit_path is None:
+        return None
+    try:
+        import numpy as np
+        import pandas as pd
+        from src.table_contracts import read_table
+
+        audit = json.loads(audit_path.read_text(encoding="utf-8"))
+        if audit != structured_result["result"]["audit"] or audit.get("status") != "ok":
+            return None
+        if (audit.get("statistics_implementation") != "src.tools.step8_statistical_analysis._ropls_differential_stats"
+                or audit.get("significance_implementation") != "src.tools.step8_statistical_analysis._significance"):
+            return None
+        if Path(structured_result.get("primary_artifact") or "").resolve() != selected_path:
+            return None
+        for key, path in (("selected", selected_path), ("statistics", background_path)):
+            if Path(audit.get("outputs", {}).get(key, "")).resolve() != path:
+                return None
+        frames = []
+        for path in (selected_path, background_path):
+            with path.open(encoding="utf-8-sig", newline="") as handle:
+                columns = next(csv.reader(handle), [])
+            if len(set(columns)) != len(columns) or not _DIFFERENTIAL_COLUMNS.issubset(columns):
+                return None
+            frame = read_table(path)
+            summary = (structured_result.get("csv_summaries") or {}).get(path.name)
+            if (not isinstance(summary, dict) or summary.get("row_count") != len(frame)
+                    or summary.get("columns") != columns):
+                return None
+            ids = frame["feature_id"]
+            if ids.isna().any() or ids.astype(str).str.strip().eq("").any() or ids.duplicated().any():
+                return None
+            for column in ("contrast_id", "fc_definition", "fdr_method"):
+                if not audit.get(column) or not frame[column].astype(str).eq(str(audit[column])).all():
+                    return None
+            frames.append(frame)
+        selected, background = frames
+        if background.empty or list(selected.columns) != list(background.columns):
+            return None
+        flags = {}
+        for column in ("selected", "significant"):
+            values = background[column].astype(str).str.casefold()
+            if not values.isin(["true", "false"]).all():
+                return None
+            flags[column] = values.eq("true")
+        status = background["selection_status"].astype(str)
+        if not status.isin(["significant", "not_significant", "untestable"]).all():
+            return None
+        tested = np.isfinite(pd.to_numeric(background["pvalue"], errors="raise").to_numpy(dtype=float))
+        if (not np.array_equal(status.ne("untestable").to_numpy(), tested)
+                or not status.eq("significant").equals(flags["significant"])
+                or (flags["selected"] & ~flags["significant"]).any()):
+            return None
+        selection_rule = audit.get("selection_rule")
+        if selection_rule not in {"statistics", "statistics_and_vip"}:
+            return None
+        if selection_rule == "statistics" and not flags["selected"].equals(flags["significant"]):
+            return None
+        counts = {"n_features_total": len(background), "n_features_tested": int(tested.sum()),
+                  "multiplicity_family_size": int(tested.sum()), "n_selected": len(selected),
+                  "n_significant": int(status.eq("significant").sum()),
+                  "n_not_significant": int(status.eq("not_significant").sum()),
+                  "n_untestable": int(status.eq("untestable").sum())}
+        for name, actual in counts.items():
+            if type(audit.get(name)) is not int or audit[name] != actual:
+                return None
+        if (audit.get("selected_features_are_testable") is not True
+                or audit.get("all_features_retained_in_background") is not True
+                or audit.get("untestable_feature_ids") != background.loc[status.eq("untestable"), "feature_id"].astype(str).tolist()):
+            return None
+        expected = background.loc[flags["selected"]].set_index("feature_id").sort_index()
+        actual = selected.set_index("feature_id").sort_index()
+        pd.testing.assert_frame_equal(actual, expected, check_dtype=False, check_exact=True)
+        return selected_path, len(selected)
+    except (OSError, TypeError, ValueError, KeyError, AssertionError, UnicodeError, csv.Error):
+        return None
+
+
+def _public_mummichog_zero_evidence(structured_result: dict) -> tuple[Path, str] | None:
+    """Prove this public producer's zero result using actual published artifacts."""
+    if structured_result.get("tool") != _PUBLIC_MUMMICHOG_TOOL:
+        return None
+    summary = _published_mummichog_file(structured_result, _MUMMICHOG_SUMMARY_NAME)
+    table = _published_mummichog_file(structured_result, MUMMICHOG_RESULT_NAME)
+    diagnostic = _published_mummichog_file(structured_result, _MUMMICHOG_DIAGNOSTIC_NAME)
+    if summary is None or table is None or diagnostic is None:
+        return None
+    try:
+        if summary.stat().st_size == 0 or table.stat().st_size == 0:
+            return None
+        with table.open(encoding="utf-8-sig", newline="") as handle:
+            reader = csv.reader(handle)
+            columns = next(reader, [])
+            if (len(set(columns)) != len(columns)
+                    or not _MUMMICHOG_RESULT_COLUMNS.issubset(columns)
+                    or any(row for row in reader)):
+                return None
+        text = summary.read_text(encoding="utf-8")
+        tools = re.findall(r"(?m)^tool:[^\r\n]*", text)
+        rows = re.findall(r"(?m)^result_rows:[^\r\n]*", text)
+        if ([line.partition(":")[2].strip() for line in tools] != [_MUMMICHOG_TOOL]
+                or [line.partition(":")[2].strip() for line in rows] != ["0"]):
+            return None
+        if (structured_result.get("summary_contents") or {}).get(_MUMMICHOG_SUMMARY_NAME) != text[:3000]:
+            return None
+        counts = re.findall(r"(?<![\w])sig_mz\s*=\s*([^,;\s]+)", text)
+        if counts:
+            if len(counts) != 1 or not counts[0].isdigit():
+                return None
+            actual = [line for line in diagnostic.read_text(encoding="utf-8").splitlines() if line.strip()]
+            if len(actual) != int(counts[0]) or (counts[0] == "0" and diagnostic.stat().st_size != 0):
+                return None
+        return diagnostic, text
+    except (OSError, UnicodeError, csv.Error, ValueError):
+        return None
+
+
 def _library_match_cosine_zero_evidence(structured_result: dict, rel: str) -> bool:
     """空 cosine 结果的执行证据：磁盘真实存在且非空的 mode.txt 记录 actual_mode=cosine。
 
@@ -187,7 +370,9 @@ def _library_match_cosine_zero_evidence(structured_result: dict, rel: str) -> bo
 
 
 def _is_known_role(structured_result: dict, rel: str) -> bool:
-    return (_is_selected_statistics(structured_result, rel)
+    return ((structured_result.get("tool") == _DIFFERENTIAL_TOOL
+             and os.path.basename(str(rel)) == _DIFFERENTIAL_SELECTED)
+            or _is_selected_statistics(structured_result, rel)
             or _is_mummichog_result(structured_result, rel)
             or _is_library_match_cosine_result(structured_result, rel))
 
@@ -244,6 +429,12 @@ def _default_empty_allowed(structured_result: dict, rel: str, info: dict) -> tup
     返回 (是否允许为空, 不允许时的原因)。默认对其他目标保持 ≥1 行。
     """
     columns = info.get("columns") or []
+    if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
+            and os.path.basename(str(rel)) == _DIFFERENTIAL_SELECTED):
+        evidence = _differential_selection_evidence(structured_result)
+        if evidence is None or evidence[1] != 0:
+            return False, "差异筛选缺少一致的真实主表、完整背景与零入选审计"
+        return True, None
     if _is_selected_statistics(structured_result, rel):
         if not _has_valid_full_statistics(structured_result):
             return False, "缺少可读且有效的全量统计背景，空筛选子集不能判为合法零命中"
@@ -251,6 +442,10 @@ def _default_empty_allowed(structured_result: dict, rel: str, info: dict) -> tup
             return False, "筛选子集缺少特征/统计列，空表不能判为合法零命中"
         return True, None
     if _is_mummichog_result(structured_result, rel):
+        if structured_result.get("tool") == _PUBLIC_MUMMICHOG_TOOL:
+            if _public_mummichog_zero_evidence(structured_result) is None:
+                return False, "现役 mummichog 缺少一致的真实零结果、摘要与诊断证据"
+            return True, None
         if not _has_enrichment_schema(columns):
             return False, "富集结果缺少通路/显著性列，空表不能判为合法零命中"
         if not _mummichog_zero_evidence(structured_result):
@@ -501,7 +696,36 @@ _QC_TARGET_ALIASES: dict[tuple[str, str], str] = {
     ("extract_differential_features", "diff_features.csv"): "differential_feature_table.csv",
     # D2 item 5 / F9：mummichog 已知旧称 → 真实富集结果名。仅对该生产工具生效。
     (_MUMMICHOG_TOOL, "pathway_enrichment.csv"): MUMMICHOG_RESULT_NAME,
+    (_PUBLIC_MUMMICHOG_TOOL, "pathway_enrichment.csv"): MUMMICHOG_RESULT_NAME,
 }
+
+
+def _qc_producer_tool(structured_result: dict, params: dict | None = None) -> str:
+    """Recover only the catalog-verified QC roles of these public frontdoors."""
+    tool = str(structured_result.get("tool") or "")
+    if tool not in {"ms_preprocessing_mzmine", "identification_gnps"}:
+        return tool
+    identity = structured_result.get("backend_identity")
+    if not isinstance(identity, dict):
+        return tool
+    selectors = {}
+    if tool == "identification_gnps":
+        operation = identity.get("operation")
+        if operation not in {"classical_network", "fbmn"}:
+            return tool
+        if (params or {}).get("operation", operation) != operation:
+            return tool
+        selectors["operation"] = operation
+    from src.tool_catalog import CATALOG_ENTRIES, resolve_dispatch_route
+
+    entry = next(item for item in CATALOG_ENTRIES if tool in item["mcp_tools"])
+    route = resolve_dispatch_route(entry, selectors)
+    implementation = route["implementation"]
+    expected = f"{implementation['module']}.{implementation['callable']}"
+    if (structured_result.get("implementation") != expected
+            or identity.get("backend_tool") != route["backend_tool"]):
+        return tool
+    return route["legacy_tool"]
 
 
 def _resolve_mixomics_selected(
@@ -538,7 +762,8 @@ def _resolve_mixomics_selected(
     return target_name, None
 
 
-def _pick_target_csv(structured_result: dict, target_name: str | None) -> tuple[str, dict | None] | None:
+def _pick_target_csv(structured_result: dict, target_name: str | None, *,
+                     producer_tool: str | None = None) -> tuple[str, dict | None] | None:
     """从 csv_summaries 选取目标 csv。
 
     点名时优先精确匹配；MZmine 的通用 feature_table.csv 名称可解析为唯一原生表。
@@ -546,15 +771,36 @@ def _pick_target_csv(structured_result: dict, target_name: str | None) -> tuple[
     其他工具未点名取首个，无 CSV 返回 None。
     """
     summaries = structured_result.get("csv_summaries") or {}
-    if not target_name and structured_result.get("tool") in _FEATURE_TABLE_ROLE_FALLBACK:
+    tool_name = producer_tool or str(structured_result.get("tool") or "")
+    if not target_name and structured_result.get("tool") in {"identification_annotation_consensus", _DIFFERENTIAL_TOOL}:
+        primary = structured_result.get("primary_artifact")
+        if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
+                and (not primary or Path(primary).name != _DIFFERENTIAL_SELECTED)):
+            raise ValueError("差异筛选缺少真实 selected 主产物声明")
+        if not primary:
+            raise ValueError("consensus 缺少真实 candidates_long 主产物声明")
+        primary_path = Path(primary).resolve()
+        published = [item for item in structured_result.get("files_created") or []
+                     if item.get("path") and Path(item["path"]).resolve() == primary_path]
+        if (len(published) != 1 or not primary_path.is_file()
+                or primary_path.suffix.lower() != ".csv"):
+            raise ValueError("consensus primary_artifact 未由该工具发布为真实 CSV")
+        directory = published[0].get("directory")
+        if not directory or not primary_path.is_relative_to(Path(directory).resolve()):
+            raise ValueError("consensus primary_artifact 越过发布目录")
+        matches = [(rel, info) for rel, info in summaries.items()
+                   if (Path(directory) / rel).resolve() == primary_path]
+        if len(matches) != 1:
+            raise ValueError("consensus primary_artifact 缺少唯一对应 CSV summary")
+        return matches[0]
+    if not target_name and tool_name in _FEATURE_TABLE_ROLE_FALLBACK:
         # Decision/audit CSVs can sort before the actual matrix and legitimately
         # contain blanks. Reuse the existing producer-specific matrix resolver.
-        return _pick_target_csv(structured_result, "feature_table.csv")
+        return _pick_target_csv(structured_result, "feature_table.csv", producer_tool=tool_name)
     if target_name:
         for rel, info in summaries.items():
             if os.path.basename(rel) == os.path.basename(target_name):
                 return rel, info
-        tool_name = str(structured_result.get("tool") or "")
         # D2 item 1/2：点名文件确实存在时已在上面精确命中（坏的显式文件必须胜出并失败）。
         # `diff_metabolites.csv` / `differential_metabolites.csv` 是筛选子集旧称，
         # 解析到真实两组/多组子集，绝不映射到全量统计表。
@@ -578,7 +824,7 @@ def _pick_target_csv(structured_result: dict, target_name: str | None) -> tuple[
         # only for this producer, within its reported outputs; never pick an
         # arbitrary CSV or borrow a table from another stage.
         if (target_name == "feature_table.csv"
-                and structured_result.get("tool") in _FEATURE_TABLE_PRODUCERS):
+                and tool_name in _FEATURE_TABLE_PRODUCERS):
             from src.tools._artifact_resolve import csv_has_mz_rt
 
             candidates = []
@@ -617,7 +863,7 @@ def _pick_target_csv(structured_result: dict, target_name: str | None) -> tuple[
         #      仍判失败（tests/test_quality_engine.py::test_mzmine_invalid_native_table_still_fails）；
         #   4. 多候选时抛歧义，保持既有严格语义，绝不猜；
         #   5. 找不到任何候选取时仍返回 (target_name, None) → 判失败。
-        if structured_result.get("tool") in _FEATURE_TABLE_ROLE_FALLBACK:
+        if tool_name in _FEATURE_TABLE_ROLE_FALLBACK:
             # 产物目录：工具结果结构里没有 output_dir 键，从 files_created 的
             # directory 字段推导（executor 在调用前就把 output_dir 注入参数，
             # _format_tool_result 会把每个文件的 directory 记为它）。
@@ -720,6 +966,7 @@ def run_quality_checks(
             "threshold_source": str,
         }
     """
+    producer_tool = _qc_producer_tool(structured_result, params)
     thresholds = parse_quality_thresholds(quality_check_text)
     threshold_source = "quality_check 文本" if quality_check_text.strip() else "保守默认"
 
@@ -762,7 +1009,20 @@ def run_quality_checks(
 
     # — R3 非零大小 —
     r3 = True
-    zero_bytes = [f.get("path", "?") for f in files_created if f.get("size_bytes", 0) == 0]
+    expected_empty = None
+    evidence = _public_mummichog_zero_evidence(structured_result)
+    if evidence is not None:
+        diagnostic, text = evidence
+        if re.findall(r"(?<![\w])sig_mz\s*=\s*([^,;\s]+)", text) == ["0"]:
+            expected_empty = diagnostic
+    zero_bytes = []
+    for file in files_created:
+        actual = Path(str(file.get("directory") or "")) / str(file.get("path") or "")
+        empty = file.get("size_bytes", 0) == 0
+        if structured_result.get("tool") == _PUBLIC_MUMMICHOG_TOOL and actual.is_file():
+            empty = empty or actual.stat().st_size == 0
+        if empty and not (expected_empty is not None and actual.resolve() == expected_empty):
+            zero_bytes.append(file.get("path", "?"))
     if zero_bytes:
         r3 = False
         issues.append(f"R3: {len(zero_bytes)} 个零字节文件: {zero_bytes[:3]}")
@@ -770,8 +1030,12 @@ def run_quality_checks(
 
     # — R4 CSV 行数 / R5 列名 / R6 无缺失（共用目标 csv） —
     r4 = r5 = r6 = True
+    if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
+            and _differential_selection_evidence(structured_result) is None):
+        r4 = False
+        issues.append("R4: 差异筛选主表、完整背景与发布审计不一致")
     try:
-        target = _pick_target_csv(structured_result, thresholds.get("target_csv"))
+        target = _pick_target_csv(structured_result, thresholds.get("target_csv"), producer_tool=producer_tool)
     except ValueError as exc:
         target = None
         r4 = False
@@ -785,6 +1049,26 @@ def run_quality_checks(
             metrics["target_csv"] = rel
         else:
             row_count = int(info.get("row_count", 0))
+            if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
+                    and os.path.basename(rel) in {_DIFFERENTIAL_SELECTED, _DIFFERENTIAL_STATISTICS}):
+                actual_table = _published_differential_file(structured_result, os.path.basename(rel))
+                if actual_table is not None:
+                    row_count = _count_csv_rows(str(actual_table))
+                    info = {**info, "row_count": row_count, "columns": _peek_csv_columns(str(actual_table))}
+            if (structured_result.get("tool") == _PUBLIC_MUMMICHOG_TOOL
+                    and os.path.basename(rel) == MUMMICHOG_RESULT_NAME):
+                actual_table = _published_mummichog_file(structured_result, MUMMICHOG_RESULT_NAME)
+                if actual_table is None:
+                    r4 = False
+                    issues.append("R4: 现役 mummichog 主表发布信息与真实文件不一致")
+                else:
+                    actual_rows = _count_csv_rows(str(actual_table))
+                    actual_columns = _peek_csv_columns(str(actual_table))
+                    if row_count != actual_rows or info.get("columns") != actual_columns:
+                        r4 = False
+                        issues.append("R4: 现役 mummichog CSV summary 与真实行数或列名不一致")
+                    row_count = actual_rows
+                    info = {**info, "row_count": actual_rows, "columns": actual_columns}
             metrics["target_csv"] = rel
             metrics["target_csv_rows"] = row_count
             min_rows, threshold_source, blocked_reason = _decide_min_rows(
@@ -801,7 +1085,7 @@ def run_quality_checks(
             if required_cols:
                 actual_cols = [str(c) for c in (info.get("columns") or [])]
                 feature_roles = set()
-                if structured_result.get("tool") in _FEATURE_TABLE_PRODUCERS:
+                if producer_tool in _FEATURE_TABLE_PRODUCERS:
                     # MZmine exports wide sample-intensity columns and native
                     # coordinate names. Validate the existing table contract
                     # before accepting these semantic role names.
@@ -836,6 +1120,14 @@ def run_quality_checks(
             # R6 无缺失
             if not thresholds.get("allow_missing"):
                 filepath = _locate_file(structured_result, rel)
+                if (structured_result.get("tool") == _PUBLIC_MUMMICHOG_TOOL
+                        and os.path.basename(rel) == MUMMICHOG_RESULT_NAME):
+                    published = _published_mummichog_file(structured_result, MUMMICHOG_RESULT_NAME)
+                    filepath = str(published) if published is not None else None
+                if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
+                        and os.path.basename(rel) in {_DIFFERENTIAL_SELECTED, _DIFFERENTIAL_STATISTICS}):
+                    published = _published_differential_file(structured_result, os.path.basename(rel))
+                    filepath = str(published) if published is not None else None
                 if filepath and os.path.isfile(filepath):
                     matrix_artifacts = {
                         "feature_filtering_and_missing_value_imputation_knn": "feature_table_filtered_imputed.csv",

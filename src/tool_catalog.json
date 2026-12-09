@@ -1,113 +1,1828 @@
 {
   "schema_version": 1,
   "stages": {
-    "data_conversion": {"name_cn": "数据转换", "name_en": "Data Conversion", "mandatory": true, "mcp_category": "data_conversion"},
-    "feature_detection": {"name_cn": "特征提取/峰检测", "name_en": "Feature Detection", "mandatory": true, "mcp_category": "data_preprocessing"},
-    "redundant_filtering": {"name_cn": "冗余特征过滤", "name_en": "Redundant Feature Filtering", "mandatory": false, "mcp_category": "redundant_feature_filtering"},
-    "isotope_analysis": {"name_cn": "同位素识别", "name_en": "Isotope Analysis", "mandatory": false, "mcp_category": "isotope_identification"},
-    "peak_alignment": {"name_cn": "谱峰对齐", "name_en": "Peak Alignment", "mandatory": true, "mcp_category": "peak_alignment"},
-    "missing_value_imputation": {"name_cn": "缺失值填充", "name_en": "Missing Value Imputation", "mandatory": false, "mcp_category": "missing_value_imputation"},
-    "batch_correction": {"name_cn": "批次效应校正", "name_en": "Batch Effect Correction", "mandatory": false, "mcp_category": "batch_effect_correction"},
-    "matrix_normalization": {"name_cn": "定量矩阵归一化", "name_en": "Quantitative Matrix Normalization", "mandatory": false, "mcp_category": "matrix_normalization"},
-    "statistical_analysis": {"name_cn": "统计分析", "name_en": "Statistical Analysis", "mandatory": true, "mcp_category": "statistical_analysis"},
-    "differential_feature_extraction": {"name_cn": "差异特征提取", "name_en": "Differential Feature Extraction", "mandatory": false, "mcp_category": "differential_feature_extraction"},
-    "library_matching": {"name_cn": "库匹配定性", "name_en": "Library Matching", "mandatory": false, "mcp_category": "library_matching"},
-    "unknown_identification": {"name_cn": "未知物定性", "name_en": "Unknown Identification", "mandatory": false, "mcp_category": "de_novo_identification"},
-    "network_analysis": {"name_cn": "网络分析", "name_en": "Network Analysis", "mandatory": false, "mcp_category": "networking"},
-    "enrichment_analysis": {"name_cn": "富集分析", "name_en": "Enrichment Analysis", "mandatory": false, "mcp_category": "enrichment_analysis"},
-    "pathway_analysis": {"name_cn": "通路分析", "name_en": "Pathway Analysis", "mandatory": false, "mcp_category": "pathway_analysis"}
+    "data_conversion": {
+      "name_cn": "数据转换",
+      "name_en": "Data Conversion",
+      "mandatory": true,
+      "mcp_category": "data_conversion"
+    },
+    "feature_detection": {
+      "name_cn": "特征提取/峰检测",
+      "name_en": "Feature Detection",
+      "mandatory": true,
+      "mcp_category": "data_preprocessing"
+    },
+    "redundant_filtering": {
+      "name_cn": "冗余特征过滤",
+      "name_en": "Redundant Feature Filtering",
+      "mandatory": false,
+      "mcp_category": "redundant_feature_filtering"
+    },
+    "isotope_analysis": {
+      "name_cn": "同位素识别",
+      "name_en": "Isotope Analysis",
+      "mandatory": false,
+      "mcp_category": "isotope_identification"
+    },
+    "peak_alignment": {
+      "name_cn": "谱峰对齐",
+      "name_en": "Peak Alignment",
+      "mandatory": true,
+      "mcp_category": "peak_alignment"
+    },
+    "missing_value_imputation": {
+      "name_cn": "缺失值填充",
+      "name_en": "Missing Value Imputation",
+      "mandatory": false,
+      "mcp_category": "missing_value_imputation"
+    },
+    "batch_correction": {
+      "name_cn": "批次效应校正",
+      "name_en": "Batch Effect Correction",
+      "mandatory": false,
+      "mcp_category": "batch_effect_correction"
+    },
+    "matrix_normalization": {
+      "name_cn": "定量矩阵归一化",
+      "name_en": "Quantitative Matrix Normalization",
+      "mandatory": false,
+      "mcp_category": "matrix_normalization"
+    },
+    "statistical_analysis": {
+      "name_cn": "统计分析",
+      "name_en": "Statistical Analysis",
+      "mandatory": true,
+      "mcp_category": "statistical_analysis"
+    },
+    "differential_feature_extraction": {
+      "name_cn": "差异特征提取",
+      "name_en": "Differential Feature Extraction",
+      "mandatory": false,
+      "mcp_category": "differential_feature_extraction"
+    },
+    "library_matching": {
+      "name_cn": "库匹配定性",
+      "name_en": "Library Matching",
+      "mandatory": false,
+      "mcp_category": "library_matching"
+    },
+    "unknown_identification": {
+      "name_cn": "未知物定性",
+      "name_en": "Unknown Identification",
+      "mandatory": false,
+      "mcp_category": "de_novo_identification"
+    },
+    "network_analysis": {
+      "name_cn": "网络分析",
+      "name_en": "Network Analysis",
+      "mandatory": false,
+      "mcp_category": "networking"
+    },
+    "enrichment_analysis": {
+      "name_cn": "富集分析",
+      "name_en": "Enrichment Analysis",
+      "mandatory": false,
+      "mcp_category": "enrichment_analysis"
+    },
+    "pathway_analysis": {
+      "name_cn": "通路分析",
+      "name_en": "Pathway Analysis",
+      "mandatory": false,
+      "mcp_category": "pathway_analysis"
+    }
   },
   "tools": [
-    {"keyword": "ProteoWizard", "stage": "data_conversion", "aliases": [], "support_status": "supported", "mcp_tools": ["data_transformation_proteowizard"], "primary_input": {"parameter": "input_dir", "artifact_type": "raw_mass_spectrometry_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "mzml_directory"}},
-    {"keyword": "ThermoRawFileParser", "stage": "data_conversion", "aliases": [], "support_status": "supported", "mcp_tools": ["convert_raw_to_mzml_ThermoRawFileParser"], "primary_input": {"parameter": "input_dir", "artifact_type": "thermo_raw_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "mzml_directory"}},
-    {"keyword": "msconvert", "stage": "data_conversion", "aliases": [], "support_status": "supported", "mcp_tools": ["convert_raw_to_mzml_msconvert"], "primary_input": {"parameter": "input_dir", "artifact_type": "raw_mass_spectrometry_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "mzml_directory"}},
-    {"keyword": "OpenMS FileConverter", "stage": "data_conversion", "aliases": ["FileConverter"], "support_status": "supported", "mcp_tools": ["convert_raw_to_mzml_OpenMS_FileConverter"], "primary_input": {"parameter": "input_dir", "artifact_type": "openms_spectrometry_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "converted_mass_spectrometry_directory"}, "conditional_outputs": [{"artifact_type": "mzml_directory", "when": {"output_format": "mzML"}}, {"artifact_type": "mzxml_directory", "when": {"output_format": "mzXML"}}]},
-    {"keyword": "Bruker timsconvert", "stage": "data_conversion", "aliases": ["timsconvert"], "support_status": "unsupported", "mcp_tools": [], "primary_input": {"parameter": "input_dir", "artifact_type": "bruker_tims_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "mzml_directory"}},
-
-    {"keyword": "XCMS-Centwave", "stage": "feature_detection", "aliases": ["XCMS-CentWave"], "support_status": "supported", "mcp_tools": ["data_preprocessing_xcms"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "feature_table_directory"}, "conditional_outputs": [{"artifact_type": "mgf_file", "when": {"extract_ms2": true}}]},
-    {"keyword": "MZMine-GirdMass", "stage": "feature_detection", "aliases": ["MZmine-GridMass"], "support_status": "supported", "mcp_tools": ["peak_detection_mzmine_gridmass"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "peak_table_directory", "contract_note": "逐运行或长表，不保证跨样本特征对齐；须先对齐后用于填补/统计/FBMN。"}},
-    {"keyword": "MZMine-ADAP", "stage": "feature_detection", "aliases": ["MZmine-ADAP"], "support_status": "supported", "mcp_tools": ["peak_detection_mzmine_adap"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "peak_table_directory", "contract_note": "逐运行或长表，不保证跨样本特征对齐；须先对齐后用于填补/统计/FBMN。"}, "conditional_outputs": [{"artifact_type": "mgf_file", "when": {"export_ms2": true, "skip_resolver": false, "export_ms2_format": "mgf"}}]},
-    {"keyword": "MZMine-Pipeline", "stage": "feature_detection", "aliases": ["MZmine Pipeline", "mzmine_complete_workflow", "MZmine 完整流程"], "support_status": "supported", "mcp_tools": ["data_preprocessing_mzmine"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "feature_table_directory", "contract_note": "官方流程(ADAP Chromatogram Builder + MinimumSearch 解卷积 + 同位素过滤/分组 + JoinAligner 对齐 + 可选 gap filling)导出对齐后的跨样本特征表；gap_filling=true（默认，保持既有行为）运行 PeakFinder 并导出 *gapfilled 表，gap_filling=false 不写 PeakFinder 并导出 *{suffix}_grouped 对齐表，开关不改变 KNN/UNKNOWN→0/QC 过滤等缺失值策略；实测含样本列。仅 workflow=official 且 export_ms2=true 时同一次运行内用 GnpsFbmnExportAndSubmitModule 同步导出配对的 MGF 与 comprehensive CSV（CSV row ID 与 MGF FEATURE_ID 一一对应，仅含带 MS2 的行），可直接作为 library_matching / network_analysis 的输入。"}, "conditional_outputs": [{"artifact_type": "mgf_file", "when": {"workflow": "official", "export_ms2": true}}]},
-    {"keyword": "OpenMS-PeakPicking", "stage": "feature_detection", "aliases": ["OpenMS PeakPicking"], "support_status": "supported", "mcp_tools": ["peak_picking_openms"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "centroided_mzml_directory"}},
-    {"keyword": "OpenMS-FeatureFinderMetabo", "stage": "feature_detection", "aliases": ["FeatureFinderMetabo"], "support_status": "supported", "mcp_tools": ["feature_detection_openms"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "featurexml_directory"}},
-    {"keyword": "KPIC", "stage": "feature_detection", "aliases": ["KPIC2"], "support_status": "supported", "mcp_tools": ["data_preprocessing_kpic"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "peak_table_directory", "contract_note": "逐运行或长表，不保证跨样本特征对齐；须先对齐后用于填补/统计/FBMN。"}},
-    {"keyword": "PITracer", "stage": "feature_detection", "aliases": [], "support_status": "supported", "mcp_tools": ["data_preprocessing_pitracer"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "peak_table_directory", "contract_note": "逐运行或长表，不保证跨样本特征对齐；须先对齐后用于填补/统计/FBMN。"}},
-    {"keyword": "TracMass", "stage": "feature_detection", "aliases": [], "support_status": "supported", "mcp_tools": ["data_preprocessing_tracmass"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "peak_table_directory", "contract_note": "逐运行或长表，不保证跨样本特征对齐；须先对齐后用于填补/统计/FBMN。"}},
-    {"keyword": "PeakOnly", "stage": "feature_detection", "aliases": [], "support_status": "supported", "mcp_tools": ["data_preprocessing_peakonly"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "peak_table_directory", "contract_note": "逐运行或长表，不保证跨样本特征对齐；须先对齐后用于填补/统计/FBMN。"}},
-    {"keyword": "LCMS-Signal-Diagnostics", "stage": "feature_detection", "aliases": ["LC-MS EIC Diagnostics"], "support_status": "supported", "mcp_tools": ["lcms_signal_diagnostics"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory"}, "additional_inputs": [{"parameter": "feature_table", "artifact_type": "feature_table_directory"}], "primary_output": {"parameter": "output_dir", "artifact_type": "signal_diagnostic_directory"}, "limitations": ["Source EIC diagnostics only; does not produce an aligned intensity matrix or change peak extraction."]},
-    {"keyword": "LCMS-Source-Signal-Survey", "stage": "feature_detection", "aliases": ["LC-MS Raw Source Survey"], "support_status": "supported", "mcp_tools": ["lcms_source_signal_survey"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "signal_diagnostic_directory"}, "limitations": ["Optional raw MS1 width/polarity evidence before extraction; no feature-table prerequisite; internal seed table never an aligned matrix or statistics input; FWHM not resolver duration."]},
-
-    {"keyword": "CAMERA", "stage": "redundant_filtering", "aliases": [], "support_status": "supported", "mcp_tools": ["redundant_feature_filtering_camera"], "primary_input": {"parameter": "input_dir", "artifact_type": "peak_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "filtered_peak_table_directory", "contract_note": "逐运行输入保持逐运行；输入为已对齐矩阵时才输出 filtered_feature_table_directory。"}, "input_dependent_outputs": [{"input_artifact_type": "feature_table_directory", "artifact_type": "filtered_feature_table_directory"}]},
-    {"keyword": "RAMClust", "stage": "redundant_filtering", "aliases": ["RAMClustR"], "support_status": "supported", "mcp_tools": ["redundant_feature_filtering_ramclust"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "filtered_feature_table_directory"}},
-    {"keyword": "mzAnnotation", "stage": "redundant_filtering", "aliases": [], "support_status": "supported", "mcp_tools": ["redundant_feature_filtering_mzannotation"], "primary_input": {"parameter": "input_dir", "artifact_type": "peak_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "filtered_peak_table_directory", "contract_note": "逐运行输入保持逐运行；输入为已对齐矩阵时才输出 filtered_feature_table_directory。"}, "input_dependent_outputs": [{"input_artifact_type": "feature_table_directory", "artifact_type": "filtered_feature_table_directory"}]},
-
-    {"keyword": "IsoXpress", "stage": "isotope_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["isotope_identification_isoxpress"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "isotope_annotation_directory"}},
-    {"keyword": "OpenMS-IsotopeTools", "stage": "isotope_analysis", "aliases": ["OpenMS IsotopeTools"], "support_status": "supported", "mcp_tools": ["isotope_analysis_openms"], "primary_input": {"parameter": "input_dir", "artifact_type": "featurexml_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "isotope_annotation_directory"}},
-    {"keyword": "TarMet", "stage": "isotope_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["isotope_identification_tarmet"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "isotope_annotation_directory"}},
-    {"keyword": "AssayR", "stage": "isotope_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["isotope_identification_assayr"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "isotope_annotation_directory"}},
-
-    {"keyword": "XCMS-Obiwarp", "stage": "peak_alignment", "aliases": ["XCMS Obiwarp"], "support_status": "supported", "mcp_tools": ["peak_alignment_xcms_obiwarp"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory", "contract_note": "必须提供原始 mzML；CSV 峰表不能替代色谱信号。"}, "primary_output": {"parameter": "output_dir", "artifact_type": "aligned_feature_table_directory"}},
-    {"keyword": "XCMS-LOESS", "stage": "peak_alignment", "aliases": ["XCMS LOESS"], "support_status": "supported", "mcp_tools": ["peak_alignment_xcms_loess"], "primary_input": {"parameter": "input_dir", "artifact_type": "peak_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "rt_corrected_peak_table_directory", "contract_note": "只校正 RT，不产生跨运行特征分组。输入本来为对齐矩阵时才输出 aligned_feature_table_directory。"}, "input_dependent_outputs": [{"input_artifact_type": "feature_table_directory", "artifact_type": "aligned_feature_table_directory"}]},
-    {"keyword": "MZMine-JointAligner", "stage": "peak_alignment", "aliases": ["MZmine JointAligner"], "support_status": "supported", "mcp_tools": ["align_features_mzmine_joint_aligner"], "primary_input": {"parameter": "input_dir", "artifact_type": "mzml_directory", "contract_note": "必须提供原始 mzML；CSV 峰表不能替代色谱信号。"}, "primary_output": {"parameter": "output_dir", "artifact_type": "aligned_feature_table_directory"}},
-    {"keyword": "OpenMS-PeakGroup", "stage": "peak_alignment", "aliases": ["OpenMS PeakGroup"], "support_status": "supported", "mcp_tools": ["peak_group_alignment_openms"], "primary_input": {"parameter": "input_dir", "artifact_type": "featurexml_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "aligned_feature_table_directory"}},
-    {"keyword": "FFT-based", "stage": "peak_alignment", "aliases": ["FFT"], "support_status": "supported", "mcp_tools": ["peak_alignment_fft"], "primary_input": {"parameter": "input_dir", "artifact_type": "peak_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "rt_corrected_peak_table_directory", "contract_note": "只校正 RT，不产生跨运行特征分组。输入本来为对齐矩阵时才输出 aligned_feature_table_directory。"}, "input_dependent_outputs": [{"input_artifact_type": "feature_table_directory", "artifact_type": "aligned_feature_table_directory"}]},
-    {"keyword": "DTW-based", "stage": "peak_alignment", "aliases": ["DTW"], "support_status": "supported", "mcp_tools": ["peak_alignment_dtw"], "primary_input": {"parameter": "input_dir", "artifact_type": "peak_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "rt_corrected_peak_table_directory", "contract_note": "只校正 RT，不产生跨运行特征分组。输入本来为对齐矩阵时才输出 aligned_feature_table_directory。"}, "input_dependent_outputs": [{"input_artifact_type": "feature_table_directory", "artifact_type": "aligned_feature_table_directory"}]},
-
-    {"keyword": "Explicit matrix preprocessing", "stage": "missing_value_imputation", "aliases": ["Feature matrix preprocessing", "min-fraction/TIC"], "support_status": "supported", "backend": "Python/explicit_matrix_preprocessing", "mcp_tools": ["preprocess_feature_matrix"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory", "contract_note": "Real coordinates, unique record IDs, explicit linear scale and sample roles. Never a coordinate-free quantitative_matrix."}, "primary_output": {"parameter": "output_dir", "artifact_type": "preprocessed_feature_table_directory", "contract_note": "Linear feature_table.csv with primary identity, source states, per-step audit and optional explicitly selected imputation/TIC. No log, KNN or independent-peak deduplication."}},
-    {"keyword": "kNN", "stage": "missing_value_imputation", "aliases": ["KNN"], "support_status": "supported", "mcp_tools": ["feature_filtering_and_missing_value_imputation_knn"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "imputed_feature_table_directory"}},
-    {"keyword": "MissForest", "stage": "missing_value_imputation", "aliases": ["missForest"], "support_status": "supported", "mcp_tools": ["missing_value_imputation_missforest"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "imputed_feature_table_directory"}},
-    {"keyword": "Bayesian PCA", "stage": "missing_value_imputation", "aliases": ["BPCA"], "support_status": "supported", "mcp_tools": ["missing_value_imputation_bpca"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "imputed_feature_table_directory"}},
-
-    {"keyword": "WaveICA", "stage": "batch_correction", "aliases": [], "support_status": "supported", "mcp_tools": ["batch_effect_correction_waveica"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "batch_corrected_feature_table_directory"}},
-    {"keyword": "MetNormalizer", "stage": "batch_correction", "aliases": [], "support_status": "supported", "mcp_tools": ["batch_effect_correction_metnormalizer"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "batch_corrected_feature_table_directory"}},
-    {"keyword": "MetaboGroupS", "stage": "batch_correction", "aliases": [], "support_status": "supported", "mcp_tools": ["batch_effect_correction_metabogroups"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "batch_corrected_feature_table_directory"}},
-
-    {"keyword": "Internal-standard ratio", "stage": "matrix_normalization", "aliases": [], "support_status": "supported", "backend": "Python/internal_standard_ratio", "mcp_tools": ["normalize_quantitative_matrix"], "primary_input": {"parameter": "input_dir", "artifact_type": "quantitative_matrix", "contract_note": "Original matrix with actual mapped internal standards; explicit schema/sidecar and verified linear scale required. Never a statistical_result_directory."}, "primary_output": {"parameter": "output_dir", "artifact_type": "quantitative_matrix", "contract_note": "Internal-standard signal ratios with a new canonical schema and audited linear feature view; no imputation or CCMN."}},
-
-    {"keyword": "metaX", "stage": "statistical_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["statistical_analysis_metax"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "statistical_result_directory", "required_fields": ["feature_id", "pvalue", "log2fc", "significant"], "contract_note": "全量统计结果与显著子集分开；富集使用全量表，多比较必须选定比较。"}},
-    {"keyword": "mixOmics", "stage": "statistical_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["statistical_analysis_mixomics"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "statistical_result_directory", "required_fields": ["feature_id", "pvalue", "log2fc", "significant"], "contract_note": "全量统计结果与显著子集分开；富集使用全量表，多比较必须选定比较。"}},
-    {"keyword": "scikit-learn", "stage": "statistical_analysis", "aliases": ["sklearn"], "support_status": "supported", "mcp_tools": ["statistical_analysis_sklearn"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "statistical_result_directory", "required_fields": ["feature_id", "pvalue", "log2fc", "significant"], "contract_note": "全量统计结果与显著子集分开；富集使用全量表，多比较必须选定比较。"}},
-    {"keyword": "SIMCA",
-      "backend": "R/ropls",
-      "commercial_software": false,
-      "limitations": "Open-source adapter, not commercial SIMCA; binary Python fallback is explicit and approximate; VIP definitions differ", "stage": "statistical_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["statistical_analysis_simca"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory", "alternative_artifact_types": ["quantitative_matrix"], "contract_note": "quantitative_matrix requires input_type=quantitative_matrix and explicit/sidecar matrix_schema; coordinate-free matrices are not peak tables."}, "primary_output": {"parameter": "output_dir", "artifact_type": "statistical_result_directory", "required_fields": ["feature_id", "pvalue", "log2fc", "significant"], "contract_note": "开源ropls而非商业SIMCA；model_type=plsda支持多类、pred_components、置换及canonical PCA/PLS产物；不静默改为两成分Python。全量statistical_analysis_simca_result.csv与VIP-only/联合子集分开。"}},
-    {"keyword": "DeepLearning-based", "stage": "statistical_analysis", "aliases": ["Deep Learning"], "support_status": "supported", "mcp_tools": ["statistical_analysis_dl"], "primary_input": {"parameter": "input_dir", "artifact_type": "feature_table_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "feature_importance_directory", "required_fields": ["feature_id", "importance", "significant"], "contract_note": "importance 与 significant 表示模型筛选，不提供 pvalue 或 log2fc。"}},
-
-    {"keyword": "extract_differential_features", "limitations": "差异谱图提取，仅当真实差异CSV与MGF均存在时使用；统计差异集合直接使用统计输出。", "stage": "differential_feature_extraction", "aliases": [], "support_status": "supported", "mcp_tools": ["extract_differential_features"], "primary_input": {"parameter": "differential_csv", "artifact_type": "differential_feature_table_csv"}, "additional_inputs": [{"parameter": "input_mgf", "artifact_type": "mgf_file"}], "primary_output": {"parameter": "output_dir", "artifact_type": "differential_feature_directory"}},
-
-    {"keyword": "spectral_annotation", "stage": "library_matching", "aliases": ["Spectra_MetaboAnnotation"], "support_status": "supported", "mcp_tools": ["spectral_annotation"], "primary_input": {"parameter": "input_dir", "artifact_type": "differential_feature_directory", "contract_note": "目录内必须同时有 differential_spectra.mgf 和差异特征表 differential_feature_table.csv。"}, "primary_output": {"parameter": "output_dir", "artifact_type": "annotated_compound_directory", "contract_note": "写出谱库匹配表；供通路富集使用的是带 KEGG 化合物编号的 differential_feature_table_library_match_clean&add.csv。"}},
-    {"keyword": "kegg_compound_enrichment", "stage": "pathway_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["kegg_compound_enrichment"], "primary_input": {"parameter": "input_dir", "artifact_type": "annotated_compound_directory", "required_fields": ["kegg_id"], "contract_note": "输入是谱图注释表里的 KEGG 化合物编号。目录须含 differential_feature_table_library_match_clean&add.csv，质量数不能代替 KEGG 编号。"}, "primary_output": {"parameter": "output_dir", "artifact_type": "enrichment_result_directory", "contract_note": "写出 kegg_compound_enrich.csv 及气泡图、点图和条形图。"}},
-
-    {"keyword": "Jaccard", "stage": "library_matching", "aliases": [], "support_status": "supported", "mcp_tools": ["library_match_jaccard"], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "library_match_directory"}},
-    {"keyword": "Cosine", "stage": "library_matching", "aliases": ["Cosine similarity"], "support_status": "supported", "mcp_tools": ["library_match_cosine"], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "library_match_directory"}},
-    {"keyword": "Spectral entropy", "stage": "library_matching", "aliases": [], "support_status": "supported", "mcp_tools": ["library_match_spectral_entropy"], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "library_match_directory"}},
-    {"keyword": "Spec2Vec", "stage": "library_matching", "aliases": [], "support_status": "supported", "mcp_tools": ["library_match_spec2vec"], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "library_match_directory"}},
-    {"keyword": "MS2DeepScore", "stage": "library_matching", "aliases": [], "support_status": "supported", "mcp_tools": ["library_match_ms2deepscore"], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "library_match_directory"}},
-    {"keyword": "BLINK", "stage": "library_matching", "aliases": [], "support_status": "supported", "mcp_tools": ["library_match_blink"], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "library_match_directory"}},
-    {"keyword": "MS-BERT", "stage": "library_matching", "aliases": ["MSBERT"], "support_status": "supported", "mcp_tools": ["library_match_msbert"], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "library_match_directory"}},
-
-    {"keyword": "CFM-ID", "stage": "unknown_identification", "aliases": ["CFMID"], "support_status": "supported", "mcp_tools": ["cfm_id_annotation"], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "compound_annotation_directory"}},
-    {"keyword": "SIRIUS", "stage": "unknown_identification", "aliases": [], "support_status": "supported", "mcp_tools": ["sirius_annotation"], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "compound_annotation_directory"}},
-    {"keyword": "MS-Finder", "stage": "unknown_identification", "aliases": ["MS-FINDER"], "support_status": "unsupported", "mcp_tools": [], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "compound_annotation_directory"}},
-    {"keyword": "DeepMASS", "stage": "unknown_identification", "aliases": [], "support_status": "supported", "mcp_tools": ["deepmass_annotation"], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "compound_annotation_directory"}},
-    {"keyword": "CSU-MS2", "stage": "unknown_identification", "aliases": [], "support_status": "supported", "mcp_tools": ["csu_ms2_annotation"], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "compound_annotation_directory"}},
-    {"keyword": "MetDNA", "stage": "unknown_identification", "aliases": [], "support_status": "unsupported", "mcp_tools": [], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "compound_annotation_directory"}},
-    {"keyword": "E-SGMN", "stage": "unknown_identification", "aliases": [], "support_status": "unsupported", "mcp_tools": [], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "compound_annotation_directory"}},
-    {"keyword": "NEIMS", "stage": "unknown_identification", "aliases": [], "support_status": "unsupported", "mcp_tools": [], "primary_input": {"parameter": "input_dir", "artifact_type": "spectra_directory"}, "primary_output": {"parameter": "output_dir", "artifact_type": "compound_annotation_directory"}},
-
-    {"keyword": "GNPS", "stage": "network_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["molecular_networking_gnps"], "primary_input": {"parameter": "input_mgf", "artifact_type": "mgf_file"}, "primary_output": {"parameter": "output_dir", "artifact_type": "molecular_network_directory"}},
-    {"keyword": "FBMN", "stage": "network_analysis", "aliases": ["Feature-Based Molecular Networking"], "support_status": "supported", "mcp_tools": ["molecular_networking_fbmn"], "primary_input": {"parameter": "input_mgf", "artifact_type": "mgf_file"}, "additional_inputs": [{"parameter": "input_feature_table", "artifact_type": "feature_table_directory"}], "primary_output": {"parameter": "output_dir", "artifact_type": "molecular_network_directory"}},
-    {"keyword": "MS2LDA", "stage": "network_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["molecular_networking_ms2lda"], "primary_input": {"parameter": "input_mgf", "artifact_type": "mgf_file"}, "primary_output": {"parameter": "output_dir", "artifact_type": "mass2motif_directory", "contract_note": "仅含 Mass2Motif 与谱图-motif 分数，不能用作网络 nodes/edges；可作为 MolNetEnhancer 的 ms2lda_dir。"}},
-    {"keyword": "MolNetEnhancer", "stage": "network_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["molecular_networking_molnetenhancer"], "primary_input": {"parameter": "network_edges_csv", "artifact_type": "network_edges_csv"}, "additional_inputs": [{"parameter": "network_nodes_csv", "artifact_type": "network_nodes_csv"}, {"parameter": "annotation_csv", "artifact_type": "annotation_csv"}], "primary_output": {"parameter": "output_dir", "artifact_type": "enhanced_molecular_network_directory"}},
-
-    {"keyword": "MetaboAnalyst", "stage": "enrichment_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["enrichment_analysis_metaboanalyst"], "primary_input": {"parameter": "input_dir", "artifact_type": "statistical_result_directory", "required_fields": ["pvalue"], "contract_note": "ORA 接受显著查询或全量统计中的显著项，必须含 pvalue 和真实 kegg_id；背景来自通路库，质量列不能代替此工具所需 KEGG ID。"}, "primary_output": {"parameter": "output_dir", "artifact_type": "enrichment_result_directory"}},
-    {"keyword": "mummichog", "stage": "enrichment_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["enrichment_analysis_mummichog"], "primary_input": {"parameter": "input_dir", "artifact_type": "statistical_result_directory", "required_fields": ["pvalue"], "contract_note": "需要含 pvalue 的全量统计背景，以及真实 KEGG ID 或可映射 m/z；importance 和已筛选子集不能替代。"}, "primary_output": {"parameter": "output_dir", "artifact_type": "enrichment_result_directory"}},
-    {"keyword": "GSEA", "stage": "enrichment_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["enrichment_analysis_gsea"], "primary_input": {"parameter": "input_dir", "artifact_type": "ranked_feature_directory", "required_fields": ["log2fc"], "contract_note": "需要全量特征的 log2fc 排序及真实 KEGG ID 或可映射 m/z；importance 或显著子集不能替代。"}, "primary_output": {"parameter": "output_dir", "artifact_type": "enrichment_result_directory"}},
-    {"keyword": "ChemRICH", "stage": "enrichment_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["enrichment_analysis_chemrich"], "primary_input": {"parameter": "input_dir", "artifact_type": "annotated_feature_directory", "required_fields": ["pvalue"], "contract_note": "必须关联统计结果 pvalue，并具有化学类别或可映射 KEGG ID/mz；纯鉴定表不满足。"}, "primary_output": {"parameter": "output_dir", "artifact_type": "enrichment_result_directory"}},
-
-    {"keyword": "HMDB", "stage": "pathway_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["pathway_analysis_hmdb"], "primary_input": {"parameter": "input_dir", "artifact_type": "annotated_compound_directory", "contract_note": "必须具有真实 HMDB ID，或可通过现有官方数据映射的 smiles/kegg_id；鉴定产物类型本身不保证映射成功。"}, "primary_output": {"parameter": "output_dir", "artifact_type": "pathway_result_directory"}},
-    {"keyword": "KEGG", "stage": "pathway_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["pathway_analysis_kegg"], "primary_input": {"parameter": "input_dir", "artifact_type": "annotated_compound_directory", "contract_note": "必须具有真实 KEGG compound ID 或可映射的精确质量/mz；不能将任意候选 ID 重命名为 KEGG ID。"}, "primary_output": {"parameter": "output_dir", "artifact_type": "pathway_result_directory"}},
-    {"keyword": "Reactome", "stage": "pathway_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["pathway_analysis_reactome"], "primary_input": {"parameter": "input_dir", "artifact_type": "annotated_compound_directory", "contract_note": "必须具有真实 ChEBI ID（chebi_id 等同义字段）；纯名称、SMILES 或其他数据库 ID 不能直接替代。"}, "primary_output": {"parameter": "output_dir", "artifact_type": "pathway_result_directory"}},
-    {"keyword": "BioCyc", "stage": "pathway_analysis", "aliases": [], "support_status": "supported", "mcp_tools": ["pathway_analysis_biocyc"], "primary_input": {"parameter": "input_dir", "artifact_type": "annotated_compound_directory", "contract_note": "必须具有真实 BioCyc/MetaCyc compound ID（biocyc_id/metacyc_id 等）；其他数据库 ID 不能直接替代。"}, "primary_output": {"parameter": "output_dir", "artifact_type": "pathway_result_directory"}}
+    {
+      "keyword": "msconvert",
+      "module": "00_data_conversion",
+      "submodule": "msconvert",
+      "entry_kind": "module_method",
+      "implementation_status": "requires_external_runtime",
+      "requires_external_runtime": true,
+      "stage": "data_conversion",
+      "aliases": [],
+      "support_status": "supported",
+      "mcp_tools": [
+        "convert_raw_to_mzml_msconvert"
+      ],
+      "module_methods": {
+        "convert_raw_to_mzml_msconvert": {
+          "callable": "convert_raw_to_mzml_msconvert_tool",
+          "file": "src/mcp_server/registrations/compatibility.py"
+        }
+      },
+      "backend": "msconvert native converter (msconvert may use its existing Docker route)",
+      "limitations": [
+        "A separate RAW-to-mzML step before 01. Skip when input is already mzML. ThermoRawFileParser accepts Thermo RAW only.",
+        "peak_picking defaults to true (centroid spectra). Set peak_picking=false for the current OpenMS profile-input pipeline. No instrument metadata replacement.",
+        "Registration does not establish converter availability or downstream mzR compatibility."
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "raw_mass_spectrometry_directory"
+      },
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "mzml_directory",
+        "contract_note": "Actual complete mzML files; peak_picking=false preserves profile spectra for current OpenMS."
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir"
+      ]
+    },
+    {
+      "keyword": "ThermoRawFileParser",
+      "module": "00_data_conversion",
+      "submodule": "ThermoRawFileParser",
+      "entry_kind": "module_method",
+      "implementation_status": "requires_external_runtime",
+      "requires_external_runtime": true,
+      "stage": "data_conversion",
+      "aliases": [],
+      "support_status": "supported",
+      "mcp_tools": [
+        "convert_raw_to_mzml_ThermoRawFileParser"
+      ],
+      "module_methods": {
+        "convert_raw_to_mzml_ThermoRawFileParser": {
+          "callable": "convert_raw_to_mzml_ThermoRawFileParser_tool",
+          "file": "src/mcp_server/registrations/compatibility.py"
+        }
+      },
+      "backend": "ThermoRawFileParser native converter (msconvert may use its existing Docker route)",
+      "limitations": [
+        "A separate RAW-to-mzML step before 01. Skip when input is already mzML. ThermoRawFileParser accepts Thermo RAW only.",
+        "peak_picking defaults to true (centroid spectra). Set peak_picking=false for the current OpenMS profile-input pipeline. No instrument metadata replacement.",
+        "Registration does not establish converter availability or downstream mzR compatibility."
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "thermo_raw_directory"
+      },
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "mzml_directory",
+        "contract_note": "Actual complete mzML files; peak_picking=false preserves profile spectra for current OpenMS."
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir"
+      ]
+    },
+    {
+      "keyword": "ms_preprocessing_xcms",
+      "module": "01_ms_preprocessing",
+      "submodule": "xcms",
+      "entry_kind": "module_method",
+      "implementation_status": "requires_external_runtime",
+      "requires_external_runtime": true,
+      "stage": "feature_detection",
+      "aliases": [],
+      "support_status": "supported",
+      "mcp_tools": [
+        "ms_preprocessing_xcms"
+      ],
+      "module_methods": {
+        "ms_preprocessing_xcms": {
+          "callable": "ms_preprocessing_xcms_tool",
+          "file": "src/mcp_server/registrations/frontdoors.py"
+        }
+      },
+      "backend": "xcms authoritative full pipeline",
+      "limitations": [
+        "Implementation presence does not prove runtime, model or database readiness. Explicit operation/backend choices are validated before dispatch."
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "mzml_directory"
+      },
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "feature_table_directory"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir"
+      ],
+      "conditional_outputs": [
+        {
+          "artifact_type": "mgf_file",
+          "when": {
+            "parameters.extract_ms2": true
+          }
+        }
+      ],
+      "dispatch": {
+        "selector_parameters": [],
+        "routes": [
+          {
+            "when": {},
+            "backend_tool": "XCMS-Centwave",
+            "legacy_tool": "data_preprocessing_xcms",
+            "implementation": {
+              "module": "src.tools.ms_preprocessing.xcms",
+              "callable": "data_preprocessing_xcms_impl"
+            },
+            "primary_input": {
+              "parameter": "input_dir",
+              "artifact_type": "mzml_directory"
+            },
+            "additional_inputs": [],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "feature_table_directory"
+            },
+            "required_parameters": [
+              "input_dir",
+              "output_dir"
+            ],
+            "parameters_required": [],
+            "resource_parameters": [
+              "metadata_csv"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "keyword": "ms_preprocessing_mzmine",
+      "module": "01_ms_preprocessing",
+      "submodule": "mzmine",
+      "entry_kind": "module_method",
+      "implementation_status": "requires_external_runtime",
+      "requires_external_runtime": true,
+      "stage": "feature_detection",
+      "aliases": [],
+      "support_status": "supported",
+      "mcp_tools": [
+        "ms_preprocessing_mzmine"
+      ],
+      "module_methods": {
+        "ms_preprocessing_mzmine": {
+          "callable": "ms_preprocessing_mzmine_tool",
+          "file": "src/mcp_server/registrations/frontdoors.py"
+        }
+      },
+      "backend": "mzmine authoritative full pipeline",
+      "limitations": [
+        "Implementation presence does not prove runtime, model or database readiness. Explicit operation/backend choices are validated before dispatch."
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "mzml_directory"
+      },
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "feature_table_directory"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir"
+      ],
+      "conditional_outputs": [
+        {
+          "artifact_type": "mgf_file",
+          "when": {
+            "parameters.workflow": "official",
+            "parameters.export_ms2": true
+          }
+        }
+      ],
+      "dispatch": {
+        "selector_parameters": [],
+        "routes": [
+          {
+            "when": {},
+            "backend_tool": "MZMine-Pipeline",
+            "legacy_tool": "data_preprocessing_mzmine",
+            "implementation": {
+              "module": "src.tools.ms_preprocessing.mzmine",
+              "callable": "data_preprocessing_mzmine_impl"
+            },
+            "primary_input": {
+              "parameter": "input_dir",
+              "artifact_type": "mzml_directory"
+            },
+            "additional_inputs": [],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "feature_table_directory",
+              "contract_note": "官方流程(ADAP Chromatogram Builder + MinimumSearch 解卷积 + 同位素过滤/分组 + JoinAligner 对齐 + 可选 gap filling)导出对齐后的跨样本特征表；gap_filling=true（默认，保持既有行为）运行 PeakFinder 并导出 *gapfilled 表，gap_filling=false 不写 PeakFinder 并导出 *{suffix}_grouped 对齐表，开关不改变 KNN/UNKNOWN→0/QC 过滤等缺失值策略；实测含样本列。仅 workflow=official 且 export_ms2=true 时同一次运行内用 GnpsFbmnExportAndSubmitModule 同步导出配对的 MGF 与 comprehensive CSV（CSV row ID 与 MGF FEATURE_ID 一一对应，仅含带 MS2 的行），可直接作为 library_matching / network_analysis 的输入。"
+            },
+            "required_parameters": [
+              "input_dir",
+              "output_dir"
+            ],
+            "parameters_required": [],
+            "resource_parameters": [
+              "mzmine_path",
+              "metadata_csv"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "keyword": "ms_preprocessing_openms",
+      "module": "01_ms_preprocessing",
+      "submodule": "openms",
+      "entry_kind": "module_method",
+      "implementation_status": "requires_external_runtime",
+      "requires_external_runtime": true,
+      "stage": "feature_detection",
+      "aliases": [],
+      "support_status": "supported",
+      "mcp_tools": [
+        "ms_preprocessing_openms"
+      ],
+      "module_methods": {
+        "ms_preprocessing_openms": {
+          "callable": "ms_preprocessing_openms_tool",
+          "file": "src/mcp_server/registrations/frontdoors.py"
+        }
+      },
+      "backend": "openms authoritative full pipeline",
+      "limitations": [
+        "Implementation presence does not prove runtime, model or database readiness. Explicit operation/backend choices are validated before dispatch."
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "mzml_directory"
+      },
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "feature_table_directory"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir"
+      ],
+      "dispatch": {
+        "selector_parameters": [],
+        "routes": [
+          {
+            "when": {},
+            "backend_tool": "OpenMS-FeatureFinder",
+            "legacy_tool": "data_preprocessing_openms",
+            "implementation": {
+              "module": "src.tools.ms_preprocessing.openms",
+              "callable": "data_preprocessing_openms_impl"
+            },
+            "primary_input": {
+              "parameter": "input_dir",
+              "artifact_type": "mzml_directory"
+            },
+            "additional_inputs": [],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "feature_table_directory"
+            },
+            "required_parameters": [
+              "input_dir",
+              "output_dir"
+            ],
+            "parameters_required": [],
+            "resource_parameters": [
+              "openms_path"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "keyword": "pre_statistics_qc_pipeline",
+      "module": "02_pre_statistics",
+      "submodule": "qc_pipeline",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "statistical_analysis",
+      "aliases": [
+        "QC-RLSC six-step pipeline"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "pre_statistics_qc_pipeline"
+      ],
+      "module_methods": {
+        "pre_statistics_qc_pipeline": {
+          "callable": "run_qc_pipeline",
+          "file": "src/tools/pre_statistics/qc_pipeline.py"
+        }
+      },
+      "backend": "Python/step6+feature_matrix_preprocessing+shared preprocessing (QC-RLSC LOWESS variant)",
+      "limitations": [
+        "工程变体，不声称复现 qcrlscR 数值；QC>=3 只是可计算下限",
+        "output_dir 必须是已分配的运行目录，非空即拒绝"
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "feature_table_directory",
+        "contract_note": "上游特征表目录/文件（不能是另一次 02 的输出）。"
+      },
+      "additional_inputs": [
+        {
+          "parameter": "metadata_csv",
+          "artifact_type": "sample_metadata_csv"
+        }
+      ],
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "preprocessed_feature_table_directory",
+        "contract_note": "六步全部 success 才发布消费者视图；否则 failure.no_consumer_view 说明未发布。"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir",
+        "metadata_csv",
+        "contrast_id"
+      ]
+    },
+    {
+      "keyword": "pre_statistics_batch_pipeline",
+      "module": "02_pre_statistics",
+      "submodule": "batch_pipeline",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "statistical_analysis",
+      "aliases": [
+        "batch-ratio six-step pipeline"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "pre_statistics_batch_pipeline"
+      ],
+      "module_methods": {
+        "pre_statistics_batch_pipeline": {
+          "callable": "run_batch_pipeline",
+          "file": "src/tools/pre_statistics/batch_pipeline.py"
+        }
+      },
+      "backend": "Python/step6+feature_matrix_preprocessing+shared preprocessing (batch ratio)",
+      "limitations": [
+        "只校正声明的乘性批次差异，不等价于 ComBat，也不解决设计混杂",
+        "batch_effect_assumption=none_declared 时第 3 步 not_applicable，整体不冒充六步成功"
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "feature_table_directory",
+        "contract_note": "上游特征表目录/文件（不能是另一次 02 的输出）。"
+      },
+      "additional_inputs": [
+        {
+          "parameter": "metadata_csv",
+          "artifact_type": "sample_metadata_csv"
+        }
+      ],
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "preprocessed_feature_table_directory",
+        "contract_note": "六步全部 success 才发布消费者视图；否则 failure.no_consumer_view 说明未发布。"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir",
+        "metadata_csv",
+        "contrast_id",
+        "batch_column",
+        "batch_effect_assumption",
+        "batch_effect_evidence"
+      ]
+    },
+    {
+      "keyword": "statistics_univariate_two_group",
+      "module": "03_statistics",
+      "submodule": "univariate",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "statistical_analysis",
+      "aliases": [
+        "Welch t",
+        "Mann-Whitney U"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "statistics_univariate_two_group"
+      ],
+      "module_methods": {
+        "statistics_univariate_two_group": {
+          "callable": "run_two_group_test",
+          "file": "src/tools/statistics/univariate/two_group.py"
+        }
+      },
+      "backend": "Python/scipy.stats (Welch t, Mann-Whitney U) + step8 BH-FDR",
+      "limitations": [
+        "只接收已处理矩阵，不做 log/标度/填补",
+        "恰好 2 组，组数不符直接报错",
+        "输入是行内矩阵，不是运行目录"
+      ],
+      "primary_input": {
+        "parameter": "table",
+        "artifact_type": "processed_matrix",
+        "contract_note": "行=样本、列=特征（列序必须等于 feature_ids），全为有限值。"
+      },
+      "primary_output": {
+        "parameter": "outputs_csv",
+        "artifact_type": "statistical_result_csv",
+        "contract_note": "可省略：给定时必须同时给已分配的 output_dir 并拒绝覆盖；缺省时结果以 JSON 行内返回。"
+      },
+      "required_parameters": [
+        "table",
+        "feature_ids",
+        "rows",
+        "feature_namespace",
+        "contrast_id"
+      ]
+    },
+    {
+      "keyword": "statistics_univariate_multi_group",
+      "module": "03_statistics",
+      "submodule": "univariate",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "statistical_analysis",
+      "aliases": [
+        "one-way ANOVA",
+        "Kruskal-Wallis"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "statistics_univariate_multi_group"
+      ],
+      "module_methods": {
+        "statistics_univariate_multi_group": {
+          "callable": "run_multi_group_test",
+          "file": "src/tools/statistics/univariate/multi_group.py"
+        }
+      },
+      "backend": "Python/scipy.stats (f_oneway, kruskal) + step8 BH-FDR",
+      "limitations": [
+        "只接收已处理矩阵，不做 log/标度/填补",
+        ">=3 组，观察到 2 组直接报错；fc_definition 恒为 not_applicable"
+      ],
+      "primary_input": {
+        "parameter": "table",
+        "artifact_type": "processed_matrix",
+        "contract_note": "行=样本、列=特征（列序必须等于 feature_ids），全为有限值。"
+      },
+      "primary_output": {
+        "parameter": "outputs_csv",
+        "artifact_type": "statistical_result_csv",
+        "contract_note": "可省略：给定时必须同时给已分配的 output_dir 并拒绝覆盖；缺省时结果以 JSON 行内返回。"
+      },
+      "required_parameters": [
+        "table",
+        "feature_ids",
+        "rows",
+        "feature_namespace",
+        "contrast_id"
+      ]
+    },
+    {
+      "keyword": "statistics_unsupervised_pca",
+      "module": "03_statistics",
+      "submodule": "unsupervised",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "statistical_analysis",
+      "aliases": [
+        "PCA"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "statistics_unsupervised_pca"
+      ],
+      "module_methods": {
+        "statistics_unsupervised_pca": {
+          "callable": "run_pca",
+          "file": "src/tools/statistics/unsupervised/pca.py"
+        }
+      },
+      "backend": "Python/sklearn PCA(svd_solver='full') via step8._fit_pca",
+      "limitations": [
+        "只做 PCA，不触发任何监督模型或 HCA",
+        "view 必填；view=scaled 时不得再次标度"
+      ],
+      "primary_input": {
+        "parameter": "table",
+        "artifact_type": "processed_matrix",
+        "contract_note": "行=样本、列=特征（列序必须等于 feature_ids），全为有限值。"
+      },
+      "primary_output": {
+        "parameter": "scores_csv",
+        "artifact_type": "statistical_result_csv",
+        "contract_note": "可省略：给定时必须同时给已分配的 output_dir 并拒绝覆盖；缺省时 scores/loadings 以 JSON 行内返回。"
+      },
+      "required_parameters": [
+        "table",
+        "feature_ids",
+        "view",
+        "feature_namespace"
+      ]
+    },
+    {
+      "keyword": "statistics_unsupervised_hca",
+      "module": "03_statistics",
+      "submodule": "unsupervised",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "statistical_analysis",
+      "aliases": [
+        "HCA",
+        "hierarchical clustering"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "statistics_unsupervised_hca"
+      ],
+      "module_methods": {
+        "statistics_unsupervised_hca": {
+          "callable": "run_hca",
+          "file": "src/tools/statistics/unsupervised/hca.py"
+        }
+      },
+      "backend": "Python/scipy.cluster.hierarchy (linkage + fcluster)",
+      "limitations": [
+        "只做 HCA，不与 PCA 捆绑执行",
+        "必须在 n_clusters 与 height 中恰好给出一个"
+      ],
+      "primary_input": {
+        "parameter": "table",
+        "artifact_type": "processed_matrix",
+        "contract_note": "行=样本、列=特征（列序必须等于 feature_ids），全为有限值。"
+      },
+      "primary_output": {
+        "parameter": "labels_csv",
+        "artifact_type": "statistical_result_csv",
+        "contract_note": "可省略：给定时必须同时给已分配的 output_dir 并拒绝覆盖；缺省时 linkage/labels 以 JSON 行内返回。"
+      },
+      "required_parameters": [
+        "table",
+        "feature_ids",
+        "view",
+        "feature_namespace"
+      ]
+    },
+    {
+      "keyword": "statistics_differential_selection",
+      "module": "03_statistics",
+      "submodule": "differential",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "differential_feature_extraction",
+      "aliases": [
+        "FDR+FC selection"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "statistics_differential_selection"
+      ],
+      "module_methods": {
+        "statistics_differential_selection": {
+          "callable": "select_differential_features",
+          "file": "src/tools/statistics/differential/feature_selection.py"
+        }
+      },
+      "backend": "Python/step8 _ropls_differential_stats + _bh_fdr + _significance",
+      "limitations": [
+        "statistics_and_vip 需要上游真实 vip_selected view，缺失即报错",
+        "只做筛选，不提取 MGF 谱图"
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "feature_table_directory"
+      },
+      "additional_inputs": [
+        {
+          "parameter": "metadata_csv",
+          "artifact_type": "sample_metadata_csv"
+        }
+      ],
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "statistical_result_directory",
+        "required_fields": [
+          "feature_id",
+          "pvalue",
+          "padj",
+          "fc",
+          "significant"
+        ],
+        "contract_note": "全量背景 differential_selection_statistics.csv 与入选子集/上下调子集分开；untestable 保留在背景但不计入入选。"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir",
+        "metadata_csv",
+        "contrast_id",
+        "contrast",
+        "fc_definition",
+        "fdr_method",
+        "use_fdr",
+        "use_fc_threshold",
+        "pvalue_threshold",
+        "padj_threshold",
+        "log2fc_threshold",
+        "test_method"
+      ]
+    },
+    {
+      "keyword": "statistics_supervised_pls_da",
+      "module": "03_statistics",
+      "submodule": "supervised",
+      "entry_kind": "module_method",
+      "implementation_status": "requires_external_runtime",
+      "requires_external_runtime": true,
+      "stage": "statistical_analysis",
+      "aliases": [
+        "PLS-DA"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "statistics_supervised_pls_da"
+      ],
+      "module_methods": {
+        "statistics_supervised_pls_da": {
+          "callable": "run_pls_da",
+          "file": "src/tools/statistics/supervised/pls_da.py"
+        }
+      },
+      "backend": "R/ropls multi-response PLS2 adapter",
+      "limitations": [
+        "需要真实 Rscript/ropls 运行证据；无 Python 降级",
+        "折内验证只在显式 validation_scope=fold_preprocessing 时进行"
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "feature_table_directory"
+      },
+      "additional_inputs": [
+        {
+          "parameter": "metadata_csv",
+          "artifact_type": "sample_metadata_csv"
+        }
+      ],
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "statistical_result_directory"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir"
+      ]
+    },
+    {
+      "keyword": "statistics_supervised_opls_da",
+      "module": "03_statistics",
+      "submodule": "supervised",
+      "entry_kind": "module_method",
+      "implementation_status": "requires_external_runtime",
+      "requires_external_runtime": true,
+      "stage": "statistical_analysis",
+      "aliases": [
+        "OPLS-DA"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "statistics_supervised_opls_da"
+      ],
+      "module_methods": {
+        "statistics_supervised_opls_da": {
+          "callable": "run_opls_da",
+          "file": "src/tools/statistics/supervised/opls_da.py"
+        }
+      },
+      "backend": "R/ropls OPLS-DA adapter",
+      "limitations": [
+        "需要真实 Rscript/ropls 运行证据；无 Python 降级",
+        "只支持两组、固定矩阵；不支持折内验证"
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "feature_table_directory"
+      },
+      "additional_inputs": [
+        {
+          "parameter": "metadata_csv",
+          "artifact_type": "sample_metadata_csv"
+        }
+      ],
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "statistical_result_directory"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir"
+      ]
+    },
+    {
+      "keyword": "statistics_validation_plsda_fold",
+      "module": "03_statistics",
+      "submodule": "validation",
+      "entry_kind": "module_method",
+      "implementation_status": "requires_external_runtime",
+      "requires_external_runtime": true,
+      "stage": "statistical_analysis",
+      "aliases": [
+        "PLS-DA fold validation"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "statistics_validation_plsda_fold"
+      ],
+      "module_methods": {
+        "statistics_validation_plsda_fold": {
+          "callable": "run_plsda_fold_validation",
+          "file": "src/tools/statistics/validation/plsda_fold.py"
+        }
+      },
+      "backend": "R/ropls; reuses src.tools.plsda_validation fold implementation",
+      "limitations": [
+        "按显式 subject_column 分组切折；time_column 只进入设计审计",
+        "替身测试不证明 R/ropls 真实运行"
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "preprocessing_run_directory"
+      },
+      "additional_inputs": [
+        {
+          "parameter": "metadata_csv",
+          "artifact_type": "sample_metadata_csv"
+        }
+      ],
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "validation_result_directory"
+      },
+      "required_parameters": [
+        "output_dir",
+        "metadata_csv"
+      ]
+    },
+    {
+      "keyword": "statistics_longitudinal_two_factor_anova",
+      "module": "03_statistics",
+      "submodule": "longitudinal",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "statistical_analysis",
+      "aliases": [
+        "two-factor ANOVA"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "statistics_longitudinal_two_factor_anova"
+      ],
+      "module_methods": {
+        "statistics_longitudinal_two_factor_anova": {
+          "callable": "run_two_factor_anova",
+          "file": "src/tools/statistics/longitudinal/two_factor_anova.py"
+        }
+      },
+      "backend": "Python/statsmodels OLS Type-II ANOVA or balanced repeated-measures AnovaRM",
+      "limitations": [
+        "重复测量须平衡且每个受试者/因素组合只有一个观测",
+        "缺失和不完整设计明确报错"
+      ],
+      "primary_input": {
+        "parameter": "data",
+        "artifact_type": "longitudinal_observation_table",
+        "required_fields": [
+          "outcome",
+          "factor_a",
+          "factor_b"
+        ]
+      },
+      "primary_output": {
+        "parameter": "outputs_csv",
+        "artifact_type": "longitudinal_statistics_csv"
+      },
+      "required_parameters": [
+        "data",
+        "outcome",
+        "factor_a",
+        "factor_b",
+        "feature_namespace",
+        "contrast_id"
+      ]
+    },
+    {
+      "keyword": "statistics_longitudinal_mixed_effects",
+      "module": "03_statistics",
+      "submodule": "longitudinal",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "statistical_analysis",
+      "aliases": [
+        "longitudinal mixed effects"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "statistics_longitudinal_mixed_effects"
+      ],
+      "module_methods": {
+        "statistics_longitudinal_mixed_effects": {
+          "callable": "run_mixed_effects",
+          "file": "src/tools/statistics/longitudinal/mixed_effects.py"
+        }
+      },
+      "backend": "Python/statsmodels MixedLM with random subject intercept",
+      "limitations": [
+        "至少三个受试者且每人至少两个观测",
+        "模型不收敛或固定效应设计秩不足时失败"
+      ],
+      "primary_input": {
+        "parameter": "data",
+        "artifact_type": "longitudinal_observation_table",
+        "required_fields": [
+          "outcome",
+          "factor_a",
+          "factor_b",
+          "subject"
+        ]
+      },
+      "primary_output": {
+        "parameter": "outputs_csv",
+        "artifact_type": "longitudinal_statistics_csv"
+      },
+      "required_parameters": [
+        "data",
+        "outcome",
+        "factor_a",
+        "factor_b",
+        "subject",
+        "feature_namespace",
+        "contrast_id"
+      ]
+    },
+    {
+      "keyword": "statistics_visualization_volcano",
+      "module": "03_statistics",
+      "submodule": "visualization",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "statistical_analysis",
+      "aliases": [
+        "volcano plot"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "statistics_visualization_volcano"
+      ],
+      "module_methods": {
+        "statistics_visualization_volcano": {
+          "callable": "render_volcano",
+          "file": "src/tools/statistics/visualization/plots.py"
+        }
+      },
+      "backend": "Python/matplotlib using existing step8 volcano renderer",
+      "limitations": [
+        "只渲染已有 log2fc/pvalue/significant，不重新判断显著性",
+        "输出只写入已分配运行目录且拒绝覆盖"
+      ],
+      "primary_input": {
+        "parameter": "statistics_csv",
+        "artifact_type": "statistical_result_csv",
+        "required_fields": [
+          "feature_id",
+          "log2fc",
+          "pvalue",
+          "significant"
+        ]
+      },
+      "primary_output": {
+        "parameter": "output_png",
+        "artifact_type": "volcano_plot_png"
+      },
+      "required_parameters": [
+        "statistics_csv",
+        "output_dir",
+        "output_png",
+        "contrast",
+        "method_identity",
+        "pvalue_threshold",
+        "log2fc_threshold"
+      ]
+    },
+    {
+      "keyword": "statistics_visualization_heatmap",
+      "module": "03_statistics",
+      "submodule": "visualization",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "statistical_analysis",
+      "aliases": [
+        "heatmap"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "statistics_visualization_heatmap"
+      ],
+      "module_methods": {
+        "statistics_visualization_heatmap": {
+          "callable": "render_heatmap",
+          "file": "src/tools/statistics/visualization/plots.py"
+        }
+      },
+      "backend": "Python/matplotlib imshow renderer",
+      "limitations": [
+        "按显式 feature_ids/sample_ids 选行列",
+        "不做第二次变换；输出只写入已分配运行目录且拒绝覆盖"
+      ],
+      "primary_input": {
+        "parameter": "matrix_csv",
+        "artifact_type": "processed_feature_sample_matrix"
+      },
+      "primary_output": {
+        "parameter": "output_png",
+        "artifact_type": "heatmap_png"
+      },
+      "required_parameters": [
+        "matrix_csv",
+        "output_dir",
+        "output_png",
+        "feature_ids",
+        "sample_ids",
+        "contrast",
+        "method_identity",
+        "intensity_scale"
+      ]
+    },
+    {
+      "keyword": "identification_annotation_consensus",
+      "module": "04_identification",
+      "submodule": "consensus",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "library_matching",
+      "aliases": [
+        "annotation consensus"
+      ],
+      "support_status": "supported",
+      "mcp_tools": [
+        "identification_annotation_consensus"
+      ],
+      "module_methods": {
+        "identification_annotation_consensus": {
+          "callable": "build_candidate_consensus_evidence",
+          "file": "src/tools/identification/consensus.py"
+        }
+      },
+      "backend": "Python/src.annotation_contracts.build_annotation_consensus",
+      "limitations": [
+        "不跨工具平均原始分数；工具一致不提升 MSI",
+        "前 14 位骨架从不用于合并候选",
+        "输入是行内候选长表，不是运行目录"
+      ],
+      "primary_input": {
+        "parameter": "candidates",
+        "artifact_type": "annotation_candidate_table",
+        "contract_note": "必须含 feature_id、具名来源列（tool/source/platform）与结构标识；重复列名直接报错。"
+      },
+      "primary_output": {
+        "parameter": "candidates_csv",
+        "artifact_type": "annotation_candidates",
+        "contract_note": "可省略：给定时必须同时给已分配的 output_dir 并拒绝覆盖；缺省时候选长表以 JSON 行内返回。"
+      },
+      "required_parameters": [
+        "candidates",
+        "tools"
+      ]
+    },
+    {
+      "keyword": "identification_gnps",
+      "module": "04_identification",
+      "submodule": "gnps",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "library_matching",
+      "aliases": [],
+      "support_status": "supported",
+      "mcp_tools": [
+        "identification_gnps"
+      ],
+      "module_methods": {
+        "identification_gnps": {
+          "callable": "identification_gnps_tool",
+          "file": "src/mcp_server/registrations/frontdoors.py"
+        }
+      },
+      "backend": "Operation-selected actual local R/Python/model producers; no remote GNPS claim",
+      "limitations": [
+        "Implementation presence does not prove runtime, model or database readiness. Explicit operation/backend choices are validated before dispatch.",
+        "Network/FBMN/chemical-class propagation are local GNPS-derived methods; no remote platform submission.",
+        "Generic library_match/cosine/jaccard/spectral_entropy/model matchers remain internal Python backups; no public operation can invoke them."
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "spectra_directory"
+      },
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "compound_annotation_directory",
+        "contract_note": "Operation-dependent; select dispatch route before planning or consuming an output artifact."
+      },
+      "required_parameters": [
+        "operation",
+        "output_dir"
+      ],
+      "additional_inputs": [
+        {
+          "parameter": "input_mgf",
+          "artifact_type": "mgf_file"
+        },
+        {
+          "parameter": "input_feature_table",
+          "artifact_type": "feature_table_csv"
+        },
+        {
+          "parameter": "network_edges_csv",
+          "artifact_type": "network_edges_csv"
+        },
+        {
+          "parameter": "network_nodes_csv",
+          "artifact_type": "network_nodes_csv"
+        },
+        {
+          "parameter": "annotation_csv",
+          "artifact_type": "annotation_candidates"
+        }
+      ],
+      "dispatch": {
+        "selector_parameters": [
+          "operation"
+        ],
+        "routes": [
+          {
+            "when": {
+              "operation": "library_search"
+            },
+            "backend_tool": "spectral_annotation",
+            "legacy_tool": "spectral_annotation",
+            "implementation": {
+              "module": "src.tools.identification.gnps",
+              "callable": "spectral_annotation"
+            },
+            "primary_input": {
+              "parameter": "input_dir",
+              "artifact_type": "differential_feature_directory",
+              "contract_note": "目录内必须同时有 differential_spectra.mgf 和差异特征表 differential_feature_table.csv。"
+            },
+            "additional_inputs": [],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "annotated_compound_directory",
+              "contract_note": "写出谱库匹配表；供通路富集使用的是带 KEGG 化合物编号的 differential_feature_table_library_match_clean&add.csv。"
+            },
+            "required_parameters": [
+              "input_dir",
+              "output_dir",
+              "operation"
+            ],
+            "parameters_required": [],
+            "resource_parameters": []
+          },
+          {
+            "when": {
+              "operation": "classical_network"
+            },
+            "backend_tool": "GNPS",
+            "legacy_tool": "molecular_networking_gnps",
+            "implementation": {
+              "module": "src.tools.identification.gnps",
+              "callable": "molecular_networking_gnps"
+            },
+            "primary_input": {
+              "parameter": "input_mgf",
+              "artifact_type": "mgf_file"
+            },
+            "additional_inputs": [],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "molecular_network_directory"
+            },
+            "required_parameters": [
+              "input_mgf",
+              "output_dir",
+              "operation"
+            ],
+            "parameters_required": [],
+            "resource_parameters": []
+          },
+          {
+            "when": {
+              "operation": "fbmn"
+            },
+            "backend_tool": "FBMN",
+            "legacy_tool": "molecular_networking_fbmn",
+            "implementation": {
+              "module": "src.tools.identification.additional_methods",
+              "callable": "fbmn"
+            },
+            "primary_input": {
+              "parameter": "input_mgf",
+              "artifact_type": "mgf_file"
+            },
+            "additional_inputs": [
+              {
+                "parameter": "input_feature_table",
+                "artifact_type": "feature_table_csv"
+              }
+            ],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "molecular_network_directory"
+            },
+            "required_parameters": [
+              "input_mgf",
+              "input_feature_table",
+              "output_dir",
+              "operation"
+            ],
+            "parameters_required": [],
+            "resource_parameters": []
+          },
+          {
+            "when": {
+              "operation": "annotation_propagation"
+            },
+            "backend_tool": "MolNetEnhancer",
+            "legacy_tool": "molecular_networking_molnetenhancer",
+            "implementation": {
+              "module": "src.tools.identification.additional_methods",
+              "callable": "molnetenhancer"
+            },
+            "primary_input": {
+              "parameter": "network_edges_csv",
+              "artifact_type": "network_edges_csv"
+            },
+            "additional_inputs": [
+              {
+                "parameter": "network_nodes_csv",
+                "artifact_type": "network_nodes_csv"
+              },
+              {
+                "parameter": "annotation_csv",
+                "artifact_type": "annotation_csv"
+              }
+            ],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "enhanced_molecular_network_directory"
+            },
+            "required_parameters": [
+              "network_edges_csv",
+              "network_nodes_csv",
+              "output_dir",
+              "operation"
+            ],
+            "parameters_required": [],
+            "resource_parameters": []
+          }
+        ]
+      }
+    },
+    {
+      "keyword": "identification_sirius",
+      "module": "04_identification",
+      "submodule": "sirius",
+      "entry_kind": "module_method",
+      "implementation_status": "requires_external_runtime",
+      "requires_external_runtime": true,
+      "stage": "library_matching",
+      "aliases": [],
+      "support_status": "supported",
+      "mcp_tools": [
+        "identification_sirius"
+      ],
+      "module_methods": {
+        "identification_sirius": {
+          "callable": "identification_sirius_tool",
+          "file": "src/mcp_server/registrations/frontdoors.py"
+        }
+      },
+      "backend": "sirius existing external producer",
+      "limitations": [
+        "Implementation presence does not prove runtime, model or database readiness. Explicit operation/backend choices are validated before dispatch."
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "spectra_directory"
+      },
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "compound_annotation_directory"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir"
+      ],
+      "dispatch": {
+        "selector_parameters": [],
+        "routes": [
+          {
+            "when": {},
+            "backend_tool": "SIRIUS",
+            "legacy_tool": "sirius_annotation",
+            "implementation": {
+              "module": "src.tools.identification.sirius",
+              "callable": "sirius_annotation"
+            },
+            "primary_input": {
+              "parameter": "input_dir",
+              "artifact_type": "spectra_directory"
+            },
+            "additional_inputs": [],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "compound_annotation_directory"
+            },
+            "required_parameters": [
+              "input_dir",
+              "output_dir"
+            ],
+            "parameters_required": [],
+            "resource_parameters": [
+              "sirius_bin"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "keyword": "identification_cfmid",
+      "module": "04_identification",
+      "submodule": "cfmid",
+      "entry_kind": "module_method",
+      "implementation_status": "requires_external_runtime",
+      "requires_external_runtime": true,
+      "stage": "library_matching",
+      "aliases": [],
+      "support_status": "supported",
+      "mcp_tools": [
+        "identification_cfmid"
+      ],
+      "module_methods": {
+        "identification_cfmid": {
+          "callable": "identification_cfmid_tool",
+          "file": "src/mcp_server/registrations/frontdoors.py"
+        }
+      },
+      "backend": "cfmid existing external producer",
+      "limitations": [
+        "Implementation presence does not prove runtime, model or database readiness. Explicit operation/backend choices are validated before dispatch."
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "spectra_directory"
+      },
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "compound_annotation_directory"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir"
+      ],
+      "dispatch": {
+        "selector_parameters": [],
+        "routes": [
+          {
+            "when": {},
+            "backend_tool": "CFM-ID",
+            "legacy_tool": "cfm_id_annotation",
+            "implementation": {
+              "module": "src.tools.identification.cfmid",
+              "callable": "cfm_id_annotation"
+            },
+            "primary_input": {
+              "parameter": "input_dir",
+              "artifact_type": "spectra_directory"
+            },
+            "additional_inputs": [],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "compound_annotation_directory"
+            },
+            "required_parameters": [
+              "input_dir",
+              "output_dir"
+            ],
+            "parameters_required": [],
+            "resource_parameters": [
+              "candidate_csv"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "keyword": "pathway_enrichment_gsea",
+      "module": "05_pathway_enrichment",
+      "submodule": "gsea",
+      "entry_kind": "module_method",
+      "implementation_status": "requires_external_runtime",
+      "requires_external_runtime": true,
+      "stage": "enrichment_analysis",
+      "aliases": [],
+      "support_status": "supported",
+      "mcp_tools": [
+        "pathway_enrichment_gsea"
+      ],
+      "module_methods": {
+        "pathway_enrichment_gsea": {
+          "callable": "gsea",
+          "file": "src/tools/pathway_enrichment/gsea.py"
+        }
+      },
+      "backend": "R/fgsea (fgseaMultilevel); Python equivalent used only when the producer records that fallback",
+      "limitations": [
+        "R/fgsea 是否实际执行以生产者摘要为准，注册不声明已通过",
+        "需要全量 log2FC 排序与 KEGG 映射；不以显著子集替代排序"
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "ranked_feature_directory",
+        "required_fields": [
+          "log2fc"
+        ],
+        "contract_note": "需要全量特征的有效 log2fc 排序；parameters.annotation_candidates_dir 可连接04候选，按各自 feature_namespace+feature_id 关联完整InChIKey与真实KEGG ID，保留所有排序行，不能用显著子集或伪造分数。"
+      },
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "enrichment_result_directory"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir"
+      ]
+    },
+    {
+      "keyword": "pathway_enrichment_mummichog",
+      "module": "05_pathway_enrichment",
+      "submodule": "mummichog",
+      "entry_kind": "module_method",
+      "implementation_status": "requires_external_runtime",
+      "requires_external_runtime": true,
+      "stage": "enrichment_analysis",
+      "aliases": [],
+      "support_status": "supported",
+      "mcp_tools": [
+        "pathway_enrichment_mummichog"
+      ],
+      "module_methods": {
+        "pathway_enrichment_mummichog": {
+          "callable": "mummichog",
+          "file": "src/tools/pathway_enrichment/mummichog.py"
+        }
+      },
+      "backend": "official mummichog CLI when installed; otherwise producer's algorithm-equivalent implementation",
+      "limitations": [
+        "adducts 只在官方 CLI 路径生效；等价实现没有加合物/RT 合并层",
+        "需要 mz 与 pvalue 两列及 KEGG 映射"
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "statistical_result_directory",
+        "required_fields": [
+          "pvalue"
+        ],
+        "contract_note": "需要含 pvalue、mz 的全量统计背景；parameters.annotation_candidates_dir 可连接04候选并保留来源及歧义证据，实际算法仍使用完整特征与原始p值。"
+      },
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "enrichment_result_directory"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir"
+      ]
+    },
+    {
+      "keyword": "pathway_enrichment_topology",
+      "module": "05_pathway_enrichment",
+      "submodule": "topology",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "enrichment_analysis",
+      "aliases": [],
+      "support_status": "supported",
+      "mcp_tools": [
+        "pathway_enrichment_topology"
+      ],
+      "module_methods": {
+        "pathway_enrichment_topology": {
+          "callable": "topology_analysis",
+          "file": "src/tools/pathway_enrichment/topology.py"
+        }
+      },
+      "backend": "Python/networkx; fixed Reactome SBML reaction graph",
+      "limitations": [
+        "Requires explicit species, pathway ID and fixed local SBML archive/manifest.",
+        "Model reaction direction is not sample-specific flux; no enrichment pvalue is computed."
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "annotated_compound_directory",
+        "required_fields": [
+          "feature_id",
+          "chebi_id",
+          "is_hit"
+        ],
+        "contract_note": "Full observed compound set with explicit hit flags; or full 03 statistics plus top-level annotation_candidates_dir for 04 candidates, matched by own feature_namespace+feature_id and full InChIKey. Requires unique explicit ChEBI mappings and matching species resource."
+      },
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "pathway_topology_directory"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir",
+        "species",
+        "pathway_id",
+        "archive_path",
+        "manifest_path"
+      ],
+      "resource_parameters": [
+        "archive_path",
+        "manifest_path"
+      ]
+    },
+    {
+      "keyword": "pathway_enrichment_network",
+      "module": "05_pathway_enrichment",
+      "submodule": "network",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "enrichment_analysis",
+      "aliases": [],
+      "support_status": "supported",
+      "mcp_tools": [
+        "pathway_enrichment_network"
+      ],
+      "module_methods": {
+        "pathway_enrichment_network": {
+          "callable": "network_analysis",
+          "file": "src/tools/pathway_enrichment/network.py"
+        }
+      },
+      "backend": "Python/networkx; fixed Reactome SBML reaction graph",
+      "limitations": [
+        "Requires explicit species, pathway ID and fixed local SBML archive/manifest.",
+        "Model reaction direction is not sample-specific flux; no enrichment pvalue is computed."
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "annotated_compound_directory",
+        "required_fields": [
+          "feature_id",
+          "chebi_id",
+          "is_hit"
+        ],
+        "contract_note": "Full observed compound set with explicit hit flags; or full 03 statistics plus top-level annotation_candidates_dir for 04 candidates, matched by own feature_namespace+feature_id and full InChIKey. Requires unique explicit ChEBI mappings and matching species resource."
+      },
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "pathway_network_directory"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir",
+        "species",
+        "pathway_id",
+        "archive_path",
+        "manifest_path"
+      ],
+      "resource_parameters": [
+        "archive_path",
+        "manifest_path"
+      ]
+    },
+    {
+      "keyword": "pathway_enrichment_ora",
+      "module": "05_pathway_enrichment",
+      "submodule": "ora",
+      "entry_kind": "module_method",
+      "implementation_status": "requires_external_runtime",
+      "requires_external_runtime": true,
+      "stage": "enrichment_analysis",
+      "aliases": [],
+      "support_status": "supported",
+      "mcp_tools": [
+        "pathway_enrichment_ora"
+      ],
+      "module_methods": {
+        "pathway_enrichment_ora": {
+          "callable": "pathway_enrichment_ora_tool",
+          "file": "src/mcp_server/registrations/frontdoors.py"
+        }
+      },
+      "backend": "Explicit real MetaboAnalyst-style Python / clusterProfiler / Reactome producer",
+      "limitations": [
+        "Implementation presence does not prove runtime, model or database readiness. Explicit operation/backend choices are validated before dispatch."
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "statistical_result_directory",
+        "contract_note": "03+04 connection: input_dir=full 03 statistics, parameters.annotation_candidates_dir=04 candidate directory (artifact:// supported). Each producer must declare feature_namespace; full InChIKey27 and exact database IDs resolve identities. ORA uses selected before significant/pvalue and detected mapped background; all candidates retained with count audit. Significant subset cannot replace background."
+      },
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "enrichment_result_directory"
+      },
+      "required_parameters": [
+        "input_dir",
+        "output_dir",
+        "backend",
+        "database"
+      ],
+      "dispatch": {
+        "selector_parameters": [
+          "backend",
+          "database"
+        ],
+        "routes": [
+          {
+            "when": {
+              "backend": "metaboanalyst_style",
+              "database": "kegg"
+            },
+            "backend_tool": "MetaboAnalyst",
+            "legacy_tool": "enrichment_analysis_metaboanalyst",
+            "implementation": {
+              "module": "src.tools.pathway_enrichment.ora",
+              "callable": "metaboanalyst_ora"
+            },
+            "primary_input": {
+              "parameter": "input_dir",
+              "artifact_type": "statistical_result_directory",
+              "required_fields": [
+                "pvalue"
+              ],
+              "contract_note": "正式双输入：input_dir为03全量统计，parameters.annotation_candidates_dir为04候选；保留03联合筛选，使用检测到且明确映射的化合物背景。候选需完整结构与真实kegg_id；旧单输入背景仍沿用通路库口径。"
+            },
+            "additional_inputs": [],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "enrichment_result_directory"
+            },
+            "required_parameters": [
+              "input_dir",
+              "output_dir",
+              "backend",
+              "database"
+            ],
+            "parameters_required": [],
+            "resource_parameters": []
+          },
+          {
+            "when": {
+              "backend": "clusterprofiler",
+              "database": "kegg"
+            },
+            "backend_tool": "KEGG",
+            "legacy_tool": "pathway_analysis_kegg",
+            "implementation": {
+              "module": "src.tools.pathway_enrichment.ora",
+              "callable": "kegg_ora"
+            },
+            "primary_input": {
+              "parameter": "input_dir",
+              "artifact_type": "annotated_compound_directory",
+              "contract_note": "必须具有真实 KEGG compound ID 或可映射的精确质量/mz；不能将任意候选 ID 重命名为 KEGG ID。"
+            },
+            "additional_inputs": [],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "pathway_result_directory"
+            },
+            "required_parameters": [
+              "input_dir",
+              "output_dir",
+              "backend",
+              "database"
+            ],
+            "parameters_required": [],
+            "resource_parameters": [
+              "compound_pathway_tsv"
+            ]
+          },
+          {
+            "when": {
+              "backend": "clusterprofiler",
+              "database": "hmdb"
+            },
+            "backend_tool": "HMDB",
+            "legacy_tool": "pathway_analysis_hmdb",
+            "implementation": {
+              "module": "src.tools.pathway_enrichment.ora",
+              "callable": "hmdb_ora"
+            },
+            "primary_input": {
+              "parameter": "input_dir",
+              "artifact_type": "annotated_compound_directory",
+              "contract_note": "必须具有真实 HMDB ID，或可通过现有官方数据映射的 smiles/kegg_id；鉴定产物类型本身不保证映射成功。"
+            },
+            "additional_inputs": [],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "pathway_result_directory"
+            },
+            "required_parameters": [
+              "input_dir",
+              "output_dir",
+              "backend",
+              "database"
+            ],
+            "parameters_required": [],
+            "resource_parameters": [
+              "hmdb_pathway_tsv"
+            ]
+          },
+          {
+            "when": {
+              "backend": "clusterprofiler",
+              "database": "biocyc"
+            },
+            "backend_tool": "BioCyc",
+            "legacy_tool": "pathway_analysis_biocyc",
+            "implementation": {
+              "module": "src.tools.pathway_enrichment.ora",
+              "callable": "biocyc_ora"
+            },
+            "primary_input": {
+              "parameter": "input_dir",
+              "artifact_type": "annotated_compound_directory",
+              "contract_note": "必须具有真实 BioCyc/MetaCyc compound ID（biocyc_id/metacyc_id 等）；其他数据库 ID 不能直接替代。"
+            },
+            "additional_inputs": [],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "pathway_result_directory"
+            },
+            "required_parameters": [
+              "input_dir",
+              "output_dir",
+              "backend",
+              "database"
+            ],
+            "parameters_required": [],
+            "resource_parameters": [
+              "biocyc_pathway_tsv"
+            ]
+          },
+          {
+            "when": {
+              "backend": "reactome",
+              "database": "reactome"
+            },
+            "backend_tool": "Reactome",
+            "legacy_tool": "pathway_analysis_reactome",
+            "implementation": {
+              "module": "src.tools.pathway_enrichment.ora",
+              "callable": "reactome_ora"
+            },
+            "primary_input": {
+              "parameter": "input_dir",
+              "artifact_type": "annotated_compound_directory",
+              "contract_note": "必须具有真实 ChEBI ID（chebi_id 等同义字段）；纯名称、SMILES 或其他数据库 ID 不能直接替代。"
+            },
+            "additional_inputs": [],
+            "primary_output": {
+              "parameter": "output_dir",
+              "artifact_type": "pathway_result_directory"
+            },
+            "required_parameters": [
+              "input_dir",
+              "output_dir",
+              "backend",
+              "database"
+            ],
+            "parameters_required": [],
+            "resource_parameters": [
+              "reactome_pathway_tsv"
+            ]
+          }
+        ]
+      }
+    }
   ]
 }

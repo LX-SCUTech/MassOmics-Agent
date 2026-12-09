@@ -73,6 +73,17 @@ def _raising(exc):
     return fail
 
 
+def test_cli_length_exhaustion_writes_diagnostics_and_exits_two(cli_planning, monkeypatch, tmp_path):
+    from plan.agents.base import PlanningOutputTruncatedError
+    monkeypatch.setattr(validate_tools, 'plan_with_tool_check',
+                        _raising(PlanningOutputTruncatedError('core_planner: output truncated after 3 attempts')))
+    assert agent_a.main() == 2
+    assert cli_planning == []
+    payload = _failure_payload(_diagnostic_run(tmp_path))
+    assert payload['origin'] == 'exception:PlanningOutputTruncatedError'
+    assert payload['executed'] is False
+
+
 def _failure_payload(run: Path) -> dict:
     return json.loads((run / "planning_failure.json").read_text(encoding="utf-8"))
 

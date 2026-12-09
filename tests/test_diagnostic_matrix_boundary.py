@@ -81,8 +81,8 @@ def test_peak_without_mapping_stays_strict_and_inf_is_failed(tmp_path):
 
 
 def _step(number, source, output, stage='statistical_analysis'):
-    tool = 'feature_filtering_and_missing_value_imputation_knn' if stage == 'missing_value_imputation' else 'statistical_analysis_simca'
-    return {'step_number': number, 'phase': 'p', 'stage': stage, 'tools': [tool],
+    tool = 'pre_statistics_qc_pipeline' if stage == 'missing_value_imputation' else 'statistics_supervised_pls_da'
+    return {'step_number': number, 'phase': 'p', 'stage': 'statistical_analysis', 'tools': [tool],
             'input_filename': source, 'output_filename': output}
 
 

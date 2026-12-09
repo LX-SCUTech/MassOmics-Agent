@@ -6,24 +6,93 @@ import pytest
 
 from plan.planner import Planner
 from plan.schema import PlanDocument
+from plan.tool_decisions import step_fingerprint
 from plan import validate_tools as vt
 
+GROUPS = ["A", "B", "C"]
 
-def _planner(monkeypatch):
+
+def _planner(monkeypatch, profile=None):
     class KB:
         generic_only = True
     planner = Planner(KB(), completion=lambda messages: "{}")
-    planner._data_profile = {"stage": "converted", "platform": "lcms", "kinds": ["converted_mzml"]}
+    planner._data_profile = profile or {
+        "stage": "converted", "platform": "lcms", "kinds": ["converted_mzml"]}
     monkeypatch.setattr(planner, "_tool_catalog_ctx", lambda: "synthetic capabilities")
     return planner
 
 
+def _write_metadata(tmp_path, groups=None):
+    """Real sample metadata file bound to the planner data profile.
+
+    Groups are per-sample labels; the QC role lets the 02 recipe find QCs.
+    """
+    import csv
+
+    groups = groups or ["A", "B"]
+    path = tmp_path / "metadata.csv"
+    rows = [(f"S{index}", group, "sample") for index, group in enumerate(groups, 1)]
+    rows += [("QC1", "QC", "qc"), ("QC2", "QC", "qc"), ("QC3", "QC", "qc")]
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["sample_name", "Group", "SampleType"])
+        writer.writerows(rows)
+    return str(path)
+
+
+def _current_b_steps(metadata_csv, groups=None):
+    """Valid 01 -> 02 chain plus the one global PLS-DA the multi-group policy needs.
+
+    ``metadata_csv`` is bound through the step's ``input_filename`` array only:
+    the MCP executor resolves metadata/inputs itself, so it must never appear
+    in ``tool_parameters``.
+    """
+    groups = groups or GROUPS
+    return [
+        {"step_number": 1, "stage": "feature_detection",
+         "description": "mzmine feature extraction and alignment",
+         "tools": ["ms_preprocessing_mzmine"], "input_filename": "converted",
+         "output_filename": "features"},
+        {"step_number": 2, "stage": "statistical_analysis",
+         "description": "QC-RLSC six-step pre-statistics preprocessing recipe",
+         "tools": ["pre_statistics_qc_pipeline"],
+         "input_filename": ["features", metadata_csv], "output_filename": "prepared",
+         "tool_parameters": {"pre_statistics_qc_pipeline": {
+             "contrast_id": "all_groups", "recipe": "qc_rlsc_v1"}}},
+        {"step_number": 3, "stage": "statistical_analysis",
+         "description": "global PLS-DA across all groups",
+         "tools": ["statistics_supervised_pls_da"],
+         "input_filename": ["prepared", metadata_csv], "output_filename": "plsda_all",
+         "tool_parameters": {"statistics_supervised_pls_da": {"parameters": {
+             "contrast_id": "all_groups"}}}},
+    ]
+
+
 def _proposal():
+    """Initial A proposal with the old, deliberately invalid tool names.
+
+    Consumed only by negative paths (feedback, budget exhaustion, transport)
+    that must fail before artifact checks; the recovery success cases below
+    use ``_current_b_steps`` instead.
+    """
     return {"goal": "compare features", "tool_selection_version": 1, "steps": [
         {"step_number": 1, "stage": "feature_detection", "description": "extract features",
          "tools": ["MZMine-ADAP"], "input_filename": "converted", "output_filename": "peaks"},
         {"step_number": 2, "stage": "statistical_analysis", "description": "PCA overview",
          "tools": ["scikit-learn"], "input_filename": "peaks", "output_filename": "stats"}]}
+
+
+def _decision_for(row, step):
+    """Expand a compiled decision into a complete, self-consistent review row.
+
+    ``reason_selected_tool`` already defaults to the selected keyword and is
+    validated as a tool identity, so it is not a free-form reason field.
+    """
+    return {**row,
+            "decision_reason": "A selects actual matrix-capable method",
+            "review_reason": "A reviewed final snapshot",
+            "evidence_sufficiency": "limited",
+            "step_fingerprint": step_fingerprint(step)}
 
 
 def test_reopened_phase_feedback_identifies_actual_order_without_reordering():
@@ -75,19 +144,22 @@ def test_narrow_retry_contains_latest_steps_and_retains_json_failure_candidate(m
     assert len(planner.planning_attempts) == 3
 
 
-def test_last_narrow_revision_is_reviewed_without_extra_full_revision(monkeypatch):
-    planner = _planner(monkeypatch)
+def test_last_narrow_revision_is_reviewed_without_extra_full_revision(monkeypatch, tmp_path):
+    metadata_csv = _write_metadata(tmp_path, GROUPS)
+    planner = _planner(monkeypatch, {
+        "stage": "converted", "platform": "lcms", "kinds": ["converted_mzml"],
+        "biological_groups": GROUPS,
+        "sample_roles": {"status": "observed", "source": metadata_csv}})
     proposal = _proposal()
-    repaired = deepcopy(proposal)
-    repaired["steps"][0]["tools"] = ["MZMine-Pipeline"]
-    repaired["steps"][0]["step_number"] = 3
-    repaired["steps"][1]["step_number"] = 4
-    compiled = vt.compile_semantic_plan(repaired)
-    decisions = compiled["method_trace"]["tool_decisions"]
-    for row in decisions:
-        row.update(decision_reason="A selects actual matrix-capable method", review_reason="A reviewed final snapshot",
-                   evidence_sufficiency="limited")
-    outputs = [json.dumps({"steps": repaired["steps"]}), json.dumps({"tool_decisions": decisions})]
+    # The narrow repair returns the current B chain with fresh step numbers;
+    # it is the legal successor of the deliberately invalid initial proposal.
+    revised = {"goal": proposal["goal"], "tool_selection_version": 1,
+               "steps": _current_b_steps(metadata_csv, GROUPS)}
+    compiled = vt.compile_semantic_plan(deepcopy(revised))
+    decisions = [_decision_for(row, step)
+                 for row, step in zip(compiled["method_trace"]["tool_decisions"],
+                                      compiled["steps"])]
+    outputs = [json.dumps(revised), json.dumps({"tool_decisions": decisions})]
     requests = []
     def completion(messages):
         requests.append(messages)
@@ -98,7 +170,9 @@ def test_last_narrow_revision_is_reviewed_without_extra_full_revision(monkeypatc
     final, report = vt.plan_with_tool_check(planner, "", "compare features", "converted", "LC-MS",
                                            max_rounds=1, data_profile=planner._data_profile)
     assert len(requests) == 2
-    assert [row["step_number"] for row in final.method_trace.tool_decisions] == [step.step_number for step in final.steps]
+    assert [step.step_number for step in final.steps] == list(range(1, len(compiled["steps"]) + 1))
+    assert [row["step_number"] for row in final.method_trace.tool_decisions] == [
+        step.step_number for step in final.steps]
     assert all(item["status"] == "ok" for item in report)
     assert all(row["review_reason"] == "A reviewed final snapshot" for row in final.method_trace.tool_decisions)
 
@@ -185,24 +259,33 @@ def test_figure_failures_are_visible_with_pending_decisions_and_statistics(monke
     assert "default_statistical_workflow" in feedbacks[0]
 
 
-def test_full_contract_revision_rejects_placeholder_pair_before_acceptance(monkeypatch):
-    planner = _planner(monkeypatch)
-    planner._data_profile["biological_groups"] = ["A", "B", "C"]
+def test_full_contract_revision_rejects_placeholder_pair_before_acceptance(monkeypatch, tmp_path):
+    metadata_csv = _write_metadata(tmp_path, GROUPS)
+    planner = _planner(monkeypatch, {
+        "stage": "converted", "platform": "lcms", "kinds": ["converted_mzml"],
+        "biological_groups": GROUPS,
+        "sample_roles": {"status": "observed", "source": metadata_csv}})
     planner._provenance = [{"kind": "user_input", "text": "比较各组"}]
+    # First reply covers 01 -> 02 -> global PLS-DA but still lacks the pairwise
+    # models, so it is rejected; the second adds the three explicit OPLS-DA pairs
+    # on the same prepared matrix (6 steps = 01 / 02 / PLS / 3 x OPLS).
     proposal = _proposal()
-    proposal["steps"][1].update(tools=["SIMCA"], tool_parameters={"SIMCA": {
-        "model_type": "plsda", "ortho_components": 0}})
-    incomplete = deepcopy(proposal)
-    complete = deepcopy(proposal)
-    for i, pair in enumerate([["A", "B"], ["A", "C"], ["B", "C"]], 3):
-        complete["steps"].append({"step_number": i, "stage": "statistical_analysis",
-            "description": "one explicit pair", "tools": ["SIMCA"],
-            "input_filename": "peaks", "output_filename": f"pair_{i}",
-            "tool_parameters": {"SIMCA": {"model_type": "oplsda", "comparison_groups": pair}}})
-    replies = [json.dumps(incomplete), json.dumps(complete)]
+    current = _current_b_steps(metadata_csv, GROUPS)
+    incomplete = deepcopy(current)
+    complete = deepcopy(current)
+    for i, pair in enumerate([["A", "B"], ["A", "C"], ["B", "C"]], 4):
+        complete.append({"step_number": i, "stage": "statistical_analysis",
+            "description": "one explicit pair", "tools": ["statistics_supervised_opls_da"],
+            "input_filename": ["prepared", metadata_csv], "output_filename": f"pair_{i}",
+            "tool_parameters": {"statistics_supervised_opls_da": {"parameters": {
+                "comparison_groups": pair, "use_fc_threshold": False,
+                "contrast_id": f"{pair[0]}_vs_{pair[1]}"}}}})
+    replies = [json.dumps({**proposal, "steps": incomplete}),
+               json.dumps({**proposal, "steps": complete})]
     prompts = []
     def completion(messages):
         prompts.append(messages[-1]["content"])
+        assert replies, json.dumps(planner.planning_attempts[-1]["violations"], ensure_ascii=False)
         return replies.pop(0)
     planner._completion = completion
     revised = planner.revise(PlanDocument(**proposal), "修复统计覆盖", origin="validation")
@@ -211,6 +294,6 @@ def test_full_contract_revision_rejects_placeholder_pair_before_acceptance(monke
     assert "必须修改的是返回JSON的steps数组本身" in prompts[1]
     assert "执行器没有自动展开组对的能力" in prompts[1]
     assert "不必在响应里逐字复制参考资料全文" in prompts[1]
-    assert len(revised.steps) == 5
+    assert len(revised.steps) == 6
     assert planner.planning_attempts[0]["status"] == "rejected"
     assert planner.planning_attempts[1]["status"] == "validated"

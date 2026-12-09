@@ -65,6 +65,9 @@ def validate_catalog_runtime() -> dict[str, Any]:
                     f"{mcp_tool} category={registry[mcp_tool].get('category')} expected={expected_category}"
                 )
             registered_params = set(registry[mcp_tool].get("params", {}))
+            unknown_resources = sorted(set(entry.get("resource_parameters") or []) - registered_params)
+            if unknown_resources:
+                problems.append(f"{mcp_tool} resource_parameters 包含未注册参数: {unknown_resources}")
             endpoints = [entry["primary_input"], *(entry.get("additional_inputs") or []), entry["primary_output"]]
             for endpoint in endpoints:
                 if endpoint["parameter"] not in registered_params:
@@ -73,6 +76,21 @@ def validate_catalog_runtime() -> dict[str, Any]:
                 endpoint["parameter"]
                 for endpoint in endpoints
             } | {"metadata_csv"}
+            if "required_parameters" in entry:
+                declared_signature = set(entry["required_parameters"])
+                required_signature = set(registry[mcp_tool].get("required", []))
+                if declared_signature != required_signature:
+                    problems.append(
+                        f"{mcp_tool} catalog required_parameters 与 MCP 签名不一致: "
+                        f"missing={sorted(required_signature - declared_signature)}, "
+                        f"extra={sorted(declared_signature - required_signature)}"
+                    )
+                unknown_declared = sorted(declared_signature - registered_params)
+                if unknown_declared:
+                    problems.append(
+                        f"{mcp_tool} catalog 声明了未注册参数: {unknown_declared}"
+                    )
+                declared_required |= declared_signature
             undeclared_required = [
                 name
                 for name in registry[mcp_tool].get("required", [])
@@ -123,6 +141,27 @@ def _parameter_values_for(original_params: dict, tool: str, entry: dict, mapped:
     return None
 
 
+def _supervised_parameter_names(public_name: str) -> set[str]:
+    """Read the real adapter's finite forwarding contract for nested options."""
+    import inspect
+
+    if public_name == "statistics_supervised_pls_da":
+        from src.tools.statistics.supervised.pls_da import (
+            FORWARDED_PARAMETERS, run_pls_da as producer,
+        )
+    else:
+        from src.tools.statistics.supervised.opls_da import (
+            FORWARDED_PARAMETERS, run_opls_da as producer,
+        )
+    accepted = set(FORWARDED_PARAMETERS) | {
+        name for name, parameter in inspect.signature(producer).parameters.items()
+        if parameter.kind not in {
+            inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD,
+        }
+    }
+    return accepted - {"input_dir", "output_dir", "metadata_csv"}
+
+
 def to_mcp_plan(plan: dict) -> dict:
     """Convert a compiled semantic plan to a plan whose tools are live MCP names."""
     binding_errors = _network_input_claim_errors(plan)
@@ -131,6 +170,7 @@ def to_mcp_plan(plan: dict) -> dict:
     converted = copy.deepcopy(plan)
     from plan.tool_decisions import step_fingerprint
     from plan.type_repair import step_params
+    from src.module_handoff import executor_owned_parameters
     original_steps = {s.get("step_number"): s for s in plan.get("steps", [])}
     try:
         registry = _runtime_registry()
@@ -151,12 +191,26 @@ def to_mcp_plan(plan: dict) -> dict:
             mcp_tools = entry.get("mcp_tools") or []
             mapped = mcp_tools[0] if len(mcp_tools) == 1 else tool
             mapped_tools.append(mapped)
+            evidence_names = {tool, entry.get('keyword'), *entry.get('aliases', []), *mcp_tools}
+            for evidence in step.get('parameter_evidence') or []:
+                if evidence.get('tool') in evidence_names:
+                    evidence['tool'] = mapped
             values = _parameter_values_for(original_params, tool, entry, mapped)
             if isinstance(values, dict):
+                if mapped in {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}:
+                    nested = values.get("parameters", {})
+                    if not isinstance(nested, dict):
+                        raise UnsupportedToolParameterError(
+                            f"Step {step.get('step_number')} {mapped}: parameters must be an object"
+                        )
+                    unknown_nested = sorted(set(nested) - _supervised_parameter_names(mapped))
+                    if unknown_nested:
+                        raise UnsupportedToolParameterError(
+                            f"Step {step.get('step_number')} {mapped}: "
+                            f"unaccepted nested producer parameters: {unknown_nested}"
+                        )
                 allowed = set(registry.get(mapped, {}).get("params", {}))
-                primary = entry.get("primary_input", {}).get("parameter")
-                required = set(registry.get(mapped, {}).get("required", []))
-                executor_owned = {"output_dir", "metadata_csv", primary} | (required - {"output_dir"})
+                executor_owned = executor_owned_parameters(entry, registry.get(mapped, {}), values)
                 unknown = sorted(set(values) - allowed)
                 if unknown:
                     raise UnsupportedToolParameterError(
@@ -388,7 +442,7 @@ _SEMANTIC_TOOL_ALIASES = {
     "ms2lda": "MS2LDA",
     "molnetenhancer": "MolNetEnhancer",
     "metaboanalyst": "MetaboAnalyst",
-    "mummichog": "mummichog",
+    "mummichog": "pathway_enrichment_mummichog",
     "gsea": "GSEA",
     "chemrich": "ChemRICH",
     "hmdb": "HMDB",
@@ -424,6 +478,9 @@ _STAT_PARAMETER_KEYS = {
 
 def _compact(value: Any) -> str:
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", str(value or "").casefold())
+
+
+_FIXED_PRE_STATISTICS_RECIPES = {"prestatisticsqcpipeline", "prestatisticsbatchpipeline"}
 
 
 def _canonical_stage(stage: Any) -> str:
@@ -498,6 +555,155 @@ def _find_any_catalog_entry(name: Any) -> dict[str, Any] | None:
         if any(compact_name == _compact(candidate) for candidate in names):
             return entry
     return None
+
+
+_MODULE_BY_STAGE = {
+    "data_conversion": "00_data_conversion",
+    "feature_detection": "01_ms_preprocessing",
+    "redundant_filtering": "01_ms_preprocessing",
+    "isotope_analysis": "01_ms_preprocessing",
+    "peak_alignment": "01_ms_preprocessing",
+    "missing_value_imputation": "02_pre_statistics",
+    "batch_correction": "02_pre_statistics",
+    "matrix_normalization": "02_pre_statistics",
+    "statistical_analysis": "03_statistics",
+    "differential_feature_extraction": "03_statistics",
+    "library_matching": "04_identification",
+    "unknown_identification": "04_identification",
+    "network_analysis": "04_identification",
+    "enrichment_analysis": "05_pathway_enrichment",
+    "pathway_analysis": "05_pathway_enrichment",
+}
+
+
+def _module_for_entry(entry: dict[str, Any] | None) -> str | None:
+    if not entry:
+        return None
+    return entry.get("module") or _MODULE_BY_STAGE.get(str(entry.get("stage") or ""))
+
+
+def _inferred_step_module(step: dict[str, Any], stage: str | None = None) -> str | None:
+    """Resolve a module from registered methods, then from the compatible stage map."""
+    names = [*(step.get("tools") or []), *((step.get("tool_parameters") or {}).keys())]
+    modules = {
+        module
+        for name in names
+        for module in [_module_for_entry(_find_any_catalog_entry(name))]
+        if module
+    }
+    if len(modules) == 1:
+        return next(iter(modules))
+    if len(modules) > 1:
+        return None
+    return _MODULE_BY_STAGE.get(stage or str(step.get("stage") or ""))
+
+
+def _module_selection_errors(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """Validate five-module identity and the single-choice boundaries for 01/02."""
+    errors: list[dict[str, Any]] = []
+    feature_tools: list[tuple[dict[str, Any], str]] = []
+    pre_statistics_tools: list[tuple[dict[str, Any], str]] = []
+    submodule_tools: dict[str, list[tuple[dict[str, Any], str, dict[str, Any]]]] = {}
+    unprepared_outputs: dict[str, bool] = {}
+    for step in plan.get("steps", []):
+        if not isinstance(step, dict):
+            continue
+        number = step.get("step_number")
+        stage = str(step.get("stage") or "")
+        tools = [str(name) for name in step.get("tools") or []]
+        entries = [_find_any_catalog_entry(name) for name in tools]
+        modules = {
+            module for module in (_module_for_entry(entry) for entry in entries) if module
+        }
+        declared = str(step.get("module") or "")
+
+        def add(note: str, tool: str = "") -> None:
+            errors.append({
+                "step": number,
+                "status": "error",
+                "type": "module_selection",
+                "tool": tool or ", ".join(tools),
+                "note": note,
+            })
+
+        if len(modules) > 1:
+            add("同一步包含多个不同模块的工具；请拆成独立步骤并保留产物依赖。")
+        inferred = next(iter(modules)) if len(modules) == 1 else _MODULE_BY_STAGE.get(stage)
+        if declared and inferred and declared != inferred:
+            add(f"声明模块 {declared} 与实际模块 {inferred} 不一致。")
+        for tool, entry in zip(tools, entries):
+            if entry and entry.get("stage") == "feature_detection":
+                feature_tools.append((step, tool))
+            if entry and entry.get("module") == "02_pre_statistics":
+                pre_statistics_tools.append((step, tool))
+            if entry and entry.get("module") == "03_statistics":
+                submodule = str(entry.get("submodule") or "")
+                if submodule:
+                    submodule_tools.setdefault(submodule, []).append((step, tool, entry))
+        pre_statistics = [entry for entry in entries
+                          if entry and entry.get("module") == "02_pre_statistics"]
+        if len(pre_statistics) > 1:
+            add("02 统计分析前预处理每个步骤只能选择一个完整配方。")
+        if pre_statistics and len(tools) > len(pre_statistics):
+            add("02 统计分析前预处理配方不能放在同一步的 03 统计工具中。")
+
+        # Follow the actual feature-table branch. An independent imported CSV
+        # does not inherit the preprocessing requirement of another branch.
+        unprepared = any(unprepared_outputs.get(name, False)
+                         for name in _as_output_names(step.get("input_filename")))
+        if unprepared and "03_statistics" in modules:
+            add("01 特征提取接入 03 统计分支时，必须先接一个 02 六步预处理配方。")
+        if any(entry and entry.get("stage") == "feature_detection" for entry in entries):
+            unprepared = True
+        elif pre_statistics:
+            unprepared = False
+        for name in _as_output_names(step.get("output_filename")):
+            unprepared_outputs[name] = unprepared
+
+    if len(feature_tools) > 1:
+        errors.append({
+            "step": feature_tools[1][0].get("step_number"),
+            "status": "error",
+            "type": "module_selection",
+            "tool": ", ".join(tool for _, tool in feature_tools),
+            "note": "01 质谱数据预处理最多选择一个特征提取工具。",
+        })
+    if len(pre_statistics_tools) > 1:
+        errors.append({
+            "step": pre_statistics_tools[1][0].get("step_number"),
+            "status": "error",
+            "type": "module_selection",
+            "tool": ", ".join(tool for _, tool in pre_statistics_tools),
+            "note": "02 统计分析前预处理最多选择一个六步配方。",
+        })
+    for submodule, methods in submodule_tools.items():
+        if len(methods) < 2:
+            continue
+        contrasts = []
+        for step, tool, entry in methods:
+            parameters = _parameter_values_for(
+                step.get("tool_parameters") or {}, tool, entry,
+                (entry.get("mcp_tools") or [tool])[0],
+            )
+            if (set(entry.get("mcp_tools") or []) & {
+                    "statistics_supervised_pls_da", "statistics_supervised_opls_da"}
+                    and isinstance(parameters, dict)):
+                nested = parameters.get("parameters")
+                value = nested.get("contrast_id") if isinstance(nested, dict) else None
+            else:
+                value = parameters.get("contrast_id") if isinstance(parameters, dict) else None
+            contrasts.append(str(value).strip() if value is not None else "")
+        if not all(contrasts):
+            errors.append({
+                "step": methods[1][0].get("step_number"),
+                "status": "error",
+                "type": "module_selection",
+                "tool": ", ".join(tool for _, tool, _ in methods),
+                "note": (f"03 statistics 的 {submodule} 子模块选择多种方法时，"
+                         "每种方法都必须声明 contrast_id；新版监督工具填写在"
+                         " tool_parameters[工具名].parameters.contrast_id。"),
+            })
+    return errors
 
 
 def _resolve_semantic_tool(name: Any, stage: str) -> str | None:
@@ -588,8 +794,10 @@ def _as_output_names(value: Any) -> list[str]:
 
 _NETWORK_TOOLS = {"GNPS", "FBMN", "MS2LDA"}
 _NETWORK_ENHANCER_TOOLS = {"MolNetEnhancer"}
-_DIFFERENTIAL_ENRICHMENT_TOOLS = {"MetaboAnalyst", "mummichog"}
-_DIFFERENTIAL_EXTRACTION_TOOLS = {"extract_differential_features"}
+_DIFFERENTIAL_ENRICHMENT_TOOLS = {
+    "MetaboAnalyst", "mummichog", "pathway_enrichment_mummichog",
+    "pathway_enrichment_ora", "pathway_enrichment_gsea",
+}
 
 
 def _step_tools(step: dict[str, Any]) -> set[str]:
@@ -648,12 +856,12 @@ def _last_output_with_artifact(steps: list[dict[str, Any]], wanted: Iterable[str
 
 
 def _rewire_unresolvable_inputs(steps: list[dict[str, Any]]) -> None:
-    """把"既不是任何上游产物、磁盘上也不存在"的输入，改接到类型兼容的最近上游产物。
+    """Repair only generated outputspace placeholders, preserving named inputs.
 
-    规划模型经常为 MS2 相关步骤凭空写一个路径（实测：Cosine 的输入写成
-    `<outputspace>/mgf_file`）。这类输入在任何情况下都无法执行，只会让校验失败并
-    耗尽修订轮次；而"最近的、类型兼容的上游产物"是确定可算的，因此在这里修掉。
-    真实存在的外部路径（例如用户给的原始数据目录）不会被改动。
+    A may emit a synthetic ``<outputspace>/mgf_file``-style path where an
+    artifact reference belongs. Those unmistakable placeholders can bind to a
+    unique compatible producer. Arbitrary unknown names remain untouched so
+    contract validation can reject them instead of silently changing intent.
     """
     for index, step in enumerate(steps):
         if not isinstance(step, dict):
@@ -678,6 +886,8 @@ def _rewire_unresolvable_inputs(steps: list[dict[str, Any]]) -> None:
         for position, name in enumerate(names):
             if name in declared or Path(name).expanduser().exists():
                 continue
+            if "/outputspace/" not in name.replace("\\", "/"):
+                continue
             if position >= len(endpoints):
                 break
             replacement = _last_output_with_artifact(prior, {endpoints[position]["artifact_type"]})
@@ -696,25 +906,27 @@ def _repair_cross_branch_dependencies(steps: list[dict[str, Any]]) -> list[dict[
         tools = _step_tools(step)
         if not tools:
             continue
+        # Resolve current public dispatch entries before applying network port
+        # rules; the public tool name alone does not identify a GNPS operation.
+        network_backends = set()
+        from src.type_planner import effective_entry
+        for tool in tools:
+            entry = _find_any_supported(tool)
+            if entry and entry.get('keyword') == 'identification_gnps':
+                try:
+                    network_backends.add(effective_entry(entry, _entry_parameters(step, entry)).get('backend_tool'))
+                except ValueError:
+                    pass  # Invalid dispatch is reported by contract validation.
         prior = steps[:index]
-        if (
-            str(step.get("stage") or "") == "differential_feature_extraction"
-            and tools & _DIFFERENTIAL_EXTRACTION_TOOLS
-        ):
-            statistics_source = _last_output_from_stages(prior, {"statistical_analysis"})
-            spectra_source = _last_output_with_artifact(prior, {"mgf_file"})
-            # 只有真的找到类型兼容的 MGF 来源时才改写；否则保留计划已声明的输入，
-            # 让输入契约校验给出可读错误（不能悄悄把已声明的 MGF 输入换掉）。
-            if statistics_source is not None and spectra_source is not None:
-                step["input_filename"] = [statistics_source, spectra_source]
-        elif str(step.get("stage") or "") == "network_analysis" and tools & _NETWORK_TOOLS:
+        if ((str(step.get("stage") or "") == "network_analysis" and tools & _NETWORK_TOOLS)
+              or network_backends & {"GNPS", "FBMN", "MS2LDA"}):
             spectra_source = _last_output_with_artifact(prior, {"mgf_file"})
             feature_source = _last_output_with_artifact(prior, {"feature_table_directory"})
             if spectra_source is None:
                 # 没有真正的 MGF 上游时不再退化成"拿特征表当 MGF"；
                 # 留给校验器按输入契约报错，由 LLM 修订或删除该步骤。
                 continue
-            if "FBMN" in tools:
+            if "FBMN" in tools or "FBMN" in network_backends:
                 if feature_source is None:
                     continue
                 # The chosen matrix defines node abundance scope. Preserve a
@@ -722,6 +934,8 @@ def _repair_cross_branch_dependencies(steps: list[dict[str, Any]]) -> list[dict[
                 # newest corrected matrix. One dual-output producer may supply
                 # both MGF and the quantitative table.
                 declared_inputs = _as_output_names(step.get("input_filename"))
+                prior_outputs = {name for producer in prior
+                                 for name in _as_output_names(producer.get("output_filename"))}
                 declared_types = {}
                 for position, producer in enumerate(prior):
                     if not isinstance(producer, dict):
@@ -744,11 +958,23 @@ def _repair_cross_branch_dependencies(steps: list[dict[str, Any]]) -> list[dict[
                 for position, expected in enumerate(("mgf_file", "feature_table_directory")):
                     candidate = (declared_inputs[position] if position < len(declared_inputs)
                                  else declared_inputs[0] if len(declared_inputs) == 1 else None)
-                    if supports(candidate, expected):
+                    if supports(candidate, expected) or (candidate and candidate not in prior_outputs):
                         selected[position] = candidate
                 spectra_source, feature_source = selected
                 step["input_filename"] = [spectra_source, feature_source]
             else:
+                names = _as_output_names(step.get("input_filename"))
+                prior_outputs = {name for producer in prior
+                                 for name in _as_output_names(producer.get("output_filename"))}
+                if len(names) == 1 and names[0] not in prior_outputs:
+                    continue  # Preserve external identity; validation checks its contract.
+                if len(names) == 1 and any(
+                    names[0] in _as_output_names(producer.get("output_filename"))
+                    and any(_artifact_compatible(actual, "mgf_file")
+                            for actual in type_repair.potential_output_types(prior, position))
+                    for position, producer in enumerate(prior)
+                ):
+                    continue
                 step["input_filename"] = spectra_source
         elif str(step.get("stage") or "") == "network_analysis" and tools & _NETWORK_ENHANCER_TOOLS:
             network_source = _last_output_from_stages(prior, {"network_analysis"}, "network_edges_csv")
@@ -787,9 +1013,45 @@ def _repair_cross_branch_dependencies(steps: list[dict[str, Any]]) -> list[dict[
                                 "tool": entries[0]["keyword"], "from": names[0],
                                 "to": candidates[0], "artifact_type": expected})
         elif str(step.get("stage") or "") == "enrichment_analysis" and tools & _DIFFERENTIAL_ENRICHMENT_TOOLS:
-            statistics_source = _last_output_from_stages(prior, {"statistical_analysis"})
-            if statistics_source is not None:
-                step["input_filename"] = statistics_source
+            entries = type_repair.step_entries(step)
+            if len(entries) != 1:
+                continue
+            try:
+                entry = effective_entry(entries[0], _entry_parameters(step, entries[0]))
+            except ValueError:
+                continue  # Missing/invalid dispatch selectors require explicit repair.
+            endpoint = entry["primary_input"]
+            expected = endpoint["artifact_type"]
+            names = _as_output_names(step.get("input_filename"))
+            flow, _ = type_repair.resolve_flow(prior)
+            declared = {name: item["output_types"] for item in flow
+                        for name in _as_output_names(prior[item["position"]].get("output_filename"))}
+            if len(names) != 1 or names[0] not in declared:
+                continue
+            if any(_artifact_compatible(actual, expected) for actual in declared[names[0]]):
+                continue
+            required_fields = set(endpoint.get("required_fields") or [])
+            for item in reversed(flow):
+                if not any(_artifact_compatible(actual, expected) for actual in item["output_types"]):
+                    continue
+                producer = item["step"]
+                producer_entries = item["entries"]
+                if producer.get("mode") == "comparison":
+                    selected = _find_any_supported(producer.get("selected_output_tool") or "")
+                    producer_entries = [selected] if selected else []
+                try:
+                    output_fields = set().union(*(
+                        set(effective_entry(source, _entry_parameters(producer, source))
+                            .get("primary_output", {}).get("required_fields") or [])
+                        for source in producer_entries))
+                except ValueError:
+                    continue
+                if not required_fields <= output_fields:
+                    continue
+                outputs = _as_output_names(producer.get("output_filename"))
+                if outputs:
+                    step["input_filename"] = outputs[0]
+                    break
     return repairs
 
 
@@ -836,6 +1098,18 @@ def _normalize_simca_capacity(parameters: dict[str, Any]) -> None:
         parameters.pop("ncomp_plsda", None)
     # An omitted capacity stays omitted. MCP applies this backend's registered
     # default at invocation; semantic compilation must not inject a new value.
+
+
+def _uses_fixed_pre_statistics_recipe(step: dict[str, Any]) -> bool:
+    """Detect the two fixed 02 recipes, whose fields are their own contracts.
+
+    Their PCA text names a recipe stage, not a PCA capacity choice: inserting
+    an unsupported ``ncomp_pca`` here would be stripped again downstream and
+    would mark an already-reviewed step stale on every compile.
+    """
+    tool_names = {_compact(name) for name
+                  in [*(step.get("tools") or []), *((step.get("tool_parameters") or {}).keys())]}
+    return bool(tool_names & _FIXED_PRE_STATISTICS_RECIPES)
 
 
 def _stat_tools_and_parameters(group: list[dict[str, Any]], *,
@@ -886,13 +1160,29 @@ def _stat_tools_and_parameters(group: list[dict[str, Any]], *,
             parameters.setdefault("test_method", "mannwhitney")
         if any(term in compact for term in ("benjaminihochberg", "bhfdr", "fdr")):
             parameters.setdefault("use_fdr", True)
-        if any(term in compact for term in ("pca", "主成分分析")):
+        if (any(term in compact for term in ("pca", "主成分分析"))
+                and not _uses_fixed_pre_statistics_recipe(step)
+                and not any(name.startswith("statistics_") for name in step_tools)):
             parameters.setdefault("ncomp_pca", 5)
 
     # Mentioning PLS identifies a method, not a hidden capacity choice. Capacity
     # comes from an explicit user value or the selected backend's registered default.
     chosen = list(dict.fromkeys(candidates))
     effective_tools = [selected_tool] if selected_tool else chosen
+    current_tool = selected_tool if selected_tool and selected_tool.startswith("statistics_") else None
+    registered_parameters = (_runtime_registry().get(current_tool, {}).get("params", {})
+                             if current_tool else {})
+    if current_tool and "parameters" not in registered_parameters:
+        for key in ("test_method", "use_fdr"):
+            if key not in explicit_parameters and key not in registered_parameters:
+                parameters.pop(key, None)
+    if current_tool and current_tool not in {
+        "statistics_supervised_pls_da", "statistics_supervised_opls_da",
+        "statistics_univariate_two_group", "statistics_univariate_multi_group",
+    }:
+        for key in ("test_method", "use_fdr"):
+            if key not in explicit_parameters:
+                parameters.pop(key, None)
     if "mixOmics" in effective_tools:
         for key in ("test_method", "ratio_pairs"):
             if key not in explicit_parameters:
@@ -903,10 +1193,39 @@ def _stat_tools_and_parameters(group: list[dict[str, Any]], *,
             parameters["test_method"] = {"t": "welch_t", "mannwhitney": "mannwhitney_u"}[parameters["test_method"]]
         if "ratio_pairs" not in explicit_parameters:
             parameters.pop("ratio_pairs", None)
+    if current_tool and "parameters" in registered_parameters:
+        nested = copy.deepcopy(parameters.get("parameters") or {})
+        for key in _STAT_PARAMETER_KEYS:
+            if key not in parameters or key in registered_parameters:
+                continue
+            if (key in explicit_parameters and key in nested
+                    and parameters[key] != nested[key]):
+                # Preserve both explicit, contradictory choices. The invalid
+                # outer key must reach validation and explicit planner repair.
+                continue
+            nested.setdefault(key, parameters.pop(key))
+        if (current_tool in {"statistics_supervised_pls_da", "statistics_supervised_opls_da",
+                             "statistics_univariate_two_group", "statistics_univariate_multi_group"}
+                and nested.get("test_method") in {"t", "mannwhitney"}):
+            nested["test_method"] = {"t": "welch_t", "mannwhitney": "mannwhitney_u"}[nested["test_method"]]
+        if nested:
+            parameters["parameters"] = nested
+    elif current_tool and parameters.get("test_method") in {"t", "mannwhitney"}:
+        parameters["test_method"] = {
+            "t": "welch_t", "mannwhitney": "mannwhitney_u"}[parameters["test_method"]]
     return chosen, parameters
 
 
-def compile_semantic_plan(plan: dict) -> dict:
+def _module_rules_enabled(plan: dict[str, Any]) -> bool:
+    # The explicit version survives compilation and PlanDocument round trips.
+    # Before compilation, module declarations also opt an unversioned plan in.
+    if "tool_selection_version" in plan:
+        return int(plan.get("tool_selection_version") or 0) >= 1
+    return any(isinstance(step, dict) and bool(step.get("module"))
+               for step in (plan.get("steps") or []))
+
+
+def compile_semantic_plan(plan: dict, *, preserve_step_numbers: bool = False) -> dict:
     """Compile user-facing method descriptions into executable catalog steps.
 
     Method-only descriptions such as PCA, t-tests and FDR can supplement one
@@ -914,6 +1233,7 @@ def compile_semantic_plan(plan: dict) -> dict:
     parameters and output references, even when their backend names match.
     """
     compiled = copy.deepcopy(plan)
+    compiled["tool_selection_version"] = int(_module_rules_enabled(plan))
     raw_steps = compiled.get("steps")
     if not isinstance(raw_steps, list):
         return compiled
@@ -1008,6 +1328,8 @@ def compile_semantic_plan(plan: dict) -> dict:
             "output_contract": {},
             "assumptions": assumptions,
         })
+        if not merged.get("module"):
+            merged["module"] = _inferred_step_module(merged, "statistical_analysis") or ""
         new_steps.append(merged)
         new_number = len(new_steps)
         for item in pending:
@@ -1030,6 +1352,21 @@ def compile_semantic_plan(plan: dict) -> dict:
         if canonical_stage == original_stage or canonical_stage not in set(_catalog().get("stages", {})):
             canonical_stage = _annotation_stage(step, canonical_stage)
         canonical_stage = _stage_from_tools(step, canonical_stage)
+        if original_stage and canonical_stage != original_stage:
+            trace = compiled.setdefault("method_trace", {})
+            if not isinstance(trace, dict):
+                trace = {}
+                compiled["method_trace"] = trace
+            basis = trace.setdefault("selection_basis", [])
+            if not isinstance(basis, list):
+                basis = []
+                trace["selection_basis"] = basis
+            explanation = (
+                f"Step {step.get('step_number')}: 旧 stage {original_stage!r} 依照工具目录/兼容名称"
+                f"转换为 {canonical_stage!r}。"
+            )
+            if explanation not in basis:
+                basis.append(explanation)
         if canonical_stage == "statistical_analysis" and _should_merge_stat_step(step):
             # A staged boundary must survive compilation: merging across it
             # would execute a later method before its diagnostic/replan point.
@@ -1073,9 +1410,11 @@ def compile_semantic_plan(plan: dict) -> dict:
                 normalized_tools.append(tool)
         if canonical_stage in {"library_matching", "unknown_identification"}:
             annotation_tool = _annotation_tool(step, canonical_stage)
-            if annotation_tool:
+            if annotation_tool and len(normalized_tools) <= 1:
                 normalized_tools = [annotation_tool]
         normalized["tools"] = normalized_tools
+        if not normalized.get("module"):
+            normalized["module"] = _inferred_step_module(normalized, canonical_stage) or ""
         if normalized.get("mode") == "comparison" and len(normalized_tools) == 1:
             # Group comparisons (e.g. five-group PLS-DA) still use one tool.
             # The executor's comparison mode means multiple tool implementations.
@@ -1102,6 +1441,22 @@ def compile_semantic_plan(plan: dict) -> dict:
             old_to_new[old_number] = len(new_steps)
     flush_stat_group()
 
+    # Multi-agent planning finalizes numbers only after review. In particular,
+    # recompiling a runtime plan must never change completed execution keys.
+    if preserve_step_numbers:
+        used_numbers = set()
+        next_number = max((int(step.get('step_number') or 0) for step in raw_steps), default=0) + 1
+        for step in new_steps:
+            number = int(step.get('step_number') or 0)
+            if number <= 0 or number in used_numbers:
+                number = next_number
+                next_number += 1
+            step['step_number'] = number
+            used_numbers.add(number)
+        old_to_new = {old: new_steps[index - 1]['step_number'] for old, index in old_to_new.items()}
+        for row in (compiled.get('method_trace') or {}).get('tool_decisions', []):
+            row['step_number'] = old_to_new.get(row.get('step_number'), row.get('step_number'))
+
     for step in new_steps:
         if not isinstance(step, dict):
             continue
@@ -1121,8 +1476,9 @@ def compile_semantic_plan(plan: dict) -> dict:
     repairs = _repair_cross_branch_dependencies(compiled["steps"])
     _record_planning_repairs(compiled, repairs)
     _rewire_unresolvable_inputs(compiled["steps"])
-    for number, step in enumerate(compiled["steps"], start=1):
-        step["step_number"] = number
+    if not preserve_step_numbers:
+        for number, step in enumerate(compiled["steps"], start=1):
+            step["step_number"] = number
     mark_changed_decisions(plan, compiled)
     # The semantic compiler owns the final executable tool list.  Refresh
     # structured decisions after splitting, merging, alias normalization and
@@ -1189,6 +1545,10 @@ def _profile_artifacts(profile: dict[str, Any] | None) -> set[str]:
     stage = str(profile.get("stage") or "")
     kinds = set(profile.get("kinds") or [])
     values = set()
+    roles = profile.get("sample_roles") or {}
+    if (roles.get("status") == "observed" and roles.get("value")
+            and roles.get("source") and Path(roles["source"]).is_file()):
+        values.add("sample_metadata_csv")
     if stage == "raw" or any(kind in kinds for kind in ("lcms_vendor_file", "lcms_vendor_dir")):
         values.add("raw_mass_spectrometry_directory")
         if profile.get("raw_vendors") == ["thermo"]:
@@ -1320,9 +1680,9 @@ def _peak_branch_hint(actual_types: Iterable[str], expected: str) -> str:
     if expected in _MATRIX_REQUESTS and set(actual_types) <= _PEAK_ONLY_TYPES:
         return (
             "该分支只产出逐运行峰表，无法到达缺失值填补/批次校正/统计/FBMN；"
-            "请把峰检测步骤改为 XCMS-Centwave（data_preprocessing_xcms）或 "
-            "MZmine 完整流程（data_preprocessing_mzmine），"
-            "或先插入 mzML/featureXML 级的对齐工具。"
+            "请使用当前目录的 ms_preprocessing_xcms、ms_preprocessing_mzmine 或 "
+            "ms_preprocessing_openms 从 mzML 生成跨样本特征表；"
+            "统计分析还须经过02固定六步预处理并消费其发布视图。"
         )
     return ""
 
@@ -1650,14 +2010,26 @@ def _explicit_statistical_request_errors(plan: dict) -> list[dict]:
     for step in plan.get("steps") or []:
         for tool in step.get("tools") or []:
             entry = _find_any_supported(str(tool))
-            if not entry or entry.get("keyword") not in {"SIMCA", "mixOmics"}:
+            if not entry or entry.get("keyword") not in {
+                    "SIMCA", "mixOmics", "statistics_supervised_pls_da"}:
                 continue
             params = _entry_parameters(step, entry)
+            current_pls = entry.get("keyword") == "statistics_supervised_pls_da"
+            if current_pls:
+                params = params.get("parameters") or {}
+                if not isinstance(params, dict):
+                    continue  # The parameter schema reports this malformed object.
             if params.get("model_type") == "oplsda":
                 continue
             name = entry["mcp_tools"][0]
             defaults = (registry.get(name) or {}).get("defaults") or {}
-            expected = {("pred_components" if entry["keyword"] == "SIMCA" else "ncomp_plsda")
+            if current_pls:
+                from src.tools.ropls_plsda import run_ropls_plsda
+                import inspect
+                defaults = {name: parameter.default
+                            for name, parameter in inspect.signature(run_ropls_plsda).parameters.items()
+                            if parameter.default is not inspect.Parameter.empty}
+            expected = {("pred_components" if current_pls or entry["keyword"] == "SIMCA" else "ncomp_plsda")
                         if key == "capacity" else key: value for key, value in requested.items()}
             for parameter, value in expected.items():
                 actual = params.get(parameter, defaults.get(parameter))
@@ -1685,7 +2057,7 @@ def _metadata_role_errors(plan: dict, data_profile: dict[str, Any] | None) -> li
     for step in plan.get("steps", []):
         for tool in step.get("tools", []):
             entry = type_repair.find_entry(step.get("stage", ""), tool)
-            if not entry or entry.get("keyword") != "kNN":
+            if not entry or entry.get("keyword") not in {"kNN", "pre_statistics_qc_pipeline"}:
                 continue
             parameters = type_repair.step_params(step, entry)
             path = parameters.get("metadata_csv") or source
@@ -1804,8 +2176,21 @@ def _network_input_claim_errors(plan: dict) -> list[dict]:
     errors = []
     prior_names = set()
     for step in plan.get('steps') or []:
-        if any((_find_any_supported(tool) or {}).get('keyword') == 'FBMN'
-               for tool in step.get('tools') or []):
+        fbmn = False
+        fbmn_tool = 'FBMN'
+        from src.type_planner import effective_entry
+        for tool in step.get('tools') or []:
+            entry = _find_any_supported(tool) or {}
+            if entry.get('keyword') == 'FBMN':
+                fbmn = True
+            elif entry.get('keyword') == 'identification_gnps':
+                try:
+                    if effective_entry(entry, _entry_parameters(step, entry)).get('backend_tool') == 'FBMN':
+                        fbmn = True
+                        fbmn_tool = entry['keyword']
+                except ValueError:
+                    pass
+        if fbmn:
             inputs = _as_output_names(step.get('input_filename'))
             for position, parameter in enumerate(('input_mgf', 'input_feature_table')):
                 if position >= len(inputs):
@@ -1816,7 +2201,7 @@ def _network_input_claim_errors(plan: dict) -> list[dict]:
                            if item.get('parameter') == parameter and item.get('source_kind') in {'inferred', 'user_provided'}]
                 for claim in claims:
                     if isinstance(claim, str) and claim in prior_names and inputs[position] in prior_names and claim != inputs[position]:
-                        errors.append({'step': step.get('step_number'), 'status': 'error', 'tool': 'FBMN',
+                        errors.append({'step': step.get('step_number'), 'status': 'error', 'tool': fbmn_tool,
                             'type': 'input_binding_claim',
                             'note': f"{parameter} is bound by input_filename to {inputs[position]!r}, "
                                     f"but the explicit parameter/source evidence selects {claim!r}. "
@@ -1834,9 +2219,16 @@ def _statistical_sample_capacity_errors(step: dict, data_profile: dict | None) -
     errors = []
     for tool, params in (step.get("tool_parameters") or {}).items():
         entry = type_repair.find_entry(step.get("stage", ""), tool)
-        if not entry or entry.get("keyword") != "SIMCA" or not isinstance(params, dict):
+        if not entry or not isinstance(params, dict):
             continue
-        if params.get("model_type", "auto") == "oplsda":
+        public_pls = "statistics_supervised_pls_da" in (entry.get("mcp_tools") or [])
+        if public_pls:
+            params = params.get("parameters") or {}
+            if not isinstance(params, dict):
+                continue
+        elif entry.get("keyword") != "SIMCA":
+            continue
+        if not public_pls and params.get("model_type", "auto") == "oplsda":
             continue
         mapped = {}
         from src.tool_capabilities import parse_group_mapping, resolve_statistical_model
@@ -1854,7 +2246,7 @@ def _statistical_sample_capacity_errors(step: dict, data_profile: dict | None) -
                 return []
             target = mapping.get(group, group)
             mapped[target] = mapped.get(target, 0) + count
-        if len(mapped) < 2 or resolve_statistical_model(params, group_count=len(mapped)) == "oplsda":
+        if len(mapped) < 2 or (not public_pls and resolve_statistical_model(params, group_count=len(mapped)) == "oplsda"):
             continue
         folds = params.get("cv_folds", 3)
         if isinstance(folds, int) and folds > min(mapped.values()):
@@ -1872,10 +2264,41 @@ def _statistical_parameter_errors(step: dict, data_profile: dict | None = None,
     errors = []
     for tool in step.get("tools") or []:
         entry = _find_any_supported(str(tool))
-        if not entry or "statistical_analysis_simca" not in (entry.get("mcp_tools") or []):
+        if not entry:
             continue
-        values = _parameter_values_for(step.get("tool_parameters") or {},
-                                      entry["keyword"], entry, "statistical_analysis_simca")
+        names = entry.get("mcp_tools") or []
+        public_name = next((name for name in names if name in {
+            "statistics_supervised_pls_da", "statistics_supervised_opls_da"}), None)
+        if public_name:
+            outer = _parameter_values_for(step.get("tool_parameters") or {},
+                                          entry["keyword"], entry, public_name) or {}
+            values = outer.get("parameters", {}) if isinstance(outer, dict) else None
+            if (not isinstance(values, dict) or "model_type" in outer or "model_type" in values):
+                errors.append({"step": step.get("step_number"), "status": "error", "tool": tool,
+                               "type": "statistical_parameter_contract",
+                               "note": "现行监督工具由名称固定模型身份；parameters 必须是对象且不得注入 model_type。"})
+                continue
+            # The adapters accept **parameters but enforce their own finite
+            # forwarding lists. Reuse those lists at the planning boundary.
+            accepted = _supervised_parameter_names(public_name)
+            unknown = sorted(set(values) - accepted)
+            if unknown:
+                errors.append({"step": step.get("step_number"), "status": "error", "tool": tool,
+                               "type": "statistical_parameter_contract",
+                               "note": f"unaccepted nested producer parameters: {unknown}; "
+                                       f"allowed={sorted(accepted)}"})
+            # Internal validation copy only; the public request is never rewritten.
+            if public_name == "statistics_supervised_opls_da" and values.get("use_fc_threshold") is None:
+                errors.append({"step": step.get("step_number"), "status": "error", "tool": tool,
+                               "type": "statistical_parameter_contract", "parameter": "use_fc_threshold",
+                               "note": "新版 OPLS-DA 入口要求在 parameters 中显式声明 use_fc_threshold；"
+                                       "请由 A 依据实际比较选择阈值策略，不自动补写。"})
+            values = {**values, "model_type": "plsda" if public_name.endswith("_pls_da") else "oplsda"}
+        elif "statistical_analysis_simca" in names:
+            values = _parameter_values_for(step.get("tool_parameters") or {},
+                                          entry["keyword"], entry, "statistical_analysis_simca")
+        else:
+            continue
         if (isinstance(values, dict) and "ncomp_plsda" in values
                 and "pred_components" in values
                 and values["ncomp_plsda"] != values["pred_components"]):
@@ -2104,7 +2527,9 @@ def _nested_comparison_groups(value: Any) -> bool:
     )
 
 
-def _comparison_group_issues(plan: dict) -> list[dict]:
+def _comparison_group_issues(plan: dict, groups: list[str] | None = None) -> list[dict]:
+    from src.tool_capabilities import select_comparison_groups
+
     issues = []
     for step in plan.get("steps") or []:
         if not isinstance(step, dict):
@@ -2115,15 +2540,36 @@ def _comparison_group_issues(plan: dict) -> list[dict]:
         for tool, values in parameters.items():
             if not isinstance(values, dict):
                 continue
-            if _nested_comparison_groups(values.get("comparison_groups")):
-                issues.append({
-                    "step": step.get("step_number"),
-                    "tool": str(tool),
-                    "note": (
-                        "comparison_groups 必须是两个原始组名字符串，例如 [\"A\", \"B\"]；"
-                        "不能把所有组对嵌套成二维列表。每个组对单独一步。"
-                    ),
-                })
+            entry = _find_any_supported(str(tool))
+            names = (entry or {}).get("mcp_tools") or []
+            public_name = next((name for name in names if name in {
+                "statistics_supervised_pls_da", "statistics_supervised_opls_da"}), None)
+            option_sets = [values]
+            notes = []
+            if public_name:
+                nested = values.get("parameters", {})
+                if not isinstance(nested, dict):
+                    notes.append("现行监督工具 parameters 必须是对象。")
+                else:
+                    option_sets.append(nested)
+                    if "model_type" in values or "model_type" in nested:
+                        notes.append("现行监督工具由名称固定模型身份，不接受 model_type。")
+                    if "comparison_groups" in values:
+                        notes.append("现行 OPLS-DA 的 comparison_groups 必须放入 parameters 对象。")
+                    if public_name == "statistics_supervised_pls_da" and "comparison_groups" in nested:
+                        notes.append("全组 PLS-DA 不接受 comparison_groups；组对必须使用 OPLS-DA。")
+                    if public_name == "statistics_supervised_opls_da" and groups:
+                        try:
+                            selected = select_comparison_groups(groups, nested.get("comparison_groups"))
+                            if len(selected) != 2:
+                                raise ValueError("OPLS-DA requires exactly two biological groups; specify comparison_groups")
+                        except ValueError as exc:
+                            notes.append(str(exc))
+            if any(_nested_comparison_groups(options.get("comparison_groups")) for options in option_sets):
+                notes.append("comparison_groups 必须是两个原始组名字符串，例如 [\"A\", \"B\"]；"
+                             "不能把所有组对嵌套成二维列表。每个组对单独一步。")
+            issues.extend({"step": step.get("step_number"), "tool": str(tool), "note": note}
+                          for note in notes)
     return issues
 
 
@@ -2202,7 +2648,7 @@ def default_statistical_workflow_facts(plan: dict, data_profile: dict | None) ->
             "例如 [\"A\", \"B\"]，不能把所有组对嵌套成二维列表。"
             "全组模型与全部组对使用同一上游矩阵，各自独立 output_filename。"
         ),
-        "comparison_groups_issues": _comparison_group_issues(plan),
+        "comparison_groups_issues": _comparison_group_issues(plan, groups),
     }
 
 
@@ -2220,7 +2666,21 @@ def _statistical_workflow_models(
             if not entry:
                 continue
             names = entry.get("mcp_tools") or []
-            if "statistical_analysis_simca" in names:
+            public_name = next((name for name in names if name in {
+                "statistics_supervised_pls_da", "statistics_supervised_opls_da"}), None)
+            if public_name:
+                outer = _parameter_values_for(step.get("tool_parameters") or {},
+                                              entry["keyword"], entry, public_name) or {}
+                params = outer.get("parameters", {}) if isinstance(outer, dict) else None
+                if not isinstance(params, dict) or "model_type" in outer or "model_type" in params:
+                    continue
+                model = "plsda" if public_name == "statistics_supervised_pls_da" else "oplsda"
+                try:
+                    selected = select_comparison_groups(groups, params.get("comparison_groups")) if model == "oplsda" else groups
+                except ValueError:
+                    continue
+                scope = frozenset(selected)
+            elif "statistical_analysis_simca" in names:
                 params = _parameter_values_for(step.get("tool_parameters") or {},
                                               entry["keyword"], entry, "statistical_analysis_simca") or {}
                 try:
@@ -2318,18 +2778,25 @@ def _preprocessing_state_errors(step, data_profile=None, prior_outputs=()):
                           for issue in feature_matrix_preprocessing_issues(values, state_facts=facts))
             continue
         name = "feature_filtering_and_missing_value_imputation_knn"
-        if not entry or name not in (entry.get("mcp_tools") or []):
+        current_recipe = bool(entry and entry.get("module") == "02_pre_statistics")
+        if not entry or (not current_recipe and name not in (entry.get("mcp_tools") or [])):
             continue
+        if current_recipe:
+            from src.tool_capabilities import pre_statistics_recipe_precondition_issues
+            name = entry["mcp_tools"][0]
+            guard = pre_statistics_recipe_precondition_issues
+        else:
+            guard = preprocessing_state_precondition_issues
         values = _parameter_values_for(step.get("tool_parameters") or {}, entry["keyword"], entry, name) or {}
         facts = bound_preprocessing_state_facts(step, values, data_profile, prior_outputs=prior_outputs)
         errors.extend({**issue, "step": step.get("step_number"), "status": "error",
                        "type": "data_precondition", "tool": tool}
-                      for issue in preprocessing_state_precondition_issues(values, state_facts=facts))
+                      for issue in guard(values, state_facts=facts))
     return errors
 
 
 def _library_mass_parameter_errors(step: dict) -> list[dict]:
-    """Enforce the selected backend's dependent mass contract before execution."""
+    """Enforce dependent precursor-mass settings on public library-search routes."""
     from src.tools.precursor_chemistry import validate_ppm_tolerance
 
     errors = []
@@ -2338,17 +2805,27 @@ def _library_mass_parameter_errors(step: dict) -> list[dict]:
         if not entry:
             continue
         for mcp in entry.get("mcp_tools") or []:
-            if not mcp.startswith("library_match_"):
+            values = _parameter_values_for(step.get("tool_parameters") or {}, str(tool), entry, mcp)
+            if not isinstance(values, dict):
                 continue
-            values = _parameter_values_for(step.get("tool_parameters") or {}, entry["keyword"], entry, mcp)
-            if values is None:
+            # Public GNPS dispatch wraps library search under one MCP frontdoor;
+            # its scientific matcher parameters live in the nested object.
+            public_library_search = (
+                mcp == "identification_gnps" and values.get("operation") == "library_search"
+            )
+            if not (mcp.startswith("library_match_") or public_library_search):
+                continue
+            scientific = values.get("parameters", values) if public_library_search else values
+            if not isinstance(scientific, dict):
+                continue
+            if "precursor_mass_policy" not in scientific:
                 # No parameter declaration uses the registered mass-policy default;
                 # it is not a malformed parameter mapping.
                 continue
-            if values.get("precursor_mass_policy") != "theoretical":
+            if scientific.get("precursor_mass_policy") != "theoretical":
                 continue
             try:
-                validate_ppm_tolerance(values.get("precursor_ppm_tolerance"))
+                validate_ppm_tolerance(scientific.get("precursor_ppm_tolerance"))
             except (TypeError, ValueError) as error:
                 errors.append({
                     "step": step.get("step_number"), "status": "error", "tool": tool,
@@ -2356,6 +2833,146 @@ def _library_mass_parameter_errors(step: dict) -> list[dict]:
                     "note": "precursor_mass_policy=theoretical requires an explicit valid "
                             "precursor_ppm_tolerance. A must declare a supported scientific "
                             f"tolerance or revise the policy; no tolerance is invented: {error}",
+                })
+    return errors
+
+
+def _auxiliary_input_errors(plan: dict) -> list[dict]:
+    """Check explicit model/candidate inputs without choosing scientific parameters."""
+    prior = {}
+    errors = []
+    for step in plan.get("steps") or []:
+        for tool in step.get("tools") or []:
+            entry = _find_any_supported(str(tool))
+            if not entry:
+                continue
+            values = _parameter_values_for(step.get("tool_parameters") or {}, str(tool), entry,
+                                           (entry.get("mcp_tools") or [str(tool)])[0]) or {}
+            if not isinstance(values, dict):
+                continue
+            nested = values.get("parameters") or {}
+            scientific = {**values, **nested} if isinstance(nested, dict) else values
+            key = entry["keyword"]
+            needed = []
+            if key == "statistics_differential_selection" and scientific.get("selection_rule") == "statistics_and_vip":
+                needed.append(("vip_input_dir", "VIP", "supervised"))
+            if scientific.get("annotation_candidates_dir"):
+                needed.append(("annotation_candidates_dir", "annotation", "identification"))
+            for parameter, label, source_kind in needed:
+                reference = scientific.get(parameter)
+                note = None
+                if not isinstance(reference, str) or not reference.strip():
+                    note = f"{label} requires an explicit {parameter} referring to its real upstream output"
+                elif reference.startswith("artifact://"):
+                    producers = prior.get(reference.removeprefix("artifact://"), [])
+                    if len(producers) != 1 or len(producers[0].get("tools") or []) != 1:
+                        note = f"{label} input must reference one unambiguous preceding producer: {reference}"
+                    else:
+                        producer = producers[0]
+                        source_entry = _find_any_supported(str(producer["tools"][0])) or {}
+                        if source_kind == "supervised" and source_entry.get("submodule") != "supervised":
+                            note = f"VIP input must come from a supervised model: {reference}"
+                        elif source_kind == "identification" and not str(source_entry.get("module") or "").startswith("04"):
+                            note = f"annotation input must come from identification: {reference}"
+                        elif source_kind == "supervised":
+                            model_values = _parameter_values_for(producer.get("tool_parameters") or {}, producer["tools"][0],
+                                source_entry, (source_entry.get("mcp_tools") or [producer["tools"][0]])[0]) or {}
+                            model_science = model_values.get("parameters") or model_values
+                            if not isinstance(model_science, dict):
+                                continue  # malformed parameter object is reported by its own contract
+                            if model_science.get("contrast_id") != scientific.get("contrast_id"):
+                                note = "VIP model and differential selection require the same explicit contrast_id"
+                elif not Path(reference).is_dir():
+                    note = f"{label} input directory does not exist: {reference}"
+                if note:
+                    errors.append({"step": step.get("step_number"), "status": "error", "tool": tool,
+                                   "type": "auxiliary_input_contract", "note": note})
+        aliases = {output.removeprefix("artifact://") for output in _as_output_names(step.get("output_filename"))}
+        if step.get("step_number") is not None:
+            aliases.add(f"__step_{step['step_number']}_tool_1")
+        for output in aliases:
+            prior.setdefault(output, []).append(step)
+    return errors
+
+
+def _differential_selection_errors(plan: dict) -> list[dict]:
+    """Reject values the real differential-selection producer would reject.
+
+    ``statistics_differential_selection`` is a frontdoor tool with a flat
+    signature, so the generic ``parameters`` contract check never sees it and
+    ``fc_definition="log2"`` passed both planning boundaries before failing at
+    execution. Its value domains (FC_DEFINITIONS/FDR_METHODS/TEST_METHODS/
+    SELECTION_RULES) and the use_fdr<->fdr_method switch rule have exactly one
+    authority: the producer's pure ``_validate_request``, which is called as-is
+    on every request whose required fields are present. Enums are never copied
+    here and no scientific value is defaulted or rewritten into the plan.
+
+    The pure validator declares selection_rule/vip_threshold/vip_strict as
+    required, but the real entry point ``select_differential_features`` gives
+    them defaults, so omitting them is legal. Those defaults are read from the
+    real entry's ``inspect.signature`` (never hardcoded, never written back) to
+    complete the temporary call; a value declared in the plan always wins.
+
+    The required-field gate mirrors the existing producer-contract check: it
+    returns before calling the validator when a field without a real default is
+    absent, and reports it with that check's exact wording so the plan sees one
+    message, not two. This check therefore never raises TypeError.
+
+    Catch only ``ValueError``: a ``TypeError`` would mean this wiring is wrong
+    and must stay visible instead of masquerading as a plan error.
+    """
+    import inspect
+
+    from src.tools.statistics.differential import feature_selection
+
+    entry = next((item for item in _entries()
+                  if item.get("keyword") == "statistics_differential_selection"
+                  and item.get("support_status") == "supported"), None)
+    if entry is None:
+        return []
+    producer = feature_selection.select_differential_features
+    request = feature_selection._validate_request
+    signature = inspect.signature(request).parameters
+    defaults = inspect.signature(producer).parameters
+    # 真实入口未绑定输入不属于科学请求；其余字段以真实入口为准。
+    bound = {entry["primary_input"]["parameter"], "output_dir",
+             *(item["parameter"] for item in entry.get("additional_inputs") or [])}
+    required = [name for name in signature if name not in bound and not (
+        name in defaults and defaults[name].default is not inspect.Parameter.empty)]
+    fallbacks = {name: defaults[name].default for name in signature
+                 if name not in bound and name in defaults
+                 and defaults[name].default is not inspect.Parameter.empty}
+
+    errors: list[dict] = []
+    for step in plan.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        for tool in step.get("tools") or []:
+            found = _find_any_supported(str(tool))
+            if not found or found.get("keyword") != entry["keyword"]:
+                continue
+            values = _parameter_values_for(step.get("tool_parameters") or {}, str(tool), found,
+                                           entry["mcp_tools"][0])
+            if values is None:
+                values = {}
+            if not isinstance(values, dict):
+                continue  # 通用检查已报告“parameters 必须是对象”
+            absent = [name for name in required if name not in values]
+            if absent:
+                # 与现有 required 检查同一措辞，避免同一缺失被报两次。
+                errors.append({
+                    "step": step.get("step_number"), "status": "error", "tool": tool,
+                    "type": "dispatch_contract",
+                    "note": f"explicit scientific parameters required: {absent}",
+                })
+                continue
+            arguments = {name: values.get(name, fallbacks.get(name)) for name in signature}
+            try:
+                request(**arguments)
+            except ValueError as exc:
+                errors.append({
+                    "step": step.get("step_number"), "status": "error", "tool": tool,
+                    "type": "dispatch_contract", "note": str(exc),
                 })
     return errors
 
@@ -2373,15 +2990,27 @@ def _scientific_operation_errors(plan: dict) -> list[dict]:
             entry = _find_any_supported(str(tool))
             for name in (entry or {}).get("mcp_tools") or []:
                 params = _entry_parameters(step, entry)
+                if name in {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}:
+                    params = params.get("parameters") or {}
                 bound.append((step, tool, name, {
                     **((registry.get(name) or {}).get("defaults") or {}), **params}))
     knn = [p for _, _, n, p in bound if n == "feature_filtering_and_missing_value_imputation_knn"]
     matrix = [p for _, _, n, p in bound if n == "preprocess_feature_matrix"]
+    from src.tools.pre_statistics._pipeline import STEP_METHODS
+    from src.tools.pre_statistics.qc_pipeline import RECIPE as QC_RECIPE
+    from src.tools.pre_statistics.batch_pipeline import RECIPE as BATCH_RECIPE
+
+    recipes = {"pre_statistics_qc_pipeline": QC_RECIPE,
+               "pre_statistics_batch_pipeline": BATCH_RECIPE}
+    fixed_methods = [STEP_METHODS[recipes[n]] for _, _, n, p in bound
+                     if n in recipes and p.get("recipe") == recipes[n]]
     operations = {
         "constant_background_subtraction": any(p.get("background_subtract") not in (None, 0) for p in knn),
         "qc_zero_ratio_filter": any(p.get("preprocessing_mode") == "fixed_background_qc" for p in knn),
-        "total_area_normalization": any(p.get("normalization_method") == "total_area" for p in matrix),
-        "qc_response_correction": any(n == "batch_effect_correction_metnormalizer" for _, _, n, _ in bound),
+        "total_area_normalization": (any(p.get("normalization_method") == "total_area" for p in matrix)
+                                     or any(m.get(2) == "total_area" for m in fixed_methods)),
+        "qc_response_correction": (any(n == "batch_effect_correction_metnormalizer" for _, _, n, _ in bound)
+                                   or any(m.get(3) == "qc_rlsc_lowess_v1" for m in fixed_methods)),
     }
     patterns = {
         "constant_background_subtraction": r"(?:执行|进行|首先|模拟|对应|完成|采用|使用|应用|implement|perform|apply).{0,90}(?:固定背景|(?:背景|空白)(?:值)?\s*(?:扣除|减|subtract|[（(]\s*-\s*\d)|减去(?:背景|\s*\d+(?:\.\d+)?\s*(?:的)?背景)|background subtract|MS\s*\[.{0,30}\]\s*-)",
@@ -2471,12 +3100,16 @@ def _scientific_operation_errors(plan: dict) -> list[dict]:
                             "文字不能补出工具调用。请按证据选择支持的工具/参数，或明确说明未采用及替代限制；"
                             "不要求照搬论文，不得把KNN/TIC/RSD过滤称为固定背景或QC响应校正。" + qc_definition})
     for step, tool, name, params in bound:
-        if name != "statistical_analysis_simca":
+        if name not in {"statistical_analysis_simca", "statistics_supervised_pls_da",
+                        "statistics_supervised_opls_da"}:
             continue
         claims = [str(step.get("description") or "")]
         for evidence in step.get("parameter_evidence") or []:
             if (isinstance(evidence, dict) and evidence.get("parameter") in {"vip_threshold", "vip_strict"}
-                    and (not evidence.get("tool") or _tool_identity(evidence["tool"]) == _tool_identity(tool))):
+                    and (not evidence.get("tool")
+                         or _tool_identity(evidence["tool"]) == _tool_identity(tool)
+                         or (name in {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}
+                             and evidence.get("tool") == name))):
                 rationale = str(evidence.get("rationale") or "")
                 # An explicit difference explanation may quote the original
                 # operator while selecting another one. Do not force adoption.
@@ -2505,12 +3138,89 @@ def _scientific_operation_errors(plan: dict) -> list[dict]:
     return errors
 
 
-def validate_plan(plan: dict, data_profile: dict[str, Any] | None = None) -> list[dict]:
-    plan = compile_semantic_plan(plan)
+def _dispatch_plan_errors(plan: dict) -> list[dict]:
+    from src.type_planner import effective_entry
+    from src.tool_catalog import producer_parameter_contracts
+    from plan.type_repair import step_params
+    from plan.param_domains import check_param
+
+    errors = []
+    for step in plan.get("steps", []):
+        for tool in step.get("tools") or []:
+            entry = _find_any_supported(str(tool))
+            if not entry:
+                continue
+            values = step_params(step, entry)
+            registry = _runtime_registry()
+            if not any("parameters" in registry.get(name, {}).get("params", {})
+                       for name in entry.get("mcp_tools") or []):
+                continue
+            try:
+                selected = effective_entry(entry, values)
+                nested = values.get("parameters", {})
+                if nested is None:
+                    nested = {}
+                if not isinstance(nested, dict):
+                    raise ValueError("producer parameters must be an object")
+                contracts = [contract for contract in producer_parameter_contracts(entry)
+                             if all(values.get(key) == value
+                                    for key, value in contract["when"].items())]
+                if len(contracts) != 1:
+                    raise ValueError("one explicit producer parameter contract is required")
+                contract = contracts[0]
+                unknown = sorted(set(nested) - set(contract["parameters"]))
+                if unknown and not contract["accepts_extra_parameters"]:
+                    raise ValueError(f"unaccepted nested producer parameters: {unknown}; "
+                                     f"allowed={list(contract['parameters'])}")
+                required = [key for key, spec in contract["parameters"].items()
+                            if spec["required"] and key not in nested]
+                if required:
+                    raise ValueError(f"required nested producer parameters: {required}")
+                invalid_arrays = []
+                for name, value in nested.items():
+                    domain_error = check_param(entry['keyword'], name, value)
+                    if domain_error:
+                        raise ValueError(domain_error)
+                    annotation = str(contract["parameters"].get(name, {}).get("annotation", ""))
+                    if annotation in {"tuple", "<class 'tuple'>"} and not isinstance(value, (list, tuple)):
+                        invalid_arrays.append(name)
+                if invalid_arrays:
+                    raise ValueError(f"producer tuple parameters must be arrays: {invalid_arrays}")
+                if (entry["keyword"] == "ms_preprocessing_xcms"
+                        and nested.get("grouping_scope") == "metadata_groups"
+                        and not nested.get("metadata_csv")):
+                    raise ValueError("grouping_scope='metadata_groups' requires parameters.metadata_csv")
+                missing = [name for name in selected.get("parameters_required", []) if name not in nested]
+                if missing:
+                    raise ValueError(f"explicit scientific parameters required: {missing}")
+                controlled = {selected["primary_input"]["parameter"], "output_dir"}
+                controlled.update(item["parameter"] for item in selected.get("additional_inputs", []))
+                if controlled.intersection(nested):
+                    raise ValueError("producer parameters cannot override executor-bound inputs")
+                for name in selected.get("resource_parameters", []):
+                    path = nested.get(name)
+                    if path and name.endswith(("_csv", "_tsv", "_path", "_dir")) and not Path(path).exists():
+                        raise ValueError(f"explicit producer resource does not exist: {name}={path}")
+            except (TypeError, ValueError, ImportError, AttributeError) as exc:
+                errors.append({"step": step.get("step_number"), "status": "error", "tool": tool,
+                               "type": "dispatch_contract", "note": str(exc)})
+    errors.extend(_differential_selection_errors(plan))
+    errors.extend(_auxiliary_input_errors(plan))
+    return errors
+
+
+def validate_plan(plan: dict, data_profile: dict[str, Any] | None = None,
+                  *, preserve_step_numbers: bool = False) -> list[dict]:
+    module_rules_active = _module_rules_enabled(plan)
+    plan = (compile_semantic_plan(plan, preserve_step_numbers=True) if preserve_step_numbers
+            else compile_semantic_plan(plan))
     report = (decision_errors(plan) + _metadata_role_errors(plan, data_profile)
               + _default_statistical_workflow_errors(plan, data_profile))
+    if module_rules_active:
+        report.extend(_module_selection_errors(plan))
     report.extend(_explicit_statistical_request_errors(plan))
     report.extend(_scientific_operation_errors(plan))
+    report.extend(_dispatch_plan_errors(plan))
     report.extend(_network_input_claim_errors(plan))
     from src.tool_capabilities import feature_matrix_chain_issues
     report.extend(feature_matrix_chain_issues(plan.get("steps"), data_profile))
@@ -2518,6 +3228,7 @@ def validate_plan(plan: dict, data_profile: dict[str, Any] | None = None) -> lis
     current_artifacts = _profile_artifacts(data_profile)
     declared_outputs: dict[str, set[str]] = {}
     declared_producers: dict[str, tuple[int, str]] = {}
+    declared_output_fields: dict[str, set[str]] = {}
     groups = list((data_profile or {}).get("biological_groups") or [])
     for step in plan.get("steps", []):
         stage = step.get("stage", "")
@@ -2544,7 +3255,11 @@ def validate_plan(plan: dict, data_profile: dict[str, Any] | None = None) -> lis
                            "note": "Tool selection unresolved; A must compare feasible candidates"})
         if stage == "statistical_analysis" and groups:
             for tool, parameters in (step.get("tool_parameters") or {}).items():
-                mapping = parameters.get("group_mapping") if isinstance(parameters, dict) else None
+                scientific = parameters.get("parameters", {}) if isinstance(parameters, dict) else {}
+                if not isinstance(scientific, dict):
+                    scientific = {}
+                mapping = (parameters.get("group_mapping") or scientific.get("group_mapping")) \
+                    if isinstance(parameters, dict) else None
                 if mapping is None:
                     continue
                 error = _group_mapping_error(plan, step, tool, mapping, groups, data_profile)
@@ -2581,7 +3296,13 @@ def validate_plan(plan: dict, data_profile: dict[str, Any] | None = None) -> lis
         }
         step_input = referenced_inputs if declared_outputs else (referenced_inputs or set(current_artifacts))
         outputs: list[str] = []
+        output_fields: set[str] = set()
         for entry in entries:
+            try:
+                from src.type_planner import effective_entry
+                entry = effective_entry(entry, _entry_parameters(step, entry))
+            except ValueError:
+                continue
             resource_error = _external_reference_resource_error(
                 step, entry["keyword"], _entry_parameters(step, entry), data_profile)
             if resource_error:
@@ -2598,10 +3319,12 @@ def validate_plan(plan: dict, data_profile: dict[str, Any] | None = None) -> lis
                                 + ", ".join(inactive) + ". Choose explicit fixed_background_qc only if "
                                 "supported by current blank/QC facts; otherwise revise the parameters."
                     })
-            if "data_preprocessing_mzmine" in (entry.get("mcp_tools") or []):
+            if ("data_preprocessing_mzmine" in (entry.get("mcp_tools") or [])
+                    or entry.get("legacy_tool") == "data_preprocessing_mzmine"):
                 from src.tool_capabilities import inactive_legacy_parameters
 
                 values = _entry_parameters(step, entry)
+                values = values.get("parameters", values)
                 inactive = inactive_legacy_parameters(str(values.get("workflow", "legacy")), values)
                 if inactive:
                     report.append({
@@ -2613,9 +3336,9 @@ def validate_plan(plan: dict, data_profile: dict[str, Any] | None = None) -> lis
                                 "resolver peak duration/search range, and group_mz_tol/group_rt_tol. "
                                 "Do not silently map unrelated height or RT settings."
                     })
-            if "data_transformation_proteowizard" in (entry.get("mcp_tools") or []):
+            if "convert_raw_to_mzml_msconvert" in (entry.get("mcp_tools") or []):
                 values = _parameter_values_for(step.get("tool_parameters") or {},
-                    entry["keyword"], entry, "data_transformation_proteowizard")
+                    entry["keyword"], entry, "convert_raw_to_mzml_msconvert") or {}
                 level = str(values.get("ms_level") or "1-").strip()
                 consumers = [other for other in plan.get("steps", [])
                              if set(_as_output_names(other.get("input_filename")))
@@ -2628,6 +3351,7 @@ def validate_plan(plan: dict, data_profile: dict[str, Any] | None = None) -> lis
                         "type": "input_contract", "tool": entry["keyword"], "original": level,
                         "note": "ms_level filters retained scans: downstream LC-MS peak extraction requires MS1 and network/library analysis requires MS2. Preserve both with '1-' or '1-2'; this is distinct from peak_picking_ms_level."})
             endpoints = type_repair.endpoints(entry, _entry_parameters(step, entry))
+            output_fields.update(entry.get("primary_output", {}).get("required_fields", []))
             if input_names and len(endpoints) > len(input_names):
                 report.append({
                     "step": step.get("step_number"),
@@ -2653,13 +3377,24 @@ def validate_plan(plan: dict, data_profile: dict[str, Any] | None = None) -> lis
                         step_input if endpoint_index == 0 and not declared_outputs else set()
                     )
                 expected = endpoint["artifact_type"]
-                if (entry["keyword"] in {"Reactome", "BioCyc"} and input_name
+                required_fields = set(endpoint.get("required_fields") or [])
+                if input_name in declared_output_fields and required_fields:
+                    missing_fields = sorted(required_fields - declared_output_fields[input_name])
+                    if missing_fields:
+                        report.append({
+                            "step": step.get("step_number"), "status": "error",
+                            "type": "input_contract", "original": input_name,
+                            "tool": entry["keyword"],
+                            "note": (f"输入 {input_name} 的上游目录未承诺必需字段 {missing_fields}；"
+                                     f"{endpoint.get('contract_note', '')}"),
+                        })
+                if (entry.get("backend_tool", entry["keyword"]) in {"Reactome", "BioCyc"} and input_name
                         and Path(input_name).is_file()):
                     from src.table_contracts import column_key, read_table
 
                     keys = {column_key(c) for c in read_table(input_name, nrows=0)}
                     required_ids = ({"chebi", "chebi_id", "chebi_compound_id", "chebiid"}
-                                    if entry["keyword"] == "Reactome" else
+                                    if entry.get("backend_tool", entry["keyword"]) == "Reactome" else
                                     {"biocyc_id", "biocyc_compound_id", "metacyc_id", "meta_compound_id", "biocyc"})
                     if not keys & required_ids:
                         report.append({"step": step.get("step_number"), "status": "error",
@@ -2718,6 +3453,7 @@ def validate_plan(plan: dict, data_profile: dict[str, Any] | None = None) -> lis
         output_names = _as_output_names(step.get("output_filename"))
         for name in output_names:
             declared_outputs[name] = set(current_artifacts)
+            declared_output_fields[name] = set(output_fields)
             declared_producers[name] = (
                 int(step.get("step_number") or 0),
                 ", ".join(str(tool) for tool in step.get("tools") or []),
@@ -2732,6 +3468,7 @@ def validate_mcp_plan(plan: dict, data_profile: dict[str, Any] | None = None) ->
               + _default_statistical_workflow_errors(plan, data_profile))
     report.extend(_explicit_statistical_request_errors(plan))
     report.extend(_scientific_operation_errors(plan))
+    report.extend(_dispatch_plan_errors(plan))
     report.extend(_network_input_claim_errors(plan))
     from src.tool_capabilities import feature_matrix_chain_issues
     report.extend(feature_matrix_chain_issues(plan.get("steps"), data_profile))
@@ -2745,7 +3482,11 @@ def validate_mcp_plan(plan: dict, data_profile: dict[str, Any] | None = None) ->
             report.extend(_statistical_parameter_errors(step, data_profile, prior_outputs))
             if groups:
                 for tool, parameters in (step.get("tool_parameters") or {}).items():
-                    mapping = parameters.get("group_mapping") if isinstance(parameters, dict) else None
+                    scientific = parameters.get("parameters", {}) if isinstance(parameters, dict) else {}
+                    if not isinstance(scientific, dict):
+                        scientific = {}
+                    mapping = (parameters.get("group_mapping") or scientific.get("group_mapping")) \
+                        if isinstance(parameters, dict) else None
                     if mapping is None:
                         continue
                     error = _group_mapping_error(plan, step, tool, mapping, groups, data_profile)
@@ -2830,11 +3571,12 @@ def validate_mcp_plan(plan: dict, data_profile: dict[str, Any] | None = None) ->
                                 "note": "Standard preprocessing ignores nondefaults: " + ", ".join(inactive)
                                         + ". A must choose the supported preprocessing branch explicitly."
                             })
-                    if name == "data_preprocessing_mzmine":
+                    if name == "data_preprocessing_mzmine" or (name == "ms_preprocessing_mzmine"):
                         from src.tool_capabilities import inactive_legacy_parameters
 
+                        producer_values = params[name].get("parameters", params[name])
                         inactive = inactive_legacy_parameters(
-                            str(params[name].get("workflow", "legacy")), params[name])
+                            str(producer_values.get("workflow", "legacy")), producer_values)
                         if inactive:
                             report.append({
                                 "step": step.get("step_number"), "status": "error",
@@ -2854,12 +3596,11 @@ def validate_mcp_plan(plan: dict, data_profile: dict[str, Any] | None = None) ->
                                            "type": "tool_parameter_value", "note": error})
                     entry = _mcp_entry(stage, name)
                     if entry:
-                        primary_input = entry["primary_input"]["parameter"]
-                        forbidden = {"output_dir", "metadata_csv", primary_input}
-                        forbidden.update(
-                            required_name for required_name in registry[name].get("required", [])
-                            if required_name != "output_dir"
-                        )
+                        from src.module_handoff import executor_owned_parameters
+                        try:
+                            forbidden = executor_owned_parameters(entry, registry[name], params[name])
+                        except ValueError:
+                            continue
                         controlled = sorted(set(params[name]).intersection(forbidden))
                         if controlled:
                             report.append({"step": step.get("step_number"), "status": "error", "tool": name,
@@ -2999,9 +3740,12 @@ def _record_planning_repairs(compiled: dict[str, Any], repairs: list[dict[str, A
     return compiled
 
 
-def _prepare_candidate(plan: PlanDocument, data_profile: dict[str, Any] | None):
+def _prepare_candidate(plan: PlanDocument, data_profile: dict[str, Any] | None,
+                       *, defer_tool_decisions: bool = False, preserve_step_numbers: bool = False):
     """编译 → 确定性修复 → 契约补全 → MCP 转换；返回 (enriched, mcp_plan, failures)。"""
-    compiled = compile_semantic_plan(json.loads(plan.to_json()))
+    raw = json.loads(plan.to_json())
+    compiled = (compile_semantic_plan(raw, preserve_step_numbers=True) if preserve_step_numbers
+                else compile_semantic_plan(raw))
     repairs = type_repair.sanitize_tool_parameters(compiled.get("steps") or [])
     repairs.extend(
         type_repair.enable_required_conditional_outputs(compiled.get("steps") or [])
@@ -3018,14 +3762,16 @@ def _prepare_candidate(plan: PlanDocument, data_profile: dict[str, Any] | None):
             {"type": "drop_plot_spec", "plot_id": item["plot_id"], "reason": item["reason"]}
             for item in dropped_specs
         ])
-    report = validate_plan(enriched, data_profile=data_profile)
+    report = (validate_plan(enriched, data_profile=data_profile, preserve_step_numbers=True)
+              if preserve_step_numbers else validate_plan(enriched, data_profile=data_profile))
     # Figure dependencies are independent of tool-decision approval. Report
     # them in the same revision as semantic errors, rather than revealing them
     # only after the final decision review has consumed the revision budget.
     from plan.figure_requirements import validate_figure_dependencies
 
     report.extend(validate_figure_dependencies(enriched))
-    failures = [item for item in report if item["status"] != "ok"]
+    failures = [item for item in report if item["status"] != "ok"
+                and not (defer_tool_decisions and item.get("type") == "tool_decision")]
     if failures:
         return enriched, None, failures
     try:
@@ -3045,12 +3791,15 @@ def _prepare_candidate(plan: PlanDocument, data_profile: dict[str, Any] | None):
             "tool": "tool_parameters", "original": "", "note": str(exc),
         }]
     if mcp_report:
-        return enriched, None, mcp_report
+        if defer_tool_decisions:
+            mcp_report = [item for item in mcp_report if item.get("type") != "tool_decision"]
+        if mcp_report:
+            return enriched, None, mcp_report
     return enriched, mcp_plan, []
 
 
-def _apply_skill_postprocess(plan: PlanDocument, applied_skill: str | None,
-                             *, phase: str = "postprocess") -> PlanDocument:
+def _apply_skill_postprocess(plan: PlanDocument, applied_skill: str | list[str] | None,
+                             *, phase: str = "postprocess", kb=None) -> PlanDocument:
     """把 skill 后处理（参数注入 + 类型图校验的工具选择 + 完整性注入）补到计划上。
 
     原先这些后处理只在 `Planner.generate` 的开头/中间执行：`revise` 之后不会补回，
@@ -3063,7 +3812,9 @@ def _apply_skill_postprocess(plan: PlanDocument, applied_skill: str | None,
     模块不可用（ImportError）才降级返回原计划；注入/后处理函数实际执行抛出的
     异常必须向上传播，不能吞掉后假装成功。
     """
-    if not applied_skill:
+    skills = list(dict.fromkeys([value for value in (applied_skill if isinstance(applied_skill, list)
+                                                       else [applied_skill]) if value]))
+    if not skills:
         return plan
     try:
         from plan.planner_extension import inject_skill_parameters
@@ -3074,12 +3825,33 @@ def _apply_skill_postprocess(plan: PlanDocument, applied_skill: str | None,
     except ImportError:  # noqa: BLE001 - 后处理模块缺失时沿用降级，不阻断规划
         return plan
     payload = json.loads(plan.to_json())
-    payload = inject_skill_parameters(payload, applied_skill)
-    payload = apply_tool_correction(payload, applied_skill)
-    payload = ensure_skill_workflow_completeness(payload, applied_skill)
+    before_postprocess = json.loads(json.dumps(payload))
+    if kb is None:
+        payload = inject_skill_parameters(payload, skills)
+        payload = apply_tool_correction(payload, skills)
+        payload = ensure_skill_workflow_completeness(payload, skills)
+    else:
+        from plan.skill_loader import load_skill_text
+        from plan.planner_extension import extract_skill_parameters
+        admitted = set(kb.available_skills())
+        skill_texts = {}
+        for skill in skills:
+            text = load_skill_text(skill, knowledge_policy=kb.knowledge_policy(),
+                source_review_manifest=getattr(kb, 'source_review_manifest', None)) if skill in admitted else ''
+            if not text:
+                raise PlanConstraintError([{'type': 'skill_gate', 'status': 'error', 'skill': skill,
+                    'note': 'Selected Skill is unavailable or rejected by the current knowledge gate.'}],
+                    candidate=payload, phase=phase, origin='postprocess')
+            skill_texts[skill] = text
+        declarations = {skill: extract_skill_parameters(text, skill) for skill, text in skill_texts.items()}
+        payload = inject_skill_parameters(payload, skills, skill_texts=skill_texts)
+        payload = apply_tool_correction(payload, skills, skill_declarations=declarations)
+        payload = ensure_skill_workflow_completeness(payload, skills, skill_texts=skill_texts)
     payload.setdefault("method_trace", {})
     if isinstance(payload["method_trace"], dict):
-        payload["method_trace"]["applied_skill"] = applied_skill
+        payload["method_trace"]["applied_skill"] = skills[0]
+        payload["method_trace"]["applied_skills"] = skills
+    mark_changed_decisions(before_postprocess, payload)
     try:
         return PlanDocument(**payload)
     except ValidationError as exc:
@@ -3087,17 +3859,20 @@ def _apply_skill_postprocess(plan: PlanDocument, applied_skill: str | None,
 
         violations = Planner._schema_violations(exc, payload)
         for item in violations:
-            item["skill"] = applied_skill
+            item["skill"] = skills[0]
+            item["skills"] = skills
         raise PlanConstraintError(
             violations, candidate=payload, phase=phase, origin="postprocess",
         ) from exc
 
 
-def plan_with_tool_check(planner, kb, goal, data_path, data_desc,
+def _legacy_plan_with_tool_check(planner, kb, goal, data_path, data_desc,
                          references: str = "", data_inspect: str = "", max_rounds: int = 3,
                          data_profile: dict[str, Any] | None = None,
-                         user_description: str | None = None):
-    validate_catalog_runtime()
+                         user_description: str | None = None,
+                         _catalog_validated: bool = False):
+    if not _catalog_validated:
+        validate_catalog_runtime()
     from src.tool_capabilities import explicit_transform_constraints
     data_profile = {**(data_profile or {}), "transform_constraints": explicit_transform_constraints(
         data_desc if user_description is None else user_description, goal)}
@@ -3107,7 +3882,8 @@ def plan_with_tool_check(planner, kb, goal, data_path, data_desc,
         user_description=user_description,
     )
     applied_skill = (json.loads(plan.to_json()).get("method_trace") or {}).get("applied_skill")
-    plan = _apply_skill_postprocess(plan, applied_skill, phase="initial")
+    applied_skills = (json.loads(plan.to_json()).get("method_trace") or {}).get("applied_skills") or []
+    plan = _apply_skill_postprocess(plan, [*([applied_skill] if applied_skill else []), *applied_skills], phase="initial")
     def prepare(current, outer_round):
         planner._planning_outer_round = outer_round
         enriched, compiled, failures = _prepare_candidate(current, data_profile)
@@ -3152,10 +3928,30 @@ def plan_with_tool_check(planner, kb, goal, data_path, data_desc,
             plan = planner.revise(plan, "请修订不可执行的工具、stage 或输入输出契约: " + details,
                                   origin="validation")
             plan = planner.reground(plan, goal, data_desc, data_profile)
-            plan = _apply_skill_postprocess(plan, applied_skill, phase="contract_revision")
+            plan = _apply_skill_postprocess(plan, [*([applied_skill] if applied_skill else []), *applied_skills], phase="contract_revision")
         enriched, mcp_plan, failures = prepare(plan, round_index + 1)
     if failures:
         raise PlanConstraintError(failures, candidate=enriched, phase="contract",
                                   origin="contract", attempts=max_rounds)
     report = validate_plan(enriched, data_profile=data_profile)
     return PlanDocument(**mcp_plan), report
+
+
+def plan_with_tool_check(planner, kb, goal, data_path, data_desc,
+                         references: str = "", data_inspect: str = "", max_rounds: int = 3,
+                         data_profile: dict[str, Any] | None = None,
+                         user_description: str | None = None):
+    """Compatibility facade with a single orchestration owner."""
+    validate_catalog_runtime()
+    orchestrator = getattr(planner, "orchestrator", None)
+    if orchestrator is not None:
+        return orchestrator.run_initial_planning(
+            kb=kb, goal=goal, data_path=data_path, data_desc=data_desc,
+            references=references, data_inspect=data_inspect, max_rounds=max_rounds,
+            data_profile=data_profile, user_description=user_description,
+        )
+    return _legacy_plan_with_tool_check(
+        planner, kb, goal, data_path, data_desc, references=references,
+        data_inspect=data_inspect, max_rounds=max_rounds, data_profile=data_profile,
+        user_description=user_description, _catalog_validated=True,
+    )

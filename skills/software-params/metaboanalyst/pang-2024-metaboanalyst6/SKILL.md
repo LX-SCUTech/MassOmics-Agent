@@ -17,6 +17,22 @@ metadata:
 
 # MetaboAnalyst 6.0：统一代谢组处理与解释平台（2024）
 
+## 当前执行接口与历史备份
+
+当前入口仅声明路线；输入/输出资产与资源路径需由本次计划绑定，参数表里的未知值不自动注入。
+
+```yaml
+pathway_enrichment_ora:
+  backend: metaboanalyst_style
+  database: kegg
+  parameters: {}
+```
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前对应 ORA 入口为 `pathway_enrichment_ora`，显式 backend=metaboanalyst_style、database=kegg；顶层 input_dir/output_dir，pvalue_cutoff/min_gs/max_gs 放在 parameters。这里是本地 MetaboAnalyst-style 统计生产者，不代表完整 MetaboAnalyst 平台。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`metaboanalyst`
 > 版本（文中）：**MetaboAnalyst 6.0**（https://www.metaboanalyst.ca）
@@ -102,7 +118,7 @@ metadata:
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`enrichment_analysis_metaboanalyst`（ORA 超几何等价实现）。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`enrichment_analysis_metaboanalyst`（ORA 超几何等价实现）。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -122,7 +138,7 @@ Agent B 工具：`enrichment_analysis_metaboanalyst`（ORA 超几何等价实现
 - 来源定位：Spectra Processing; MS2 annotation; Functional analysis; databases。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/pang-2024-metaboanalyst6.xml`；SHA-256 `faa3efa0e5b1c2b4f36f30a83674408978978dd6075794d87a5992b75c5bf203`（primary_article）。
 - 仍缺：本地enrichment组件不等于全MetaboAnalyst6流程；Holm/BH超几何细节不由此主文支持。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`enrichment_analysis_metaboanalyst`（`input_dir`,`output_dir`,`pvalue_cutoff`,`min_gs`,`max_gs`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`enrichment_analysis_metaboanalyst`（`input_dir`,`output_dir`,`pvalue_cutoff`,`min_gs`,`max_gs`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

@@ -1,7 +1,18 @@
 import os
 import re
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from openai import OpenAI
+
+
+def gateway_session_headers(base_url: str, session_id: str | None = None) -> dict[str, str]:
+    """Give each OpenCode Go client its own stable routing identity."""
+    endpoint = urlsplit(base_url)
+    if (endpoint.scheme == 'https' and endpoint.hostname == 'opencode.ai'
+            and (endpoint.path == '/zen/go' or endpoint.path.startswith('/zen/go/'))):
+        return {'x-opencode-session': session_id or str(uuid4())}
+    return {}
 
 
 def _safe_error_text(value):
@@ -46,7 +57,8 @@ class LLM_Client:
         if not all([self.model, apiKey, baseUrl]):
             raise ValueError("模型ID、API密钥和服务地址必须被提供或在.env文件中定义。")
 
-        self.client = OpenAI(api_key=apiKey, base_url=baseUrl, timeout=timeout, max_retries=0)
+        self.client = OpenAI(api_key=apiKey, base_url=baseUrl, timeout=timeout, max_retries=0,
+                             default_headers=gateway_session_headers(baseUrl))
 
     def think(self, messages: list[dict[str, str]], temperature: float = 0, *, raise_on_error: bool = False):
         """调用大语言模型进行思考，返回流式响应拼接结果。"""

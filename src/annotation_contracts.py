@@ -1,7 +1,12 @@
 """Normalize annotation fields at consumer boundaries without rewriting sources."""
 
+from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+
 import numpy as np
 import pandas as pd
+
+from src.table_contracts import normalize_inchikey, validate_feature_keys
 
 _ALIASES = {
     "feature_id": ("feature_id", "Feature", "Feature_ID", "id", "peak_id", "row_id", "featureid"),
@@ -38,6 +43,19 @@ def normalize_annotations(df: pd.DataFrame, *, require_id: bool = True) -> pd.Da
         if result["feature_id"].isna().any():
             raise ValueError("Annotation feature_id contains empty identifiers")
         result = result[["feature_id", *[c for c in result if c != "feature_id"]]]
+    return result
+
+
+def normalize_annotation_candidates(
+    df: pd.DataFrame, *, require_identity: bool = False
+) -> pd.DataFrame:
+    """Normalize candidate aliases while preserving every candidate row."""
+    result = normalize_annotations(df, require_id=True)
+    identity_columns = {
+        _key(str(column)) for column in result.columns
+    } & {"inchikey", "refinchikey", "smiles", "refsmiles", "canonicalsmiles", "refid"}
+    if require_identity and not identity_columns:
+        raise ValueError("annotation candidates require InChIKey, SMILES, or reference ID")
     return result
 
 
@@ -79,3 +97,106 @@ def best_annotations(df: pd.DataFrame) -> pd.DataFrame:
                 raise ValueError(f"Feature {feature_id}: ambiguous candidates; provide rank or comparable score")
         selected.append(ranked.iloc[[0]])
     return pd.concat(selected, ignore_index=True)
+
+
+@dataclass(frozen=True)
+class AnnotationConsensus:
+    """Lossless candidate evidence plus per-feature exact-identity agreement."""
+
+    candidates: pd.DataFrame
+    feature_consensus: pd.DataFrame
+
+
+def annotation_consensus(
+    tables: pd.DataFrame | Iterable[pd.DataFrame], *, tools: Sequence[str] | None = None
+) -> AnnotationConsensus:
+    """Retain every tool candidate and report exact InChIKey agreement per feature.
+
+    Scores remain in their source columns and are never averaged. Missing or
+    malformed structure identities remain unresolved; tool agreement never
+    changes an MSI field.
+    """
+    frames = [tables] if isinstance(tables, pd.DataFrame) else list(tables)
+    if not frames:
+        raise ValueError("at least one annotation table is required")
+    if tools is not None and len(tools) != len(frames):
+        raise ValueError("tools must name each annotation table")
+    normalized = []
+    for index, frame in enumerate(frames):
+        current = normalize_annotation_candidates(frame)
+        current = validate_feature_keys(current, unique=False)
+        if tools is not None:
+            tool_name = str(tools[index]).strip()
+            if not tool_name:
+                raise ValueError("tool names must be non-empty")
+            source_columns = [column for column in current.columns
+                              if _key(str(column)) in {"tool", "source", "platform"}]
+            for column in source_columns:
+                source_values = current[column].astype("string").str.strip()
+                if source_values.isna().any() or source_values.eq("").any():
+                    raise ValueError("candidate tool column contains empty names")
+                if not source_values.eq(tool_name).all():
+                    raise ValueError("tool argument conflicts with candidate tool column")
+            if source_columns:
+                current = current.drop(columns=[c for c in source_columns if c != "tool"])
+            current["tool"] = tool_name
+        normalized.append(current)
+    candidates = pd.concat(normalized, ignore_index=True, sort=False)
+    identity_col = next((column for column in candidates.columns
+                         if _key(str(column)) in {"inchikey", "refinchikey"}), None)
+    candidates["structure_identity_key"] = (
+        candidates[identity_col].map(normalize_inchikey) if identity_col
+        else pd.Series([None] * len(candidates), dtype=object)
+    )
+    summaries = []
+    for (namespace, feature_id), group in candidates.groupby(
+        ["feature_namespace", "feature_id"], sort=False, dropna=False
+    ):
+        identities = list(dict.fromkeys(group.structure_identity_key.dropna().tolist()))
+        tool_col = next((column for column in group.columns
+                         if _key(str(column)) in {"tool", "source", "platform"}), None)
+        named_tools = (group[tool_col].astype("string").str.strip().replace("", pd.NA).dropna().unique()
+                       if tool_col else [])
+        if len(identities) > 1:
+            status = "conflict"
+        elif len(identities) == 1 and group.structure_identity_key.notna().all():
+            status = "agreement" if len(named_tools) > 1 else "single_source"
+        else:
+            status = "unresolved"
+        summaries.append({"feature_namespace": namespace, "feature_id": feature_id,
+                          "consensus_status": status, "candidate_count": int(len(group)),
+                          "identity_count": len(identities)})
+    return AnnotationConsensus(candidates, pd.DataFrame(summaries))
+
+
+def build_annotation_consensus(candidates: pd.DataFrame, *, tools: Sequence[str]) -> dict:
+    """Build lossless candidate evidence and exact-identity consensus by named tool."""
+    selected_tools = tuple(dict.fromkeys(str(tool).strip() for tool in tools if str(tool).strip()))
+    if not selected_tools:
+        raise ValueError("at least one tool name is required")
+    normalized = normalize_annotation_candidates(candidates)
+    tool_col = next((column for column in normalized.columns
+                     if _key(str(column)) in {"tool", "source", "platform"}), None)
+    if tool_col is None:
+        raise ValueError("annotation candidates require a named tool column")
+    normalized["tool"] = normalized[tool_col].astype("string").str.strip()
+    observed = set(normalized["tool"].dropna())
+    if not observed.issubset(set(selected_tools)):
+        raise ValueError("candidate tool column contains a tool outside the requested tools")
+    missing = set(selected_tools) - observed
+    if missing:
+        raise ValueError(f"requested tools have no candidate rows: {sorted(missing)}")
+    result = annotation_consensus(normalized)
+    agreements = result.feature_consensus.loc[
+        result.feature_consensus.consensus_status.eq("agreement")
+    ].copy()
+    conflicts = result.feature_consensus.loc[
+        result.feature_consensus.consensus_status.eq("conflict")
+    ].copy()
+    return {
+        "candidates_long": result.candidates,
+        "agreements": agreements,
+        "conflicts": conflicts,
+        "evidence": result.candidates[["feature_namespace", "feature_id", "tool",
+                                       "structure_identity_key"]].copy(),
+    }

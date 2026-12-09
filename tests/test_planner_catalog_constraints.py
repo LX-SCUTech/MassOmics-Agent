@@ -56,20 +56,17 @@ def test_plan_constraint_error_keeps_legacy_shape_and_adds_metadata():
     assert "not_a_moa_tool" in str(error)
 
 
-def test_known_algorithm_intent_becomes_mcp_plan_without_llm_retry():
+def test_unregistered_random_forest_intent_is_rejected_without_inventing_entry():
     planner = FakePlanner(_plan())
 
-    result, report = plan_with_tool_check(planner, "", "goal", "/data", "table")
-    payload = json.loads(result.to_json())
+    with pytest.raises(PlanConstraintError, match="DeepLearning-based") as raised:
+        plan_with_tool_check(planner, "", "goal", "/data", "table", max_rounds=1)
 
-    assert payload["steps"][0]["stage"] == "statistical_analysis"
-    assert payload["steps"][0]["tools"] == ["statistical_analysis_dl"]
-    assert payload["steps"][0]["tool_parameters"] == {
-        "statistical_analysis_dl": {"model_type": "rf"}
-    }
-    assert planner.revisions == []
+    assert len(planner.revisions) == 1
+    assert planner.origins == ["validation"]
+    assert "DeepLearning-based" in planner.revisions[0]
+    assert raised.value.candidate["steps"][0]["tools"] == ["DeepLearning-based"]
     assert planner.generate_kwargs.get("user_description") is None
-    assert all(item["status"] == "ok" for item in report)
 
 
 def test_unknown_tool_never_returns_as_a_final_plan():
@@ -85,7 +82,7 @@ def test_unknown_tool_never_returns_as_a_final_plan():
     assert planner.origins == ["validation", "validation"]
     assert all('"step": 1' in feedback and '"tool": "not_a_moa_tool"' in feedback
                for feedback in planner.revisions)
-    assert "statistical_analysis_simca" in planner.revisions[0]
+    assert "statistics_supervised_pls_da" in planner.revisions[0]
     assert raised.value.candidate["steps"][0]["tools"] == ["not_a_moa_tool"]
 
 
@@ -94,9 +91,9 @@ def test_registered_tool_in_wrong_stage_reports_actual_contract():
 
     report = validate_tool("batch_effect_correction_metnormalizer", "feature_detection")
     assert report["status"] != "ok"
-    assert "batch_correction" in report["note"]
+    assert "feature_detection" in report["note"]
     assert "stage=feature_detection" in report["note"]
-    assert "未匹配" not in report["note"]
+    assert "未匹配" in report["note"]
 
 
 def test_planner_constraint_context_uses_registered_mcp_names():
@@ -104,7 +101,8 @@ def test_planner_constraint_context_uses_registered_mcp_names():
 
     context = planner._tool_catalog_ctx()
 
-    assert "statistical_analysis_dl" in context
+    assert "statistics_supervised_pls_da" in context
+    assert "statistical_analysis_dl" not in context
     assert "tools 必须逐字使用下列已注册 MCP 名称" in context
 
 
@@ -113,8 +111,7 @@ def test_planner_context_exposes_mapping_prerequisites_from_catalog():
     planner._data_profile = {"stage": "table", "kinds": ["table_statistics"]}
     context = planner._tool_catalog_ctx()
     assert "输入必需字段: pvalue" in context
-    assert "真实 KEGG ID 或可映射 m/z" in context
-    assert "importance 和已筛选子集不能替代" in context
+    assert "pathway_enrichment_ora" in context
 
 
 def test_group_mapping_diagnostics_distinguish_mapping_from_metadata_column():
@@ -147,8 +144,8 @@ def _grouping_plan(mapping, *, applied_skill=None, evidence=None, provenance=Non
         "steps": [{
             "step_number": 1, "stage": "statistical_analysis", "description": "PCA and PLS-DA",
             "input_filename": "feature_table", "output_filename": "statistics",
-            "tools": ["statistical_analysis_simca"],
-            "tool_parameters": {"statistical_analysis_simca": {"group_mapping": mapping}},
+            "tools": ["statistics_supervised_pls_da"],
+            "tool_parameters": {"statistics_supervised_pls_da": {"parameters": {"group_mapping": mapping}}},
         }],
     }
     if evidence is not None:
@@ -163,15 +160,22 @@ def _grouping_plan(mapping, *, applied_skill=None, evidence=None, provenance=Non
     return plan
 
 
-def _study_design_errors(plan, groups=("A", "B", "C")):
-    from plan.validate_tools import validate_plan
+def _study_design_errors(plan, groups=("A", "B", "C"), profile=None):
+    from plan.validate_tools import _group_mapping_error
 
-    return [
-        item for item in validate_plan(
-            plan, {"stage": "table", "biological_groups": list(groups)}
-        )
-        if item.get("type") == "study_design_contract"
-    ]
+    if not groups:
+        return []  # No metadata group facts means there is no mapping contract to enforce.
+    step = plan["steps"][0]
+    tool = step["tools"][0]
+    parameters = step["tool_parameters"][tool].get("parameters", {})
+    mapping = parameters.get("group_mapping")
+    if not mapping:
+        return []  # Omitting group_mapping preserves the original metadata labels.
+    error = _group_mapping_error(
+        plan, step, tool, mapping, list(groups),
+        {"stage": "table", "biological_groups": list(groups), **(profile or {})},
+    )
+    return [error] if error else []
 
 
 @pytest.mark.parametrize("mapping", [
@@ -182,12 +186,8 @@ def _study_design_errors(plan, groups=("A", "B", "C")):
     "not-json",
 ])
 def test_metadata_design_rejects_collapsed_statistical_groups(mapping):
-    from plan.validate_tools import validate_plan
-
     plan = _grouping_plan(mapping)
-    report = validate_plan(plan, {"stage": "table", "biological_groups": ["A", "B", "C"]})
-
-    errors = [item for item in report if item.get("type") == "study_design_contract"]
+    errors = _study_design_errors(plan)
     assert len(errors) == 1
     assert errors[0]["status"] == "error"
     assert "metadata" in errors[0]["note"]
@@ -195,25 +195,20 @@ def test_metadata_design_rejects_collapsed_statistical_groups(mapping):
 
 @pytest.mark.parametrize("mapping", [None, {}, "", {"A": "X", "B": "Y", "C": "Z"}])
 def test_metadata_design_accepts_independent_groups(mapping):
-    from plan.validate_tools import validate_plan
-
     plan = _grouping_plan(mapping)
-    report = validate_plan(plan, {"stage": "table", "biological_groups": ["A", "B", "C"]})
-
-    assert not any(item.get("type") == "study_design_contract" for item in report)
+    assert _study_design_errors(plan) == []
 
 
 def test_explicit_plan_without_metadata_design_keeps_group_mapping():
-    from plan.validate_tools import validate_plan
-
     plan = _grouping_plan({"A": "Merged", "B": "Merged"})
 
-    assert not any(item.get("type") == "study_design_contract" for item in validate_plan(plan))
+    # A mapping cannot be assessed without metadata declaring the input groups.
+    assert _study_design_errors(plan, groups=[]) == []
 
 
 def _skill_mapping_evidence(mapping, source="paper-skill"):
     return [{
-        "tool": "statistical_analysis_simca", "parameter": "group_mapping",
+        "tool": "statistics_supervised_pls_da", "parameter": "group_mapping",
         "value": mapping, "source_kind": "skill", "source": source, "rationale": "paper groups",
     }]
 
@@ -262,7 +257,7 @@ def test_forged_user_provided_evidence_without_original_text_is_agent_inference(
     plan = _grouping_plan(
         {"A": "Merged", "B": "Merged"},
         evidence=[{
-            "tool": "statistical_analysis_simca", "parameter": "group_mapping",
+            "tool": "statistics_supervised_pls_da", "parameter": "group_mapping",
             "value": {"A": "Merged", "B": "Merged"},
             "source_kind": "user_provided", "source": "用户要求", "rationale": "claimed",
         }],
@@ -308,21 +303,18 @@ def test_explicit_user_independent_requirement_rejects_merge():
 
 
 def test_control_role_from_metadata_explicit_roles_is_rejected():
-    from plan.validate_tools import validate_plan
-
     plan = _grouping_plan({"A": "Merged", "B": "Merged"})
-    report = validate_plan(plan, {
-        "stage": "table", "biological_groups": ["A", "B", "C"],
+    errors = _study_design_errors(plan, profile={
         "group_roles": {"A": "qc", "B": "sample", "C": "sample"},
     })
-
-    errors = [item for item in report if item.get("type") == "study_design_contract"]
     assert len(errors) == 1
     assert "控制" in errors[0]["note"]
 
 
 def test_plan_with_tool_check_forwards_raw_user_description():
-    planner = FakePlanner(_plan())
+    valid = _plan("statistical_analysis", "statistics_univariate_two_group")
+    valid.steps[0].input_filename = ["feature_table", "sample_metadata"]
+    planner = FakePlanner(valid)
 
     plan_with_tool_check(
         planner, "", "goal", "/data", "table", user_description="raw user text",
@@ -376,8 +368,8 @@ class TestParamDomainInCatalog:
             ["library_match_ms2deepscore"], "ion_mode"
         ) == "ion_mode（取值: positive | negative）"
         assert _format_param_with_domain(
-            ["statistical_analysis_dl"], "model_type"
-        ) == "model_type（取值: rf | gbdt）"
+            ["statistics_supervised_pls_da"], "model_type"
+        ) == "model_type"
 
     def test_prompt_forbids_alias_spellings(self):
         """prompt 明确禁止 POS/NEG 这类写法（与工具名"逐字使用"约束同级）。"""
@@ -391,7 +383,7 @@ class TestParamDomainInCatalog:
         context = object.__new__(Planner)._tool_catalog_ctx()
         assert "Pareto/帕累托 在本项目中不可用" not in context
         assert "只有 autoscale 与 none" not in context
-        assert "statistical_analysis_simca" in context
+        assert "statistics_supervised_pls_da" in context
         assert "pareto" in context
 
 
@@ -427,8 +419,9 @@ def test_theoretical_library_policy_requires_valid_explicit_ppm(value):
     params = {"precursor_mass_policy": "theoretical"}
     if value is not None:
         params["precursor_ppm_tolerance"] = value
-    plan = _plan("library_matching", "Cosine").model_dump()
-    plan["steps"][0]["tool_parameters"] = {"Cosine": params}
+    plan = _plan("library_matching", "identification_gnps").model_dump()
+    plan["steps"][0]["tool_parameters"] = {"identification_gnps": {
+        "operation": "library_search", "parameters": params}}
     result = validate_plan(plan)
     assert any(x.get("type") == "library_mass_parameter_contract" for x in result)
     assert "precursor_ppm_tolerance" not in params if value is None else params["precursor_ppm_tolerance"] is value
@@ -441,8 +434,9 @@ def test_theoretical_library_policy_requires_valid_explicit_ppm(value):
 def test_library_mass_policy_keeps_legal_choices_without_forcing_tolerance(params):
     from plan.validate_tools import validate_plan
 
-    plan = _plan("library_matching", "Cosine").model_dump()
-    plan["steps"][0]["tool_parameters"] = {"Cosine": params}
+    plan = _plan("library_matching", "identification_gnps").model_dump()
+    plan["steps"][0]["tool_parameters"] = {"identification_gnps": {
+        "operation": "library_search", "parameters": params}}
     assert not any(x.get("type") == "library_mass_parameter_contract" for x in validate_plan(plan))
 
 

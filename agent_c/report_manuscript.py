@@ -289,9 +289,20 @@ def validate_sections(sections, figures: list[dict], source_facts: dict) -> list
             from agent_c.report_insights import _figure_deterministic_facts, _figure_fact_conflicts
 
             if len(fids) == 1 and fids[0] in figures_by_id:
-                conflicts = _figure_fact_conflicts(
-                    str(block.get("text") or ""), _figure_deterministic_facts(figures_by_id[fids[0]])
-                )
+                text = str(block.get("text") or "")
+                sentences = re.split(r"(?<=[。！？])|(?<=[.!?])\s+", text)
+                figure_claims = []
+                for index, sentence in enumerate(sentences):
+                    if not re.search(r"图\s*\d|figure\s*\d|热图|heatmap|绘制|展示", sentence, re.I):
+                        continue
+                    # Resolve explicit local references without borrowing unrelated global selections.
+                    if (index and re.search(r"这些(?:差异)?(?:特征|变量|代谢物)|上述(?:特征|选集)|该集合|其丰度|(?:these|those) features", sentence, re.I)
+                            and not re.search(r"联合|joint|VIP", sentence, re.I)):
+                        sentence = sentences[index - 1] + sentence
+                    figure_claims.append(sentence)
+                conflicts = [reason for claim in (figure_claims or [text])
+                             for reason in _figure_fact_conflicts(
+                                 claim, _figure_deterministic_facts(figures_by_id[fids[0]]))]
                 errors.extend(f"results[{i}] {reason}" for reason in conflicts)
     for key, value in sections.items():
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)

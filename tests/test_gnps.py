@@ -423,3 +423,17 @@ def test_live_registry_gnps_categories_and_params():
     for p in ("precursor_tol_da", "max_connected_size",
               "filter_precursor_window", "min_fragment_intensity"):
         assert p in params, f"molecular_networking_gnps 缺参数: {p}"
+
+
+def test_annotation_can_skip_kegg_and_limit_workers(ann_script):
+    script = ann_script(kegg_lookup=False, n_cores=2)['script']
+    assert 'kegg_lookup <- FALSE' in script
+    assert 'n_workers <- 2' in script
+    assert 'if (kegg_lookup) {' in script
+    assert script.index('library_matches_all.csv') < script.index('!duplicated(anno_total$query_id)')
+
+
+@pytest.mark.parametrize('cores', [0, -1, True, 1.5])
+def test_annotation_rejects_invalid_worker_count(annotation_input, tmp_path, cores):
+    with pytest.raises(ValueError, match='n_cores'):
+        spectral_annotation_impl(str(annotation_input), str(tmp_path/'out'), n_cores=cores)

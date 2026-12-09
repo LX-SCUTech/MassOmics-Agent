@@ -8,10 +8,13 @@ from tempfile import TemporaryDirectory
 import json
 
 from web_frontend.backend.agent_c.bio_interpretation import compact_pack
-from web_frontend.backend.agent_c.report_audit import audit_report_facts, format_execution_markdown
+from web_frontend.backend.agent_c.report_audit import (
+    audit_report_facts, format_execution_markdown, format_annotation_markdown,
+    format_pathway_markdown, format_validation_markdown, format_quality_markdown,
+)
 from web_frontend.backend.agent_c.report_builder import build_report_markdown
 from web_frontend.backend.agent_c.report_data_collector import collect_report_facts, write_report_facts
-from web_frontend.backend.agent_c.report_insights import _facts_prompt
+from web_frontend.backend.agent_c.report_insights import collect_execution_method_facts, collect_report_context
 from web_frontend.backend.agent_c.report_reviewer import (
     append_matched_reading,
     apply_review_to_markdown,
@@ -121,14 +124,21 @@ class ReportFactsTest(unittest.TestCase):
             "incomplete_figures": [],
             "audit": {"issues": []},
         }
-        prompt = _facts_prompt(facts)
+        with TemporaryDirectory() as tmp:
+            context = collect_report_context(
+                plan={"objective": "Observed result audit"},
+                inventory={"results_dir": tmp,
+                           "result_summary": json.dumps(facts, ensure_ascii=False), "files": []},
+                figures=facts.get("figures", []), use_literature=False,
+            )
+        prompt = json.dumps(context, ensure_ascii=False)
         self.assertIn("993", prompt)
         self.assertIn("Figure 1", prompt)
         packed = compact_pack({"grouping_conflict": True, "comparison": "DY-1、DY-2"})
         self.assertTrue(packed["grouping_conflict"])
         self.assertEqual(packed["comparison"], "DY-1、DY-2")
-        self.assertIn("roles", prompt)
-        self.assertIn("validation", prompt)
+        self.assertIn("source_facts", context)
+        self.assertIn("result_facts", context)
 
     def test_recorded_methods_keep_missing_fields_unverified(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -289,10 +299,21 @@ class ReportFactsTest(unittest.TestCase):
             self.assertIn("没有 MGF", execution)
             self.assertIn("回执为 failed，但统计摘要文件存在", execution)
 
-            prompt = _facts_prompt(facts)
+            context = collect_report_context(plan={'objective': 'Observed result audit'},
+                inventory={'results_dir': str(root), 'result_summary': json.dumps(facts, ensure_ascii=False), 'files': []},
+                figures=facts.get('figures', []), use_literature=False)
+            prompt = json.dumps(context, ensure_ascii=False)
             self.assertIn("n_permutations", prompt)
             self.assertIn("blank", prompt)
 
+            audit_dir = root / "identification_gnps" / "结果"
+            audit_dir.mkdir(parents=True)
+            (audit_dir / "method_audit.json").write_text(
+                json.dumps({"tool": "identification_gnps", "parameters": {"ppm_tolerance": 10}}),
+                encoding="utf-8",
+            )
+            actual_methods = collect_execution_method_facts(root)
+            self.assertEqual(actual_methods["actual"]["ppm_tolerance"]["value"], 10)
             md = build_report_markdown(
                 plan={
                     "objective": "比较",
@@ -304,22 +325,23 @@ class ReportFactsTest(unittest.TestCase):
                 figures=[],
                 language="zh",
                 results_dir=root,
-                report_facts=facts,
+                method_facts=actual_methods,
             )
-            methods = md.split("## 方法", 1)[1].split("## ", 1)[0]
+            methods = md.split("## 方法", 1)[1].split("\n## ", 1)[0]
             self.assertNotIn("DO_NOT_COPY_THIS", methods)
-            self.assertIn("centwave_ppm", methods)
-            self.assertIn("结果文件未记录", methods)
-            science = md.split("## 科学解读", 1)[1].split("## ", 1)[0]
+            self.assertIn("前体质量容差", methods)
+            self.assertIn("method_audit.json", methods)
+            self.assertIn("unavailable", methods)
+            science = md.split("## 科学解读", 1)[1].split("\n## ", 1)[0]
             self.assertNotIn("PLAN_FIGURE_9", science)
             appendix = md.split("## 附录", 1)[1]
-            self.assertIn("方案中的计划，不是完成记录", appendix)
+            self.assertIn("计划，未证明已执行", appendix)
             self.assertIn("PLAN_ONLY_STEP", appendix)
             self.assertIn("PLAN_FIGURE_9", appendix)
-            self.assertIn("未执行谱库注释", md)
-            self.assertIn("未执行通路富集", md)
-            self.assertIn("不能写成模型已经充分验证", md)
-            self.assertIn("填补前缺失率", md)
+            self.assertIn("未执行谱库注释", format_annotation_markdown(facts))
+            self.assertIn("未找到通路分析结果", format_pathway_markdown(facts))
+            self.assertIn("不能写成模型已经充分验证", format_validation_markdown(facts))
+            self.assertIn("填补前缺失率", format_quality_markdown(facts))
 
             bad = md.replace(
                 "## 附录",

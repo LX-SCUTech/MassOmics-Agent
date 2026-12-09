@@ -57,6 +57,12 @@ def compact_pack(pack: dict[str, Any]) -> dict[str, Any]:
         "figure_facts": pack.get("figure_facts") or [],
         "matrices": [m.get("label") for m in pack.get("matrices") or []],
         "result_facts": [{"id": r["id"], "text": r["text"]} for r in pack.get("result_facts") or []],
+        "pathway_graphs": pack.get("pathway_graphs") or [],
+        "annotation_candidates": pack.get("annotation_candidates") or [],
+        "annotation_conflicts": pack.get("annotation_conflicts") or [],
+        "statistics_status": pack.get("statistics_status") or {},
+        "pathway_comparisons": pack.get("pathway_comparisons") or [],
+        "enrichment_outcomes": pack.get("enrichment_outcomes") or [],
         "entities": [
             {"id": e["entity_id"], "kind": e["kind"], "name": e["name"], "status": e.get("status"),
              "result_refs": e.get("result_refs")}
@@ -600,7 +606,7 @@ def generate_bio_interpretation(
     if use_llm:
         try:
             if llm_client is None:
-                from web_frontend.backend.web_llm import WebLLMClient
+                from agent_c.plotting.web_llm import WebLLMClient
 
                 llm_client = WebLLMClient()
             raw = llm_client.think_complete(

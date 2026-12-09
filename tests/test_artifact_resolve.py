@@ -165,3 +165,25 @@ def test_materialize_peak_table_dir_propagates_provenance(tmp_path):
     note = (dest / "handoff_note.txt").read_text(encoding="utf-8")
     assert "measurement_provenance=" in note
 
+
+
+def test_manifest_resolves_explicit_auxiliary_inputs_recursively_without_mutation(tmp_path):
+    from copy import deepcopy
+    manifest = ArtifactManifest()
+    for logical in ("model", "candidates"):
+        output = tmp_path / logical
+        output.mkdir()
+        (output / "evidence.csv").write_text("feature_id,vip\n001,1.2\n")
+        manifest.publish([logical], producer_stage="test", tool_name="test",
+                         output_dir=str(output), structured={})
+    parameters = {"vip_input_dir": "artifact://model", "parameters": {
+        "annotation_candidates_dir": "artifact://candidates",
+        "items": [{"vip_input_dir": "artifact://model"}], "n_perm": 100}}
+    before = deepcopy(parameters)
+    resolved = manifest.resolve_parameters(parameters)
+    assert resolved["vip_input_dir"] == str(tmp_path / "model")
+    assert resolved["parameters"]["annotation_candidates_dir"] == str(tmp_path / "candidates")
+    assert resolved["parameters"]["items"][0]["vip_input_dir"] == str(tmp_path / "model")
+    assert parameters == before
+    with pytest.raises(ValueError, match="尚未生成"):
+        manifest.resolve_parameters({"parameters": {"annotation_candidates_dir": "artifact://missing"}})

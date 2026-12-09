@@ -11,21 +11,36 @@ from src.executor import execute_plan
 from src.mcp_server.server import _format_tool_result
 
 
+@pytest.fixture(autouse=True)
+def offline_runtime_capability_probes(monkeypatch):
+    # These tests exercise plan contracts with injected completion/tool execution.
+    # Runtime installation readiness has separate integration coverage.
+    from plan.runtime_capabilities import Capability
+
+    monkeypatch.setattr("plan.runtime_capabilities.inspect_candidates", lambda _names: {})
+    monkeypatch.setattr("plan.runtime_capabilities.inspect_tool",
+                        lambda name, *_args, **_kwargs: Capability(name, "offline fixture", None, "unknown"))
+
+
 def test_real_phase_boundary_reuses_manifest_and_does_not_repeat_tools(tmp_path, monkeypatch):
     data = tmp_path / "mzml"
     data.mkdir()
     (data / "A.mzML").write_text("fixture")
     meta = tmp_path / "metadata.csv"
-    meta.write_text("Sample,Group,SampleType,is_qc\nA,G1,sample,false\nB,G2,sample,false\n")
+    meta.write_text(
+        "Sample,Group,SampleType,is_qc,InjectionOrder\n"
+        "Q1,QC,qc,true,1\nA,G1,sample,false,2\nB,G2,sample,false,3\n"
+        "Q2,QC,qc,true,4\nQ3,QC,qc,true,5\n", encoding="utf-8")
     plan = PlanDocument(**{
         "goal": "Compare groups", "execution_strategy": "staged_autonomous_replanning",
         "exploration_phase": "prepare", "replanning_budget": 1,
         "steps": [
             {"step_number": 1, "phase": "prepare", "stage": "feature_detection",
-             "description": "Extract features", "tools": ["data_preprocessing_xcms"],
+             "description": "Extract features", "tools": ["ms_preprocessing_xcms"],
              "input_filename": str(data), "output_filename": "features"},
-            {"step_number": 2, "phase": "analyze", "stage": "missing_value_imputation",
-             "description": "Handle observed missingness", "tools": ["feature_filtering_and_missing_value_imputation_knn"],
+            {"step_number": 2, "phase": "analyze", "stage": "statistical_analysis",
+             "description": "Handle observed missingness", "tools": ["pre_statistics_qc_pipeline"],
+             "tool_parameters": {"pre_statistics_qc_pipeline": {"contrast_id": "G1_vs_G2"}},
              "input_filename": "features", "output_filename": "finite_features"},
         ]})
     source = tmp_path / "plan.json"
@@ -36,7 +51,7 @@ def test_real_phase_boundary_reuses_manifest_and_does_not_repeat_tools(tmp_path,
         calls.append((name, dict(args)))
         out = Path(args["output_dir"])
         out.mkdir(parents=True, exist_ok=True)
-        (out / "feature_table.csv").write_text("feature_id,mz,rt,A,B\nF1,100,20,10,15\nF2,200,30,20,25\n")
+        (out / "feature_table.csv").write_text("feature_id,mz,rt,Q1,A,B,Q2,Q3\nF1,100,20,12,10,15,13,14\nF2,200,30,23,20,25,24,25\n")
         return SimpleNamespace(isError=False, content=[SimpleNamespace(
             type="text", text=_format_tool_result(name, [str(out)]))])
 
@@ -60,7 +75,7 @@ def test_real_phase_boundary_reuses_manifest_and_does_not_repeat_tools(tmp_path,
                        metadata_path=str(meta), outputspace=str(tmp_path / "outputs"),
                        planner=Planner()).run()
     assert outcome["status"] == "completed", outcome
-    assert [name for name, _ in calls] == ["data_preprocessing_xcms", "feature_filtering_and_missing_value_imputation_knn"]
+    assert [name for name, _ in calls] == ["ms_preprocessing_xcms", "pre_statistics_qc_pipeline"]
     from src.table_contracts import normalize_feature_table, read_table
     from src.tools._artifact_resolve import resolve_feature_table_csv
     upstream, _ = normalize_feature_table(read_table(Path(calls[0][1]["output_dir"]) / "feature_table.csv"))
@@ -83,16 +98,20 @@ def test_failed_replanning_saves_candidate_and_audit_before_downstream(tmp_path,
     data.mkdir()
     (data / "A.mzML").write_text("fixture")
     meta = tmp_path / "metadata.csv"
-    meta.write_text("Sample,Group,SampleType,is_qc\nA,G1,sample,false\nB,G2,sample,false\n")
+    meta.write_text(
+        "Sample,Group,SampleType,is_qc,InjectionOrder\n"
+        "Q1,QC,qc,true,1\nA,G1,sample,false,2\nB,G2,sample,false,3\n"
+        "Q2,QC,qc,true,4\nQ3,QC,qc,true,5\n", encoding="utf-8")
     plan = PlanDocument(**{
         "goal": "Compare groups", "execution_strategy": "staged_autonomous_replanning",
         "exploration_phase": "prepare", "replanning_budget": 1,
         "steps": [
             {"step_number": 1, "phase": "prepare", "stage": "feature_detection",
-             "description": "Extract features", "tools": ["data_preprocessing_xcms"],
+             "description": "Extract features", "tools": ["ms_preprocessing_xcms"],
              "input_filename": str(data), "output_filename": "features"},
-            {"step_number": 2, "phase": "analyze", "stage": "missing_value_imputation",
-             "description": "Handle missingness", "tools": ["feature_filtering_and_missing_value_imputation_knn"],
+            {"step_number": 2, "phase": "analyze", "stage": "statistical_analysis",
+             "description": "Handle missingness", "tools": ["pre_statistics_qc_pipeline"],
+             "tool_parameters": {"pre_statistics_qc_pipeline": {"contrast_id": "G1_vs_G2"}},
              "input_filename": "features", "output_filename": "finite_features"},
         ]})
     source = tmp_path / "plan.json"
@@ -109,7 +128,7 @@ def test_failed_replanning_saves_candidate_and_audit_before_downstream(tmp_path,
         calls.append(name)
         out = Path(args["output_dir"])
         out.mkdir(parents=True, exist_ok=True)
-        (out / "feature_table.csv").write_text("feature_id,mz,rt,A,B\nF1,100,20,10,15\nF2,200,30,20,25\n")
+        (out / "feature_table.csv").write_text("feature_id,mz,rt,Q1,A,B,Q2,Q3\nF1,100,20,12,10,15,13,14\nF2,200,30,23,20,25,24,25\n")
         return SimpleNamespace(isError=False, content=[SimpleNamespace(
             type="text", text=_format_tool_result(name, [str(out)]))])
 
@@ -132,7 +151,7 @@ def test_failed_replanning_saves_candidate_and_audit_before_downstream(tmp_path,
                        planner=Planner()).run()
     assert outcome["status"] != "completed"
     assert outcome["exit_code"] == 3
-    assert calls == ["data_preprocessing_xcms"]
+    assert calls == ["ms_preprocessing_xcms"]
     root = Path(outcome["run_dir"])
     failure_dir = root / "replanning_failure" / "attempt_1"
     failure = json.loads((failure_dir / "planning_failure.json").read_text())
@@ -165,12 +184,19 @@ def test_legacy_plan_stays_one_shot(monkeypatch):
 
 
 def test_registered_xcms_tuple_parameters_reject_comma_strings():
+    from plan.validate_tools import _dispatch_plan_errors
     from src.tool_registry import get_tool_registry
-    from plan.param_domains import check_params_against_schema
-    schema = get_tool_registry()["data_preprocessing_xcms"]["params"]
-    errors = check_params_against_schema(schema, {"peakwidth": "5,50", "prefilter": "3,10"})
-    assert len(errors) == 2
-    assert not check_params_against_schema(schema, {"peakwidth": [5, 50], "prefilter": [3, 10]})
+
+    assert "parameters" in get_tool_registry()["ms_preprocessing_xcms"]["params"]
+    step = {"step_number": 1, "stage": "feature_detection", "tools": ["ms_preprocessing_xcms"],
+            "input_filename": "mzml", "output_filename": "features", "tool_parameters": {
+                "ms_preprocessing_xcms": {"parameters": {"peakwidth": "5,50", "prefilter": "3,10"}}}}
+    errors = _dispatch_plan_errors({"steps": [step]})
+    assert any("peakwidth" in row["note"] for row in errors)
+    assert any("prefilter" in row["note"] for row in errors)
+    step["tool_parameters"]["ms_preprocessing_xcms"]["parameters"] = {
+        "peakwidth": [5, 50], "prefilter": [3, 10]}
+    assert _dispatch_plan_errors({"steps": [step]}) == []
 
 
 def test_model_cannot_self_certify_evidence():
@@ -192,9 +218,10 @@ def test_replanner_requires_completed_producer_in_full_plan():
     base = {"goal": "generic task", "execution_strategy": "staged_autonomous_replanning",
             "exploration_phase": "prepare", "replanning_budget": 2, "steps": [
         {"step_number": 1, "phase": "prepare", "stage": "feature_detection", "description": "extract",
-         "tools": ["data_preprocessing_xcms"], "input_filename": "/input", "output_filename": "features"},
-        {"step_number": 2, "phase": "analyze", "stage": "missing_value_imputation", "description": "handle",
-         "tools": ["feature_filtering_and_missing_value_imputation_knn"], "input_filename": "features",
+         "tools": ["ms_preprocessing_xcms"], "input_filename": "/input", "output_filename": "features"},
+        {"step_number": 2, "phase": "analyze", "stage": "statistical_analysis", "description": "handle",
+         "tools": ["pre_statistics_qc_pipeline"],
+             "tool_parameters": {"pre_statistics_qc_pipeline": {"contrast_id": "G1_vs_G2"}}, "input_filename": "features",
          "output_filename": "finite_features"}]}
     pending_only = json.loads(json.dumps(base))
     pending_only["steps"] = pending_only["steps"][1:]
@@ -226,15 +253,15 @@ def test_completed_scientific_parameter_change_requires_a_specific_reason(explai
     base = {"goal": "Compare metabolites", "tool_selection_version": 1,
         "execution_strategy": "staged_autonomous_replanning", "exploration_phase": "prepare",
         "replanning_budget": 2, "steps": [{"step_number": 1, "phase": "prepare",
-            "stage": "feature_detection", "tools": ["data_preprocessing_mzmine"],
+            "stage": "feature_detection", "tools": ["ms_preprocessing_mzmine"],
             "description": "Extract measured features", "input_filename": "/mzml", "output_filename": "features",
-            "tool_parameters": {"data_preprocessing_mzmine": {"workflow": "official", "group_mz_ppm_tol": 10}}}]}
+            "tool_parameters": {"ms_preprocessing_mzmine": {"parameters": {"workflow": "official", "group_mz_ppm_tol": 10}}}}]}
     bad = json.loads(json.dumps(base))
-    bad["steps"][0]["tool_parameters"]["data_preprocessing_mzmine"] = {"workflow": "official", "group_mz_tol": 10}
+    bad["steps"][0]["tool_parameters"]["ms_preprocessing_mzmine"] = {"parameters": {"workflow": "official", "group_mz_tol": 10}}
     bad["replan_records"] = [{"version": 2, "trigger_phase": "prepare",
         "diagnostic_facts": ["Observed missing values"], "reasons": ["Add missing value handling"]}]
     justified = json.loads(json.dumps(bad))
-    justified["steps"][0]["tool_parameters"]["data_preprocessing_mzmine"]["group_mz_tol"] = .01
+    justified["steps"][0]["tool_parameters"]["ms_preprocessing_mzmine"]["parameters"]["group_mz_tol"] = .01
     justified["replan_records"][0].update(diagnostic_facts=["Observed calibrated centroid m/z precision"],
         reasons=["Replace group_mz_ppm_tol=10 ppm with group_mz_tol=0.01 Da based on observed calibrated precision"])
     for payload in (base, bad, justified):
@@ -257,18 +284,23 @@ def test_completed_scientific_parameter_change_requires_a_specific_reason(explai
     assert "group_mz_ppm_tol" in prompts[1]
     assert "group_mz_tol" in prompts[1]
     expected = {"workflow": "official", "group_mz_tol": .01} if explain else {"workflow": "official", "group_mz_ppm_tol": 10}
-    assert result.steps[0].tool_parameters["data_preprocessing_mzmine"] == expected
+    assert result.steps[0].tool_parameters["ms_preprocessing_mzmine"]["parameters"] == expected
 
 
-def test_mzmine_grouping_unit_hints_come_from_real_mcp_schema():
-    from plan.planner import _format_param_with_domain
+def test_mzmine_grouping_units_follow_real_nested_producer_boundary():
+    from src.tool_catalog import CATALOG_ENTRIES, producer_parameter_contracts
+    from src.tools.ms_preprocessing.mzmine import _build_official_pipeline_batch_xml
     from src.tool_registry import get_tool_registry
 
-    registry = get_tool_registry()
-    absolute = _format_param_with_domain(["data_preprocessing_mzmine"], "group_mz_tol", registry)
-    relative = _format_param_with_domain(["data_preprocessing_mzmine"], "group_mz_ppm_tol", registry)
-    assert "Absolute" in absolute and "Da" in absolute
-    assert "Relative" in relative and "ppm" in relative
+    assert "parameters" in get_tool_registry()["ms_preprocessing_mzmine"]["params"]
+    entry = next(row for row in CATALOG_ENTRIES if row["keyword"] == "ms_preprocessing_mzmine")
+    contract = producer_parameter_contracts(entry)[0]["parameters"]
+    assert {"group_mz_tol", "group_mz_ppm_tol"} <= contract.keys()
+    xml = _build_official_pipeline_batch_xml(
+        ["sample.mzML"], "features", "centroid", 100.0, 10.0,
+        group_mz_tol=.0123, group_mz_ppm_tol=7.0)
+    assert "<absolutetolerance>0.0123</absolutetolerance>" in xml
+    assert "<ppmtolerance>7.0</ppmtolerance>" in xml
 
 
 @pytest.mark.parametrize("repair", [True, False])
@@ -281,15 +313,15 @@ def test_replanner_returns_unsupported_compiled_parameter_to_a(repair):
         "execution_strategy": "staged_autonomous_replanning", "exploration_phase": "prepare",
         "replanning_budget": 2, "steps": [
             {"step_number": 1, "phase": "prepare", "stage": "feature_detection",
-             "description": "Extract features and spectra", "tools": ["data_preprocessing_xcms"],
+             "description": "Extract features and spectra", "tools": ["ms_preprocessing_xcms"],
              "input_filename": "/input", "output_filename": "features",
-             "tool_parameters": {"data_preprocessing_xcms": {"extract_ms2": True}}},
+             "tool_parameters": {"ms_preprocessing_xcms": {"parameters": {"extract_ms2": True}}}},
             {"step_number": 2, "phase": "annotate", "stage": "library_matching",
-             "description": "Match observed spectra", "tools": ["library_match_cosine"],
+             "description": "Match observed spectra", "tools": ["identification_cfmid"],
              "input_filename": "features", "output_filename": "annotation",
-             "tool_parameters": {"library_match_cosine": {"top_k": 3, "min_score": .8}}}]}
+             "tool_parameters": {"identification_cfmid": {"parameters": {"top_k": 3, "ppm_tol": 10.0}}}}]}
     bad = json.loads(json.dumps(base))
-    bad["steps"][1]["tool_parameters"]["library_match_cosine"]["ion_mode"] = "positive"
+    bad["steps"][1]["tool_parameters"]["identification_cfmid"]["parameters"]["ion_mode"] = "positive"
     for payload in (base, bad):
         refresh_tool_decisions(payload)
         for row in payload["method_trace"]["tool_decisions"]:
@@ -307,8 +339,8 @@ def test_replanner_returns_unsupported_compiled_parameter_to_a(repair):
               "executed": [{"phase": "prepare", "steps": [{"step_number": 1}]}]}
     if repair:
         result = planner.replan_from_diagnostics(PlanDocument(**base), {"phase_id": "prepare"}, **kwargs)
-        params = result.steps[1].tool_parameters["library_match_cosine"]
-        assert params == {"top_k": 3, "min_score": .8}
+        params = result.steps[1].tool_parameters["identification_cfmid"]["parameters"]
+        assert params == {"top_k": 3, "ppm_tol": 10.0}
         assert result.goal == "Compare metabolites"
         assert len(prompts) == 2
     else:
@@ -317,7 +349,7 @@ def test_replanner_returns_unsupported_compiled_parameter_to_a(repair):
         assert caught.value.attempts == len(prompts) == 3
         assert "ion_mode" in str(caught.value)
     assert "ion_mode" in prompts[1]
-    assert "library_match_cosine" in prompts[1]
+    assert "identification_cfmid" in prompts[1]
 
 
 def test_current_artifact_filter_excludes_obsolete_attempts(tmp_path):
@@ -338,15 +370,17 @@ def test_replanner_repairs_observed_missing_input_before_statistics():
         "exploration_phase": "prepare", "replanning_budget": 1,
         "steps": [
             {"step_number": 1, "phase": "prepare", "stage": "feature_detection",
-             "description": "Extract features", "tools": ["data_preprocessing_xcms"],
+             "description": "Extract features", "tools": ["ms_preprocessing_xcms"],
              "input_filename": "/input", "output_filename": "features"},
             {"step_number": 3, "phase": "analyze", "stage": "statistical_analysis",
-             "description": "Compare", "tools": ["statistical_analysis_mixomics"],
-             "input_filename": "features", "output_filename": "statistics"},
+             "description": "Compare", "tools": ["statistics_supervised_pls_da"],
+             "input_filename": "features", "output_filename": "statistics",
+             "tool_parameters": {"statistics_supervised_pls_da": {"parameters": {"contrast_id": "A_vs_B"}}}},
         ]}
     repaired = json.loads(json.dumps(base))
-    repaired["steps"].insert(1, {"step_number": 2, "phase": "prepare", "stage": "missing_value_imputation",
-        "description": "Handle observed missingness", "tools": ["feature_filtering_and_missing_value_imputation_knn"],
+    repaired["steps"].insert(1, {"step_number": 2, "phase": "prepare", "stage": "statistical_analysis",
+        "description": "Handle observed missingness", "tools": ["pre_statistics_qc_pipeline"],
+             "tool_parameters": {"pre_statistics_qc_pipeline": {"contrast_id": "G1_vs_G2"}},
         "input_filename": "features", "output_filename": "finite_features"})
     repaired["steps"][-1]["input_filename"] = "finite_features"
     from plan.tool_decisions import refresh_tool_decisions
@@ -360,7 +394,10 @@ def test_replanner_repairs_observed_missing_input_before_statistics():
     prompts = []
     def completion(messages):
         prompts.append(messages[-1]["content"])
-        return json.dumps(next(responses))
+        try:
+            return json.dumps(next(responses))
+        except StopIteration:
+            pytest.fail("Unexpected extra plan response requested:\n" + prompts[-1])
     kb = SimpleNamespace(generic_only=True)
     planner = Planner(kb, completion=completion)
     diagnostic = {"phase_id": "prepare", "preprocessing_facts": {"feature_tables": [
@@ -368,10 +405,10 @@ def test_replanner_repairs_observed_missing_input_before_statistics():
             "missing_count": {"value": 4, "status": "observed", "source": "features"},
             "nonfinite_count": {"value": 0, "status": "observed", "source": "features"}}}]}}
     result = planner.replan_from_diagnostics(PlanDocument(**base), diagnostic,
-        data_profile={"stage": "raw", "platform": "lcms"}, executed=[{"phase": "prepare", "steps": [{"step_number": 1}]}])
+        data_profile={"stage": "raw", "platform": "lcms", "biological_groups": ["A", "B"]}, executed=[{"phase": "prepare", "steps": [{"step_number": 1}]}])
     assert len(prompts) == 2
     assert "实测特征矩阵存在缺失值" in prompts[-1]
-    assert result.steps[1].stage == "missing_value_imputation"
+    assert result.steps[1].tools == ["pre_statistics_qc_pipeline"]
     assert result.plan_version == 2
 
 
@@ -382,24 +419,28 @@ def test_diagnostic_replan_without_decisions_gets_separate_a_review(monkeypatch)
         "execution_strategy": "staged_autonomous_replanning", "exploration_phase": "prepare",
         "replanning_budget": 1, "steps": [{"step_number": 1, "phase": "prepare",
             "stage": "statistical_analysis", "description": "Compare groups",
-            "tools": ["statistical_analysis_sklearn"], "input_filename": "features", "output_filename": "stats"}]}
+            "tools": ["statistics_supervised_pls_da"], "input_filename": "features", "output_filename": "stats",
+            "tool_parameters": {"statistics_supervised_pls_da": {"parameters": {"contrast_id": "A_vs_B"}}}}]}
     reviewed = json.loads(json.dumps(base))
     refresh_tool_decisions(reviewed)
     row = reviewed["method_trace"]["tool_decisions"][0]
-    row.update(decision_reason="A selected PCA for finite observed matrix", evidence_sufficiency="limited",
+    row.update(decision_reason="A selected PLS-DA for finite observed matrix", evidence_sufficiency="limited",
                review_reason="A reviewed diagnostic replan contract")
     responses = iter([base, {"tool_decisions": [row]}])
     requests = []
     def completion(messages):
         requests.append(messages)
+        if len(requests) == 2:
+            assert "审阅当前已编译步骤" in messages[-1]["content"], messages[-1]["content"]
         return json.dumps(next(responses))
     planner = Planner(SimpleNamespace(generic_only=True), completion=completion)
     monkeypatch.setattr(planner, "_tool_catalog_ctx", lambda: "synthetic registered contracts")
     result = planner.replan_from_diagnostics(PlanDocument(**base), {"phase_id": "prepare"},
-        data_profile={"stage": "table", "platform": "lcms", "kinds": ["table_feature"]})
+        data_profile={"stage": "table", "platform": "lcms", "kinds": ["table_feature"],
+                      "biological_groups": ["A", "B"]})
     assert len(requests) == 2
     assert result.method_trace.tool_decisions[0]["decision_reason"] == row["decision_reason"]
-    assert decision_errors(json.loads(result.to_json()), {"statistical_analysis_sklearn": {}}) == []
+    assert decision_errors(json.loads(result.to_json()), {"statistics_supervised_pls_da": {}}) == []
 
 
 def test_preflight_parameter_change_requires_a_review(tmp_path, monkeypatch):
@@ -407,14 +448,14 @@ def test_preflight_parameter_change_requires_a_review(tmp_path, monkeypatch):
     from plan.tool_decisions import refresh_tool_decisions
     payload = {"goal": "x", "tool_selection_version": 1, "steps": [{
         "step_number": 1, "phase": "prepare", "stage": "feature_detection", "description": "Extract features",
-        "tools": ["data_preprocessing_xcms"], "input_filename": "raw", "output_filename": "features"}]}
+        "tools": ["ms_preprocessing_xcms"], "input_filename": "raw", "output_filename": "features"}]}
     refresh_tool_decisions(payload)
     row = payload["method_trace"]["tool_decisions"][0]
     row.update(decision_reason="A reviewed choice", evidence_sufficiency="limited")
     plan = PlanDocument(**payload)
     calls = []
     def preflight(document, **kwargs):
-        document["steps"][0]["tool_parameters"] = {"data_preprocessing_xcms": {"blank_pattern": "BK-"}}
+        document["steps"][0]["tool_parameters"] = {"ms_preprocessing_xcms": {"parameters": {"blank_pattern": "BK-"}}}
         return document, [{"type": "set_parameter"}]
     class Reviewer:
         def review_tool_decisions(self, current):
@@ -431,14 +472,14 @@ def test_preflight_parameter_change_requires_a_review(tmp_path, monkeypatch):
     path, _ = agent._preflight_full_plan(plan, tmp_path)
     assert len(calls) == 1
     assert calls[0].method_trace.tool_decisions[0]["status"] == "stale"
-    assert json.loads(Path(path).read_text())["steps"][0]["tool_parameters"]["data_preprocessing_xcms"]["blank_pattern"] == "BK-"
+    assert json.loads(Path(path).read_text())["steps"][0]["tool_parameters"]["ms_preprocessing_xcms"]["parameters"]["blank_pattern"] == "BK-"
 
 
 def test_manifest_alias_restore_preserves_reviewed_decision_fingerprint(tmp_path):
     from plan.tool_decisions import refresh_tool_decisions, step_fingerprint
     payload = {"goal": "x", "tool_selection_version": 1, "steps": [{"step_number": 1,
         "phase": "prepare", "stage": "feature_detection", "description": "extract",
-        "tools": ["data_preprocessing_xcms"], "input_filename": "raw", "output_filename": "features"}]}
+        "tools": ["ms_preprocessing_xcms"], "input_filename": "raw", "output_filename": "features"}]}
     old = PlanDocument(**payload)
     revised = old.model_copy(deep=True)
     revised.steps[0].output_filename = str(tmp_path / "physical")

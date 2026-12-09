@@ -10,6 +10,11 @@ from typing import Any
 
 from src.tool_catalog import get_catalog_entry
 
+_CURRENT_SUPERVISED_MODELS = {
+    "statistics_supervised_pls_da": "plsda",
+    "statistics_supervised_opls_da": "oplsda",
+}
+
 
 def supervised_permutation_schema(columns) -> str | None:
     """Identify actual table semantics; the shared SIMCA filename is not a method."""
@@ -71,7 +76,11 @@ def _supervised_sources(document: dict[str, Any]) -> dict[int, set[str]]:
             names = entry.get("mcp_tools") or []
             params = next((value for key, value in (step.get("tool_parameters") or {}).items()
                            if key in {tool, entry.get("keyword"), *names}), {})
-            if "statistical_analysis_simca" in names:
+            current_methods = {_CURRENT_SUPERVISED_MODELS[name] for name in names
+                               if name in _CURRENT_SUPERVISED_MODELS}
+            if current_methods:
+                methods.update(current_methods)
+            elif "statistical_analysis_simca" in names:
                 method = resolve_statistical_model(params)
                 if method in {"oplsda", "plsda"}:
                     methods.add(method)
@@ -216,7 +225,7 @@ def pca_requested_scope(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def pca_sample_scope_errors(document: dict[str, Any]) -> list[dict[str, Any]]:
-    """SIMCA PCA scope is a real scientific parameter, not a caption promise."""
+    """A producer's companion PCA scope is a scientific parameter, not a caption promise."""
     sources = {}
     for step in document.get("steps") or []:
         selected_entry = None
@@ -233,10 +242,17 @@ def pca_sample_scope_errors(document: dict[str, Any]) -> list[dict[str, Any]]:
             if step.get("selected_output_tool") and (selected_entry is None or entry["keyword"] != selected_entry["keyword"]):
                 continue
             names = entry.get("mcp_tools") or []
-            if "statistical_analysis_simca" not in names:
+            current = any(name in _CURRENT_SUPERVISED_MODELS for name in names)
+            if "statistical_analysis_simca" not in names and not current:
                 continue
             parameters = next((value for key, value in (step.get("tool_parameters") or {}).items()
                                if key in {tool, entry.get("keyword"), *names}), {})
+            if not isinstance(parameters, dict):
+                continue
+            if current:
+                parameters = parameters.get("parameters") or {}
+                if not isinstance(parameters, dict):
+                    continue
             sources.setdefault(int(step.get("step_number") or 0), set()).add(parameters.get("pca_sample_scope", "sample"))
     errors = []
     for group in ("visualizations", "figure_requirements", "plot_specs", "required_visualization"):
@@ -252,7 +268,7 @@ def pca_sample_scope_errors(document: dict[str, Any]) -> list[dict[str, Any]]:
                     next(iter(sources.values())) if len(sources) == 1 else set())
                 if required is None or not actual or actual == {required}:
                     continue
-                note = (f"PCA figure requires sample scope={required}, but source_step actual SIMCA scope={sorted(actual)}. "
+                note = (f"PCA figure requires sample scope={required}, but source_step actual producer scope={sorted(actual)}. "
                         "sample is biological only; sample_qc includes biological AND QC, never QC-only. "
                         "A must explicitly revise the scientific source/parameters and review; do not silently rename the request or drop QC.")
             except ValueError as exc:
@@ -329,6 +345,12 @@ def normalize_visualization_method_identities(document: dict[str, Any], *, stric
     return compiled
 
 _TOOL_PLOT_TEMPLATES: dict[str, list[dict[str, Any]]] = {
+    "statistics_unsupervised_pca": [{
+        "name": "pca_scores", "chart_type": "scatter", "source_file": "scores.csv",
+        "field_mapping": {"x": "PC1", "y": "PC2"}, "transforms": [], "thresholds": {},
+        "statistical_method": "PCA", "title": "PCA Scores Plot",
+        "caption": "Sample scores from the independent PCA producer.",
+    }],
     "statistical_analysis_mixomics": [{
         "name": "mixomics_pca",
         "chart_type": "scatter",
@@ -366,7 +388,7 @@ def plot_spec_type(item: dict[str, Any]) -> str:
     if chart == "scatter":
         for kind, filename in (("pca", "pca_scores.csv"), ("plsda", "plsda_scores.csv"),
                                ("oplsda", "oplsda_scores.csv")):
-            if source == filename and method in {"", kind}:
+            if (source == filename or (kind == "pca" and source == "scores.csv" and method == "pca")) and method in {"", kind}:
                 return kind
         return ""
     if chart == "bar":
@@ -469,6 +491,32 @@ def compile_registered_plot_specs(document: dict[str, Any]) -> dict[str, Any]:
             params = (step.get("tool_parameters") or {}).get(tool, {})
             templates = (_mixomics_templates(requests, params) if mcp_tool == "statistical_analysis_mixomics"
                          else _TOOL_PLOT_TEMPLATES.get(mcp_tool, []))
+            if mcp_tool == "statistics_differential_selection":
+                templates = []
+                if any(_requested_kind(request) == "volcano" for request in requests):
+                    use_fdr = params.get("use_fdr", True)
+                    column = "padj" if use_fdr else "pvalue"
+                    thresholds = {"padj" if use_fdr else "p": params.get(
+                        "padj_threshold" if use_fdr else "pvalue_threshold", .05)}
+                    if params.get("use_fc_threshold", True):
+                        thresholds["log2fc"] = params.get("log2fc_threshold", .58)
+                    templates = [{
+                        "name": "differential_volcano", "chart_type": "volcano",
+                        "source_file": "differential_selection_statistics.csv",
+                        "field_mapping": {"x": "fc", "y": column},
+                        "transforms": ["y=-log10(y)"],
+                        "thresholds": thresholds,
+                        "statistical_method": str(params.get("test_method", "")),
+                        "title": "Differential features",
+                        "caption": "Thresholds match the executed differential-selection parameters.",
+                    }]
+            if mcp_tool in _CURRENT_SUPERVISED_MODELS:
+                heatmaps = [request for request in requests if _requested_kind(request) == "heatmap_vip"]
+                nested = params.get("parameters") or {}
+                templates = _mixomics_templates(heatmaps, nested) if heatmaps else []
+                templates = [copy.deepcopy(item) for item in templates]
+                for item in templates:
+                    item["name"] = item["name"].replace("mixomics", _CURRENT_SUPERVISED_MODELS[mcp_tool])
             if mcp_tool == "statistical_analysis_simca" and params.get("model_type") == "plsda":
                 templates = _mixomics_templates(requests, params)
                 templates = [copy.deepcopy(item) for item in templates]

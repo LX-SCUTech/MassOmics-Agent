@@ -16,6 +16,22 @@ metadata:
 
 # Reactome：通路知识库 2022
 
+## 当前执行接口与历史备份
+
+当前入口仅声明路线；输入/输出资产与资源路径需由本次计划绑定，参数表里的未知值不自动注入。
+
+```yaml
+pathway_enrichment_ora:
+  backend: reactome
+  database: reactome
+  parameters: {}
+```
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前 ORA 入口为 `pathway_enrichment_ora`，显式 backend=reactome、database=reactome；顶层 input_dir/output_dir，reactome_pathway_tsv 与统计选项放在 parameters。需要真实 ChEBI 标识及可用映射。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`reactome`
 > 版本（文中）：Reactome Knowledgebase 2022 更新（reactome.org）
@@ -90,7 +106,7 @@ metadata:
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`pathway_analysis_reactome`。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`pathway_analysis_reactome`。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -110,7 +126,7 @@ Agent B 工具：`pathway_analysis_reactome`。
 - 来源定位：Knowledgebase curation; ReactomeGSA。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/gillespie-2022-reactome.xml`；SHA-256 `7dc578440cb35d39578753e2606e487aac08a834c4c4fc64cf4aabccaf8dd785`（primary_article）。
 - 仍缺：ChEBI代谢物输入/离线表版本/p/q阈值不是本文主文证据。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`pathway_analysis_reactome`（`input_dir`,`output_dir`,`pvalue_cutoff`,`padj_method`,`qvalue_cutoff`,`min_gs`,`max_gs`,`top_n`,`reactome_pathway_tsv`,`species`,`use_online`,`timeout`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`pathway_analysis_reactome`（`input_dir`,`output_dir`,`pvalue_cutoff`,`padj_method`,`qvalue_cutoff`,`min_gs`,`max_gs`,`top_n`,`reactome_pathway_tsv`,`species`,`use_online`,`timeout`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

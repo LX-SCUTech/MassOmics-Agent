@@ -657,6 +657,23 @@ def _build_caption(job: dict[str, Any], facts: list[str], language: str) -> str:
             parts.append(("存在理由：" if zh else "Rationale: ") + str(p0["rationale"]))
     if job.get("expected_observation"):
         parts.append(("方案预期观察：" if zh else "Planned observation: ") + str(job["expected_observation"]))
+    # Prefer the files actually bound by inventory over planned source names.
+    bound = job.get("data_files") or {}
+    paths = bound.values() if isinstance(bound, dict) else []
+    sources = list(dict.fromkeys(Path(str(path)).name for path in paths
+                                if path and Path(str(path)).is_file()))
+    if sources:
+        parts.append(("文件来源：" if zh else "Source files: ") + ", ".join(sources))
+    elif job.get("source_files"):
+        planned = [Path(str(path)).name for path in job["source_files"] if path]
+        parts.append(("方案数据文件（实际来源待核验）：" if zh else
+                      "Planned data files (actual source unverified): ") + ", ".join(planned))
+    if job.get("plot_type") in {"volcano", "vip_bar"}:
+        from agent_c.report_execution_facts import figure_execution_facts, execution_sentence
+
+        execution = figure_execution_facts(job)
+        parts.append(("统计方法与阈值：" if zh else "Statistical methods and thresholds: ")
+                     + execution_sentence(execution, zh=zh))
     if facts:
         parts.append(("结果文件事实：" if zh else "File facts: ") + "；".join(facts))
     if job.get("style_note"):
@@ -1698,6 +1715,13 @@ def render_jobs(
         item["caption"] = _build_caption(item, facts, language)
         rendered.append(item)
     # All render paths (including paginated scientific/tea figures) converge here.
+    from agent_c.plotting.journal_export import load_journal_export
+
+    for item in rendered:
+        if item.get("status") == "rendered" and item.get("png"):
+            journal = load_journal_export(item["png"])
+            if journal:
+                item["journal_export"] = journal
     for item in rendered:
         if item.get("status") != "rendered" or figure_language != "en":
             continue
@@ -1779,6 +1803,7 @@ def write_captions_json(figures: list[dict[str, Any]], output_dir: Path) -> Path
             "facts": f.get("facts") or [],
             "missing_reason": f.get("missing_reason"),
             "quality": f.get("quality") or f.get("collision_audit"),
+            **({"journal_export": f["journal_export"]} if f.get("journal_export") else {}),
             **({"caption_audit": f["caption_audit"]} if f.get("caption_audit") else {}),
             **({"title_audit": f["title_audit"]} if f.get("title_audit") else {}),
             **({"language": f["language"]} if f.get("language") else {}),

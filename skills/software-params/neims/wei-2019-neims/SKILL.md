@@ -16,6 +16,11 @@ metadata:
 
 # NEIMS：神经网络预测电子电离质谱（2019）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`neims`
 > 版本（文中）：NEIMS；代码 https://github.com/brain-research/deep-molecular-massspec；文中未写包版本号
@@ -79,7 +84,7 @@ metadata:
 | 库检索 recall@1 / @10 | 评价 | % | NEIMS **54.3 / 92.7**；NIST 14 参考库 77 / 99；CFM-EI 42.6 / 89 | Table 1，NIST 17 任务 | literature_example |
 | 单谱预测耗时 | 评价 | ms | NEIMS **0.47 ms**；CFM-EI ~300 000 ms | 同表 | literature_example |
 | 质量过滤 | 库检索 | Da | 可选：只保留与 query **差几个 Dalton** 的候选 | 正文未给具体 Dalton 数 | not_reported |
-| MCP 可调超参 | — | — | 无 | `neims_annotation_impl` 仅 `input_dir`/`output_dir` | not_reported |
+| 未注册 Python 备份超参 | — | — | 无 | `neims_annotation_impl` 仅 `input_dir`/`output_dir` | not_reported |
 
 ## 模块与参数
 
@@ -99,7 +104,7 @@ metadata:
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`neims_annotation`（`neims_annotation_impl`，受限未实现）。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`neims_annotation`（`neims_annotation_impl`，受限未实现）。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -118,7 +123,7 @@ Agent B 工具：`neims_annotation`（`neims_annotation_impl`，受限未实现�
 - 来源定位：Methods / network and fingerprints; Library Matching; Table1。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/wei-2019-neims.xml`；SHA-256 `da9d530dcbed1a01828963416f3a621afff7d05d1c1f0680da7560960f015ce5`（primary_article）。
 - 仍缺：LCMS ESI场景不适用，当前MCP显式受限；训练参数不可注入IO-only工具。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`neims_annotation`（`input_dir`,`output_dir`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`neims_annotation`（`input_dir`,`output_dir`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

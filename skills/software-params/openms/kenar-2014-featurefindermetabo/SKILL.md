@@ -16,6 +16,11 @@ metadata:
 
 # OpenMS：FeatureFinderMetabo（2014）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数）
 > 软件：`openms`
 > 版本（文中）：实现于 OpenMS 框架；工具名在后续发行中为 FeatureFinderMetabo
@@ -95,7 +100,7 @@ centroid LC-MS 峰 (t, m/z, intensity)
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
-| mass error | `feature_detection_openms` / `mass_error`（`algorithm:mtd:mass_error_ppm`） |
+| mass error | Python 备份（未注册 MCP）：`feature_detection_openms` / `mass_error`（`algorithm:mtd:mass_error_ppm`） |
 | intensity threshold | `intensity_threshold`（`algorithm:common:noise_threshold_int`） |
 | 峰宽 / FWHM | `min_peak_width` / `max_peak_width` → `chrom_fwhm` |
 | 签名未在本文出现 | `snr_threshold` |
@@ -112,7 +117,7 @@ centroid LC-MS 峰 (t, m/z, intensity)
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/kenar-2014-featurefindermetabo.xml`；SHA-256 `03f4791afea56a5ef420337db9b8a403b0c957e33ff4247b1435b4a81e669ef4`（primary_article）。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/kenar-2014-featurefindermetabo_si.html`；SHA-256 `871291f8d1120e1a2525110972d98df88130a60cc77670f4dcf2584c0baa801b`（downloaded_candidate_not_admitted：browser页面，不是SI）。
 - 仍缺：supplemental参数全表未取得；本地OpenMS版本/真实运行参数仍unverified。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`feature_detection_openms`（`input_dir`,`output_dir`,`file_pattern`,`mass_error`,`intensity_threshold`,`min_peak_width`,`max_peak_width`,`snr_threshold`,`threads`,`openms_path`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`feature_detection_openms`（`input_dir`,`output_dir`,`file_pattern`,`mass_error`,`intensity_threshold`,`min_peak_width`,`max_peak_width`,`snr_threshold`,`threads`,`openms_path`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

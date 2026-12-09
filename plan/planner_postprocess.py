@@ -35,7 +35,8 @@ def _note(revised_dict: dict, text: str) -> None:
     revised_dict.setdefault("method_trace", {}).setdefault("selection_basis", []).append(text)
 
 
-def apply_tool_correction(revised_dict: dict, saved_applied_skill: str = None) -> dict:
+def apply_tool_correction(revised_dict: dict, saved_applied_skill: str | list[str] = None,
+                          *, skill_declarations: dict[str, dict] | None = None) -> dict:
     """按硬契约筛选 Skill 提到的候选；顺序不是科学偏好。
 
     原工具可行时保持 A 选择；多个可行替代交 A，只有唯一硬契约路线才改写。
@@ -43,7 +44,16 @@ def apply_tool_correction(revised_dict: dict, saved_applied_skill: str = None) -
     若 skill 同时声明了需要 MS2 的下游（库匹配/未知物鉴定/分子网络），
     则要求峰检测步能产出 MGF——这条约束由类型图判定，不看是哪个 skill。
     """
-    declared = declared_tools(saved_applied_skill or "")
+    # List calls are one phase of a batch; the host marks freshness after all phases.
+    batched = isinstance(saved_applied_skill, list)
+    skills = list(dict.fromkeys(saved_applied_skill if batched else [saved_applied_skill or ""]))
+    declared = {}
+    for skill in skills:
+        declarations = skill_declarations[skill] if skill_declarations is not None else declared_tools(skill)
+        for tool, parameters in declarations.items():
+            merged = declared.setdefault(tool, {})
+            for parameter, value in (parameters or {}).items():
+                merged.setdefault(parameter, value)
     before_plan = deepcopy(revised_dict)
     if not declared:
         return revised_dict
@@ -97,13 +107,18 @@ def apply_tool_correction(revised_dict: dict, saved_applied_skill: str = None) -
                 f"警告: 步骤{step.get('step_number')} 的峰检测工具没有满足下游的候选: "
                 f"{choice.get('reason')}；保留原工具交由校验器处理",
             )
-    mark_changed_decisions(before_plan, revised_dict)
+    if not batched:
+        mark_changed_decisions(before_plan, revised_dict)
     return revised_dict
 
 
-def ensure_skill_workflow_completeness(revised_dict: dict, saved_applied_skill: str = None) -> dict:
+def ensure_skill_workflow_completeness(revised_dict: dict, saved_applied_skill: str | list[str] = None,
+                                       *, skill_texts: dict[str, str] | None = None) -> dict:
     """Expose omitted methods to A instead of silently appending scientific steps."""
     if saved_applied_skill:
         from .planner_extension import inject_skill_parameters
-        revised_dict = inject_skill_parameters(revised_dict, saved_applied_skill)
+        if skill_texts is None:
+            revised_dict = inject_skill_parameters(revised_dict, saved_applied_skill)
+        else:
+            revised_dict = inject_skill_parameters(revised_dict, saved_applied_skill, skill_texts=skill_texts)
     return revised_dict

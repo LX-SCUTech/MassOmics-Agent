@@ -16,6 +16,11 @@ metadata:
 
 # IsoXpress：CliqueMS 共流出同位素与加合物注释（2019）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`isoxpress`
 > 版本（文中）：CliqueMS；本文未写死 R 包小版本号
@@ -42,7 +47,7 @@ metadata:
 | 历史声明 HTML（本项目路径缺失；不是当前证据） | `pdf/isoxpress/10.1093_bioinformatics_btz207__senan-2019-cliquems.html` |
 | PDF 类型 | `author_pdf`（seeslab 作者 PDF；OUP 本机 403。参数以作者 PDF 为准） |
 
-MCP `isotope_identification_isoxpress` 写明 **查无官方出处**。本卡用真实的 LC-MS1 同位素/加合物注释 OA 文 CliqueMS，**不要**编造 IsoXpress 软件论文。`charge=1`、`rt_tol=30`、`corr_threshold=0.5` **禁止**写入上表。
+MCP Python 备份（未注册 MCP）：`isotope_identification_isoxpress` 写明 **查无官方出处**。本卡用真实的 LC-MS1 同位素/加合物注释 OA 文 CliqueMS，**不要**编造 IsoXpress 软件论文。`charge=1`、`rt_tol=30`、`corr_threshold=0.5` **禁止**写入上表。
 
 ## 软件身份（本文范围）
 
@@ -104,7 +109,7 @@ MCP `isotope_identification_isoxpress` 写明 **查无官方出处**。本卡用
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`isotope_identification_isoxpress`（keyword `IsoXpress`）。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`isotope_identification_isoxpress`（keyword `IsoXpress`）。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -127,7 +132,7 @@ Agent B 工具：`isotope_identification_isoxpress`（keyword `IsoXpress`）。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/senan-2019-cliquems.si.zip`；SHA-256 `1b50d2adee90ebb011625fabd3d5cf2fa4459b34e90530e34110b06454bb46b9`（supplement）。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/senan-2019-cliquems__btz207_supplementary_data.pdf`；SHA-256 `a84405827e6f2d662ca403c5d74716e5ef1ad681067105f3f08ea5da6d2e7f9a`（supplement）。
 - 仍缺：CliqueMS不等于IsoXpress；10ppm加合物匹配不等于当前同位素提取容差。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`isotope_identification_isoxpress`（`input_dir`,`output_dir`,`charge`,`mz_tol_ppm`,`rt_tol`,`corr_threshold`,`max_charge`,`check_ratio`,`ratio_tolerance`,`monotonic`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`isotope_identification_isoxpress`（`input_dir`,`output_dir`,`charge`,`mz_tol_ppm`,`rt_tol`,`corr_threshold`,`max_charge`,`check_ratio`,`ratio_tolerance`,`monotonic`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

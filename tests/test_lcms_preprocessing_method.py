@@ -427,6 +427,33 @@ def _step(number, stage, tool, input_name, output_name):
     }
 
 
+# 当前公开 01 -> 02 -> 03 链（src/tool_catalog.json）：01 ms_preprocessing_xcms
+# (mzml_directory -> feature_table_directory) -> 02 pre_statistics_qc_pipeline
+# (feature_table_directory + 第二路 metadata_csv -> preprocessed_feature_table_directory)
+# -> 03 statistics_unsupervised_pca（view=scaled）。
+PCA_TOOL = "statistics_unsupervised_pca"
+QC_PIPELINE_TOOL = "pre_statistics_qc_pipeline"
+XCMS_TOOL = "ms_preprocessing_xcms"
+
+
+def _metadata_csv(tmp_path, samples=("S1", "S2")):
+    """真实 tmp metadata 文件：唯一 Sample 与 Group 字段，样本与矩阵列一致。"""
+    metadata = tmp_path / "metadata.csv"
+    _write_csv(
+        metadata, ["Sample", "Group", "SampleType", "InjectionOrder"],
+        [[name, "QC" if name.startswith("qc") else ("A" if index % 2 == 0 else "B"),
+          "QC" if name.startswith("qc") else "sample", index + 1]
+         for index, name in enumerate(samples)],
+    )
+    return metadata
+
+
+def _pca_plan(table, *, view):
+    step = _step(1, "statistical_analysis", PCA_TOOL, str(table), "statistics")
+    step["tool_parameters"] = {PCA_TOOL: {"view": view}}
+    return _plan(step)
+
+
 def test_preflight_does_not_auto_insert_knn_for_finite_matrix(tmp_path):
     from agent_b.preflight import prepare_execution_plan
 
@@ -435,53 +462,73 @@ def test_preflight_does_not_auto_insert_knn_for_finite_matrix(tmp_path):
         "feature_id,mz,rt_med,S1,S2\nF1,100,1,10,20\nF2,200,2,30,40\n",
         encoding="utf-8",
     )
-    source = _plan(_step(1, "statistical_analysis", "mixOmics", str(table), "statistics"))
+    # 现成表直接由当前 03 PCA 读取（processed_matrix 与 feature_table_directory 兼容）。
+    source = _pca_plan(table, view="linear")
     execution, changes = prepare_execution_plan(source, data_path=str(table))
     assert [s["stage"] for s in execution["steps"]] == ["statistical_analysis"]
     assert changes == []
+    assert not any(s["stage"] == "missing_value_imputation" for s in execution["steps"])
+    assert execution["steps"][0]["tools"] == [PCA_TOOL]
+    assert execution["steps"][0]["tool_parameters"][PCA_TOOL]["view"] == "linear"
 
 
-def test_preflight_defers_boundary_check_for_unmaterialized_matrix():
+def test_preflight_defers_boundary_check_for_unmaterialized_matrix(tmp_path):
     from agent_b.preflight import prepare_execution_plan
 
+    metadata = _metadata_csv(tmp_path, samples=("qc1", "s1", "s2", "qc2", "qc3"))
+    pca_step = _pca_plan("qc_preprocessed", view="scaled")["steps"][0]
+    pca_step["step_number"] = 3
     source = _plan(
-        _step(1, "feature_detection", "XCMS-Centwave", "raw", "feature_table"),
-        _step(2, "statistical_analysis", "mixOmics", "feature_table", "statistics"),
+        _step(1, "feature_detection", XCMS_TOOL, "raw", "feature_table"),
+        _step(2, "statistical_analysis", QC_PIPELINE_TOOL, ["feature_table", str(metadata)], "qc_preprocessed"),
+        pca_step,
     )
-    execution, changes = prepare_execution_plan(source)
+    source["steps"][1]["tool_parameters"] = {QC_PIPELINE_TOOL: {"contrast_id": "A_vs_B"}}
+    execution, changes = prepare_execution_plan(source, metadata_path=str(metadata))
     assert [s["stage"] for s in execution["steps"]] == [
-        "feature_detection", "statistical_analysis",
+        "feature_detection", "statistical_analysis", "statistical_analysis",
     ]
+    # 未来产物尚未物化：不插入填补步骤、不预填任何值，边界检查推迟到执行期。
     assert not any(s["stage"] == "missing_value_imputation" for s in execution["steps"])
+    assert [s["tools"] for s in execution["steps"]] == [[XCMS_TOOL], [QC_PIPELINE_TOOL], [PCA_TOOL]]
+    assert execution["steps"][2]["tool_parameters"][PCA_TOOL]["view"] == "scaled"
     deferred = [c for c in changes if c.get("type") == "defer_boundary_check"]
     assert deferred
+    # defer_boundary_check 记录没有 stage 键，只断言其真实字段。
+    assert all(c.get("check") == "statistics_input_finiteness" for c in deferred)
+    assert all(c.get("on_failure") == "return_to_agent_no_implicit_zero_fill" for c in deferred)
     assert execution["preflight"]["deferred_boundary_checks"] == deferred
+
+
+def _incomplete_matrix(tmp_path, unusable):
+    """真实特征表目录；unusable 写入 S1 单元格（空=NaN 缺失，inf=非有限值）。"""
+    source_dir = tmp_path / "features"
+    source_dir.mkdir()
+    (source_dir / "feature_table.csv").write_text(
+        "feature_id,mz,rt_med,S1,S2\n"
+        f"F1,100,1,10,{unusable}\n"
+        "F2,200,2,30,40\n",
+        encoding="utf-8",
+    )
+    return source_dir
 
 
 def test_preflight_missing_matrix_is_handed_back_not_filled(tmp_path):
     from agent_b.preflight import prepare_execution_plan
 
-    table = tmp_path / "feature_table.csv"
-    table.write_text(
-        "feature_id,mz,rt_med,S1,S2\nF1,100,1,10,\nF2,200,2,30,40\n",
-        encoding="utf-8",
-    )
-    source = _plan(_step(1, "statistical_analysis", "mixOmics", str(table), "statistics"))
+    source_dir = _incomplete_matrix(tmp_path, "")
+    source = _pca_plan(source_dir, view="scaled")
     with pytest.raises(ValueError, match="缺失值"):
-        prepare_execution_plan(source, data_path=str(table))
+        prepare_execution_plan(source, data_path=str(source_dir))
 
 
 def test_preflight_nonfinite_matrix_is_handed_back(tmp_path):
     from agent_b.preflight import prepare_execution_plan
 
-    table = tmp_path / "feature_table.csv"
-    table.write_text(
-        "feature_id,mz,rt_med,S1,S2\nF1,100,1,10,inf\nF2,200,2,30,40\n",
-        encoding="utf-8",
-    )
-    source = _plan(_step(1, "statistical_analysis", "mixOmics", str(table), "statistics"))
+    source_dir = _incomplete_matrix(tmp_path, "inf")
+    source = _pca_plan(source_dir, view="scaled")
     with pytest.raises(ValueError, match="非有限值"):
-        prepare_execution_plan(source, data_path=str(table))
+        prepare_execution_plan(source, data_path=str(source_dir))
 
 
 def _qc_metadata(tmp_path):

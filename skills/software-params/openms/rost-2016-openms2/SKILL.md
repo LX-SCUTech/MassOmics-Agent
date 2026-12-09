@@ -15,6 +15,13 @@ metadata:
 
 # OpenMS 2.0平台与已核SI教程的组件方法
 
+## 当前执行接口与历史备份
+
+当前完整 OpenMS 路线为 `ms_preprocessing_openms`：顶层 input_dir/output_dir，生产者设置放在 parameters；单独 FeatureFinder/PeakPicker 算法备份与完整流程不自动等价。
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 Round2已取得合法作者终稿；本卡仅支持已审核的平台组件事实与参数记录决策，不是OpenMS各科学算法数值配方。旧卡正文保留在本轮基础快照，未通过来源核对的数字不继续触发工具配置。
 
 ## 文献出处
@@ -53,7 +60,7 @@ Round2已取得合法作者终稿；本卡仅支持已审核的平台组件事�
 - 来源定位：Nature publisher preview / abstract and figure captions。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/rost-2016-openms2.html`；SHA-256 `064588e0cdd01195a8d4aad72657bb783c3ed2c17ec076d0cd771843be7668e7`（publisher_preview）。
 - 上一轮历史缺口：出版社为subscription preview，彼时主文未取得；Round2已通过MDC作者终稿与同记录SI补齐限定审核范围。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`data_preprocessing_openms`（`input_dir`,`output_dir`,`threads`,`mass_error_ppm`,`openms_path`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`data_preprocessing_openms`（`input_dir`,`output_dir`,`threads`,`mass_error_ppm`,`openms_path`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。
@@ -88,7 +95,7 @@ Round2已取得合法作者终稿；本卡仅支持已审核的平台组件事�
 | linker distance_RT max_difference | 40.0 | 当前rt_max_difference；SI表未列单位，本地合同定义s |
 | linker distance_MZ max_difference/unit | 20.0 / ppm | 当前mz_max_difference=20且mz_unit=ppm；当前后端不保证UnlabeledQT同版/同算法 |
 
-全部为2016教程的 `literature_example`，而非全数据 `protocol_start`，尚无参考执行。当前data_preprocessing_openms只暴露mass_error_ppm等5项，不能以一键工具填入此整套教程。未知单位/未暴露项保留缺口，不扩大代码能力。
+全部为2016教程的 `literature_example`，而非全数据 `protocol_start`，尚无参考执行。历史 Python 接口 data_preprocessing_openms 曾仅暴露mass_error_ppm等5项，不能以一键工具填入此整套教程。未知单位/未暴露项保留缺口，不扩大代码能力。
 
 ### Round2审核绑定的实际来源字节
 

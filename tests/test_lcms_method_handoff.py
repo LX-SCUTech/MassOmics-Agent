@@ -20,13 +20,14 @@ def test_network_compilation_preserves_explicit_matrix_producer(declared, expect
 
     original = {'goal': 'Use the explicitly selected network quantitative scope', 'steps': [
         {'step_number': 1, 'stage': 'feature_detection', 'description': 'Aligned MS1 and paired MS2',
-         'tools': ['data_preprocessing_mzmine'], 'input_filename': 'mzml', 'output_filename': 'mzmine',
-         'tool_parameters': {'data_preprocessing_mzmine': {'workflow': 'official', 'export_ms2': True}}},
-        {'step_number': 2, 'stage': 'batch_correction', 'description': 'QC response correction',
-         'tools': ['batch_effect_correction_metnormalizer'], 'input_filename': 'mzmine',
+         'tools': ['ms_preprocessing_mzmine'], 'input_filename': 'mzml', 'output_filename': 'mzmine',
+         'tool_parameters': {'ms_preprocessing_mzmine': {'parameters': {'workflow': 'official', 'export_ms2': True}}}},
+        {'step_number': 2, 'stage': 'statistical_analysis', 'description': 'QC response correction',
+         'tools': ['pre_statistics_qc_pipeline'], 'input_filename': 'mzmine',
          'output_filename': 'corrected'},
-        {'step_number': 3, 'stage': 'network_analysis', 'description': 'Chosen producer determines node abundance scope',
-         'tools': ['molecular_networking_fbmn'], 'input_filename': declared, 'output_filename': 'network'},
+        {'step_number': 3, 'stage': 'library_matching', 'description': 'Chosen producer determines node abundance scope',
+         'tools': ['identification_gnps'], 'input_filename': declared, 'output_filename': 'network',
+         'tool_parameters': {'identification_gnps': {'operation': 'fbmn'}}},
     ]}
     before = json.dumps(original, sort_keys=True)
     compiled = compile_semantic_plan(original)
@@ -59,14 +60,14 @@ def test_network_role_claim_cannot_be_dropped_as_executor_owned(selected, claime
                                      validate_mcp_plan, UnsupportedToolParameterError)
     plan = {'goal': 'Preserve explicit role selection', 'steps': [
         {'step_number': 1, 'stage': 'feature_detection', 'description': 'MS1 plus paired spectra',
-         'tools': ['data_preprocessing_mzmine'], 'input_filename': 'mzml', 'output_filename': 'mzmine',
-         'tool_parameters': {'data_preprocessing_mzmine': {'workflow': 'official', 'export_ms2': True}}},
-        {'step_number': 2, 'stage': 'batch_correction', 'description': 'Corrected matrix',
-         'tools': ['batch_effect_correction_metnormalizer'], 'input_filename': 'mzmine', 'output_filename': 'corrected'},
-        {'step_number': 3, 'stage': 'network_analysis', 'description': 'Declared node abundance source',
-         'tools': ['molecular_networking_fbmn'], 'input_filename': ['mzmine', selected], 'output_filename': 'network',
-         'tool_parameters': {'molecular_networking_fbmn': {'input_feature_table': claimed}},
-         'parameter_evidence': [{'tool': 'FBMN', 'parameter': 'input_feature_table', 'value': claimed,
+         'tools': ['ms_preprocessing_mzmine'], 'input_filename': 'mzml', 'output_filename': 'mzmine',
+         'tool_parameters': {'ms_preprocessing_mzmine': {'parameters': {'workflow': 'official', 'export_ms2': True}}}},
+        {'step_number': 2, 'stage': 'statistical_analysis', 'description': 'Corrected matrix',
+         'tools': ['pre_statistics_qc_pipeline'], 'input_filename': 'mzmine', 'output_filename': 'corrected'},
+        {'step_number': 3, 'stage': 'library_matching', 'description': 'Declared node abundance source',
+         'tools': ['identification_gnps'], 'input_filename': ['mzmine', selected], 'output_filename': 'network',
+         'tool_parameters': {'identification_gnps': {'operation': 'fbmn', 'input_feature_table': claimed}},
+         'parameter_evidence': [{'tool': 'identification_gnps', 'parameter': 'input_feature_table', 'value': claimed,
                                 'source_kind': 'inferred', 'source': 'Selected producer', 'rationale': 'Node abundance source'}]},
     ]}
     for validate in (validate_plan, validate_mcp_plan):
@@ -121,24 +122,23 @@ def test_matching_skill_evidence_uses_actual_source_caveat(monkeypatch):
 
 
 def test_semantic_evidence_alias_uses_registered_skill_caveat():
-    plan = {'steps': [{'stage': 'feature_detection', 'tools': ['data_preprocessing_mzmine'],
-        'tool_parameters': {'data_preprocessing_mzmine': {'gap_filling': False}},
-        'parameter_evidence': [{'tool': 'MZMine-Pipeline', 'parameter': 'gap_filling',
+    plan = {'steps': [{'stage': 'statistical_analysis', 'tools': ['QC-RLSC six-step pipeline'],
+        'tool_parameters': {'QC-RLSC six-step pipeline': {'presence_filter': False}},
+        'parameter_evidence': [{'tool': 'pre_statistics_qc_pipeline', 'parameter': 'presence_filter',
             'value': False, 'source_kind': 'skill', 'source': 'Paper SI Section 3',
-            'rationale': 'The authors prohibited gap filling'}]}]}
+            'rationale': 'The authors prohibited filtering'}]}]}
     extension.inject_skill_parameters(plan, 'generic-method',
-        '```yaml\ndata_preprocessing_mzmine:\n  gap_filling: {value: false, source: "Not listed; not prohibited"}\n```')
+        '```yaml\npre_statistics_qc_pipeline:\n  presence_filter: {value: false, source: "Not listed; not prohibited"}\n```')
     evidence = plan['steps'][0]['parameter_evidence'][0]
     assert evidence['rationale'] == 'Not listed; not prohibited'
     assert evidence['source'] == 'generic-method'
 
 
-def test_structured_values_and_alias_survive(monkeypatch):
-    monkeypatch.setattr(extension, '_registry_param_names', lambda tool: {'group_mapping'})
-    plan = {'steps': [{'stage': 'statistical_analysis', 'tools': ['mixOmics']}]}
+def test_structured_values_and_alias_survive():
+    plan = {'steps': [{'stage': 'statistical_analysis', 'tools': ['PLS-DA']}]}
     extension.inject_skill_parameters(plan, 'example',
-        '```yaml\nstatistical_analysis_mixomics:\n  group_mapping: {DY-1: Group4, DY-2: Group4}\n```')
-    assert plan['steps'][0]['tool_parameters']['mixOmics']['group_mapping'] == {'DY-1': 'Group4', 'DY-2': 'Group4'}
+        '```yaml\nstatistics_supervised_pls_da:\n  parameters: {group_mapping: {DY-1: Group4, DY-2: Group4}}\n```')
+    assert plan['steps'][0]['tool_parameters']['PLS-DA']['parameters']['group_mapping'] == {'DY-1': 'Group4', 'DY-2': 'Group4'}
 
 
 def test_science_report_does_not_equate_execution_with_reproduction(tmp_path):
@@ -232,9 +232,9 @@ def test_report_accepts_legacy_adapted_stage_list(tmp_path):
 
 
 def test_numeric_serialization_is_not_a_scientific_deviation():
-    plan={'steps':[{'tools':['data_preprocessing_mzmine'],
-                   'tool_parameters':{'data_preprocessing_mzmine':{'isotope_mz_tol':'0.02'}}}]}
-    extension.inject_skill_parameters(plan,'numeric','```yaml\ndata_preprocessing_mzmine:\n  isotope_mz_tol: 0.02\n```')
+    plan={'steps':[{'tools':['pre_statistics_qc_pipeline'],
+                   'tool_parameters':{'pre_statistics_qc_pipeline':{'qc_rlsc_frac':'0.67'}}}]}
+    extension.inject_skill_parameters(plan,'numeric','```yaml\npre_statistics_qc_pipeline:\n  qc_rlsc_frac: 0.67\n```')
     assert plan['method_trace']['method_requirements'][0]['status']=='planned'
 
 
@@ -253,9 +253,9 @@ def test_report_reads_nested_tool_result_facts_without_its_own_cached_report(tmp
 
 
 def test_report_does_not_treat_typed_serialization_as_method_deviation(tmp_path):
-    trace={'method_requirements':[{'tool':'statistical_analysis_mixomics','parameter':'group_mapping',
+    trace={'method_requirements':[{'tool':'statistics_supervised_pls_da','parameter':'parameters',
            'status':'deviation','requested_value':{'A':'one'},'actual_value':'{"A":"one"}'},
-           {'tool':'statistical_analysis_mixomics','parameter':'vip_strict',
+           {'tool':'pre_statistics_qc_pipeline','parameter':'presence_filter',
             'status':'deviation','requested_value':True,'actual_value':'true'}]}
     assert collect_method_assessment({'method_trace':trace},tmp_path)['method_gaps']==[]
     assert trace['method_requirements'][0]['status']=='deviation'
@@ -331,22 +331,25 @@ def test_planner_does_not_apply_paper_parameters_for_cultivar_name_alone():
     assert explicit[2]['name']=='duyun-maojian-lcms-fochx-2026'
 
 
-def test_sequential_preprocessing_and_normalization_can_share_scientific_step():
+def test_current_qc_pipeline_preserves_preprocessing_then_statistics_chain(tmp_path):
     from plan.validate_tools import compile_semantic_plan, to_mcp_plan, validate_plan
-    tools=['feature_filtering_and_missing_value_imputation_knn','batch_effect_correction_metnormalizer']
-    plan={'goal':'preprocess', 'steps':[{'step_number':1,'stage':'normalization','description':'filter then QC correct',
-          'tools':tools,'mode':'sequential','input_filename':'matrix','output_filename':'normalized',
-          'tool_parameters':{tools[0]:{'impute_missing':False},tools[1]:{'multiple':5,'threads':4}}},
-          {'step_number':2,'stage':'statistical_analysis','description':'statistics','tools':['statistical_analysis_mixomics'],
-           'input_filename':'normalized','output_filename':'stats','mode':'sequential'}]}
+    tool='pre_statistics_qc_pipeline'
+    parameters={'qc_rlsc_frac':0.5,'contrast_id':'treated_vs_control'}
+    metadata=tmp_path/'metadata.csv'
+    metadata.write_text('sample,group\nA,control\nB,treated\n')
+    plan={'goal':'preprocess', 'steps':[{'step_number':1,'stage':'statistical_analysis','description':'filter then QC correct',
+          'tools':[tool],'mode':'sequential','input_filename':['matrix',str(metadata)],'output_filename':'normalized',
+          'tool_parameters':{tool:parameters}},
+          {'step_number':2,'stage':'statistical_analysis','description':'statistics','tools':['statistics_supervised_pls_da'],
+           'input_filename':['normalized',str(metadata)],'output_filename':'stats','mode':'sequential'}]}
     compiled=compile_semantic_plan(plan)
-    assert [s['stage'] for s in compiled['steps']]==['missing_value_imputation','batch_correction','statistical_analysis']
-    assert compiled['steps'][1]['input_filename']==compiled['steps'][0]['output_filename']
-    assert compiled['steps'][1]['output_filename']=='normalized'
-    assert all(item['status']=='ok' for item in validate_plan(compiled,data_profile={'stage':'table','kinds':['feature_table']}))
+    assert [s['stage'] for s in compiled['steps']]==['statistical_analysis','statistical_analysis']
+    assert compiled['steps'][1]['input_filename']==[compiled['steps'][0]['output_filename'],str(metadata)]
+    assert compiled['steps'][0]['output_filename']=='normalized'
+    report=validate_plan(compiled,data_profile={'stage':'table','kinds':['feature_table']})
+    assert not [item for item in report if item['status']!='ok'], json.dumps(report,ensure_ascii=False)
     mcp=to_mcp_plan(compiled)
-    assert mcp['steps'][0]['tool_parameters'][tools[0]]=={'impute_missing':False}
-    assert mcp['steps'][1]['tool_parameters'][tools[1]]=={'multiple':5,'threads':4}
+    assert mcp['steps'][0]['tool_parameters'][tool]==parameters
     assert len(plan['steps'])==2
 
 
@@ -428,13 +431,13 @@ def test_generic_chart_forms_use_the_explicit_scientific_name():
 def test_conversion_retention_does_not_drop_downstream_ms1():
     from plan.validate_tools import validate_plan
     plan = {'steps':[
-        {'step_number':1,'stage':'data_conversion','tools':['ProteoWizard'],
+        {'step_number':1,'stage':'data_conversion','tools':['msconvert'],
          'input_filename':'raw','output_filename':'mzml',
-         'tool_parameters':{'ProteoWizard':{'ms_level':'2'}}},
-        {'step_number':2,'stage':'feature_detection','tools':['MZMine-Pipeline'],
+         'tool_parameters':{'msconvert':{'ms_level':'2'}}},
+        {'step_number':2,'stage':'feature_detection','tools':['ms_preprocessing_mzmine'],
          'input_filename':'mzml','output_filename':'peaks'}]}
     assert any('ms_level filters' in item.get('note','') for item in validate_plan(plan))
-    plan['steps'][0]['tool_parameters']['ProteoWizard']['ms_level']='1-'
+    plan['steps'][0]['tool_parameters']['msconvert']['ms_level']='1-'
     assert not any('ms_level filters' in item.get('note','') for item in validate_plan(plan))
 
 

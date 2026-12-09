@@ -1,3 +1,4 @@
+import importlib
 import os
 import pickle
 import sys
@@ -26,11 +27,93 @@ TARGET_SOURCES = [
 ]
 
 
+def test_msconvert_uses_native_binary_without_calling_docker(monkeypatch, tmp_path):
+    from src.tools import ProteoWizard
+
+    native = tmp_path / "msconvert"
+    native.write_text("#!/bin/sh\nexit 0\n")
+    native.chmod(0o755)
+    monkeypatch.delenv("MOA_MSCONVERT_PATH", raising=False)
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    monkeypatch.setattr(ProteoWizard.shutil, "which", lambda name: str(native) if name == "msconvert" else None)
+
+    def unexpected_docker(*args, **kwargs):
+        pytest.fail("An installed native msconvert must not require Docker")
+
+    monkeypatch.setattr(ProteoWizard.subprocess, "run", unexpected_docker)
+    assert ProteoWizard._resolve_msconvert_exec() == ("local", str(native))
+
+
+def test_msconvert_missing_docker_reports_unavailable(monkeypatch):
+    from src.tools import ProteoWizard
+
+    monkeypatch.setattr(ProteoWizard, "_docker_image_verified", False)
+    monkeypatch.setattr(ProteoWizard.shutil, "which", lambda name: None)
+    assert ProteoWizard._verify_docker_image() is False
+
+
+def test_msconvert_finds_selected_python_environment(monkeypatch, tmp_path):
+    from src import platform_utils
+
+    native = tmp_path / "bin" / "msconvert"
+    native.parent.mkdir()
+    native.write_text("#!/bin/sh\nexit 0\n")
+    native.chmod(0o755)
+    monkeypatch.delenv("MOA_MSCONVERT_PATH", raising=False)
+    monkeypatch.setattr(platform_utils.sys, "executable", str(tmp_path / "bin" / "python"))
+    monkeypatch.setattr(platform_utils.shutil, "which", lambda name: None)
+    assert platform_utils.resolve_msconvert() == str(native)
+
+
+def test_msconvert_keeps_docker_route_when_native_is_absent(monkeypatch):
+    from src import platform_utils
+    from src.tools import ProteoWizard
+
+    monkeypatch.setattr(platform_utils, "resolve_msconvert", lambda: None)
+    monkeypatch.setattr(ProteoWizard, "_verify_docker_image", lambda: True)
+    assert ProteoWizard._resolve_msconvert_exec() == ("docker", ProteoWizard._MSCONVERT_DOCKER_IMAGE)
+
+
+def test_native_conversion_uses_absolute_paths(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from src.tools import ProteoWizard
+
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "input"
+    source.mkdir()
+    (source / "sample.raw").write_bytes(b"fixture")
+    link = tmp_path / "input-link"
+    link.mkdir()
+    (link / "sample.raw").symlink_to(source / "sample.raw")
+    monkeypatch.setattr(ProteoWizard, "_resolve_msconvert_exec", lambda: ("local", "/fixture/msconvert"))
+    calls = []
+
+    def convert(command, **kwargs):
+        calls.append(command)
+        assert command[1] == str(source / "sample.raw")
+        assert command[command.index("-o") + 1] == str(tmp_path / "output")
+        filename = command[command.index("--outfile") + 1]
+        assert filename == "sample.mzML"
+        (tmp_path / "output" / filename).write_text(
+            '<mzML xmlns="http://psi.hupo.org/ms/mzml"><run><spectrumList count="1">'
+            '<spectrum id="scan=1"/></spectrumList></run></mzML>')
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(ProteoWizard.subprocess, "run", convert)
+    ProteoWizard.convert_raw_to_mzml_msconvert_impl("input-link", "output")
+    assert len(calls) == 1
+    from src.tools.shared.conversion._mzml_validation import validate_mzml
+    assert validate_mzml(tmp_path / "output" / "sample.mzML") == 1
+
+
 def test_target_runtime_sources_have_no_account_specific_paths():
     root = Path(__file__).resolve().parents[1]
     forbidden = (str(Path("/data2/luxiang")), str(Path("/home/luxiang")), str(Path("/home/lizhengyan")))
     for relative_path in TARGET_SOURCES:
-        text = (root / relative_path).read_text(encoding="utf-8")
+        module_name = relative_path.removesuffix(".py").replace("/", ".")
+        source = Path(importlib.import_module(module_name).__file__)
+        text = source.read_text(encoding="utf-8")
         assert not any(prefix in text for prefix in forbidden), relative_path
 
 

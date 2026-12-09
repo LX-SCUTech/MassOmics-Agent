@@ -6,6 +6,49 @@ import pytest
 from plan import type_repair
 
 
+@pytest.fixture
+def synthetic_catalog(monkeypatch):
+    """Synthetic generic algorithm catalog for tests bound to alternative_artifact_types.
+
+    These entries only exercise the type-graph branch: a statistical adapter whose
+    primary input is feature_table_directory and whose alternative quantitative
+    matrix port consumes the bound matrix, plus an internal-standard ratio normalizer.
+    The tool names are fixture names that deliberately do not match any real MCP tool,
+    so no real scientific capability (SIMCA validation, matrix resolution) is claimed.
+    The original ``quantitative_matrix`` binding in ``_bindings`` is a synthetic
+    contract; ``evaluate_candidate`` and ``resolve_flow`` stay real (unmocked).
+    """
+    statistical_entry = {
+        "keyword": "synthetic_statistical_adapter",
+        "stage": "statistical_analysis",
+        "support_status": "supported",
+        "mcp_tools": ["synthetic_statistical_adapter"],
+        "primary_input": {
+            "parameter": "input_dir",
+            "artifact_type": "feature_table_directory",
+            "alternative_artifact_types": ["quantitative_matrix"],
+        },
+        "primary_output": {"parameter": "output_dir", "artifact_type": "statistical_result_directory"},
+        "required_parameters": ["input_dir", "output_dir"],
+    }
+    normalizer_entry = {
+        "keyword": "synthetic_matrix_normalizer",
+        "stage": "matrix_normalization",
+        "support_status": "supported",
+        "mcp_tools": ["synthetic_matrix_normalizer"],
+        "primary_input": {
+            "parameter": "input_dir",
+            "artifact_type": "feature_table_directory",
+            "alternative_artifact_types": ["quantitative_matrix"],
+        },
+        "primary_output": {"parameter": "output_dir", "artifact_type": "quantitative_matrix"},
+        "required_parameters": ["input_dir", "output_dir"],
+    }
+    entries = [statistical_entry, normalizer_entry]
+    monkeypatch.setattr(type_repair, "catalog_entries", lambda: entries)
+    return entries
+
+
 def _step(number, source, *, tool="SIMCA", stage="statistical_analysis", params=None, output=None):
     return {"step_number": number, "stage": stage, "tools": [tool],
             "input_filename": source, "output_filename": output or f"out_{number}",
@@ -49,12 +92,13 @@ def test_declared_invalid_output_takes_precedence_over_matching_source_path():
     assert not flow[1]["input_types"]
 
 
-def test_missing_branch_is_visible_proposal_not_silent_parameter_or_model_repair():
+def test_missing_branch_is_visible_proposal_not_silent_parameter_or_model_repair(synthetic_catalog):
     steps = [_step(1, "/study/source.tsv", tool="unknown", stage="matrix_normalization"),
-             _step(2, "/study/source.tsv", params={"model_type": "oplsda", "ortho_components": 0})]
+             _step(2, "/study/source.tsv", tool="synthetic_statistical_adapter",
+                   params={"model_type": "oplsda", "ortho_components": 0})]
     original = deepcopy(steps)
-    choice = type_repair.choose_tool(steps, 1, ["SIMCA"], source_bindings=_bindings())
-    proposal = next(c for c in choice["candidates"] if c["tool"] == "SIMCA")
+    choice = type_repair.choose_tool(steps, 1, ["synthetic_statistical_adapter"], source_bindings=_bindings())
+    proposal = next(c for c in choice["candidates"] if c["tool"] == "synthetic_statistical_adapter")
     assert proposal["requires_parameter_repair"]
     assert proposal["params"] == {"model_type": "oplsda", "ortho_components": 0,
                                   "input_type": "quantitative_matrix",
@@ -64,18 +108,19 @@ def test_missing_branch_is_visible_proposal_not_silent_parameter_or_model_repair
     assert steps == original
 
 
-def test_unmapped_external_matrix_does_not_gain_a_mapping_proposal():
-    choice = type_repair.choose_tool([_step(1, "/study/source.tsv")], 0, ["SIMCA"],
-                                   source_bindings=_bindings(mapped=False))
+def test_unmapped_external_matrix_does_not_gain_a_mapping_proposal(synthetic_catalog):
+    choice = type_repair.choose_tool(
+        [_step(1, "/study/source.tsv", tool="synthetic_statistical_adapter")], 0,
+        ["synthetic_statistical_adapter"], source_bindings=_bindings(mapped=False))
     assert not choice["candidates"]
 
 
-def test_producer_matrix_can_offer_explicit_branch_without_copying_raw_source_schema():
+def test_producer_matrix_can_offer_explicit_branch_without_copying_raw_source_schema(synthetic_catalog):
     steps = [_step(1, "/study/source.tsv", stage="matrix_normalization",
-                   tool="Internal-standard ratio", output="ratios"),
-             _step(2, "ratios", params={"model_type": "plsda"})]
-    choice = type_repair.choose_tool(steps, 1, ["SIMCA"], source_bindings=_bindings())
-    proposal = next(c for c in choice["candidates"] if c["tool"] == "SIMCA")
+                   tool="synthetic_matrix_normalizer", output="ratios"),
+             _step(2, "ratios", tool="synthetic_statistical_adapter", params={"model_type": "plsda"})]
+    choice = type_repair.choose_tool(steps, 1, ["synthetic_statistical_adapter"], source_bindings=_bindings())
+    proposal = next(c for c in choice["candidates"] if c["tool"] == "synthetic_statistical_adapter")
     assert proposal["params"] == {"model_type": "plsda", "input_type": "quantitative_matrix"}
     assert proposal["requires_parameter_repair"]
 
@@ -84,21 +129,23 @@ def test_producer_matrix_can_offer_explicit_branch_without_copying_raw_source_sc
     ("feature_table_directory", {"model_type": "plsda"}),
     ("quantitative_matrix", {"model_type": "oplsda", "input_type": "quantitative_matrix"}),
 ])
-def test_compatible_explicit_input_branch_is_kept(artifact, params):
-    steps = [_step(1, "/study/source.tsv", params=params)]
-    choice = type_repair.choose_tool(steps, 0, ["SIMCA"],
+def test_compatible_explicit_input_branch_is_kept(artifact, params, synthetic_catalog):
+    steps = [_step(1, "/study/source.tsv", tool="synthetic_statistical_adapter", params=params)]
+    choice = type_repair.choose_tool(steps, 0, ["synthetic_statistical_adapter"],
         source_bindings=type_repair.bind_profile_source("/study/source.tsv", {artifact}))
-    assert choice["tool"] == "SIMCA" and choice["kept_reason"] == "already_compatible"
+    assert choice["tool"] == "synthetic_statistical_adapter" and choice["kept_reason"] == "already_compatible"
     assert choice["params"] == params
     assert not choice["requires_parameter_repair"]
 
 
-def test_explicit_incompatible_port_is_only_proposed_not_accepted():
-    steps = [_step(1, "/study/source.tsv", params={"input_type": "feature_table"})]
-    choice = type_repair.choose_tool(steps, 0, ["SIMCA"], source_bindings=_bindings())
+def test_explicit_incompatible_port_is_only_proposed_not_accepted(synthetic_catalog):
+    steps = [_step(1, "/study/source.tsv", tool="synthetic_statistical_adapter",
+                   params={"input_type": "feature_table"})]
+    choice = type_repair.choose_tool(steps, 0, ["synthetic_statistical_adapter"],
+                                     source_bindings=_bindings())
     assert choice["tool"] is None
     assert choice["candidates"][0]["requires_parameter_repair"]
-    assert steps[0]["tool_parameters"]["SIMCA"]["input_type"] == "feature_table"
+    assert steps[0]["tool_parameters"]["synthetic_statistical_adapter"]["input_type"] == "feature_table"
 
 
 @pytest.mark.parametrize("roles,selected,expected", [

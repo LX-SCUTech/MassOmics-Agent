@@ -49,8 +49,10 @@ def test_pending_user_feedback_changes_prompt_facts_without_committing_provenanc
 def test_no_pls_exemption_still_requires_one_shared_matrix_for_all_pairs():
     from plan.validate_tools import _default_statistical_workflow_errors
     from itertools import combinations
-    steps = [{"step_number": i + 1, "stage": "statistical_analysis", "tools": ["SIMCA"],
-              "tool_parameters": {"SIMCA": {"model_type": "oplsda", "comparison_groups": list(pair)}},
+    tool = "statistics_supervised_opls_da"
+    steps = [{"step_number": i + 1, "stage": "statistical_analysis", "tools": [tool],
+              "tool_parameters": {tool: {"parameters": {"comparison_groups": list(pair),
+                                                          "use_fc_threshold": False}}},
               "input_filename": "matrix" if i != 1 else "different_matrix",
               "output_filename": f"stats_{i}"} for i, pair in enumerate(combinations(["A", "B", "C"], 2))]
     plan = {"steps": steps, "method_trace": {"input_provenance": [{"kind": "user_input", "text": "不要PLS-DA"}]}}
@@ -60,10 +62,10 @@ def test_no_pls_exemption_still_requires_one_shared_matrix_for_all_pairs():
 
 def test_binary_default_rejects_unrequested_additional_pls():
     from plan.validate_tools import _default_statistical_workflow_errors
-    steps = [{"step_number": i + 1, "stage": "statistical_analysis", "tools": ["SIMCA"],
-              "tool_parameters": {"SIMCA": {"model_type": model}},
+    steps = [{"step_number": i + 1, "stage": "statistical_analysis", "tools": [tool],
+              "tool_parameters": {tool: {"parameters": {"use_fc_threshold": False}}},
               "input_filename": "matrix", "output_filename": f"stats_{i}"}
-             for i, model in enumerate(["oplsda", "plsda"])]
+             for i, tool in enumerate(["statistics_supervised_opls_da", "statistics_supervised_pls_da"])]
     plan = {"steps": steps, "method_trace": {"input_provenance": [{"kind": "user_input", "text": "比较各组差异"}]}}
     assert _default_statistical_workflow_errors(plan, {"biological_groups": ["A", "B"]})
 

@@ -378,7 +378,9 @@ def _record_key(rec: dict[str, Any]) -> str:
 
 
 def _fingerprint(pack: dict[str, Any]) -> str:
-    core = {k: pack.get(k) for k in ("result_facts", "cards", "kegg", "literature", "identity_status")}
+    core = {k: pack.get(k) for k in ("result_facts", "cards", "kegg", "literature", "identity_status",
+                                    "pathway_graphs", "annotation_candidates", "annotation_conflicts",
+                                    "statistics_status", "pathway_comparisons", "enrichment_outcomes")}
     return hashlib.sha256(json.dumps(core, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -484,6 +486,12 @@ def build_bio_evidence(
         "pathways_total": targets["pathways_total"],
         "features": targets["features"],
         "result_facts": targets["result_facts"],
+        "pathway_graphs": targets.get("pathway_graphs", []),
+        "annotation_candidates": targets.get("annotation_candidates", []),
+        "annotation_conflicts": targets.get("annotation_conflicts", []),
+        "statistics_status": targets.get("statistics_status", {}),
+        "pathway_comparisons": targets.get("pathway_comparisons", []),
+        "enrichment_outcomes": targets.get("enrichment_outcomes", []),
         "cards": cards,
         "kegg": kegg,
         "literature": literature,

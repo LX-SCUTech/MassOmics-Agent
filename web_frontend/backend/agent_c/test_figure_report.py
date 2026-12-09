@@ -113,8 +113,10 @@ class FigureReportTest(unittest.TestCase):
     def test_attach_vision_mock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             png = Path(tmp) / "f.png"
-            png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
-            mock = MagicMock()
+            from PIL import Image
+
+            Image.new("RGB", (32, 24), "white").save(png, format="PNG")
+            mock = MagicMock(model="vision-fixture", last_response_metadata={})
             mock.think_complete.return_value = (
                 '{"visible_patterns":["mock"],"group_separation":"N/A",'
                 '"notable_features":"axes","interpretation_boundary":"none","confidence":0.8}'
@@ -130,6 +132,7 @@ class FigureReportTest(unittest.TestCase):
             attach_vision_to_figures(figures, objective="test", llm_client=mock)
             self.assertEqual(figures[0]["vision_observation"].get("source"), "vision_llm")
             mock.think_complete.assert_called_once()
+            self.assertNotIn("error", figures[0]["vision_observation"])
 
     def test_vision_disabled(self) -> None:
         with patch.dict("os.environ", {"MASSAGENT_FIGURE_VISION": "0"}):
@@ -186,7 +189,13 @@ class FigureReportTest(unittest.TestCase):
         fig = {"png": "/out/statistical_results/volcano_plot.png"}
         self.assertEqual(resolve_figure_plot_type(fig), "volcano")
         fig2 = {"png": "/out/agent_c_output/figures/Figure_1__fig01_constituents.png"}
-        self.assertEqual(resolve_figure_plot_type(fig2), "constituent_bar")
+        # ADR-0004: paper recipes are opt-in; both states are intentional.
+        with patch.dict("os.environ", {"MOA_REPRO_RECIPES_DIR": ""}):
+            self.assertEqual(resolve_figure_plot_type(fig2), "")
+        with tempfile.TemporaryDirectory() as recipes, patch.dict(
+            "os.environ", {"MOA_REPRO_RECIPES_DIR": recipes}
+        ):
+            self.assertEqual(resolve_figure_plot_type(fig2), "constituent_bar")
 
     def test_data_narrative_tea_and_network(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -195,8 +204,14 @@ class FigureReportTest(unittest.TestCase):
                 "grade,metric,mean,sd\nSupreme,TPC,100,5\nSupreme,TFC,80,4\n",
                 encoding="utf-8",
             )
-            narr = build_figure_data_narrative("constituent_bar", root)
+            with patch.dict("os.environ", {"MOA_REPRO_RECIPES_DIR": ""}):
+                disabled = build_figure_data_narrative("constituent_bar", root)
+                self.assertEqual(disabled["stats"], {})
+                self.assertIn("constituent_bar", disabled["language_gaps"])
+            with patch.dict("os.environ", {"MOA_REPRO_RECIPES_DIR": str(root)}):
+                narr = build_figure_data_narrative("constituent_bar", root)
             self.assertTrue(any("TPC" in b for b in narr["bullets"]))
+            self.assertTrue(any("TFC" in b for b in narr["bullets"]))
 
             sub = root / "mixomics"
             sub.mkdir()

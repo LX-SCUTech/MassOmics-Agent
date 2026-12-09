@@ -14,7 +14,7 @@ def _step(number, stage, tool, source, output):
             'tools': [tool], 'input_filename': source, 'output_filename': output}
 
 
-def _fixture(tmp_path, tool='data_preprocessing_xcms'):
+def _fixture(tmp_path, tool='ms_preprocessing_xcms'):
     acquisition = tmp_path / 'converted'
     acquisition.mkdir()
     mzml = acquisition / 'S1.mzML'
@@ -27,13 +27,14 @@ def _fixture(tmp_path, tool='data_preprocessing_xcms'):
                                          'files': [str(mzml)]}]}
     steps = [_step(1, 'data_conversion', 'convert_raw_to_mzml_ThermoRawFileParser', 'raw', 'converted'),
              _step(2, 'feature_detection', tool, 'converted', 'features'),
-             _step(3, 'missing_value_imputation', 'feature_filtering_and_missing_value_imputation_knn',
+             _step(3, 'statistical_analysis', 'pre_statistics_qc_pipeline',
                    'features', 'finite_features'),
-             _step(4, 'statistical_analysis', 'statistical_analysis_sklearn', 'finite_features', 'statistics')]
+             _step(4, 'statistical_analysis', 'statistics_unsupervised_pca', 'finite_features', 'statistics')]
+    steps[-1]['tool_parameters'] = {'statistics_unsupervised_pca': {'view': 'scaled'}}
     return steps, diagnostic
 
 
-@pytest.mark.parametrize('tool', ['data_preprocessing_xcms', 'data_preprocessing_mzmine'])
+@pytest.mark.parametrize('tool', ['ms_preprocessing_xcms', 'ms_preprocessing_mzmine'])
 def test_legal_unexecuted_acquisition_to_matrix_chain_is_deferred_without_finite_facts(tmp_path, tool):
     steps, diagnostic = _fixture(tmp_path, tool)
     entries = [find_entry(step['stage'], step['tools'][0]) for step in steps]
@@ -103,18 +104,36 @@ def test_stage_name_alone_cannot_handle_actual_missing_matrix():
     assert finite_input_issues(steps, diagnostic)
 
 
-def test_input_dependent_registered_matrix_output_uses_actual_upstream_types(tmp_path):
+def test_input_dependent_registered_matrix_output_uses_actual_upstream_types(tmp_path, monkeypatch):
+    from plan import type_repair
+
     steps, diagnostic = _fixture(tmp_path)
-    # FFT on the future XCMS matrix has a registered input-dependent aligned matrix output.
-    alignment = _step(3, 'peak_alignment', 'peak_alignment_fft', 'features', 'aligned')
+    # The current public catalog has no standalone alignment entry. Keep this
+    # generic graph-algorithm regression with an explicitly synthetic entry;
+    # the preceding tests cover the actual public 01 -> 02 -> 03 edges.
+    alignment_entry = {
+        'keyword': 'fixture_alignment', 'stage': 'peak_alignment',
+        'mcp_tools': ['fixture_alignment'], 'support_status': 'supported',
+        'primary_input': {'parameter': 'input_dir', 'artifact_type': 'feature_table_directory'},
+        'primary_output': {'parameter': 'output_dir', 'artifact_type': 'alignment_result_directory'},
+        'input_dependent_outputs': [{'input_artifact_type': 'feature_table_directory',
+                                     'artifact_type': 'aligned_feature_table_directory'}],
+    }
+    original_catalog = type_repair.catalog_entries()
+    monkeypatch.setattr(type_repair, 'catalog_entries', lambda: [*original_catalog, alignment_entry])
+    alignment = _step(3, 'peak_alignment', 'fixture_alignment', 'features', 'aligned')
     steps[2]['step_number'] = 4
     steps[2]['input_filename'] = 'aligned'
     steps[-1]['step_number'] = 5
     steps.insert(2, alignment)
     assert finite_input_issues(steps, diagnostic, completed_keys={('conversion', 1)}) == []
+    # The same named producer cannot promise a matrix when its actual input
+    # type does not activate the conditional output edge.
+    alignment['input_filename'] = 'converted'
+    assert finite_input_issues(steps, diagnostic, completed_keys={('conversion', 1)})
 
 
 def test_registered_selected_producer_alias_is_preserved(tmp_path):
     steps, diagnostic = _fixture(tmp_path)
-    steps[1].update(mode='comparison', selected_output_tool='XCMS-Centwave')
+    steps[1].update(mode='comparison', selected_output_tool='ms_preprocessing_xcms')
     assert finite_input_issues(steps, diagnostic, completed_keys={('conversion', 1)}) == []

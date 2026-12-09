@@ -17,6 +17,13 @@ metadata:
 
 # MetaboAnalyst 5.0：四分支协议方法决策
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前公开方法名为 `pathway_enrichment_mummichog`，按其真实顶层 schema 和全量统计/质量信息合同另行选择；旧接口字段不能机械迁移。论文算法版本、物种库、单位与当前生产者差异仍须披露。
+
+
 正确来源：Pang Z et al., *Using MetaboAnalyst 5.0 for LC–HRMS spectra processing, multi-omics integration and covariate adjustment of global metabolomics data*, Nature Protocols17(2022)1735–1761，DOI `10.1038/s41596-022-00710-w`。用户提供 `/data3/luxiang/Documents/Papers/MetaboAnalyst 5.0.pdf`，sha256 `a8fefb111153f1729f335770caff6eea4a6bafa9591690831a908e06a37b643f`。正确SI `41596_2022_710_MOESM1_ESM.pdf` sha256 `56ff8532b2f21a859bf6057f53539fc4e79e4eef73055bc4cfae04ce17d711c7`。逐声明/页码/参数分类与本地合同对照见 `temporary_script/paper_method_knowledge/round2/metaboanalyst5_fulltext_review.json`。2021平台论文不能替代本2022协议。
 
 ## 输入、适用与排除
@@ -89,7 +96,7 @@ feature表+metadata → 查缺失/变量类型与类别顺序 → 当前数据�
 来源：`src/mcp_server/server.py:data_preprocessing_xcms_tool`、`statistical_analysis_metaboanalyst_tool`、`enrichment_analysis_mummichog_tool`、`enrichment_analysis_gsea_tool`；实现`src/tools/XCMS.py`、`step8_statistical_analysis.py:statistical_analysis_metaboanalyst_impl`、`step13_enrichment_analysis.py`。源hash在审核JSON。
 
 - XCMS入口可配置ppm/peakwidth秒/snthresh/prefilter/noise、bw与min_fraction/min_samples等centWave组件；没有OptiLCMS DoE、持续污染峰排除、<5%谱平均强度筛除、MatchedFilter/Massifquant/maxFeatures或完整CAMERA注释参数入口。字段存在不证明与2022平台实现/版本一致。
-- statistical_analysis_metaboanalyst是MetaboAnalystR单变量统计路径或受限Python回退；当前签名不提供covariates/blocking factor、joint-pathway/meta-analysis、OptiLCMS控制。工具名不能证明完整平台四分支已实现。
+- 历史 Python 备份 statistical_analysis_metaboanalyst 是 MetaboAnalystR 单变量路径或受限 Python 回退；旧签名不提供covariates/blocking factor、joint-pathway/meta-analysis、OptiLCMS控制。工具名不能证明完整平台四分支已实现。
 - enrichment_analysis_mummichog首选官方Python v2.7 CLI或本地替代，GSEA首选fgsea或替代；均不等于2022平台mummichog2.0及其p值合并/交互热图。mummichog当前签名未暴露质量容差ppm/RT单位/物种library或top10%分位选择，不能将4.3ppm等硬塞未支持字段。
 - A选择当前可执行组件并在`method_requirements`保留source_id/source_locator/evidence_kind、单位和算法差异；明确采用替代时写alternative_method。`parameter_evidence`使用当前schema的source_kind，不将protocol_start写进去。未知无value、相关/替代数值不自动注入；B记录实际版本/产物，C区分作者事实、本次观察和派生解释。
 

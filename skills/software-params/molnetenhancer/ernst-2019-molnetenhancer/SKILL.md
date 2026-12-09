@@ -16,6 +16,13 @@ metadata:
 
 # MolNetEnhancer：整合挖掘与注释的增强分子网络（2019）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前本地化学类别传播通过 `identification_gnps` 的 operation=annotation_propagation 调用；顶层 network_edges_csv/network_nodes_csv/annotation_csv/output_dir，生产者选项放在 parameters；不据此声称完整远程 MolNetEnhancer 平台。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`molnetenhancer`
 > 版本（文中）：Python / R 包；可 enrich classical MN（MS-Cluster）或 FBMN（MZmine2）
@@ -120,7 +127,7 @@ GNPS 分子网络（classical MS-Cluster 或 FBMN/MZmine2）
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`molecular_networking_molnetenhancer`。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`molecular_networking_molnetenhancer`。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -143,7 +150,7 @@ Agent B 工具：`molecular_networking_molnetenhancer`。
 - 来源定位：Methods / chemical class consensus; marine bacterium example; Fig2–3。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/ernst-2019-molnetenhancer.xml`；SHA-256 `5a69896dd89a26f27fd7e5d4f98b0f7b532c62a5dee790be5eaa1f18a57b699d`（primary_article）。
 - 仍缺：论文组件集成不代表本地所有输入注释链均可用；用户定义x无固定top5。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`molecular_networking_molnetenhancer`（`network_edges_csv`,`network_nodes_csv`,`annotation_csv`,`output_dir`,`annotation_col`,`id_mapping_csv`,`ms2lda_dir`,`spectra_motif_scores_csv`,`mass2motifs_csv`,`top_motifs_per_node`,`motif_overlap_threshold`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`molecular_networking_molnetenhancer`（`network_edges_csv`,`network_nodes_csv`,`annotation_csv`,`output_dir`,`annotation_col`,`id_mapping_csv`,`ms2lda_dir`,`spectra_motif_scores_csv`,`mass2motifs_csv`,`top_motifs_per_node`,`motif_overlap_threshold`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

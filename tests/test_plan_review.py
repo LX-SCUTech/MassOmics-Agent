@@ -262,7 +262,9 @@ class TestEdit:
 
     def test_edit_rejected_out_of_range_param(self, tmp_path):
         def edit(md, path):
-            return md.replace("0.05", "0.9")  # pvalue_threshold 越界（max 0.10）
+            # mixOmics permits pvalue_threshold through 1.0; 1.1 exceeds its
+            # tool-specific bound and must be rejected by the edit gate.
+            return md.replace("0.05", "1.1")
 
         out = _run_gate(_sample_tasks(), str(tmp_path), ["edit", "abort", "y"], edit_fn=edit)
         assert out.outcome == "aborted"

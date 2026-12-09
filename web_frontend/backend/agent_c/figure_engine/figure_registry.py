@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from web_frontend.backend.agent_c.figure_data_narrative import (
-    _locate_table,
+    find_plot_data_file,
     resolve_figure_plot_type,
 )
 from web_frontend.backend.agent_c.figure_engine.figure_facts import make_fact, make_figure_facts
@@ -100,8 +100,8 @@ class PcaAdapter(_Adapter):
     figure_type = "pca"
 
     def extract_facts(self, results_dir: Path, figure: dict[str, Any]) -> dict[str, Any]:
-        scores = _locate_table(results_dir, results_dir, "pca_scores.csv")
-        variance = _locate_table(results_dir, results_dir, "pca_explained_variance.csv")
+        scores = find_plot_data_file(results_dir, "pca_scores.csv")
+        variance = find_plot_data_file(results_dir, "pca_explained_variance.csv")
         rows = _read_rows(scores)
         facts = []
         limitations = []
@@ -142,10 +142,10 @@ class PlsdaAdapter(_Adapter):
     figure_type = "plsda"
 
     def extract_facts(self, results_dir: Path, figure: dict[str, Any]) -> dict[str, Any]:
-        scores = _locate_table(results_dir, results_dir, "plsda_scores.csv")
-        variance = _locate_table(results_dir, results_dir, "plsda_explained_variance.csv")
-        metrics = _locate_table(results_dir, results_dir, "plsda_metrics.csv")
-        audit = _locate_table(results_dir, results_dir, "plsda_validation_audit.txt")
+        scores = find_plot_data_file(results_dir, "plsda_scores.csv")
+        variance = find_plot_data_file(results_dir, "plsda_explained_variance.csv")
+        metrics = find_plot_data_file(results_dir, "plsda_metrics.csv")
+        audit = find_plot_data_file(results_dir, "plsda_validation_audit.txt")
         rows = _read_rows(scores)
         metric_rows = _read_rows(metrics)
         facts = []
@@ -212,7 +212,7 @@ class VipAdapter(_Adapter):
     figure_type = "vip_bar"
 
     def extract_facts(self, results_dir: Path, figure: dict[str, Any]) -> dict[str, Any]:
-        path = _locate_table(results_dir, results_dir, "vip_scores.csv")
+        path = find_plot_data_file(results_dir, "vip_scores.csv")
         rows = _read_rows(path)
         source = _rel(results_dir, path)
         facts = []
@@ -262,11 +262,11 @@ class HeatmapAdapter(_Adapter):
     figure_type = "heatmap_vip"
 
     def extract_facts(self, results_dir: Path, figure: dict[str, Any]) -> dict[str, Any]:
-        matrix = _locate_table(results_dir, results_dir, "heatmap_top_vip_matrix.csv")
+        matrix = find_plot_data_file(results_dir, "heatmap_top_vip_matrix.csv")
         if matrix is None:
-            matrix = _locate_table(results_dir, results_dir, "heatmap_differential_matrix.csv")
-        config = _locate_table(results_dir, results_dir, "heatmap_top_vip.plot_config.json")
-        summary = _locate_table(results_dir, results_dir, "statistical_analysis_mixomics_summary.txt")
+            matrix = find_plot_data_file(results_dir, "heatmap_differential_matrix.csv")
+        config = find_plot_data_file(results_dir, "heatmap_top_vip.plot_config.json")
+        summary = find_plot_data_file(results_dir, "statistical_analysis_mixomics_summary.txt")
         rows = _read_rows(matrix)
         source = _rel(results_dir, matrix)
         facts = []
@@ -308,7 +308,7 @@ class VolcanoAdapter(_Adapter):
     figure_type = "volcano"
 
     def extract_facts(self, results_dir: Path, figure: dict[str, Any]) -> dict[str, Any]:
-        path = _locate_table(results_dir, results_dir, "volcano_results.csv")
+        path = find_plot_data_file(results_dir, "volcano_results.csv")
         rows = _read_rows(path)
         source = _rel(results_dir, path)
         if not rows:
@@ -366,7 +366,7 @@ class KeggAdapter(_Adapter):
         self.figure_type = figure_type
 
     def extract_facts(self, results_dir: Path, figure: dict[str, Any]) -> dict[str, Any]:
-        path = _locate_table(results_dir, results_dir, "kegg_compound_enrich.csv")
+        path = find_plot_data_file(results_dir, "kegg_compound_enrich.csv")
         rows = _read_rows(path)
         source = _rel(results_dir, path)
         if not rows:
@@ -404,7 +404,7 @@ class GroupPlotAdapter(_Adapter):
     figure_type = "feature_group_plot"
 
     def extract_facts(self, results_dir: Path, figure: dict[str, Any]) -> dict[str, Any]:
-        path = _locate_table(results_dir, results_dir, "differential_metabolites_abundance.csv")
+        path = find_plot_data_file(results_dir, "differential_metabolites_abundance.csv")
         rows = _read_rows(path)
         source = _rel(results_dir, path)
         if not rows:
@@ -429,7 +429,7 @@ class RocAdapter(_Adapter):
     figure_type = "roc_auc_hist"
 
     def extract_facts(self, results_dir: Path, figure: dict[str, Any]) -> dict[str, Any]:
-        path = _locate_table(results_dir, results_dir, "statistical_analysis_metax_roc.csv")
+        path = find_plot_data_file(results_dir, "statistical_analysis_metax_roc.csv")
         rows = _read_rows(path)
         source = _rel(results_dir, path)
         if not rows:
@@ -469,10 +469,10 @@ class NetworkAdapter(_Adapter):
     figure_type = "network_topology"
 
     def extract_facts(self, results_dir: Path, figure: dict[str, Any]) -> dict[str, Any]:
-        nodes = _locate_table(results_dir, results_dir, "network_nodes.csv")
+        nodes = find_plot_data_file(results_dir, "network_nodes.csv")
         if nodes is None:
-            nodes = _locate_table(results_dir, results_dir, "network_layout.csv")
-        edges = _locate_table(results_dir, results_dir, "network_edges.csv")
+            nodes = find_plot_data_file(results_dir, "network_layout.csv")
+        edges = find_plot_data_file(results_dir, "network_edges.csv")
         node_rows = _read_rows(nodes)
         edge_rows = _read_rows(edges)
         files = [item for item in (_rel(results_dir, nodes), _rel(results_dir, edges)) if item]

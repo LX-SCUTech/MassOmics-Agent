@@ -16,6 +16,11 @@ metadata:
 
 # CSU-MS2：JESTR 联合嵌入空间候选排序（2025）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`csu-ms2`
 > 版本（文中）：JESTR；代码 https://github.com/HassounLab/JESTR1/ ；本轮已核查 SI S1/S2/Table S1，快照见本卡来源审核段
@@ -42,7 +47,7 @@ metadata:
 | 历史声明 HTML（本项目路径缺失；不是当前证据） | `pdf/csu-ms2/10.1093_bioinformatics_btaf354__kalia-2025-jestr.html` |
 | PDF 类型 | `pmc_html_archive`（gold OA 的 OUP PDF 本机 403；参数来自 PMC HTML） |
 
-Xie 2025 CSU-MS2（Anal Chem）closed。MCP `csu_ms2_annotation` 几乎无数值超参（`timeout=7200`），依赖 `CSUMS2_HOME`。本卡用同为「未知谱 → 候选结构排序 / 联合嵌入」的 gold OA 文 JESTR。**不是** 中南大学 CSU-MS2 原文。不要把 MCP 超时写进文献表。
+Xie 2025 CSU-MS2（Anal Chem）closed。MCP Python 备份（未注册 MCP）：`csu_ms2_annotation` 几乎无数值超参（`timeout=7200`），依赖 `CSUMS2_HOME`。本卡用同为「未知谱 → 候选结构排序 / 联合嵌入」的 gold OA 文 JESTR。**不是** 中南大学 CSU-MS2 原文。不要把 MCP 超时写进文献表。
 
 ## 软件身份（本文范围）
 
@@ -100,7 +105,7 @@ Xie 2025 CSU-MS2（Anal Chem）closed。MCP `csu_ms2_annotation` 几乎无数值
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`csu_ms2_annotation`（keyword `CSU-MS2`）。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`csu_ms2_annotation`（keyword `CSU-MS2`）。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -121,7 +126,7 @@ Agent B 工具：`csu_ms2_annotation`（keyword `CSU-MS2`）。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/kalia-2025-jestr.si.zip`；SHA-256 `8544994f2d16e3647d43dd28329b9d0c9ec9b1b1c9a13b8a8f037368c89aa9f0`（supplement）。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/kalia-2025-jestr__btaf354_supplementary_data.pdf`；SHA-256 `247d7e6ea487e9894a3cf16c5d403ab718d68785162dc3bac3c558c4d3e91e34`（supplement）。
 - 仍缺：SI S1写1000停止、runtime Table S2例800 epochs，不能把1000视为每运行实际值；隐层宽此SI未列。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`csu_ms2_annotation`（`input_dir`,`output_dir`,`repo_home`,`timeout`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`csu_ms2_annotation`（`input_dir`,`output_dir`,`repo_home`,`timeout`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

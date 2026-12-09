@@ -11,6 +11,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from src.result_tables import FULL_STATISTICS_NAMES, PATHWAY_RESULT_NAMES, validate_result_table
+
 KNOWLEDGE_DIR = Path(__file__).resolve().parent / "knowledge"
 
 _SKIP_DIRS = {
@@ -37,6 +39,7 @@ _REF_ID_COLS = ("ref_id",)
 _CAS_LIKE = re.compile(r"^\d{2,7}-\d{2}-\d$")
 _KEGG_CPD = re.compile(r"^C\d{5}$")
 _KEGG_MAP = re.compile(r"^(?:path:)?(map|ko|[a-z]{3,4})(\d{5})$")
+_LEGACY_PATHWAY_RESULT_NAMES = ("kegg_compound_enrich.csv", "enrichment_results.csv")
 
 
 def _key(name: str) -> str:
@@ -70,6 +73,9 @@ def _text(value: Any) -> str:
 
 
 def _iter_files(root: Path):
+    from agent_c.compat.active_artifacts import current_artifact_filter
+
+    is_current = current_artifact_filter(root)
     stack = [(root, 0)]
     while stack:
         current, depth = stack.pop()
@@ -81,7 +87,7 @@ def _iter_files(root: Path):
             if entry.is_dir():
                 if depth < _MAX_DEPTH and entry.name not in _SKIP_DIRS and not entry.name.startswith("."):
                     stack.append((entry, depth + 1))
-            elif entry.is_file():
+            elif entry.is_file() and is_current(entry):
                 yield entry
 
 
@@ -99,6 +105,78 @@ def find_result_file(root: Path, names: tuple[str, ...]) -> Path | None:
     return sorted(hits, key=lambda p: (order[p.name], *_rank_path(root, p)))[0]
 
 
+def _result_files(root: Path, names: tuple[str, ...]) -> list[Path]:
+    order = {name: i for i, name in enumerate(names)}
+    return sorted(
+        (path for path in _iter_files(root) if path.name in order),
+        key=lambda path: (order[path.name], *_rank_path(root, path)),
+    )
+
+
+def _artifact_details(root: Path, path: Path) -> dict[str, str]:
+    try:
+        manifest = json.loads((root / "artifact_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    resolved = path.resolve()
+    for record in manifest.get("artifacts", []):
+        output_dir = record.get("output_dir")
+        if not output_dir:
+            continue
+        directory = Path(output_dir).resolve()
+        if directory == resolved.parent or directory in resolved.parents:
+            return {
+                key: str(record[key]) for key in ("contrast_id", "attempt_id")
+                if record.get(key)
+            }
+    return {}
+
+
+def _pathway_method(name: str) -> str:
+    if name in _LEGACY_PATHWAY_RESULT_NAMES:
+        return "kegg_compound_ora"
+    if name == "enrichment_analysis_mummichog_result.csv":
+        return "mummichog"
+    if name.startswith("pathway_analysis_"):
+        return name.removeprefix("pathway_analysis_").removesuffix("_result.csv") + "_ora"
+    if name.startswith("enrichment_analysis_"):
+        return name.removeprefix("enrichment_analysis_").removesuffix("_result.csv")
+    return "pathway_enrichment"
+
+
+def _pathway_outcome(path: Path, dataframe) -> dict[str, Any]:
+    summary = path.with_name(path.name.replace("_result.csv", "_summary.txt"))
+    try:
+        text = summary.read_text(encoding="utf-8", errors="replace") if summary.is_file() else ""
+    except OSError:
+        text = ""
+    normalized = text.casefold()
+    if dataframe is not None and not dataframe.empty:
+        status = "present"
+        reason = ""
+    elif any(token in normalized for token in ("未找到", "不可用", "not found", "missing resource")):
+        status = "blocked"
+        reason = next((line.split(":", 1)[-1].strip(" #") for line in text.splitlines()
+                       if any(token in line.casefold() for token in ("原因:", "reason:"))), "资源或条件不可用")
+    elif "无显著通路" in text or "no significant" in normalized:
+        status = "no_hits"
+        reason = "没有显著通路结果"
+    elif text:
+        status = "no_hits"
+        reason = next((line.split(":", 1)[-1].strip(" #") for line in text.splitlines()
+                       if any(token in line.casefold() for token in ("原因:", "reason:", "note:"))), "未报告通路结果")
+    else:
+        status = "unverified"
+        reason = "空结果表缺少可核对的摘要"
+    return {
+        "method": _pathway_method(path.name),
+        "source": str(path),
+        "summary_source": str(summary) if summary.is_file() else "",
+        "status": status,
+        "reason": reason,
+    }
+
+
 def _rel(root: Path, path: Path | None) -> str:
     if path is None:
         return ""
@@ -114,7 +192,8 @@ def _read_csv(path: Path | None):
     try:
         import pandas as pd
 
-        return pd.read_csv(path)
+        # Identifiers may be zero-padded; scientific values use _num below.
+        return pd.read_csv(path, dtype=str)
     except Exception:
         return None
 
@@ -225,11 +304,17 @@ _CATEGORY_LABEL = {
 # ---------------------------------------------------------------- statistics
 def _parse_summary(root: Path) -> dict[str, Any]:
     info: dict[str, Any] = {}
-    for path in _iter_files(root):
-        if not path.name.endswith(".txt"):
-            continue
-        if not ("summary" in path.name or path.name == "experimental_design_note.txt"):
-            continue
+    paths = [path for path in _iter_files(root)
+             if path.name.endswith(".txt")
+             and ("summary" in path.name or path.name == "experimental_design_note.txt")]
+    statistical = [path for path in paths if (
+        path.name.startswith("statistical_analysis_") and path.name.endswith("_summary.txt")
+        or path.name == "differential_summary.txt"
+    )]
+    if len(statistical) > 1:
+        return {"summary_status": "ambiguous", "summary_sources": [_rel(root, path) for path in statistical]}
+    relevant = statistical + [path for path in paths if path.name == "experimental_design_note.txt"]
+    for path in relevant:
         try:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
@@ -298,14 +383,25 @@ def _group_means(root: Path, metadata_csv) -> tuple[dict[str, dict[str, float]],
     return out, _rel(root, path)
 
 
-def _load_stats(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
+def _load_stats(root: Path) -> tuple[dict[str, dict[str, Any]], list[str], dict[str, str]]:
     stats: dict[str, dict[str, Any]] = {}
     sources: list[str] = []
-    for names in (
-        ("differential_feature_table.csv", "differential_metabolites.csv", "volcano_results.csv"),
-        ("vip_scores.csv",),
-    ):
-        path = find_result_file(root, names)
+    candidates = []
+    for path in _result_files(root, FULL_STATISTICS_NAMES):
+        try:
+            validate_result_table(path, "statistics")
+        except (OSError, ValueError):
+            continue
+        candidates.append(path)
+    if len(candidates) > 1:
+        return {}, [], {
+            "status": "ambiguous",
+            "reason": "当前结果中有多份全量统计表；请按工具或比较分别查看，不能任取一份",
+        }
+    full_path = candidates[0] if candidates else None
+    for path in (full_path, find_result_file(root, ("vip_scores.csv",))):
+        if path is None:
+            continue
         df = _read_csv(path)
         if df is None or df.empty:
             continue
@@ -326,7 +422,11 @@ def _load_stats(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
             for key, col in (("vip", vip), ("log2fc", fc), ("pvalue", pv), ("padj", padj), ("mz", mz), ("rt", rt)):
                 if col and rec.get(key) is None:
                     rec[key] = _num(row[col])
-    return stats, sources
+    return stats, sources, {
+        "status": "present" if full_path is not None else "absent",
+        "source": _rel(root, full_path) if full_path is not None else "",
+        "reason": "" if full_path is not None else "未找到有效的全量统计表；筛选子集不会作为全量背景",
+    }
 
 
 # ---------------------------------------------------------------- annotation
@@ -390,6 +490,8 @@ def load_annotations(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
     sources: list[str] = []
     audit = _candidate_audit_status(root)
     for path in _annotation_candidates(root):
+        if path.name in {"result_candidates_long.csv", "result_conflicts.csv"}:
+            continue
         df = _read_csv(path)
         if df is None or df.empty:
             continue
@@ -437,6 +539,50 @@ def load_annotations(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
             used = True
         if used:
             sources.append(_rel(root, path))
+    # Consensus rows carry independent identities, scores and MSI evidence.
+    # A selected legacy annotation must not conceal their unresolved conflict.
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    conflicts: dict[str, list[dict[str, Any]]] = {}
+    for path in _result_files(root, ("result_candidates_long.csv", "result_conflicts.csv")):
+        frame = _read_csv(path)
+        if frame is None or "feature_id" not in frame.columns:
+            continue
+        source = _rel(root, path)
+        details = _artifact_details(root, path)
+        for _, row in frame.iterrows():
+            fid = _text(row["feature_id"])
+            if not fid:
+                continue
+            evidence = {str(key): _text(value) for key, value in row.items()}
+            record = {"evidence": evidence, "source": source, **details}
+            target = grouped if path.name == "result_candidates_long.csv" else conflicts
+            target.setdefault(fid, []).append(record)
+        if not frame.empty:
+            sources.append(source)
+    for fid, candidates in grouped.items():
+        def evidence_group(record):
+            return (record["evidence"].get("feature_namespace", ""),
+                    record.get("contrast_id", ""), record.get("attempt_id", ""),
+                    str(Path(record["source"]).parent))
+
+        for candidate in candidates:
+            candidate["conflicts"] = [conflict for conflict in conflicts.get(fid, [])
+                                      if evidence_group(conflict) == evidence_group(candidate)]
+        evidence = candidates[0]["evidence"]
+        ambiguous = len(candidates) > 1 or bool(conflicts.get(fid))
+        names = list(evidence)
+        name_col = _pick(names, _NAME_COLS)
+        name = evidence.get(name_col, "") if not ambiguous else ""
+        kegg = evidence.get(_pick(names, _KEGG_COLS), "") if not ambiguous else ""
+        annotations[fid] = {
+            "feature_id": fid, "name": name, "searchable": not ambiguous and _usable_name(name, ""),
+            "inchikey": evidence.get(_pick(names, _INCHIKEY_COLS), "") if not ambiguous else "",
+            "kegg_id": kegg if _KEGG_CPD.match(kegg) else "",
+            "formula": evidence.get(_pick(names, _FORMULA_COLS), "") if not ambiguous else "",
+            "score": None, "source": candidates[0]["source"],
+            "status": "conflicting_candidates" if conflicts.get(fid) else "multiple_candidates" if ambiguous else "unverified_consensus_candidate",
+            "candidates": candidates, "conflicts": conflicts.get(fid, []),
+        }
     kegg_names = kegg_compound_names()
     for rec in annotations.values():
         if not rec["name"] and rec["kegg_id"]:
@@ -454,53 +600,141 @@ def load_enrichment(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
     rows: list[dict[str, Any]] = []
     sources: list[str] = []
     names = kegg_pathway_names()
-    kegg = find_result_file(root, ("kegg_compound_enrich.csv", "enrichment_results.csv"))
-    df = _read_csv(kegg)
-    if df is not None and not df.empty:
+    result_names = tuple(dict.fromkeys((*PATHWAY_RESULT_NAMES, *_LEGACY_PATHWAY_RESULT_NAMES)))
+    for result_path in _result_files(root, result_names):
+        df = _read_csv(result_path)
+        rel = _rel(root, result_path)
+        sources.append(rel)
+        if df is None:
+            continue
         cols = list(df.columns)
-        idc = _pick(cols, ("ID", "pathway", "pathway_id"))
+        idc = _pick(cols, ("ID", "pathway", "pathway_id", "Description", "pathway_name", "name"))
         desc = _pick(cols, ("Description", "pathway_name", "name"))
-        pv = _pick(cols, ("pvalue", "p_value"))
-        padj = _pick(cols, ("p.adjust", "padj", "fdr", "qvalue"))
-        hits = _pick(cols, ("geneID", "compounds", "hits"))
+        pv = _pick(cols, ("pvalue", "p_value", "pval", "p-value", "Raw p", "raw_p"))
+        padj = _pick(cols, ("p.adjust", "padj", "fdr", "qvalue", "adjusted_pvalue", "holm_p"))
+        hits = _pick(cols, ("geneID", "compounds", "hits", "overlap_empirical_compounds"))
         ratio = _pick(cols, ("GeneRatio", "overlap_ratio"))
-        for _, row in df.iterrows():
-            pid = normalize_pathway_id(_text(row[idc]) if idc else _text(row[desc]))
-            label = _text(row[desc]) if desc else ""
+        feature_hits = _pick(cols, ("overlap_features", "features"))
+        outcome = _pathway_outcome(result_path, df)
+        details = _artifact_details(root, result_path)
+        for _, record in df.iterrows():
+            pid = normalize_pathway_id(_text(record[idc]) if idc else "")
+            if not pid:
+                continue
+            label = _text(record[desc]) if desc else ""
             if not label or label == pid or _KEGG_MAP.match(label):
                 label = names.get(pid, "")
+            if hits:
+                compounds = [value for value in re.split(r"[/;,\s]+", _text(record[hits])) if value]
+            else:
+                compounds = []
+            ratio_value = _text(record[ratio]) if ratio else ""
+            if not ratio_value and "overlap_size" in cols and "pathway_size" in cols:
+                ratio_value = f"{_text(record['overlap_size'])}/{_text(record['pathway_size'])}"
             rows.append({
                 "pathway_id": pid,
                 "name": label,
-                "pvalue": _num(row[pv]) if pv else None,
-                "padj": _num(row[padj]) if padj else None,
-                "ratio": _text(row[ratio]) if ratio else "",
-                "compounds": [c for c in re.split(r"[/;,\s]+", _text(row[hits])) if c] if hits else [],
-                "features": [],
-                "method": "kegg_compound_ora",
-                "source": _rel(root, kegg),
+                "pvalue": _num(record[pv]) if pv else None,
+                "padj": _num(record[padj]) if padj else None,
+                "ratio": ratio_value,
+                "compounds": compounds,
+                "features": [value for value in re.split(r"[/;,\s]+", _text(record[feature_hits])) if value]
+                if feature_hits else [],
+                "method": outcome["method"],
+                "source": rel,
+                "contrast_id": details.get("contrast_id", ""),
+                "attempt_id": details.get("attempt_id", ""),
             })
-        sources.append(_rel(root, kegg))
-    mum = find_result_file(root, ("enrichment_analysis_mummichog_result.csv",))
-    df = _read_csv(mum)
-    if df is not None and not df.empty:
-        cols = list(df.columns)
-        idc = _pick(cols, ("pathway", "pathway_id", "ID"))
-        for _, row in df.iterrows():
-            pid = normalize_pathway_id(_text(row[idc]))
-            rows.append({
-                "pathway_id": pid,
-                "name": names.get(pid, ""),
-                "pvalue": _num(row.get("pvalue")),
-                "padj": _num(row.get("padj")),
-                "ratio": f"{_text(row.get('overlap_size'))}/{_text(row.get('pathway_size'))}",
-                "compounds": [c for c in _text(row.get("overlap_empirical_compounds")).split(";") if c],
-                "features": [c for c in _text(row.get("overlap_features")).split(";") if c],
-                "method": "mummichog",
-                "source": _rel(root, mum),
-            })
-        sources.append(_rel(root, mum))
     return rows, sources
+
+
+def load_pathway_graphs(root: Path) -> list[dict[str, Any]]:
+    """Read current graph results separately from enrichment significance."""
+    names = ("pathway_topology_result.csv", "pathway_network_result.csv")
+    current = set(_iter_files(root))
+    graphs = []
+    numeric = {"impact", "mapping_coverage", "input_unique_features", "input_unique_compounds",
+               "mapped_unique_compounds", "hit_unique_compounds", "hit_mapped_compounds"}
+    identity = ("role", "method", "status", "species", "pathway_id", "release",
+                "centrality_definition", "impact_status", "archive_sha256", "member_sha256")
+    for path in _result_files(root, names):
+        role = path.name.removesuffix("_result.csv")
+        audit_path = path.with_name(role + "_audit.json")
+        graph = {"role": role, "source": _rel(root, path),
+                 "audit_source": _rel(root, audit_path), **_artifact_details(root, path),
+                 "status": "unverified", "impact": None, "flux_inference": False}
+        try:
+            frame = _read_csv(path)
+            if frame is None or len(frame) != 1:
+                raise ValueError("Graph result must contain exactly one pathway row")
+            row = frame.iloc[0]
+            if audit_path not in current:
+                raise ValueError("Current graph audit is missing")
+            audit = json.loads(audit_path.read_text(encoding="utf-8"))
+            if not isinstance(audit, dict):
+                raise ValueError("Graph audit is not an object")
+            for key in (*identity, *sorted(numeric)):
+                if key not in frame.columns or key not in audit:
+                    raise ValueError(f"Graph evidence missing {key}")
+                if key in numeric:
+                    actual, expected = _num(row[key]), _num(audit[key])
+                    equal = actual is expected if actual is None or expected is None else math.isclose(
+                        actual, expected, rel_tol=1e-12, abs_tol=1e-15)
+                else:
+                    equal = _text(row[key]) == _text(audit[key])
+                if not equal:
+                    raise ValueError(f"Graph CSV/audit disagree on {key}")
+            if audit["role"] != role or audit["status"] not in {"computed", "no_hit", "undefined_impact"}:
+                raise ValueError("Unsupported graph role or status")
+            if audit.get("flux_inference") is not False or audit.get("pvalue_computed") is not False:
+                raise ValueError("Graph evidence must declare its flux/significance boundaries")
+            if not all(re.fullmatch(r"[a-f0-9]{64}", str(audit[key]))
+                       for key in ("archive_sha256", "member_sha256")):
+                raise ValueError("Graph resource digests are missing or invalid")
+            impact = _num(audit["impact"])
+            if audit["impact_status"] == "computed":
+                if role != "pathway_topology" or impact is None or not 0 <= impact <= 1:
+                    raise ValueError("Invalid topology impact")
+            elif impact is not None:
+                raise ValueError("Undefined or network impact must remain absent")
+            graph.update({key: audit[key] for key in identity})
+            graph.update({key: _num(audit[key]) for key in numeric})
+            graph.update({key: audit.get(key) for key in (
+                "direction_semantics", "projection", "impact_definition", "resource_id",
+                "license", "source_url", "manifest_readiness")})
+            graph["reason"] = ""
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            graph.update(status="unverified", impact=None, reason=str(exc))
+        graphs.append(graph)
+    return graphs
+
+
+def pathway_graph_text(graph: dict[str, Any]) -> str:
+    """A citable graph observation with its scientific interpretation boundary."""
+    text = (f"比较 {graph.get('contrast_id') or '未声明'}；"
+            f"{graph.get('pathway_id') or '未核验通路'}；"
+            f"{graph.get('method') or graph['role']}；状态 {graph['status']}")
+    if graph["status"] == "unverified":
+        return text + f"；{graph.get('reason', '')}；不提供已核验 impact 或生物学结论。"
+    return (text + f"；impact {_fmt(graph.get('impact'))}（{graph.get('impact_status')}）"
+            f"；centrality {graph.get('centrality_definition') or '未计算'}"
+            f"；映射比例 {_fmt(graph.get('mapping_coverage'))}"
+            f"；{graph.get('species')}，release {graph.get('release')}"
+            f"；模型反应方向不能推断样本 flux；未计算富集显著性。")
+
+
+def load_enrichment_outcomes(root: Path) -> list[dict[str, Any]]:
+    """Report each current enrichment result's recorded state without inferring from an empty CSV."""
+    outcomes = []
+    result_names = tuple(dict.fromkeys((*PATHWAY_RESULT_NAMES, *_LEGACY_PATHWAY_RESULT_NAMES)))
+    for path in _result_files(root, result_names):
+        df = _read_csv(path)
+        outcome = _pathway_outcome(path, df)
+        outcome.update(_artifact_details(root, path))
+        outcome["source"] = _rel(root, path)
+        outcome["summary_source"] = _rel(root, Path(outcome["summary_source"])) if outcome["summary_source"] else ""
+        outcomes.append(outcome)
+    return outcomes
 
 
 # ---------------------------------------------------------------- receipt
@@ -549,10 +783,12 @@ def build_bio_targets(
     root = Path(results_dir)
     summary = _parse_summary(root)
     contrast = summary.get("contrast")
-    stats, stat_sources = _load_stats(root)
+    stats, stat_sources, statistics_status = _load_stats(root)
     means, means_source = _group_means(root, metadata_csv)
     annotations, ann_sources = load_annotations(root)
     pathways, enr_sources = load_enrichment(root)
+    enrichment_outcomes = load_enrichment_outcomes(root)
+    pathway_graphs = load_pathway_graphs(root)
     cpd_paths = kegg_compound_pathways()
     path_names = kegg_pathway_names()
 
@@ -626,7 +862,7 @@ def build_bio_targets(
         parts = [f"{fid}"]
         if rec.get("mz") is not None:
             parts.append(f"m/z {_fmt(rec['mz'], 4)}")
-        label = ann["name"] or ann["kegg_id"]
+        label = ann["name"] or ann["kegg_id"] or "多项候选（详见独立候选证据）"
         if ann["name"] and ann["kegg_id"]:
             label = f"{ann['name']}（KEGG {ann['kegg_id']}）"
         bits = [f"注释候选 {label}（{status_label}"
@@ -646,6 +882,22 @@ def build_bio_targets(
             "kegg_pathways": kegg_paths[:15],
             "result_ref": rid,
         })
+        for candidate in ann.get("candidates") or []:
+            evidence = candidate["evidence"]
+            label = evidence.get("compound_name") or evidence.get("inchikey") or "未命名候选"
+            msi = {key: value for key, value in evidence.items() if _key(key) in {"msi", "msi_level", "msi_status"}}
+            candidate["result_ref"] = add(
+                "annotation_candidate",
+                f"特征 {fid}；比较 {candidate.get('contrast_id') or '未声明'}；"
+                f"候选 {label}；工具 {evidence.get('tool', '未声明')}；"
+                f"原始 MSI {json.dumps(msi, ensure_ascii=False)}；"
+                f"冲突记录 {len(candidate.get('conflicts') or [])}；各工具分数单独保留，MSI 未重新升级。"
+                f"原始证据 {json.dumps(evidence, ensure_ascii=False)}",
+                candidate["source"], feature_id=fid,
+                feature_namespace=evidence.get("feature_namespace", ""),
+                contrast_id=candidate.get("contrast_id", ""),
+                attempt_id=candidate.get("attempt_id", ""),
+            )
 
     entities: list[dict[str, Any]] = []
     by_name: dict[str, dict[str, Any]] = {}
@@ -688,8 +940,22 @@ def build_bio_targets(
     def _sig(p: dict[str, Any]) -> float:
         return p["padj"] if p.get("padj") is not None else (p.get("pvalue") if p.get("pvalue") is not None else 1.0)
 
-    pathways_sorted = sorted(pathways, key=_sig)
-    picked = [p for p in pathways_sorted if _sig(p) < 0.05][:MAX_PATHWAYS * 2]
+    grouped_pathways: dict[str, list[dict[str, Any]]] = {}
+    for pathway in pathways:
+        group = pathway.get("contrast_id") or str(Path(pathway["source"]).parent)
+        grouped_pathways.setdefault(group, []).append(pathway)
+    picked = []
+    pathway_comparisons = []
+    for group, records in grouped_pathways.items():
+        selected = [p for p in sorted(records, key=_sig) if _sig(p) < 0.05][:MAX_PATHWAYS * 2]
+        picked.extend(selected)
+        pathway_comparisons.append({
+            "contrast_id": records[0].get("contrast_id", ""),
+            "result_group": group,
+            "pathways_total": len(records),
+            "selected_pathways": len(selected),
+            "methods": sorted({p["method"] for p in records}),
+        })
     for p in picked:
         p["category"] = pathway_category(p["pathway_id"])
         label = p["name"] or "（通路名缺失）"
@@ -699,12 +965,14 @@ def build_bio_targets(
             cpd_label.append(f"{c} {names[0]}" if names else c)
         p["result_ref"] = add(
             "pathway",
-            f"{p['pathway_id']} {label}［{_CATEGORY_LABEL.get(p['category'], p['category'])}］：命中 {p['ratio'] or len(p['compounds'])}，"
+            (f"比较 {p['contrast_id']}；" if p.get("contrast_id") else "")
+            + f"{p['pathway_id']} {label}［{_CATEGORY_LABEL.get(p['category'], p['category'])}］：命中 {p['ratio'] or len(p['compounds'])}，"
             f"p {_fmt(p.get('pvalue'))}，校正 p {_fmt(p.get('padj'))}（{p['method']}）"
             + (f"；命中化合物 {', '.join(cpd_label)}" if cpd_label else ""),
             p["source"],
             pathway_id=p["pathway_id"],
             category=p["category"],
+            contrast_id=p.get("contrast_id", ""),
         )
         p["kind"] = "pathway"
     metabolic = [p for p in picked if p["category"] == "metabolism"][:MAX_PATHWAYS]
@@ -721,6 +989,11 @@ def build_bio_targets(
                 "status": "enrichment",
             })
 
+    for graph in pathway_graphs:
+        graph["result_ref"] = add("pathway_graph", pathway_graph_text(graph), graph["source"],
+                                  audit_source=graph["audit_source"],
+                                  contrast_id=graph.get("contrast_id", ""))
+
     stages = _stage_status(root)
     identity_status = "annotated" if any(e["kind"] == "compound" for e in entities) else "no_identity"
     gap = None
@@ -730,11 +1003,14 @@ def build_bio_targets(
         missing = []
         if not annotations:
             missing.append("MS2 谱库匹配（化合物身份）")
-        if not pathways:
-            missing.append("KEGG 化合物富集或 mummichog 通路分析")
+        if not pathways and not enrichment_outcomes:
+            missing.append("通路富集分析")
+        elif not pathways and any(item["status"] == "blocked" for item in enrichment_outcomes):
+            missing.append("通路分析因数据或资源条件受阻")
         gap = {
             "reason": "结果目录中没有可用的化合物注释" if not annotations else "注释候选均不可用于检索（名称缺失或为编号）",
             "missing_analyses": missing,
+            "pathway_outcomes": enrichment_outcomes,
             "b_stages": relevant,
             "annotations_seen": len(annotations),
         }
@@ -749,10 +1025,16 @@ def build_bio_targets(
         "entities": entities,
         "pathways": picked,
         "pathways_total": len(pathways),
+        "pathway_comparisons": pathway_comparisons,
+        "statistics_status": statistics_status,
+        "enrichment_outcomes": enrichment_outcomes,
+        "pathway_graphs": pathway_graphs,
         "result_facts": facts,
         "identity_gap": gap,
         "stats_sources": stat_sources,
         "annotation_sources": ann_sources,
+        "annotation_candidates": [candidate for ann in annotations.values() for candidate in ann.get("candidates", [])],
+        "annotation_conflicts": [conflict for ann in annotations.values() for conflict in ann.get("conflicts", [])],
         "enrichment_sources": enr_sources,
         "kegg_tables": {
             "pathway_names": len(path_names),
@@ -763,4 +1045,5 @@ def build_bio_targets(
 
 
 __all__ = ["build_bio_targets", "find_result_file", "kegg_pathway_names", "kegg_compound_names",
-           "kegg_compound_pathways", "load_annotations", "load_enrichment"]
+           "kegg_compound_pathways", "load_annotations", "load_enrichment", "load_enrichment_outcomes",
+           "load_pathway_graphs", "pathway_graph_text"]

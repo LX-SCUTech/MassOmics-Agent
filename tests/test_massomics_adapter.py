@@ -325,6 +325,46 @@ def test_executor_publishes_then_resolves_artifact(tmp_path):
     assert {item["logical_name"] for item in result.artifact_manifest["artifacts"]} >= {
         "features", "imputed"
     }
+    assert [stage.extra["module"] for stage in stages] == [
+        "01_ms_preprocessing", "02_pre_statistics",
+    ]
+    records = {item["logical_name"]: item for item in result.artifact_manifest["artifacts"]}
+    assert records["features"]["module"] == "01_ms_preprocessing"
+    assert records["imputed"]["module"] == "02_pre_statistics"
+    assert [item["module"] for item in result.stage_output_dirs] == [
+        "01_ms_preprocessing", "02_pre_statistics",
+    ]
+    assert result.artifact_manifest["schema_version"] == 3
+
+
+def test_adapter_rejects_module_selection_errors_before_tool_execution():
+    document = {"goal": "g", "tool_selection_version": 1, "steps": [{
+        "step_number": 1, "stage": "feature_detection", "mode": "comparison",
+        "tools": ["XCMS-Centwave", "KPIC"], "output_filename": "features",
+    }]}
+    with pytest.raises(ValueError, match="最多选择一个"):
+        adapt_massomics_plan(document, data_path="/input/raw", registry={})
+
+
+def test_adapter_keeps_catalog_submodule_and_checks_declared_module():
+    from plan.tool_decisions import refresh_tool_decisions
+
+    step = {"step_number": 1, "stage": "statistical_analysis",
+            "module": "03_statistics", "tools": ["statistics_unsupervised_pca"],
+            "output_filename": "statistics"}
+    document = {"goal": "g", "tool_selection_version": 1, "steps": [step]}
+    refresh_tool_decisions(document)
+    decision = document["method_trace"]["tool_decisions"][0]
+    decision.update(decision_reason="Test fixture selects PCA for unsupervised exploration",
+                    evidence_sufficiency="sufficient")
+    stages = adapt_massomics_plan(document,
+                                 data_path="/input/features.csv",
+                                 registry=_registry("statistics_unsupervised_pca"))
+    assert stages[0].extra["module"] == "03_statistics"
+    assert stages[0].extra["submodule"] == "unsupervised"
+    step["module"] = "04_identification"
+    with pytest.raises(ValueError, match="声明模块"):
+        adapt_massomics_plan(document, data_path="/input/features.csv", registry={})
 
 
 def test_plot_specs_are_normalized_and_require_chart_fields():

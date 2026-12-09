@@ -53,9 +53,9 @@ def _plan_interpretation_fallback(fig: dict[str, Any], *, zh: bool) -> dict[str,
         "对应分析方案中该图的研究问题。" if zh else "Addresses the figure role in the analysis plan."
     )
     caveats = (
-        "本节依据分析方案撰写，未启用 AI 图意解读；不把方案预期观察写成已证实结论。"
+        "本节依据分析方案撰写，未生成 AI 图意解读；不把方案预期观察写成已证实结论。分组分离或相关不等于机制，也不能据此确定因果。"
         if zh
-        else "Plan-based notes only; planned observations are not stated as confirmed findings."
+        else "Plan-based notes only; no AI interpretation was generated. Planned observations are not confirmed findings. Separation or correlation does not establish mechanism or causation."
     )
     return {
         "what_it_shows": what,
@@ -128,11 +128,17 @@ def build_ecb_blocks(
             "markdown": format_vision_markdown(vision, zh=zh).strip(),
         }
     else:
-        if not insights_enabled:
+        if vision.get("error"):
             reason = (
-                "未启用 AI 深度解读（use_llm=False），读图观察未运行。"
+                f"读图观察失败：{vision.get('error')}"
                 if zh
-                else "AI insights disabled (use_llm=False); visual observation was not run."
+                else f"Visual observation failed: {vision.get('error')}"
+            )
+        elif not insights_enabled:
+            reason = (
+                "AI 深度解读已关闭，本次未请求读图观察。"
+                if zh
+                else "AI insights are disabled; visual observation was not requested for this run."
             )
         elif not vision_enabled():
             reason = (
@@ -140,12 +146,11 @@ def build_ecb_blocks(
                 if zh
                 else "Visual observation disabled (MASSAGENT_FIGURE_VISION=0)."
             )
-        elif vision.get("error"):
-            reason = (
-                f"读图观察失败：{vision.get('error')}"
-                if zh
-                else f"Visual observation failed: {vision.get('error')}"
-            )
+        elif vision.get("skipped"):
+            detail = str(vision.get("reason") or "").strip()
+            reason = ("读图观察已跳过" if zh else "Visual observation was skipped")
+            if detail:
+                reason += f": {detail}"
         else:
             reason = (
                 "读图观察未产生有效描述。"

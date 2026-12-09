@@ -16,6 +16,11 @@ metadata:
 
 # metaX：代谢组数据处理软件（2017）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`metax`
 > 版本（文中）：R 包 metaX + 网页 http://metax.genomics.cn/；本文未写死小版本号
@@ -117,7 +122,7 @@ MCP 的 `log2fc_threshold=0.58` 对应 log2(1.5)≈0.585。本文写的是**线�
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`statistical_analysis_metax`（`statistical_analysis_metax_impl`）。仓库实现是 Python 近似 `peakStat`，不是安装官方 R 包。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`statistical_analysis_metax`（`statistical_analysis_metax_impl`）。仓库实现是 Python 近似 `peakStat`，不是安装官方 R 包。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -143,7 +148,7 @@ Agent B 工具：`statistical_analysis_metax`（`statistical_analysis_metax_impl
 - 来源定位：Pre-processing; Removal of outliers; Normalization; Statistical analysis; Table2。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/wen-2017-metax.xml`；SHA-256 `c844a0d80af0efa2dbdafb1a97b3dd921cbd40f64342d762fb7313717983e1a2`（primary_article）。
 - 仍缺：本地Python统计组件并非官方R metaX全平台；预处理/缩放未由statistical_analysis_metax全部实现。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`statistical_analysis_metax`（`input_dir`,`output_dir`,`metadata_csv`,`ncomp_pca`,`ncomp_plsda`,`test_method`,`vip_threshold`,`pvalue_threshold`,`padj_threshold`,`log2fc_threshold`,`use_fdr`,`seed`,`ratio_pairs`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`statistical_analysis_metax`（`input_dir`,`output_dir`,`metadata_csv`,`ncomp_pca`,`ncomp_plsda`,`test_method`,`vip_threshold`,`pvalue_threshold`,`padj_threshold`,`log2fc_threshold`,`use_fdr`,`seed`,`ratio_pairs`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

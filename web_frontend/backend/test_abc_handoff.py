@@ -285,12 +285,12 @@ class OutputLayoutTest(unittest.TestCase):
 
         self.assertEqual(tool_folder_name("CAMERA"), "CAMERA")
         self.assertEqual(
-            tool_folder_name("", mcp_tool="statistical_analysis_mixomics"),
-            "mixOmics",
+            tool_folder_name("", mcp_tool="statistics_unsupervised_pca"),
+            "statistics_unsupervised_pca",
         )
-        path = Path(canonical_output_dir("/tmp/会话", "mixOmics"))
+        path = Path(canonical_output_dir("/tmp/会话", "statistics_unsupervised_pca"))
         self.assertEqual(path.name, "结果")
-        self.assertEqual(path.parent.name, "mixOmics")
+        self.assertEqual(path.parent.name, "statistics_unsupervised_pca")
 
     def test_adopt_moves_legacy_category_dir(self) -> None:
         from web_frontend.backend.agent_b.artifact_bridge import adopt_legacy_output_dir

@@ -21,6 +21,12 @@ FAKE_REG = {
         "params": {"input_dir": {}, "output_dir": {}, "polarity": {}},
         "defaults": {},
     },
+    "ms_preprocessing_xcms": {
+        "name": "ms_preprocessing_xcms",
+        "category": "data_preprocessing",
+        "params": {"input_dir": {}, "output_dir": {}, "parameters": {}},
+        "defaults": {},
+    },
     "peak_alignment_xcms_loess": {
         "name": "peak_alignment_xcms_loess",
         "category": "peak_alignment",
@@ -165,11 +171,13 @@ class TestParams:
     def test_reviewed_invalid_type_fails_without_default_substitution(self):
         from src.tool_registry import get_tool_registry
 
-        stage = _stage(tool="data_preprocessing_xcms",
-                       parameters={"snthresh": "not-a-number"}, tool_selection_version=1)
-        with pytest.raises(ValueError, match="Reviewed tool parameter.*snthresh"):
+        # Current B exposes metadata_csv as a top-level string argument on PLS-DA.
+        # A wrong type must be rejected before any default or coercion is applied.
+        stage = _stage(tool="statistics_supervised_pls_da",
+                       parameters={"metadata_csv": 42}, tool_selection_version=1)
+        with pytest.raises(ValueError, match="Reviewed tool parameter.*metadata_csv"):
             validate_stage(stage, registry=get_tool_registry())
-        assert stage.parameters["snthresh"] == "not-a-number"
+        assert stage.parameters["metadata_csv"] == 42
 
     @pytest.mark.parametrize("tool", [
         "library_match_cosine", "library_match_jaccard", "library_match_spectral_entropy",
@@ -282,9 +290,9 @@ class TestDependency:
 
 class TestOutputDir:
     def test_canonical_path(self):
-        st = _stage(tool="data_preprocessing_xcms", parameters={"output_dir": "/tmp/old"})
+        st = _stage(tool="ms_preprocessing_xcms", parameters={"output_dir": "/tmp/old"})
         vs = validate_stage(st, registry=FAKE_REG, run_output_dir="/run/123")
-        assert vs.output_dir == os.path.join("/run/123", "XCMS-Centwave", "结果")
+        assert vs.output_dir == os.path.join("/run/123", "ms_preprocessing_xcms", "结果")
         assert vs.parameters["output_dir"] == vs.output_dir
         assert any("规范化" in w for w in vs.warnings)
 

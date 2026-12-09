@@ -90,4 +90,60 @@ def test_deepseek_thinking_options_are_sent_and_audited(monkeypatch):
     assert planner._chat_json('test') == {'ok': True}
     assert calls[0]['extra_body'] == options
     assert planner.prompt_audit[0]['request_parameters']['extra_body'] == options
-    assert 'max_tokens' not in calls[0]
+    assert calls[0]['max_tokens'] == cfg.MOA_PLANNING_MAX_TOKENS
+
+
+def test_env_configured_planner_sends_gateway_session_header(monkeypatch):
+    calls = []
+    monkeypatch.setattr('plan.planner.OpenAI', lambda **kwargs: calls.append(kwargs) or SimpleNamespace())
+    monkeypatch.setattr(cfg, 'MOA_PLANNING_API_KEY', 'fixture-key')
+    monkeypatch.setattr(cfg, 'MOA_PLANNING_BASE_URL', 'https://opencode.ai/zen/go/v1')
+    monkeypatch.setattr(cfg, 'MOA_PLANNING_CONVERSATION_HEADER', None)
+    planner = Planner(SimpleNamespace())
+    assert calls[0]['default_headers'] == {'x-opencode-session': planner._planning_session_id}
+
+
+@pytest.mark.parametrize('client_module,class_name,sdk_name', [
+    ('src.llm_client', 'LLM_Client', 'OpenAI'),
+    ('web_frontend.backend.web_llm', 'WebLLMClient', 'ChatOpenAI'),
+])
+def test_streaming_clients_keep_distinct_gateway_sessions(monkeypatch, client_module, class_name, sdk_name):
+    import importlib
+    from uuid import UUID
+
+    module = importlib.import_module(client_module)
+    calls = []
+    monkeypatch.setattr(module, sdk_name, lambda **kwargs: calls.append(kwargs) or SimpleNamespace())
+    monkeypatch.setenv('LLM_API_KEY', 'fixture-key')
+    monkeypatch.setenv('LLM_BASE_URL', 'https://opencode.ai/zen/go/v1')
+    monkeypatch.setenv('LLM_MODEL_ID', 'deepseek-flash')
+    getattr(module, class_name)()
+    getattr(module, class_name)()
+    first = calls[0]['default_headers']['x-opencode-session']
+    second = calls[1]['default_headers']['x-opencode-session']
+    assert UUID(first) != UUID(second)
+
+
+@pytest.mark.parametrize('base_url', [
+    'https://api.deepseek.com', 'https://opencode.ai/zen/v1',
+    'https://opencode.ai/zen/gopher/v1', 'https://opencode.ai.example.com/zen/go/v1',
+    'http://opencode.ai/zen/go/v1',
+])
+def test_gateway_identity_is_not_sent_to_other_endpoints(base_url):
+    from src.llm_client import gateway_session_headers
+
+    assert gateway_session_headers(base_url) == {}
+
+
+def test_current_deepseek_planner_defaults_fit_real_complete_plan(monkeypatch):
+    monkeypatch.setattr(cfg, 'MOA_PLANNING_MODEL', 'deepseek-v4.1-flash')
+    monkeypatch.setattr(cfg, 'MOA_PLANNING_REQUEST_OPTIONS_BY_MODEL', {})
+    planner = object.__new__(Planner)
+    calls = []
+    def create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok":true}'))])
+    planner.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    assert planner._chat_json('test') == {'ok':True}
+    assert calls[0]['max_tokens'] == cfg.MOA_PLANNING_MAX_TOKENS
+    assert 'extra_body' not in calls[0]

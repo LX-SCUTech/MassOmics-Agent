@@ -196,7 +196,26 @@ def _same_parameter_value(tool: str, parameter: str, left, right) -> bool:
     return False
 
 
-def inject_skill_parameters(plan_dict: dict, skill_id: str, skill_text: str = "") -> dict:
+def inject_skill_parameters(plan_dict: dict, skill_id: str | list[str], skill_text: str = "",
+                            *, skill_texts: dict[str, str] | None = None) -> dict:
+    """Merge ordered Skills: primary choices win and supporting conflicts stay visible."""
+    skills = list(dict.fromkeys(skill_id if isinstance(skill_id, list) else [skill_id]))
+    skills = [skill for skill in skills if skill]
+    for position, skill in enumerate(skills):
+        text = skill_texts[skill] if skill_texts is not None else (skill_text if position == 0 else "")
+        if skill_texts is not None and not text:
+            raise ValueError(f"Skill {skill!r} has no admitted text")
+        _inject_one_skill_parameters(plan_dict, skill, text,
+                                     selected_skills=skills)
+    if skills:
+        trace = plan_dict.setdefault("method_trace", {})
+        trace["applied_skill"] = skills[0]
+        trace["applied_skills"] = skills
+    return plan_dict
+
+
+def _inject_one_skill_parameters(plan_dict: dict, skill_id: str, skill_text: str = "",
+                                 *, selected_skills: list[str] | None = None) -> dict:
     """Fill missing/default values and retain reasoned choices with visible deviations."""
     if not skill_text:
         from .skill_loader import load_skill_text
@@ -206,12 +225,22 @@ def inject_skill_parameters(plan_dict: dict, skill_id: str, skill_text: str = ""
     # Re-evaluate this skill after revisions; stale conflicts are not current facts.
     previous = trace.get("method_requirements", [])
     records = [item for item in previous if item.get("source") != skill_id]
-    decisions = {(item.get("tool"), item.get("parameter")): item for item in previous
+    decisions = {(item.get("tool"), item.get("parameter"), item.get("step_number")): item for item in previous
                  if item.get("source") == skill_id and item.get("decision_reason")}
 
+    requirements = []
     for requirement in parse_skill_requirements(skill_text):
+        if (requirement["parameter"] == "parameters"
+                and requirement["status"] == "supported"
+                and isinstance(requirement["requested_value"], dict)):
+            requirements.extend({**requirement, "parameter": f"parameters.{name}",
+                                 "requested_value": value}
+                                for name, value in requirement["requested_value"].items())
+        else:
+            requirements.append(requirement)
+    for requirement in requirements:
         base = {**requirement, "source": skill_id}
-        prior = decisions.get((requirement["tool"], requirement["parameter"]), {})
+        prior = decisions.get((requirement["tool"], requirement["parameter"], None), {})
         if prior.get("requested_value") == requirement["requested_value"]:
             for key in ("decision", "decision_reason"):
                 if key in prior:
@@ -231,32 +260,62 @@ def inject_skill_parameters(plan_dict: dict, skill_id: str, skill_text: str = ""
         if not steps:
             records.append({**base, "status": "not_planned", "reason": "该方法未入计划；保留智能体的工具选择，需说明替代或不适用依据"})
         for step in steps:
+            base = {**requirement, "source": skill_id}
+            prior = decisions.get((tool, param, step.get("step_number")), {})
+            if prior.get("requested_value") == value:
+                for key in ("decision", "decision_reason"):
+                    if key in prior:
+                        base[key] = prior[key]
             selected = _selected_tool_name(step, tool)
             from .type_repair import entry_names, find_entry
             catalog_entry = find_entry(step.get("stage", ""), selected or tool)
             evidence_tools = {tool, selected} | (entry_names(catalog_entry) if catalog_entry else set())
             params = step.setdefault("tool_parameters", {}).setdefault(selected, {})
             evidence = step.setdefault("parameter_evidence", [])
+            if param.startswith("parameters."):
+                nested = params.setdefault("parameters", {})
+                if not isinstance(nested, dict):
+                    records.append({**base, "step_number": step.get("step_number"),
+                                    "status": "deviation", "actual_value": nested,
+                                    "reason": "保留显式配置；parameters必须是对象，需规划智能体修订"})
+                    continue
+                # Keep evidence attached to each producer argument, so a supporting
+                # Skill cannot replace the primary Skill's entire parameter object.
+                expanded = []
+                for item in evidence:
+                    if (item.get("tool") in evidence_tools and item.get("parameter") == "parameters"
+                            and isinstance(item.get("value"), dict)):
+                        expanded.extend({**item, "parameter": f"parameters.{name}", "value": value}
+                                        for name, value in item["value"].items())
+                    else:
+                        expanded.append(item)
+                evidence[:] = expanded
+                params = nested
+                value_key = param.split(".", 1)[1]
+            else:
+                value_key = param
             matching = [e for e in evidence if e.get("tool") in evidence_tools and e.get("parameter") == param]
             # Unattributed existing values are also preserved: do not invent consent.
             default_only = bool(matching) and all(e.get("source_kind") == "tool_default" for e in matching)
             refreshed_skill = bool(matching) and all(
                 e.get("source_kind") == "skill" and e.get("source") == skill_id
-                and _same_parameter_value(tool, param, e.get("value"), params.get(param)) for e in matching
+                and _same_parameter_value(tool, param, e.get("value"), params.get(value_key)) for e in matching
             )
-            if param not in params or default_only or refreshed_skill:
-                params[param] = value
+            if value_key not in params or default_only or refreshed_skill:
+                params[value_key] = value
                 evidence[:] = [e for e in evidence if e not in matching]
                 evidence.append({"tool": selected, "parameter": param, "value": value,
                                  "source_kind": "skill", "source": skill_id,
                                  "rationale": requirement["source_detail"] or "方法 Skill 的条件/推荐值"})
                 status, reason = "planned", "已配置；实际执行仍需工具产物证明"
-            elif _same_parameter_value(tool, param, params[param], value):
+            elif _same_parameter_value(tool, param, params[value_key], value):
                 status, reason = "planned", "已有配置符合方法值；实际执行仍需工具产物证明"
                 # A model-authored paraphrase must not strengthen the actual Skill
                 # claim (e.g. an export adaptation is not an author-reported method).
                 for entry in matching:
-                    if entry.get("source_kind") == "skill":
+                    if (entry.get("source_kind") == "skill"
+                            and (entry.get("source") == skill_id
+                                 or entry.get("source") not in (selected_skills or []))):
                         entry.update(source=skill_id,
                                      rationale=requirement["source_detail"] or "方法 Skill 的条件/推荐值")
             else:
@@ -266,10 +325,13 @@ def inject_skill_parameters(plan_dict: dict, skill_id: str, skill_text: str = ""
             # A changed value must not keep a false old-value citation.
             for entry in evidence:
                 if (entry.get("tool") in evidence_tools and entry.get("parameter") == param
-                        and not _same_parameter_value(tool, param, entry.get("value"), params[param])):
-                    entry.update(value=params[param], source_kind="unknown", source="",
+                        and not _same_parameter_value(tool, param, entry.get("value"), params[value_key])):
+                    entry.update(value=params[value_key], source_kind="unknown", source="",
                                  rationale="参数已修订，旧值证据不再支持；待智能体补充当前选择依据")
+            if prior.get("actual_value") != params[value_key]:
+                base.pop("decision", None)
+                base.pop("decision_reason", None)
             records.append({**base, "step_number": step.get("step_number"), "status": status,
-                            "actual_value": params[param], "reason": reason})
+                            "actual_value": params[value_key], "reason": reason})
     trace["method_requirements"] = records
     return plan_dict

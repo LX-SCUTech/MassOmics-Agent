@@ -61,6 +61,40 @@ def test_runtime_source_change_requires_restart(monkeypatch):
         tool_registry.assert_runtime_unchanged()
 
 
+@pytest.mark.parametrize("relative", [
+    "module_handoff.py",
+    "tools/shared/preprocessing/__init__.py",
+    "tools/statistics/supervised/pls_da.py",
+    "tools/ms_preprocessing/xcms.py",
+    "tools/identification/gnps.py",
+])
+def test_actual_module_implementation_changes_require_restart(monkeypatch, relative):
+    from src import runtime_identity
+
+    target = (Path(runtime_identity.__file__).parent / relative).resolve()
+    original = Path.read_bytes
+
+    def changed_source(path):
+        content = original(path)
+        return content + b"\n# simulated source change\n" if path.resolve() == target else content
+
+    monkeypatch.setattr(Path, "read_bytes", changed_source)
+    with pytest.raises(runtime_identity.RuntimeCapabilityError, match=target.name):
+        runtime_identity.assert_runtime_unchanged()
+
+
+def test_new_module_source_is_protected_without_manual_registration(tmp_path, monkeypatch):
+    from src import runtime_identity
+
+    monkeypatch.setattr(runtime_identity, "_MODULE_SOURCE_DIRS", (tmp_path,), raising=False)
+    monkeypatch.setattr(runtime_identity, "_SOURCE_BASELINE", runtime_identity._source_fingerprints())
+    (tmp_path / "new_method.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "readme.txt").write_text("not Python source", encoding="utf-8")
+
+    with pytest.raises(runtime_identity.RuntimeCapabilityError, match="new_method.py"):
+        runtime_identity.assert_runtime_unchanged()
+
+
 def test_reset_cache_cannot_accept_source_changes(monkeypatch):
     from src import runtime_identity
 

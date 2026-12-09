@@ -14,7 +14,7 @@ def test_act_agent_calls_b_in_process_and_preserves_both_plans(tmp_path, monkeyp
             step_number=1,
             stage="feature_detection",
             description="detect",
-            tools=["XCMS-Centwave"],
+            tools=["ms_preprocessing_xcms"],
             input_filename="raw",
             output_filename="feature_table",
         )],

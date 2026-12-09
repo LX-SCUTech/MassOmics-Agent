@@ -16,6 +16,13 @@ metadata:
 
 # SIMCA：PLS-DA 诊断统计量与置换检验（2012）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 旧 SIMCA 包装器保留为未注册 Python 备份，不能机械改为当前 PLS-DA/OPLS-DA。当前 03 方法需另行选择与验证 view、metadata、样本/特征身份及后端；开源算法不证明商业 SIMCA 项目复现。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`simca`
 > 版本（文中）：Matlab 2010a；讨论 SIMCA（Umetrics）中的 Q2，不是 SIMCA 软件说明书
@@ -41,7 +48,7 @@ metadata:
 | 历史声明 PDF（本项目路径缺失；不是当前证据） | `pdf/simca/10.1007_s11306-011-0330-3__szymanska-2012-plsda.pdf` |
 | PDF 类型 | `publisher` |
 
-Trygg/Wold OPLS 与 Wiklund S-plot 正刊无本机 OA。MCP `statistical_analysis_simca` 实为 OPLS-DA+VIP+置换；本卡用同任务的 OA 代谢组 PLS-DA 验证文。本文是 **PLS-DA**，不是 OPLS，也没有 VIP=1.0。
+Trygg/Wold OPLS 与 Wiklund S-plot 正刊无本机 OA。MCP Python 备份（未注册 MCP）：`statistical_analysis_simca` 实为 OPLS-DA+VIP+置换；本卡用同任务的 OA 代谢组 PLS-DA 验证文。本文是 **PLS-DA**，不是 OPLS，也没有 VIP=1.0。
 
 ## 软件身份（本文范围）
 
@@ -97,7 +104,7 @@ Trygg/Wold OPLS 与 Wiklund S-plot 正刊无本机 OA。MCP `statistical_analysi
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`statistical_analysis_simca`（keyword `SIMCA`）。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`statistical_analysis_simca`（keyword `SIMCA`）。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -118,7 +125,7 @@ Agent B 工具：`statistical_analysis_simca`（keyword `SIMCA`）。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/szymanska-2012-plsda.html`；SHA-256 `0cc7afb34b6f9bbe0542272ab647ee4d1556d8b7dc8562d8ffa9519f1823dbcb`（primary_article）。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/szymanska-2012-plsda.pdf`；SHA-256 `04f99ef79fdea6ae6239faf392a490c93ddf2bfee150f72cf478d2f3037bde9f`（primary_article）。
 - 仍缺：MCP OPLS字段pred/ortho不能直接由PLS研究赋值；无VIP阈值。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`statistical_analysis_simca`（`input_dir`,`output_dir`,`metadata_csv`,`pred_components`,`ortho_components`,`n_permutations`,`vip_threshold`,`pvalue_threshold`,`padj_threshold`,`log2fc_threshold`,`use_fdr`,`scale_method`,`seed`,`model_type`,`group_mapping`,`pca_sample_scope`,`transform_method`,`vip_strict`,`cv_folds`,`ncomp_pca`,`allow_python_fallback`,`component_selection`,`max_components`,`validation_scope`,`inner_folds`,`preprocessing_config`,`preprocessing_input_dir`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`statistical_analysis_simca`（`input_dir`,`output_dir`,`metadata_csv`,`pred_components`,`ortho_components`,`n_permutations`,`vip_threshold`,`pvalue_threshold`,`padj_threshold`,`log2fc_threshold`,`use_fdr`,`scale_method`,`seed`,`model_type`,`group_mapping`,`pca_sample_scope`,`transform_method`,`vip_strict`,`cv_folds`,`ncomp_pca`,`allow_python_fallback`,`component_selection`,`max_components`,`validation_scope`,`inner_folds`,`preprocessing_config`,`preprocessing_input_dir`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

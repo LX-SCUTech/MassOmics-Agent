@@ -1,0 +1,344 @@
+"""Executor boundary for file-backed module inputs and Python-callable results.
+
+This module changes representation only. Scientific values, view choices and
+producer failure states retain their declared meaning.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from src.artifact_manifest import ARTIFACT_URI_PREFIX
+from src.table_contracts import column_key, normalize_feature_table, read_table, sample_name
+
+COLLECTION_INPUTS = {"table", "data", "labels", "candidates"}
+MATRIX_DERIVED_PARAMETERS = {"feature_ids", "sample_ids", "rows", "feature_namespace"}
+_OUTPUT_PARAMETERS = {
+    "identification_annotation_consensus": {"candidates_csv": "result_candidates_long.csv"},
+    "statistics_univariate_two_group": {"outputs_csv": "differential_feature_table.csv"},
+    "statistics_univariate_multi_group": {"outputs_csv": "differential_feature_table.csv"},
+    "statistics_unsupervised_pca": {"scores_csv": "scores.csv", "loadings_csv": "loadings.csv"},
+    "statistics_unsupervised_hca": {"linkage_csv": "linkage.csv", "labels_csv": "labels.csv"},
+    "statistics_validation_subject_permutation": {"result_csv": "permutation_design.csv"},
+    "statistics_longitudinal_two_factor_anova": {"outputs_csv": "anova.csv"},
+    "statistics_longitudinal_mixed_effects": {"outputs_csv": "mixed_effects.csv"},
+}
+
+
+def file_input_parameters(entry: dict, tool_info: dict, parameters: dict | None = None) -> set[str]:
+    """Catalog file endpoints plus required path fields; scientific values remain caller-owned."""
+    from src.type_planner import effective_entry
+
+    entry = effective_entry(entry, parameters)
+    names = {item["parameter"] for item in entry.get("additional_inputs", [])
+             if any(marker in item.get("artifact_type", "")
+                    for marker in ("csv", "directory", "file", "mgf"))}
+    resources = set(entry.get("resource_parameters") or [])
+    names.update(name for name in set(tool_info.get("required", [])) | set(entry.get("required_parameters", []))
+                 if name not in resources and name.endswith(("_dir", "_file", "_csv", "_mgf", "_path")))
+    return names
+
+
+def executor_owned_parameters(entry: dict, tool_info: dict, parameters: dict | None = None) -> set[str]:
+    """Use one binding policy in semantic compilation, validation and execution adaptation."""
+    from src.type_planner import effective_entry
+
+    entry = effective_entry(entry, parameters)
+    primary = entry["primary_input"]["parameter"]
+    return {"output_dir", "metadata_csv", primary} | file_input_parameters(entry, tool_info, parameters)
+
+
+def _same_or_set(params: dict, key: str, actual: Any) -> None:
+    if key in params and params[key] != actual:
+        raise ValueError(f"声明的 {key} 与绑定输入不一致")
+    params[key] = actual
+
+
+def _metadata(path: str) -> tuple[list[str], list[str]]:
+    # read_table validates duplicate headers; strings preserve group labels such as 01.
+    frame = read_table(path)
+    with open(path, encoding="utf-8-sig", newline="") as stream:
+        header = stream.readline()
+    delimiter = max((",", "\t", ";"), key=lambda sep: len(next(csv.reader([header], delimiter=sep))))
+    with open(path, encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream, delimiter=delimiter)
+        reader.fieldnames = [str(name).strip().lstrip("\ufeff") for name in (reader.fieldnames or [])]
+        records = list(reader)
+    sample_columns = [c for c in frame if column_key(c) in {"sample", "sample_id", "sample_name"}]
+    group_columns = [c for c in frame if column_key(c) in {"group", "class", "condition"}]
+    if len(sample_columns) != 1 or len(group_columns) != 1:
+        raise ValueError("metadata 必须含唯一的 Sample 和 Group 字段")
+    samples = [sample_name(row[sample_columns[0]]) for row in records]
+    labels = [str(row[group_columns[0]] or "").strip() for row in records]
+    if not samples or any(not item for item in samples + labels) or len(set(samples)) != len(samples):
+        raise ValueError("metadata 样本或分组缺失，或样本身份重复")
+    return samples, labels
+
+
+def _bound_source(source: str, manifest) -> tuple[Path, list[dict]]:
+    if source.startswith(ARTIFACT_URI_PREFIX):
+        if manifest is None:
+            raise ValueError("集合输入引用逻辑产物时必须提供 manifest")
+        logical = source[len(ARTIFACT_URI_PREFIX):]
+        records = [record for record in manifest.to_dict()["artifacts"] if record["logical_name"] == logical]
+        if len(records) != 1:
+            raise ValueError(f"逻辑产物尚未生成: {logical}")
+        record = records[0]
+        views = record.get("feature_views") or []
+        files = {Path(path).resolve() for path in record["files"]}
+        if any(Path(view.get("path") or ".").resolve() not in files for view in views):
+            raise ValueError("生产者视图未绑定到该逻辑产物的已发布文件")
+        # A logical CSV name is an explicit file selection; generic aliases retain the directory.
+        exact = [Path(path) for path in record["files"] if Path(path).name == Path(logical).name]
+        if len(exact) == 1:
+            return exact[0], views
+        return Path(record["output_dir"]), views
+    path = Path(source)
+    from src.measurement_provenance import load_feature_views
+    return path, load_feature_views(str(path if path.is_dir() else path.parent))
+
+
+def materialize_module_input(binding: dict, parameters: dict, *, manifest=None, metadata_path="") -> dict:
+    """Bind real tables/labels before schema validation; never impute or transform."""
+    params = dict(parameters)
+    name = binding["parameter"]
+    source, views = _bound_source(binding["source"], manifest)
+    if name == "labels":
+        if not source.is_file():
+            raise ValueError("labels 输入必须明确绑定样本分组 CSV")
+        samples, labels = _metadata(str(source))
+        _same_or_set(params, "samples", samples)
+        _same_or_set(params, "labels", labels)
+        return params
+    if name in {"data", "candidates"}:
+        if not source.is_file():
+            raise ValueError(f"{name} 输入必须明确绑定长表 CSV")
+        frame = read_table(source)
+        params[name] = {"columns": frame.columns.tolist(), "rows": frame.values.tolist()}
+        return params
+    if name != "table":
+        raise ValueError(f"未知集合输入: {name}")
+    requested_view = params.get("view")
+    if requested_view is None and params.get("linear_view") is True:
+        requested_view = "linear"
+    kind = {"linear": "preprocessing_linear", "scaled": "preprocessing_model"}.get(requested_view)
+    if source.is_dir():
+        candidates = [v for v in views if kind and v.get("kind") == kind]
+        if len(candidates) != 1:
+            raise ValueError("矩阵目录需要唯一的显式 view；请绑定明确的输入 CSV")
+        selected = Path(candidates[0]["path"])
+        if not selected.resolve().is_relative_to(source.resolve()):
+            raise ValueError("生产者视图越过绑定输入目录")
+        source = selected
+    if not source.is_file():
+        raise ValueError(f"绑定的矩阵文件不存在: {source}")
+    matching = [v for v in views if Path(v.get("path") or ".").resolve() == source.resolve()]
+    if len(matching) > 1:
+        raise ValueError("输入文件对应多个生产者视图，无法确定身份")
+    view = matching[0] if matching else {}
+    if kind and view and view.get("kind") != kind:
+        raise ValueError("声明的 view 与生产者输入视图不一致")
+    frame, samples = normalize_feature_table(read_table(source), require_coordinates=False)
+    features = frame["feature_id"].astype(str).tolist()
+    if "feature_namespace" in frame:
+        namespaces = frame["feature_namespace"].dropna().astype(str).unique().tolist()
+        if len(namespaces) != 1:
+            raise ValueError("矩阵 CSV feature_namespace 不唯一")
+        _same_or_set(params, "feature_namespace", namespaces[0])
+    if view:
+        for key, actual in (("feature_ids", features), ("sample_ids", samples)):
+            if view.get(key) != actual:
+                raise ValueError(f"生产者视图 {key} 与实际 CSV 不一致")
+        if view.get("feature_namespace"):
+            _same_or_set(params, "feature_namespace", view["feature_namespace"])
+        if view.get("contrast_id"):
+            _same_or_set(params, "contrast_id", view["contrast_id"])
+    if not params.get("feature_namespace"):
+        raise ValueError("矩阵输入缺少显式 feature_namespace 或可信生产者声明")
+    _same_or_set(params, "feature_ids", features)
+    _same_or_set(params, "sample_ids", samples)
+    if metadata_path and (binding.get("requires_rows") or "rows" in params):
+        metadata_samples, labels = _metadata(metadata_path)
+        if set(metadata_samples) != set(samples):
+            raise ValueError("metadata 与矩阵的样本集合不一致")
+        by_sample = dict(zip(metadata_samples, labels))
+        labels = [by_sample[sample] for sample in samples]
+        if binding.get("requires_rows") or "rows" in params:
+            _same_or_set(params, "rows", labels)
+    if binding.get("requires_rows") and "rows" not in params:
+        raise ValueError("分组检验需要显式 rows 或绑定 metadata")
+    params[name] = {"columns": features, "rows": frame[samples].to_numpy().T.tolist()}
+    return params
+
+
+def prepare_module_outputs(tool_name: str, params: dict, schema: dict) -> dict:
+    """Choose only deterministic output filenames, leaving scientific parameters intact."""
+    out = dict(params)
+    for name, filename in _OUTPUT_PARAMETERS.get(tool_name, {}).items():
+        if name in schema and out.get(name) is None:
+            out[name] = filename
+    return out
+
+
+def snapshot_output_files(output_dir: str) -> dict[str, str]:
+    root = Path(output_dir).resolve()
+    files = {}
+    for path in root.rglob("*"):
+        if path.is_symlink() and not path.resolve().is_relative_to(root):
+            raise ValueError(f"输出链接越过执行器目录: {path}")
+        if path.is_file():
+            files[str(path.resolve())] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return files
+
+
+def _producer_errors(value: Any) -> list[str]:
+    errors = []
+    if isinstance(value, dict):
+        if "status" in value and str(value["status"]).lower() in {
+            "blocked", "failed", "failure", "error", "unknown", "not_applicable", "unavailable",
+        }:
+            errors.append(f"生产者状态 {value['status']}: {value.get('reason') or value.get('failure') or ''}")
+        if value.get("success") is False:
+            errors.append("生产者 success=false")
+        if value.get("errors"):
+            errors.append(f"生产者错误: {value['errors']}")
+        if value.get("type") == "table" and "status" in value.get("columns", []):
+            pos = value["columns"].index("status")
+            for row in value.get("rows", []):
+                errors.extend(_producer_errors({"status": row[pos]}))
+        for item in value.values():
+            if isinstance(item, (dict, list)):
+                errors.extend(_producer_errors(item))
+    elif isinstance(value, list):
+        for item in value:
+            errors.extend(_producer_errors(item))
+    return errors
+
+
+def normalize_callable_result(payload: dict, *, output_dir: str, before: dict[str, str]) -> dict:
+    """Publish actual Python results to the existing file/QC protocol without masking failure."""
+    if payload.get("execution_kind") != "python_callable":
+        return payload
+    result = payload.get("result")
+    if result is None or (isinstance(result, (dict, list, str)) and not result):
+        raise ValueError("python_callable 缺少真实 result")
+    root = Path(output_dir).resolve()
+    if not root.is_dir():
+        raise ValueError("python_callable 缺少执行器分配的输出目录")
+    errors = _producer_errors(payload)
+    consensus = payload.get("tool") == "identification_annotation_consensus"
+    primary_candidate = None
+    def new_path(filename):
+        path = root / filename
+        if path.exists() or path.is_symlink():
+            raise ValueError(f"拒绝覆盖已有输出: {path}")
+        return path
+    def visit(value, key="result"):
+        nonlocal primary_candidate
+        primary_key = consensus and key in {"result_candidates_long", "result_candidates_long_table"}
+        if isinstance(value, dict):
+            if value.get("type") == "table":
+                columns, rows = value.get("columns"), value.get("rows")
+                if not isinstance(columns, list) or not isinstance(rows, list):
+                    raise ValueError("生产者表格缺少 columns/rows")
+                if len(set(columns)) != len(columns) or any(len(row) != len(columns) for row in rows):
+                    raise ValueError("生产者表格形状或列身份非法")
+                index = value.get("index")
+                index_name = value.get("index_name")
+                # A named index carries identity. Unnamed default RangeIndex is redundant.
+                meaningful_index = index is not None and (index_name is not None or index != [str(i) for i in range(len(rows))])
+                if meaningful_index:
+                    index_name = index_name or "index"
+                    if len(index) != len(rows) or index_name in columns:
+                        raise ValueError("生产者表格 index 身份冲突")
+                    columns = [index_name, *columns]
+                    rows = [[label, *row] for label, row in zip(index, rows)]
+                path = new_path(re.sub(r"[^A-Za-z0-9_.-]", "_", key) + ".csv")
+                with path.open("x", encoding="utf-8", newline="") as handle:
+                    writer = csv.writer(handle)
+                    writer.writerow(columns)
+                    writer.writerows(rows)
+                if primary_key:
+                    primary_candidate = path
+                return
+            if value.get("csv_path"):
+                path = Path(value["csv_path"])
+                candidates = {path.resolve()} if path.is_absolute() else {path.resolve(), (root / path).resolve()}
+                matches = [candidate for candidate in candidates
+                           if candidate.is_relative_to(root) and candidate.is_file()]
+                if len(matches) != 1:
+                    raise ValueError(f"生产者 csv_path 不存在、歧义或越过输出目录: {path}")
+                resolved = matches[0]
+                if primary_key:
+                    primary_candidate = resolved
+                if value.get("sha256") and hashlib.sha256(resolved.read_bytes()).hexdigest() != value["sha256"]:
+                    raise ValueError(f"生产者输出哈希不一致: {path}")
+                frame = read_table(resolved)
+                status_columns = [column for column in frame if column_key(column) == "status"]
+                for column in status_columns:
+                    for status in frame[column]:
+                        errors.extend(_producer_errors({"status": status}))
+            for name, item in value.items():
+                if isinstance(item, (dict, list)):
+                    visit(item, f"{key}_{name}")
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                if isinstance(item, (dict, list)):
+                    visit(item, f"{key}_{index}")
+    visit(result)
+    if consensus and primary_candidate is None:
+        raise ValueError("consensus 缺少真实 candidates_long 主产物")
+    differential = payload.get("tool") == "statistics_differential_selection"
+    if differential:
+        audit = result.get("audit") if isinstance(result, dict) else None
+        if not isinstance(audit, dict) or not isinstance(audit.get("outputs"), dict):
+            raise ValueError("差异筛选缺少真实主产物审计")
+        primary_candidate = (root / "differential_selection_selected.csv").resolve()
+        declared = audit["outputs"].get("selected")
+        if (not declared or Path(declared).resolve() != primary_candidate
+                or primary_candidate.parent != root or not primary_candidate.is_file()
+                or Path(audit.get("output_dir") or "").resolve() != root):
+            raise ValueError("差异筛选 selected 主产物缺失或越过输出目录")
+    # The full payload is the audit, including actual arrays/scalars and original path/hash claims.
+    raw_path = new_path("python_callable_result.json")
+    with raw_path.open("x", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, allow_nan=False, indent=2)
+    after = snapshot_output_files(str(root))
+    for path, digest in before.items():
+        if after.get(path) != digest:
+            raise ValueError(f"生产者修改已有输出: {path}")
+    if differential and str(primary_candidate) not in set(after) - set(before):
+        raise ValueError("差异筛选 selected 主产物未由本次执行真实发布")
+    files, summaries, summary_contents = [], {}, {}
+    for filename in sorted(set(after) - set(before)):
+        path = Path(filename)
+        if not path.is_relative_to(root):
+            raise ValueError(f"输出链接越过执行器目录: {path}")
+        size = path.stat().st_size
+        files.append({"path": str(path), "directory": str(root), "relative_path": str(path.relative_to(root)),
+                      "size_bytes": size, "sha256": after[filename]})
+        if (payload.get("tool") == "pathway_enrichment_mummichog"
+                and path.parent == root and path.name == "enrichment_analysis_mummichog_summary.txt"
+                and size > 0):
+            with path.open(encoding="utf-8", errors="replace") as handle:
+                summary_contents[path.name] = handle.read(3000)
+        if path.suffix.lower() == ".csv":
+            frame = read_table(path)
+            summaries[str(path.relative_to(root))] = {
+                "row_count": len(frame), "columns": frame.columns.tolist(),
+            }
+    structured = {**payload, "success": not errors, "files_created": files,
+                  "total_files": len(files), "total_size_bytes": sum(f["size_bytes"] for f in files),
+                  "csv_summaries": summaries, "summary_contents": summary_contents, "metrics": {},
+                  "warnings": [], "errors": errors}
+    if primary_candidate is not None:
+        structured["primary_artifact"] = str(primary_candidate)
+    if isinstance(result, dict):
+        for name in ("feature_views", "primary_artifact", "preprocessing_leakage", "contrast_id"):
+            if name in result:
+                structured[name] = result[name]
+    return structured

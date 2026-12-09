@@ -665,6 +665,8 @@ def _build_user_prompt(ctx: dict[str, Any], *, zh: bool = True) -> str:
         + json.dumps(
             [_compact_model_audit(f) for f in ctx.get("figures") or []], ensure_ascii=False, separators=(",", ": ")
         )
+        + ("\n状态为 missing_data/missing_metadata 的图件必须标缺，不得描述为已产出结果。\n" if zh else
+           "\nFigures marked missing_data/missing_metadata must be labelled missing; do not describe them as produced results.\n")
         + "\n\n【每图确定性事实（不得与之矛盾；冲突时以本节为准）】\n"
         + json.dumps(ctx.get("figure_deterministic_facts") or {}, ensure_ascii=False, separators=(",", ": "))
         + "\n\n【B 结果摘要摘录】\n"
@@ -880,8 +882,8 @@ def generate_report_insights(
     payload["content_review"] = {"status": "partial" if section_errors else "pass", "errors": section_errors}
     if section_errors:
         payload["error"] = "Manuscript contract: " + "; ".join(section_errors)
-        parsed.pop("manuscript_sections", None)
-    payload.update(parsed)
+    else:
+        payload.update(parsed)
     payload["model_calls"] = model_calls
     if corrections:
         payload["deterministic_corrections"] = corrections
@@ -897,7 +899,7 @@ def generate_report_insights(
         payload["summary_table_corrections"] = summary_table_corrections
     if entity_corrections:
         payload["feature_entity_corrections"] = entity_corrections
-    payload["markdown"] = format_insights_markdown(parsed, zh=zh)
+    payload["markdown"] = "" if section_errors else format_insights_markdown(parsed, zh=zh)
     return payload
 
 
@@ -2691,12 +2693,19 @@ def apply_statistical_selection_fallback(parsed: dict, selections: list[dict], *
 
     def visit(value, path):
         if isinstance(value, str):
-            numbers = {int(number) for number in re.findall(r"(?<![\d.])(\d+)(?![\d.])", value)}
-            feature_claim = bool(re.search(r"特征|features?|代谢物|metabolites?", value, re.I))
-            vip_only = bool(re.search(r"VIP[ -]?only|仅\s*VIP", value, re.I))
-            joint = bool(re.search(r"联合|joint|交集|差异|differential|显著|significant", value, re.I))
             conflicts = []
-            if feature_claim:
+            # A paragraph can correctly describe both saved sets. Bind each
+            # count to its own clause; an unrelated VIP-only label must not
+            # exempt a later, incorrectly labelled joint count.
+            for claim in re.split(r"[。；;，,\n]", value):
+                numbers = {int(number) for number in re.findall(r"(?<![\d.])(\d+)(?![\d.])", claim)}
+                feature_claim = bool(re.search(r"特征|features?|代谢物|metabolites?|集合|选集", claim, re.I))
+                if not feature_claim:
+                    continue
+                joint = bool(re.search(r"联合|joint|交集|差异|differential|显著|significant", claim, re.I))
+                vip_only = bool(re.search(r"VIP[ -]?only|仅(?:按)?\s*VIP", claim, re.I))
+                vip_only = vip_only or (not joint and bool(re.search(
+                    r"VIP\s*(?:>=|≥|>|<=|≤|<)\s*\d+(?:\.\d+)?", claim, re.I)))
                 if any(any(item.get(key) in numbers and status != "observed"
                            for key, status in item["selection_statuses"].items())
                        if item.get("selection_statuses") else
@@ -2717,9 +2726,9 @@ def apply_statistical_selection_fallback(parsed: dict, selections: list[dict], *
                         if (item.get("n_univariate") is not None
                                 and item["n_univariate"] != item["n_selected"]
                                 and item["n_univariate"] not in numbers
-                                and not re.search(r"联合|joint", value, re.I)):
+                                and not re.search(r"联合|joint", claim, re.I)):
                             conflicts.append("joint_count_requires_distinct_univariate_context")
-                        if rule.get("use_fc_threshold") is True and not re.search(r"FC|effect|效应", value, re.I):
+                        if rule.get("use_fc_threshold") is True and not re.search(r"FC|effect|效应", claim, re.I):
                             conflicts.append("joint_selection_requires_effect_gate")
             if conflicts:
                 corrections.append({"path": path, "original": value, "replacement": receipts,
@@ -3537,98 +3546,6 @@ def collect_annotation_intersections(results_dir: Path, output_dir: Path | None 
                     continue
                 ids = set(selected["feature_id"].dropna())
                 matched = candidates[candidates["feature_id"].isin(ids)].copy()
-                stat_columns = [c for c in selected.columns if c not in matched.columns or c == "feature_id"]
-                matched = matched.merge(selected[stat_columns], on="feature_id", how="left", validate="many_to_one")
-                matched["candidate_count_for_feature"] = matched["feature_id"].map(
-                    candidates["feature_id"].value_counts())
-                from src.tools.step12_molecular_networking import _classify_compound
-                classes, class_sources, structure_validation = [], [], []
-                for _, row in matched.iterrows():
-                    name = row.get("match")
-                    if pd.isna(name) or not name:
-                        name = row.get("compound_name")
-                    smiles = row.get("ref_smiles")
-                    if pd.isna(smiles) or not smiles:
-                        smiles = row.get("smiles")
-                    category, class_source, _ = _classify_compound(
-                        name=name, smiles=smiles)
-                    classes.append(category.get("category") or "Unknown")
-                    class_sources.append(class_source)
-                    structure_validation.append(category.get("input_structure_validation", ""))
-                matched["chemical_class"] = classes
-                matched["chemical_class_source"] = class_sources
-                matched["candidate_structure_validation"] = structure_validation
-                # Attach actual candidate quality from the sibling audit; theory error
-                # takes priority but never upgrades a candidate to a confirmed identity.
-                quality_frame = _per_feature_candidate_quality(annotation, results_dir)
-                if quality_frame is not None and not quality_frame.empty:
-                    keys = ["feature_id"]
-                    if "ref_id" in matched and quality_frame["ref_id"].astype(str).str.len().any():
-                        keys.append("ref_id")
-                        matched["ref_id"] = matched["ref_id"].fillna("").astype(str)
-                    else:
-                        # Without candidate identity, a multi-candidate feature cannot
-                        # inherit another candidate's chemistry or confirmed label.
-                        quality_frame = quality_frame[
-                            quality_frame["feature_id"].map(candidates["feature_id"].value_counts()).eq(1)
-                        ].drop(columns="ref_id")
-                    overlap = [c for c in quality_frame.columns
-                               if c in matched.columns and c not in keys]
-                    if overlap:
-                        matched = matched.drop(columns=overlap)
-                    matched = matched.merge(quality_frame, on=keys, how="left",
-                                            validate="many_to_one")
-                for column in ("candidate_quality_status", "candidate_theoretical_delta_ppm",
-                               "candidate_library_delta_ppm", "candidate_mass_status",
-                               "candidate_confirmed", "candidate_unverified"):
-                    if column not in matched.columns:
-                        matched[column] = None
-                matched["selection_namespace"] = selection_ns
-                matched["annotation_namespace"] = annotation_ns
-                matched["namespace_status"] = "legacy_no_namespace" if legacy else "matched"
-                if {"query_precursor_mz", "ref_precursor_mz"} <= set(matched.columns):
-                    query = pd.to_numeric(matched["query_precursor_mz"], errors="coerce")
-                    reference = pd.to_numeric(matched["ref_precursor_mz"], errors="coerce")
-                    matched["precursor_delta_ppm"] = (query - reference).abs() / query.where(query > 0) * 1e6
-                # Read the precise statistics input, preserving original groups
-                # and excluding controls. The transformed ropls view is explicit
-                # when a raw canonical input has not been published.
-                matrix = selection.parent / "_canonical_inputs" / "statistical_input_features.csv"
-                metadata = selection.parent / "_canonical_inputs" / "statistical_input_metadata.csv"
-                if not matrix.is_file():
-                    matrix = selection.parent / "_ropls_inputs" / "ropls_features.csv"
-                    metadata = selection.parent / "_ropls_inputs" / "ropls_metadata.csv"
-                if matrix.is_file() and metadata.is_file():
-                    from src.table_contracts import normalize_feature_table, sample_name
-                    abundance, sample_columns = normalize_feature_table(
-                        pd.read_csv(matrix, dtype={"feature_id": str}), require_coordinates=False)
-                    design = pd.read_csv(metadata)
-                    group_col = "OriginalGroup" if "OriginalGroup" in design else "Group"
-                    role_col = next((c for c in ("Role", "SampleType", "sample_type") if c in design), None)
-                    if role_col and group_col in design and "Sample" in design:
-                        design["Sample"] = design["Sample"].map(sample_name)
-                        biological = design[role_col].astype(str).str.lower().isin(
-                            {"sample", "biological", "study sample"})
-                        design = design[biological]
-                        means = abundance[["feature_id"]].copy()
-                        mean_columns = []
-                        for group, records in design.groupby(group_col, sort=True):
-                            columns = [s for s in records["Sample"] if s in sample_columns]
-                            if not columns:
-                                continue
-                            column = "mean_" + str(group)
-                            means[column] = abundance[columns].mean(axis=1)
-                            mean_columns.append(column)
-                        if mean_columns:
-                            means["highest_original_group"] = (
-                                means[mean_columns].idxmax(axis=1).str.removeprefix("mean_"))
-                            means["lowest_original_group"] = (
-                                means[mean_columns].idxmin(axis=1).str.removeprefix("mean_"))
-                            matched = matched.merge(means, on="feature_id", how="left", validate="many_to_one")
-                            matched["abundance_source"] = str(matrix.relative_to(results_dir))
-                            matched["abundance_scale"] = (
-                                "statistics input before model transformation" if "_canonical_inputs" in matrix.parts
-                                else "ropls model input after declared transformation")
                 stat_columns = [c for c in selected.columns if c not in matched.columns or c == "feature_id"]
                 matched = matched.merge(selected[stat_columns], on="feature_id", how="left", validate="many_to_one")
                 matched["candidate_count_for_feature"] = matched["feature_id"].map(

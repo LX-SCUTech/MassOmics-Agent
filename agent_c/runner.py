@@ -542,6 +542,7 @@ def run_agent_c(
                 "reference_panel": f.get("reference_panel"),
                 "semantic_audit": f.get("semantic_audit"),
                 "quality": f.get("quality"),
+                "journal_export": f.get("journal_export"),
                 "figure_language": f.get("language"),
                 "language_audit": f.get("language_audit"),
                 "layout_manifest": f.get("layout_manifest"),
@@ -567,6 +568,7 @@ def run_agent_c(
                 "execution_facts": f.get("execution_facts"),
                 "execution_fact_corrections": f.get("execution_fact_corrections"),
                 "data_narrative": f.get("data_narrative"),
+                "journal_export": f.get("journal_export"),
                 "vision_observation": f.get("vision_observation"),
                 "interpretation": figure_interp.get(str(f.get("figure_id") or "")),
             }

@@ -444,10 +444,7 @@ def draw_simca_scores(
 
 
 def _labels_enabled(plot_config: dict[str, Any]) -> bool:
-    if plot_config.get("show_sample_labels", True):
-        return True
-    last = str(plot_config.get("last_instruction") or "")
-    return not re.search(r"标签|样本名|label", last, re.I)
+    return bool(plot_config.get("show_sample_labels", True))
 
 
 def render_simca_score_png(
@@ -545,7 +542,7 @@ def render_simca_score_png(
     save_figure_png_svg(
         fig,
         out,
-        dpi=300,
+        dpi=600,
         write_svg=bool(write_svg) or svg_path is not None,
     )
     if svg_path is not None and Path(svg_path) != out.with_suffix(".svg"):

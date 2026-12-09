@@ -56,7 +56,22 @@ _PARAMETER_FILE_PREFERENCES: dict[str, tuple[str, ...]] = {
     "network_edges_csv": ("enhanced_edges.csv", "fbmn_edges.csv", "network_edges.csv", "edges.csv"),
     "network_nodes_csv": ("enhanced_nodes.csv", "fbmn_nodes.csv", "network_nodes.csv", "nodes.csv"),
     "annotation_csv": (*ANNOTATION_NAMES, "differential_feature_table.csv"),
+    # Five-module roles (§5.4): the declared producer names, not a second registry.
+    "annotation_candidates_csv": ("annotation_candidates.csv",),
+    "pathway_result_csv": ("pathway_enrichment_result.csv",),
+    "linear_view_csv": ("feature_table_linear.csv",),
+    "model_view_csv": ("feature_table_model.csv",),
 }
+
+#: Optional five-module annotations appended to ``ArtifactRecord`` (§5.1).
+#: Empty string means "not declared" — old v1/v2 artifacts simply lack them.
+ARTIFACT_ANNOTATION_FIELDS: tuple[str, ...] = (
+    "module",
+    "submodule",
+    "contrast_id",
+    "attempt_id",
+    "preprocessing_leakage",
+)
 
 
 @dataclass
@@ -69,6 +84,12 @@ class ArtifactRecord:
     primary_artifact: str = ""
     #: D2 feature views (view_id/kind/feature_namespace/sample_ids/...) for this output.
     feature_views: list[dict[str, Any]] = field(default_factory=list)
+    #: Five-module annotations (contract §5.1). ``""`` = unannotated (legacy).
+    module: str = ""                       # 01..05; "" = not declared
+    submodule: str = ""                    # e.g. "statistics/validation"
+    contrast_id: str = ""                  # distinguishes multiple comparisons
+    attempt_id: str = ""                   # execution attempt; reruns do not overwrite
+    preprocessing_leakage: str = ""        # passed through from 02/03
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -82,6 +103,10 @@ class ArtifactRecord:
             payload["feature_views"] = [dict(view) for view in self.feature_views]
         if self.primary_artifact:
             payload["primary_artifact"] = self.primary_artifact
+        # Readers use the fields when present and ignore them when absent.
+        for name in ARTIFACT_ANNOTATION_FIELDS:
+            if getattr(self, name):
+                payload[name] = getattr(self, name)
         return payload
 
 
@@ -99,6 +124,11 @@ class ArtifactManifest:
         tool_name: str,
         output_dir: str,
         structured: dict[str, Any],
+        module: str = "",
+        submodule: str = "",
+        contrast_id: str = "",
+        attempt_id: str = "",
+        preprocessing_leakage: str = "",
     ) -> None:
         files = self._extract_files(structured, output_dir)
         feature_views = self._extract_feature_views(structured, output_dir)
@@ -120,6 +150,11 @@ class ArtifactManifest:
                 files=files,
                 primary_artifact=primary,
                 feature_views=[dict(view) for view in feature_views],
+                module=str(module or ""),
+                submodule=str(submodule or ""),
+                contrast_id=str(contrast_id or ""),
+                attempt_id=str(attempt_id or ""),
+                preprocessing_leakage=str(preprocessing_leakage or ""),
             )
 
     def resolve(self, value: str, parameter: str) -> str:
@@ -129,7 +164,7 @@ class ArtifactManifest:
         record = self._records.get(logical_name)
         if record is None:
             raise ValueError(f"逻辑产物尚未生成: {logical_name}")
-        if parameter == "input_dir":
+        if parameter == "input_dir" or parameter.endswith("_input_dir") or parameter == "annotation_candidates_dir":
             if not os.path.isdir(record.output_dir):
                 raise ValueError(f"逻辑产物 {logical_name} 的输出不是目录: {record.output_dir}")
             return record.output_dir
@@ -211,11 +246,16 @@ class ArtifactManifest:
         )
 
     def resolve_parameters(self, parameters: dict[str, Any]) -> dict[str, Any]:
-        resolved = dict(parameters)
-        for key, value in resolved.items():
+        def resolve_value(value, parameter):
             if isinstance(value, str) and value.startswith(ARTIFACT_URI_PREFIX):
-                resolved[key] = self.resolve(value, key)
-        return resolved
+                return self.resolve(value, parameter)
+            if isinstance(value, dict):
+                return {key: resolve_value(item, key) for key, item in value.items()}
+            if isinstance(value, list):
+                return [resolve_value(item, parameter) for item in value]
+            return value
+
+        return {key: resolve_value(value, key) for key, value in parameters.items()}
 
     def logical_names(self) -> list[str]:
         """Logical artifact names currently considered valid (publication order)."""
@@ -289,9 +329,15 @@ class ArtifactManifest:
 
     def to_dict(self) -> dict[str, Any]:
         has_views = any(record.feature_views for record in self._records.values())
+        has_annotations = any(
+            getattr(record, name) for record in self._records.values()
+            for name in ARTIFACT_ANNOTATION_FIELDS
+        )
+        # v2 carries feature_views; v3 adds the five-module annotations (§5.1).
+        # v1/v2 readers keep working: they simply lack scope/annotations.
+        schema_version = 3 if has_annotations else (2 if has_views else 1)
         payload = {
-            # v2 carries feature_views; v1 readers keep working and simply lack scope.
-            "schema_version": 2 if has_views else 1,
+            "schema_version": schema_version,
             "artifacts": [record.to_dict() for record in self._records.values()],
         }
         if has_views:

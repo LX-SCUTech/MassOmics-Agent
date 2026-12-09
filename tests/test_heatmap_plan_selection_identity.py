@@ -12,12 +12,20 @@ from plan.schema import PlanDocument
 from src.plot_contract import compile_registered_plot_specs
 
 
+# The heatmap provenance is a real PLS-DA producer; identity comes from the
+# registered catalog tool and its nested `parameters`, not from SIMCA model_type.
+HEATMAP_TOOL = "statistics_supervised_pls_da"
+
+
 def plan(requests):
-    return {"goal": "compare groups", "steps": [{"step_number": 2,
-        "stage": "statistical_analysis", "description": "statistics", "tools": ["SIMCA"],
+    return {"goal": "compare groups", "steps": [{
+        "step_number": 2, "stage": "statistical_analysis", "description": "statistics",
+        "tools": [HEATMAP_TOOL],
         "input_filename": "matrix", "output_filename": "statistics",
-        "tool_parameters": {"SIMCA": {"model_type": "plsda", "ortho_components": 0}}}],
-        "visualizations": requests}
+        "tool_parameters": {
+            HEATMAP_TOOL: {"parameters": {"ortho_components": 0}},
+        },
+    }], "visualizations": requests}
 
 
 def heatmap(hint=None, **updates):
@@ -38,7 +46,8 @@ def test_explicit_vip_selection_wins_over_differential_prose_and_reference_panel
     compiled, serialized, figures = compile_adapt([heatmap({"selection": "vip_only"},
         reference_panel="heatmap_differential_matrix.csv")])
     spec = next(s for s in compiled["plot_specs"] if s["chart_type"] == "heatmap")
-    assert spec["plot_id"] == "step_2_ropls_heatmap"
+    assert spec["plot_id"] == "step_2_plsda_heatmap"
+    assert spec["source_step"] == 2 and spec["source_artifact"] == "statistics"
     assert spec["source_file"] == "heatmap_top_vip_matrix.csv"
     assert serialized["plot_specs"][0]["plot_config_hint"]["selection"] == "vip_only"
     assert len(figures) == 1
@@ -94,6 +103,8 @@ def test_two_compiled_views_render_their_own_selection_and_scale(tmp_path):
     raw.to_csv(tmp_path / "statistical_input_features.csv")
     pd.DataFrame({"feature_id": raw.index, "VIP": [2., 3., 2., 4.]}).to_csv(
         tmp_path / "vip_selected_features.csv", index=False)
+    # Historical B output filename consumed by the heatmap renderer; kept as-is
+    # because the data contract, not the producer name, defines the artifact.
     pd.DataFrame({"feature_id": raw.index[:2], "VIP": [2., 3.]}).to_csv(
         tmp_path / "statistical_analysis_simca_differential.csv", index=False)
     metadata = tmp_path / "metadata.csv"

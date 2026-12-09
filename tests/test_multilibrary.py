@@ -75,14 +75,19 @@ def test_plain_msp_keeps_existing_result_contract(tmp_path):
     assert rows.ref_id.tolist() == ['Compound']
 
 
-def test_planner_lists_installed_manifest_without_changing_defaults():
+def test_planner_lists_installed_manifest_without_changing_defaults(tmp_path, monkeypatch):
     from plan.planner import Planner
     from plan.planner_extension import _default_reference_library
 
+    path = manifest(tmp_path)
+    monkeypatch.setattr('plan.planner._local_library_root', lambda: tmp_path)
+    monkeypatch.delenv('MOA_REFERENCE_LIBRARY', raising=False)
     ctx = object.__new__(Planner)._reference_library_ctx()
-    assert 'public_lcms_positive.json' in ctx
-    assert 'positive' in ctx and 'RESPECT' in ctx
+    assert str(path) in ctx
+    assert 'positive' in ctx and '"id": "A"' in ctx and '"id": "B"' in ctx
     assert _default_reference_library().endswith('.msp')
+    (tmp_path / 'b.msp').rename(tmp_path / 'b.unavailable')
+    assert object.__new__(Planner)._reference_library_ctx() == ''
 
 
 def test_report_and_plot_keep_multi_library_source(tmp_path):

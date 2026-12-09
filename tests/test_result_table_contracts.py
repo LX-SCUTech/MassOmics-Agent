@@ -35,6 +35,13 @@ def test_two_statistical_producers_require_explicit_selection(tmp_path):
         resolve_result_table(tmp_path, role="statistics")
 
 
+def test_native_full_statistics_precedes_legacy_generic_alias(tmp_path):
+    native = tmp_path / "statistical_analysis_simca_result.csv"
+    native.write_text("feature_id,pvalue\nF1,.01\nF2,.8\n")
+    (tmp_path / "differential_feature_table.csv").write_text("feature_id,pvalue\nF2,.8\nF1,.01\n")
+    assert resolve_result_table(tmp_path, role="statistics") == str(native.resolve())
+
+
 def test_known_selected_subset_cannot_claim_full_background(tmp_path):
     selected = tmp_path / "statistical_analysis_sklearn_differential.csv"
     selected.write_text("feature_id,pvalue,log2fc\nF1,.01,2\n")
@@ -81,3 +88,47 @@ def test_ropls_joint_subset_keeps_vip_only_separate(tmp_path):
     assert resolve_result_table(vip, role='differential') == str(vip.resolve())
     with pytest.raises(ValueError, match='子集|背景'):
         resolve_result_table(vip, role='statistics')
+
+
+def test_module_pathway_output_names_resolve_and_keep_empty_outcome_evidence(tmp_path):
+    reactome = tmp_path / "pathway_analysis_reactome_result.csv"
+    reactome.write_text(
+        "ID,Description,GeneRatio,BgRatio,pvalue,p.adjust,qvalue,geneID,Count\n"
+        "R-HSA-123,Test pathway,1/2,1/5,.01,.02,.02,C00001,1\n"
+    )
+    assert resolve_result_table(tmp_path, role="pathway_result") == str(reactome.resolve())
+
+    empty = tmp_path / "pathway_analysis_hmdb_result.csv"
+    empty.write_text("ID,Description,GeneRatio,BgRatio,pvalue,p.adjust,qvalue,geneID,Count\n")
+    with pytest.raises(ValueError, match="摘要"):
+        resolve_result_table(empty, role="pathway_result")
+    empty.with_name("pathway_analysis_hmdb_summary.txt").write_text(
+        "# 状态: 富集表为空\n# 原因: 未找到 HMDB 通路映射文件\n"
+    )
+    assert resolve_result_table(empty, role="pathway_result") == str(empty.resolve())
+
+
+def test_metaboanalyst_pathway_result_uses_its_raw_p_and_fdr_columns(tmp_path):
+    output = tmp_path / "enrichment_analysis_metaboanalyst_result.csv"
+    output.write_text(
+        "pathway,total,expected,hits,raw_p,holm_p,fdr\nmap00010,5,1.2,2,.01,.03,.02\n"
+    )
+    output.with_name("enrichment_analysis_metaboanalyst_summary.txt").write_text(
+        "tool: enrichment_analysis_metaboanalyst\nresult_rows: 1\nnote: local ORA\n"
+    )
+    assert resolve_result_table(tmp_path, role="pathway_result") == str(output.resolve())
+
+
+def test_joint_selection_directory_resolves_selected_not_directional_subsets(tmp_path):
+    for name in ("selected", "up", "down", "statistics"):
+        (tmp_path / f"differential_selection_{name}.csv").write_text("feature_id,pvalue\n001,.01\n")
+    assert resolve_result_table(tmp_path, role="differential").endswith("differential_selection_selected.csv")
+    assert resolve_result_table(tmp_path, role="enrichment_query").endswith("differential_selection_selected.csv")
+    assert resolve_result_table(tmp_path, role="statistics").endswith("differential_selection_statistics.csv")
+
+
+def test_joint_selection_does_not_hide_another_statistical_producer(tmp_path):
+    for name in ("differential_selection_selected.csv", "statistical_analysis_simca_differential.csv"):
+        (tmp_path/name).write_text("feature_id,pvalue\n001,.01\n")
+    with pytest.raises(ValueError, match="歧义"):
+        resolve_result_table(tmp_path, role="differential")

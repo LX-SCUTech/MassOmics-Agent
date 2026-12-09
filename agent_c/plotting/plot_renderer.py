@@ -372,7 +372,7 @@ def render_single_component_score_png(
     fig.tight_layout(rect=(0, 0.045, 1, 1))
 
     out = Path(output_path)
-    save_figure_png_svg(fig, out, dpi=300, write_svg=write_svg)
+    save_figure_png_svg(fig, out, dpi=600, write_svg=write_svg)
     plt.close(fig)
     audit = {
         "view_mode": "single_component_group_strip",
@@ -613,7 +613,7 @@ def _render_default_score_png(
     ax.grid(True, color="#ebebeb", linewidth=0.8)
     ax.set_axisbelow(True)
     fig.tight_layout()
-    save_figure_png_svg(fig, out, bbox_inches="tight", write_pdf=False, write_svg=write_svg)
+    save_figure_png_svg(fig, out, dpi=600, bbox_inches="tight", write_svg=write_svg)
     plt.close(fig)
     return out
 
@@ -1266,7 +1266,7 @@ def render_volcano_plot_png(
     ax.spines["bottom"].set_color("#888888")
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    save_figure_png_svg(fig, out, bbox_inches="tight", write_pdf=False)
+    save_figure_png_svg(fig, out, dpi=600, bbox_inches="tight")
     plt.close(fig)
     return out
 

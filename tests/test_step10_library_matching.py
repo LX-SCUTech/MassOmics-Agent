@@ -11,7 +11,7 @@ B. cosine（CS1-8）：相同谱=1、×1000 标度不变、intensity_power 0.5 v
 C. jaccard（JS1-3/6）：J=m/(nA+nB−m) 数值、强度/幂不敏感
 D. spectral entropy（SE1-9）：相同谱=1（含 ×1000）、完全不重叠≈0、去噪、weighted 差异、质心合并
 E. matchms 桥接（真机可选，skipif 保护）：_to_matchms_spectrum 归一化/clip、spec2vec pair 不抛断言
-F. 权重回退（离线必须）：spec2vec/ms2deepscore/msbert/blink 缺失或不兼容 → fallback 模式 + reason
+F. 模型资源（离线）：spec2vec/ms2deepscore/msbert/blink 缺失或不兼容 → unavailable + reason
 G. _run_library_match 端到端：5 查询 + MSP 参考库，CSV/mode.txt/top1/min_match_peaks
 H. 参数默认值（inspect.signature）
 """
@@ -399,7 +399,7 @@ def test_load_spec2vec_fallback_on_missing_weights(monkeypatch):
     monkeypatch.setattr(step10, "_first_existing", lambda paths: None)
     scorer, mode, reason = _load_spec2vec("/nonexistent/spec2vec.model", 0.5, 7.0)
     assert scorer is None
-    assert mode == "spec2vec_fallback_cosine"
+    assert mode == "spec2vec_unavailable"
     assert reason  # 明确说明缺失原因，非静默降级
     assert "spec2vec" in reason.lower()
 
@@ -409,11 +409,11 @@ def test_load_ms2deepscore_fallback_on_missing_weights(monkeypatch):
     monkeypatch.setattr(step10, "_first_existing", lambda paths: None)
     scorer, mode, reason = _load_ms2deepscore("/nonexistent/ms2deepscore_model.pt", "positive")
     assert scorer is None
-    assert mode == "ms2deepscore_fallback_spectral_entropy"
+    assert mode == "ms2deepscore_unavailable"
     assert reason
     # 显式路径不存在的分支同样回退
     scorer2, mode2, _reason2 = _load_ms2deepscore("/nonexistent/ms2deepscore_model.pt", "negative")
-    assert scorer2 is None and mode2 == "ms2deepscore_fallback_spectral_entropy"
+    assert scorer2 is None and mode2 == "ms2deepscore_unavailable"
 
 
 def test_load_msbert_fallback_on_missing_dir(monkeypatch, tmp_path):
@@ -421,11 +421,11 @@ def test_load_msbert_fallback_on_missing_dir(monkeypatch, tmp_path):
     monkeypatch.setattr(step10, "_repo_root", lambda: str(tmp_path / "no_models"))
     resource, mode, reason = _load_msbert(None)
     assert resource is None
-    assert mode == "msbert_fallback_spectral_entropy"
+    assert mode == "msbert_unavailable"
     assert "MS-BERT" in reason
     # 显式指定不存在的目录同样回退
     resource2, mode2, _reason2 = _load_msbert(str(tmp_path / "nope"))
-    assert resource2 is None and mode2 == "msbert_fallback_spectral_entropy"
+    assert resource2 is None and mode2 == "msbert_unavailable"
 
 
 def test_msbert_checkpoint_complete_scenarios(tmp_path):
@@ -469,7 +469,7 @@ def test_load_blink_pickle_failure_reports_sklearn(monkeypatch, tmp_path):
     bad.write_bytes(b"this is not a valid pickle payload")
     resource, mode, reason = _load_blink(str(bad), str(bad), "positive")
     assert resource is None
-    assert mode == "blink_fallback_cosine"
+    assert mode == "blink_unavailable"
     assert "加载失败" in reason
     assert "sklearn" in reason, f"reason 应含 sklearn 字样: {reason}"
     assert re.search(r"\d+\.\d+(\.\d+)?", reason), f"reason 应含 sklearn 版本号: {reason}"
@@ -484,7 +484,7 @@ def test_load_blink_current_env_incompatibility():
     resource, mode, reason = _load_blink(None, None, "positive")
     if mode == "blink_pretrained":
         pytest.skip("当前环境可加载官方 BLINK 权重，sklearn 不兼容分支未触发")
-    assert mode == "blink_fallback_cosine"
+    assert mode == "blink_unavailable"
     if "sklearn" in reason:
         assert re.search(r"\d+\.\d+(\.\d+)?", reason), f"reason 缺少 sklearn 版本号: {reason}"
     else:

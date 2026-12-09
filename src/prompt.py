@@ -25,11 +25,9 @@ _OUTPUTSPACE_CATEGORY_MAPPING = [
     "  Pathway analysis → pathway_analysis/",
 ]
 
-# 工具注册名 → 规范类别目录（强制 output_dir 的依据）。
-# 必须与 _OUTPUTSPACE_CATEGORY_MAPPING 保持一致；执行端 agent._enforce_output_dir()
-# 用它把每个工具的 output_dir 重写为 <run_output_dir>/<category>/<tool_name>/，
-# 从代码层保证 plan 与执行路径一致（此前只写进 prompt 靠 LLM 自觉，导致分叉）。
-_TOOL_CATEGORY_MAP = {
+# 工具注册名 → 规范类别目录。旧目录未登记的兼容入口保留静态映射；目录中已有的
+# 方法由 tool_catalog.json 派生，避免重复维护新模块类别。
+_LEGACY_TOOL_CATEGORY_MAP = {
     # — Format conversion → data_conversion/ —
     "convert_raw_to_mzml_ThermoRawFileParser": "data_conversion",
     "convert_raw_to_mzml_msconvert": "data_conversion",
@@ -121,6 +119,20 @@ _TOOL_CATEGORY_MAP = {
     "pathway_analysis_reactome": "pathway_analysis",
     "pathway_analysis_biocyc": "pathway_analysis",
 }
+
+
+def _tool_categories_from_catalog():
+    from src.tool_catalog import CATALOG_ENTRIES, STAGE_DEFINITIONS
+
+    return {
+        tool_name: STAGE_DEFINITIONS[entry["stage"]]["mcp_category"]
+        for entry in CATALOG_ENTRIES
+        if entry["support_status"] == "supported"
+        for tool_name in entry["mcp_tools"]
+    }
+
+
+_TOOL_CATEGORY_MAP = {**_LEGACY_TOOL_CATEGORY_MAP, **_tool_categories_from_catalog()}
 
 
 class PromptGenerator:

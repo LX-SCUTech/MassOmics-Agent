@@ -16,6 +16,11 @@ metadata:
 
 # MetNormalizer：用 SVR 做大规模代谢组归一化（2016）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`metnormalizer`
 > 版本（文中）：R 包 MetNormalizer（metabolomics-shanghai.org）；未写死小版本
@@ -99,7 +104,7 @@ QC 与 subject 峰表
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`batch_effect_correction_metnormalizer`。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`batch_effect_correction_metnormalizer`。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -122,7 +127,7 @@ Agent B 工具：`batch_effect_correction_metnormalizer`。
 - 来源快照：`docs/references/Shen2016_MetNormalizer.md`；SHA-256 `0cf5545f9040314c47a1dfd845625b61bf86876e986b05f0c1ed880dea29ae3b`（primary_article_local）。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/shen-2016-metnormalizer_si.html`；SHA-256 `53e4f028b22f1ecdb79e86867a01075d1a32363d03aa4c51bb2434dea0423bf2`（publisher_page_attachment_locator：上一轮仅定位；Round2已取得并核查SI.docx Fig1/Table1/Table3，实际附件hash见下方）。
 - 仍缺：Round2已读SI.docx Fig1/Table1/Table3；Fig1不证明5唯一最优，本地优化可能改变实际超参。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`batch_effect_correction_metnormalizer`（`input_dir`,`output_dir`,`metadata_csv`,`batch_column`,`group_column`,`qc_column`,`injection_column`,`svr_c`,`svr_gamma`,`seed`,`multiple`,`epsilon`,`dimension1`,`minfrac_qc`,`minfrac_sample`,`optimization`,`threads`,`qc_validation`,`allow_backend_fallback`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`batch_effect_correction_metnormalizer`（`input_dir`,`output_dir`,`metadata_csv`,`batch_column`,`group_column`,`qc_column`,`injection_column`,`svr_c`,`svr_gamma`,`seed`,`multiple`,`epsilon`,`dimension1`,`minfrac_qc`,`minfrac_sample`,`optimization`,`threads`,`qc_validation`,`allow_backend_fallback`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

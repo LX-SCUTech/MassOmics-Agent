@@ -18,11 +18,18 @@ def _read_text(path: Path) -> str:
 def find_mixomics_summary(root: Path) -> Path | None:
     if not root.is_dir():
         return None
+    is_current = _current_file_filter(root)
     matches = [
         p for p in root.rglob("statistical_analysis_mixomics_summary.txt")
-        if "agent_c_output" not in p.parts
+        if "agent_c_output" not in p.parts and is_current(p)
     ]
-    return matches[0] if matches else None
+    return matches[0] if len(matches) == 1 else None
+
+
+def _current_file_filter(root: Path):
+    from agent_c.compat.active_artifacts import current_artifact_filter
+
+    return current_artifact_filter(root)
 
 
 def parse_kv_summary(path: Path | None) -> dict[str, str]:
@@ -47,15 +54,16 @@ def parse_kv_summary(path: Path | None) -> dict[str, str]:
 def find_named(root: Path, name: str, prefer_part: str | None = None) -> Path | None:
     if not root.is_dir():
         return None
+    is_current = _current_file_filter(root)
     matches = [
         p for p in root.rglob(name)
-        if p.is_file() and "agent_c_output" not in p.parts
+        if p.is_file() and "agent_c_output" not in p.parts and is_current(p)
     ]
     if prefer_part:
         preferred = [p for p in matches if prefer_part in p.parts]
         if preferred:
-            return preferred[0]
-    return matches[0] if matches else None
+            matches = preferred
+    return matches[0] if len(matches) == 1 else None
 
 
 def _rel_to(root: Path, path: Path | None) -> str:
@@ -620,9 +628,10 @@ def load_recorded_methods(root: Path, kv: dict[str, str]) -> list[dict[str, str]
 def _find_tic(root: Path) -> Path | None:
     if not root.is_dir():
         return None
+    is_current = _current_file_filter(root)
     pattern = re.compile(r"(?:^|[_\-.])(?:tic|bpc|total_ion)(?:[_\-.]|$)", re.I)
     for path in root.rglob("*"):
-        if not path.is_file() or "agent_c_output" in path.parts:
+        if not path.is_file() or "agent_c_output" in path.parts or not is_current(path):
             continue
         if pattern.search(path.name):
             return path
@@ -770,17 +779,62 @@ def load_boundaries(root: Path, kv: dict[str, str]) -> dict[str, Any]:
         annotation_status = "absent"
         n_annotated = 0
 
-    pathway_file = find_named(root, "kegg_compound_enrich.csv")
-    pathway_stage = stage_note("kegg", "enrich")
-    if pathway_file is not None:
+    from web_frontend.backend.agent_c.bio_targets import load_enrichment_outcomes, load_pathway_graphs
+
+    outcomes = load_enrichment_outcomes(root)
+    graphs = load_pathway_graphs(root)
+    pathway_files = [root / outcome["source"] for outcome in outcomes]
+    by_group: dict[str, dict[str, Any]] = {}
+    for outcome in outcomes:
+        source = outcome["source"]
+        path = root / source
+        details = {}
+        if path.is_file():
+            from web_frontend.backend.agent_c.bio_targets import _artifact_details
+
+            details = _artifact_details(root, path)
+        group = details.get("contrast_id") or str(path.parent.relative_to(root))
+        item = by_group.setdefault(group, {
+            "contrast_id": details.get("contrast_id", ""), "methods": [], "sources": [],
+            "n_pathways": 0, "statuses": [], "reasons": [],
+        })
+        item["methods"].append(outcome["method"])
+        item["sources"].append(source)
+        item["statuses"].append(outcome["status"])
+        if outcome.get("reason"):
+            item["reasons"].append(outcome["reason"])
+        if path.is_file():
+            item["n_pathways"] += _count_data_rows(path)
+    pathway_stage = stage_note("pathway", "enrich")
+    outcome_statuses = {item["status"] for item in outcomes}
+    if pathway_files and len(by_group) > 1:
+        pathway_status = "multiple"
+        n_pathways = None
+    elif pathway_files and outcome_statuses == {"blocked"}:
+        pathway_status = "blocked"
+        n_pathways = 0
+    elif pathway_files and outcome_statuses == {"no_hits"}:
+        pathway_status = "no_hits"
+        n_pathways = 0
+    elif pathway_files and any(item["n_pathways"] for item in by_group.values()):
         pathway_status = "present"
-        n_pathways = _count_data_rows(pathway_file)
+        n_pathways = next(iter(by_group.values()))["n_pathways"] if by_group else 0
+    elif pathway_files:
+        pathway_status = "unverified"
+        n_pathways = 0
     elif pathway_stage.get("status") == "success":
         pathway_status = "present"
+        n_pathways = 0
+    elif pathway_stage.get("status") in {"blocked", "failed"}:
+        pathway_status = pathway_stage.get("status")
         n_pathways = 0
     else:
         pathway_status = "absent"
         n_pathways = 0
+
+    if graphs and not pathway_files:
+        pathway_status = "graph_only"
+        n_pathways = None
 
     volcano = find_named(root, "volcano_results.csv")
     roc = find_named(root, "statistical_analysis_metax_roc.csv")
@@ -800,7 +854,13 @@ def load_boundaries(root: Path, kv: dict[str, str]) -> dict[str, Any]:
         "pathway": {
             "status": pathway_status,
             "n_pathways": n_pathways,
-            "source": _rel_to(root, pathway_file) or pathway_stage.get("stage", ""),
+            "source": "; ".join(_rel_to(root, path) for path in pathway_files) or pathway_stage.get("stage", ""),
+            "comparisons": list(by_group.values()),
+            "graphs": graphs,
+            "graph_sources": [graph["source"] for graph in graphs],
+            "reason": "; ".join(dict.fromkeys(
+                reason for item in by_group.values() for reason in item["reasons"]
+            )),
             "stage_status": pathway_stage.get("status", ""),
             "stage_note": pathway_stage.get("note", ""),
         },
@@ -1129,8 +1189,28 @@ def format_pathway_markdown(facts: dict[str, Any], *, zh: bool = True) -> str:
             f"读到通路结果 {pathway.get('n_pathways') or 0} 行，来源 `{pathway.get('source')}`。"
             "这里不重新计算富集显著性。"
         )
+    elif pathway.get("status") == "multiple":
+        comparisons = pathway.get("comparisons") or []
+        details = "；".join(
+            f"{item.get('contrast_id') or '、'.join(item.get('methods') or [])}: {item.get('n_pathways', 0)} 行"
+            for item in comparisons
+        )
+        lines.append(f"检测到多组通路结果，分别保留：{details}。本报告不合并这些结果组的数量或显著性。")
+    elif pathway.get("status") == "graph_only":
+        lines.append("检测到反应图分析结果；富集结果行数不适用。")
+    elif pathway.get("status") == "no_hits":
+        lines.append(f"通路分析已运行，但没有可报告的通路结果。来源 `{pathway.get('source')}`。")
+    elif pathway.get("status") in {"blocked", "failed", "unverified"}:
+        lines.append(
+            f"通路分析状态为 {pathway.get('status')}。{pathway.get('reason') or pathway.get('stage_note') or ''}"
+            + (f"来源 `{pathway.get('source')}`。" if pathway.get("source") else "")
+        )
     else:
-        lines.append("未执行通路富集。没有化合物注释时不能做 KEGG 富集，也不能写成这次测到或调控了某条通路。")
+        lines.append("未找到通路分析结果。没有化合物注释时不能做 KEGG 富集，也不能写成这次测到或调控了某条通路。")
+    from web_frontend.backend.agent_c.bio_targets import pathway_graph_text
+
+    for graph in pathway.get("graphs") or []:
+        lines.append(pathway_graph_text(graph) + f" 来源 `{graph['source']}`；审计 `{graph['audit_source']}`。")
     lines.append("")
     return "\n".join(lines)
 

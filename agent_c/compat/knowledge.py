@@ -145,9 +145,16 @@ def prepare_knowledge_index(source: str) -> str:
     queries, so the interactive runtime uses a content-addressed copy; source
     paragraphs, hashes and the review manifest are not rewritten.
     """
+    if not source or not str(source).strip():
+        return source  # normal retrieval boundary reports a missing resource
     root = Path(source)
     if not root.is_dir():
         return source  # normal retrieval boundary reports a missing resource
+    destination_root = (RUNTIME_PATHS.runtime / "knowledge_index").resolve()
+    resolved_root = root.resolve()
+    if resolved_root.is_relative_to(destination_root) or destination_root.is_relative_to(resolved_root):
+        raise ValueError(
+            f"knowledge index source {root} overlaps runtime copy root {destination_root}")
     files = sorted(path for path in root.rglob("*") if path.is_file())
     digest = hashlib.sha256()
     for path in files:

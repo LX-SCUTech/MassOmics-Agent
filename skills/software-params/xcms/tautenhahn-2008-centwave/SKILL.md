@@ -16,6 +16,13 @@ metadata:
 
 # XCMS：centWave 峰检测（2008）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前同类完整 XCMS 流程入口为 `ms_preprocessing_xcms`：顶层 input_dir/output_dir，检测与分组设置放在 parameters；AutoTuner、Credentialing 与独立 Obiwarp 参数不因此获得支持。
+
+
 > 类型：`software_params`（单篇文献参数）
 > 软件：`xcms`
 > 版本（文中）：XCMS 1.12.1（与 matchedFilter、MZmine centroidPicker 比较时）
@@ -97,7 +104,7 @@ MM14 标记混合物优化后的 centWave 组合（Table 2）：`peakwidth=(5,10
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
-| `ppm`, `peakwidth`, `snthresh`, `prefilter` | `data_preprocessing_xcms` 同名参数 |
+| `ppm`, `peakwidth`, `snthresh`, `prefilter` | Python 备份（未注册 MCP）：`data_preprocessing_xcms` 同名参数 |
 | 签名未在本文出现 | `ms2_ppm`, `ms2_rt_window`, `blank_ratio_threshold`, `bin_size`, `center`, `bw`, `min_fraction`, `min_samples`, `refine_peaks`, `refine_expand_rt`, `refine_expand_mz`, `refine_min_prop`, `noise` |
 
 ## 参考

@@ -2827,19 +2827,9 @@ def write_semantic_outputs(
         return config_path, vega_path, svg_path, png
 
     try:
-        import vl_convert as vlc
+        from agent_c.plotting.journal_export import export_vegalite_figure
 
-        spec_json = json.dumps(vega_spec, ensure_ascii=False, allow_nan=False)
-        svg_text = vlc.vegalite_to_svg(spec_json)
-        png_bytes = vlc.vegalite_to_png(spec_json, scale=2)
-        svg_path.write_text(svg_text, encoding="utf-8")
-        png.write_bytes(png_bytes)
-        to_pdf = getattr(vlc, "vegalite_to_pdf", None)
-        if callable(to_pdf):
-            try:
-                png.with_suffix(".pdf").write_bytes(to_pdf(spec_json))
-            except Exception as exc:
-                png.with_suffix(".pdf_error.txt").write_text(str(exc), encoding="utf-8")
+        export_vegalite_figure(vega_spec, png)
         return config_path, vega_path, svg_path, png
     except ImportError as exc:
         if png_renderer is None:

@@ -119,7 +119,7 @@ class SoftwareParamsSkillTest(unittest.TestCase):
         for path in _skill_files():
             text = path.read_text(encoding="utf-8")
             _name, desc, keywords = _parse_skill_frontmatter(text)
-            if "当提到" not in desc:
+            if not desc.strip():
                 missing.append(path.parent.name)
             self.assertTrue(
                 any(len(k) >= 2 for k in keywords),

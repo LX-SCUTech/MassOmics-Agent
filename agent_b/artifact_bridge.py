@@ -67,6 +67,19 @@ _NETWORK_TOOLS = frozenset(
 _MOLNET_ENHANCER_TOOLS = frozenset({"molecular_networking_molnetenhancer"})
 
 
+def _module_matrix_consumer(tool_name: str) -> bool:
+    """Resolve new preprocessing/statistics consumers from their catalog contract."""
+    from src.tool_catalog import CATALOG_ENTRIES
+
+    return any(
+        entry.get("module") in {"02_pre_statistics", "03_statistics"}
+        and entry["primary_input"].get("parameter") == "input_dir"
+        and entry["primary_input"].get("artifact_type") == "feature_table_directory"
+        and tool_name in entry["mcp_tools"]
+        for entry in CATALOG_ENTRIES
+    )
+
+
 def prepare_tool_args(
     tool_name: str,
     args: dict[str, Any],
@@ -84,6 +97,33 @@ def prepare_tool_args(
     )
 
     out = dict(args)
+    from src.tool_catalog import CATALOG_ENTRIES, resolve_dispatch_route
+
+    frontdoor = next((entry for entry in CATALOG_ENTRIES
+                      if tool_name in entry["mcp_tools"] and entry.get("dispatch")), None)
+    if frontdoor is not None:
+        route = resolve_dispatch_route(frontdoor, out)
+        nested = out.get("parameters") or {}
+        if not isinstance(nested, dict):
+            raise ValueError("producer parameters must be an object")
+        selectors = set(frontdoor["dispatch"]["selector_parameters"])
+        fixed = {name: value for name, value in out.items()
+                 if name not in selectors | {"parameters"} and value is not None}
+        if set(nested) & set(fixed):
+            raise ValueError("producer parameters cannot override bound inputs")
+        prepared = prepare_tool_args(route["legacy_tool"], {**nested, **fixed},
+                                     run_output_dir=run_output_dir)
+        # Only the chosen operation's public endpoints remain top-level.
+        top_level = {"output_dir", route["primary_input"]["parameter"],
+                     *(item["parameter"] for item in route.get("additional_inputs", []))}
+        if "input_mgf" not in top_level and "input_mgf" not in nested:
+            # Legacy normalization may synthesize this convenience argument;
+            # directory-owned producers read the materialized MGF by filename.
+            prepared.pop("input_mgf", None)
+        result = {name: out[name] for name in selectors if name in out}
+        result.update({name: value for name, value in prepared.items() if name in top_level})
+        result["parameters"] = {name: value for name, value in prepared.items() if name not in top_level}
+        return result
     run_dir = str(Path(run_output_dir).resolve()) if run_output_dir else ""
     extras: list[str] = []
     if run_dir:
@@ -106,7 +146,7 @@ def prepare_tool_args(
             input_dir, dest / "peaks", extra_roots=extras,
             require_samples=not redundant, allow_multiple=per_run or redundant, per_run=per_run,
         )
-    elif tool_name in _STATS_TOOLS and input_dir:
+    elif input_dir and (tool_name in _STATS_TOOLS or _module_matrix_consumer(tool_name)):
         input_type = out.get("input_type", "feature_table")
         if input_type == "quantitative_matrix" and tool_name != "statistical_analysis_simca":
             raise ValueError(f"unsupported_capability: {tool_name} does not accept quantitative_matrix")

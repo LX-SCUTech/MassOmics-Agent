@@ -14,6 +14,13 @@ metadata:
 
 # AutoTuner：数据驱动峰检测参数估计（2020）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前同类完整 XCMS 流程入口为 `ms_preprocessing_xcms`：顶层 input_dir/output_dir，检测与分组设置放在 parameters；AutoTuner、Credentialing 与独立 Obiwarp 参数不因此获得支持。
+
+
 来源：McLean C, Kujawinski EB, *AutoTuner: High Fidelity and Robust Parameter Selection for Metabolomics Data Processing*, DOI `10.1021/acs.analchem.9b04804`，PMID `32212641`，PMCID `PMC7310949`。审核资产：`temporary_script/paper_method_knowledge/source_checks/autotuner_paper.html`；定位 Theory and Design、Table 1、Data Processing and Quality Control、Monte Carlo Analysis。原文为开放作者稿；本轮未核定出版PDF差异。
 
 ## 决策步骤与适用条件
@@ -21,7 +28,7 @@ metadata:
 1. 适用于高分辨非靶向 LC-MS。先核对 centroid/色谱条件、代表性样本和 TIC；用户调滑动窗口识别 TIC 峰，不是完全无人工选择。
 2. TIC 峰内构建 EIC，估计质量误差、S/N、扫描数、噪声、预过滤强度、峰宽；汇总数据集估计。Table 1 的 `bw` 是跨样本 RT 分组偏差，不是峰宽。
 3. 核对估计结果及诊断，分别处理不同仪器/色谱/离子模式。峰检测参数适用于 XCMS/MZmine2 centWave，不能转成 MZmine ADAP/Local minimum 同名字段。
-4. 本地注册 `data_preprocessing_xcms` 支持检测参数，但没有 AutoTuner 估计或 Credentialing 入口（`src/mcp_server/server.py:data_preprocessing_xcms_tool`、`src/tools/XCMS.py:data_preprocessing_xcms_impl`）。没有外部真实估计资产时仅为顾问决策，不能声称 MOA 已自动优化。
+4. 历史 Python 备份 Python 备份（未注册 MCP）：`data_preprocessing_xcms` 支持检测参数，但没有 AutoTuner 估计或 Credentialing 入口（`src/mcp_server/server.py:data_preprocessing_xcms_tool`、`src/tools/XCMS.py:data_preprocessing_xcms_impl`）。没有外部真实估计资产时仅为顾问决策，不能声称 MOA 已自动优化。
 
 ## 集中参数证据
 
@@ -37,8 +44,17 @@ XCMS `peakwidth` 为秒，`bw` 在当前XCMS为秒；`prefilter` 是扫描数与
 
 ## 参数声明与能力缺口
 
+当前入口声明只保留实际调用层级；下方只读证据逐参数保留原 source/evidence_kind/requirement。外层 method_relation 仅保留迁移限制，不充当单字段的 source/evidence_kind；parameters 对象不提供每个字段的独立证据，A 必须逐项审阅并写入计划的 ParameterEvidence；未知或不适用字段不得执行。输入资产与输出运行目录由实际计划绑定。
+
 ```yaml
-data_preprocessing_xcms:
+ms_preprocessing_xcms:
+  parameters: {}
+```
+
+参数依据（只读证据，不作为工具调用或自动参数声明解析）：
+
+```text
+producer_parameter_evidence:
   ppm:
     evidence_kind: not_reported
     method_relation: component_method

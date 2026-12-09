@@ -81,6 +81,23 @@ ROOT = Path(__file__).resolve().parent.parent
 IN_REAL_1212 = ROOT / "test_py" / "BatchEffectCorrection" / "in" / "real" / "1212x6"
 
 
+def test_annotate_samples_normalizes_missing_and_numeric_group_labels():
+    groups = ["case", float("nan"), None, "nan", " None ", 7]
+    meta = pd.DataFrame({
+        "_sample": [f"s{i}" for i in range(len(groups))],
+        "_batch": ["A"] * len(groups),
+        "_group": groups,
+        "_is_qc": [False] * len(groups),
+        "_injection": [None] * len(groups),
+    })
+
+    samples = _annotate_samples(meta["_sample"].tolist(), {"meta": meta})
+
+    assert [sample["group"] for sample in samples] == [
+        "case", None, None, None, None, "7"
+    ]
+
+
 # ===================== 测试数据构造 helpers =====================
 
 def _synth(n_feat, n_samp, seed, col_factors=None, drift_slope=0.0):

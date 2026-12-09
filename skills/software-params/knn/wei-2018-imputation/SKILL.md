@@ -16,6 +16,11 @@ metadata:
 
 # 缺失值填补：质谱代谢组比较研究（2018）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`knn`（兼 missForest / SVD；文中未把 BPCA 作为主推荐方法）
 > 版本（文中）：R 3.4.2；`impute`（kNN）、`missForest`（RF）、`pcaMethods`（SVD）、`imputeLCMD`（QRILC）
@@ -113,17 +118,17 @@ metadata:
 
 Agent B 工具：
 
-- `feature_filtering_and_missing_value_imputation_knn`
-- `missing_value_imputation_missforest`
-- `missing_value_imputation_bpca`（本文几乎未测 BPCA）
+- Python 备份（未注册 MCP）：`feature_filtering_and_missing_value_imputation_knn`
+- Python 备份（未注册 MCP）：`missing_value_imputation_missforest`
+- Python 备份（未注册 MCP）：`missing_value_imputation_bpca`（本文几乎未测 BPCA）
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
 | modified 80% rule | `min_presence`（kNN 工具） |
 | k（未写） | `n_neighbors` |
 | 未写峰面积下限 | `min_intensity` |
-| RF / missForest | `missing_value_imputation_missforest` 的 `maxiter`, `ntree`, `mtry`（文中均无数字） |
-| SVD 5 PC | **不是** `missing_value_imputation_bpca`；不要把 5 填进 BPCA |
+| RF / missForest | Python 备份（未注册 MCP）：`missing_value_imputation_missforest` 的 `maxiter`, `ntree`, `mtry`（文中均无数字） |
+| SVD 5 PC | **不是** Python 备份（未注册 MCP）：`missing_value_imputation_bpca`；不要把 5 填进 BPCA |
 | 未写 | `weights`, `metric`, `scale`, `keep_empty_features`, `seed`, `verbose`, `variablewise` |
 
 ## 参考
@@ -138,7 +143,7 @@ Agent B 工具：
 - 来源定位：Methods / kNN, SVD, QRILC; Results / MCAR-MAR vs MNAR。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/wei-2018-imputation.xml`；SHA-256 `990a5fe844f54c4f0c8328dc54d0ff32863b28de7b439e16f9993b16e975921b`（primary_article）。
 - 仍缺：kNN k未报告；R impute到sklearn metric/weights/scale映射未验证。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`feature_filtering_and_missing_value_imputation_knn`（`input_dir`,`output_dir`,`min_presence`,`min_intensity`,`n_neighbors`,`metadata_csv`,`blank_ratio_threshold`,`presence_filter`,`intensity_filter`,`background_ratio_filter`,`impute_missing`,`all_na_policy`,`sample_column`,`role_column`,`preprocessing_mode`,`auto_neighbors`,`neighbor_scope`,`presence_scope`,`qc_rsd_max`,`qc_detection_min`,`background_subtract`,`negative_to_zero`,`drop_all_zero_features`,`qc_zero_ratio_max`,`missing_value_policy`,`presence_basis`,`qc_measurement_basis`）；见 `src/mcp_server/server.py`。本地k由当前任务选择，论文未报告k，80%rule也不能证明所有任务必须采用0.8。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`feature_filtering_and_missing_value_imputation_knn`（`input_dir`,`output_dir`,`min_presence`,`min_intensity`,`n_neighbors`,`metadata_csv`,`blank_ratio_threshold`,`presence_filter`,`intensity_filter`,`background_ratio_filter`,`impute_missing`,`all_na_policy`,`sample_column`,`role_column`,`preprocessing_mode`,`auto_neighbors`,`neighbor_scope`,`presence_scope`,`qc_rsd_max`,`qc_detection_min`,`background_subtract`,`negative_to_zero`,`drop_all_zero_features`,`qc_zero_ratio_max`,`missing_value_policy`,`presence_basis`,`qc_measurement_basis`）；见 `src/mcp_server/server.py`。本地k由当前任务选择，论文未报告k，80%rule也不能证明所有任务必须采用0.8。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

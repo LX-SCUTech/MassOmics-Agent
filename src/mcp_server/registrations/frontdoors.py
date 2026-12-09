@@ -1,0 +1,169 @@
+"""New five-module script frontdoors; legacy endpoint names are never registered.
+
+Dispatch calls the existing producer exactly once. No algorithms, software emulation,
+resource downloads, or scientific backend substitution are implemented here.
+"""
+from __future__ import annotations
+
+import importlib
+import inspect
+import json
+from typing import Any, Literal
+
+from src.mcp_server.registrations._legacy_result import _format_tool_result
+from src.mcp_server.registrations._result import jsonable, resolve_run_dir
+from src.tool_catalog import CATALOG_ENTRIES, resolve_dispatch_route
+
+
+def _invoke(module: str, function: str, arguments: dict[str, Any]):
+    producer = getattr(importlib.import_module(module), function)
+    inspect.signature(producer).bind(**arguments)
+    return producer(**arguments)
+
+
+def _arguments(fixed: dict[str, Any], parameters: dict[str, Any] | None) -> dict[str, Any]:
+    supplied = dict(parameters or {})
+    overlap = supplied.keys() & fixed.keys()
+    if overlap:
+        raise ValueError(f"parameters cannot override explicit inputs: {sorted(overlap)}")
+    return {**fixed, **supplied}
+
+
+def _result(name: str, legacy_name: str, output_dir: str, module: str,
+            function: str, result: Any, **identity: Any) -> str:
+    # Retain the producer-specific feature views, XCMS mass-grouping and MZmine
+    # source-signal audits collected by the existing formatter.
+    payload = json.loads(_format_tool_result(legacy_name, [output_dir]))
+    payload.update(tool=name, implementation=f"{module}.{function}",
+                   backend_identity=identity,
+                   producer_result=jsonable(result))
+    if name == "pathway_enrichment_ora":
+        from pathlib import Path
+
+        evidence = Path(output_dir) / "pathway_input_audit.json"
+        if evidence.is_file():
+            payload["input_connection"] = json.loads(evidence.read_text())
+    return json.dumps(payload, ensure_ascii=False, allow_nan=False)
+
+
+def _route(name: str, parameters: dict[str, Any] | None = None) -> dict[str, Any]:
+    entry = next(entry for entry in CATALOG_ENTRIES if name in entry["mcp_tools"])
+    return resolve_dispatch_route(entry, parameters)
+
+
+def _dispatch(name: str, fixed: dict[str, Any], parameters: dict[str, Any] | None,
+              selectors: dict[str, Any] | None = None) -> str:
+    resolve_run_dir(fixed["output_dir"])
+    route = _route(name, selectors)
+    module = route["implementation"]["module"]
+    function = route["implementation"]["callable"]
+    result = _invoke(module, function, _arguments(fixed, parameters))
+    return _result(name, route["legacy_tool"], fixed["output_dir"], module, function,
+                   result, backend_tool=route["backend_tool"], **(selectors or {}))
+
+
+def _preprocessing(name: str, input_dir: str, output_dir: str,
+                   parameters: dict[str, Any] | None) -> str:
+    return _dispatch(name, {"input_dir": input_dir, "output_dir": output_dir}, parameters)
+
+
+async def ms_preprocessing_xcms_tool(input_dir: str, output_dir: str,
+                                     parameters: dict[str, Any] | None = None) -> str:
+    return _preprocessing("ms_preprocessing_xcms", input_dir, output_dir, parameters)
+
+
+async def ms_preprocessing_mzmine_tool(input_dir: str, output_dir: str,
+                                       parameters: dict[str, Any] | None = None) -> str:
+    return _preprocessing("ms_preprocessing_mzmine", input_dir, output_dir, parameters)
+
+
+async def ms_preprocessing_openms_tool(input_dir: str, output_dir: str,
+                                       parameters: dict[str, Any] | None = None) -> str:
+    return _preprocessing("ms_preprocessing_openms", input_dir, output_dir, parameters)
+
+
+GNPSOperation = Literal["library_search", "classical_network", "fbmn", "annotation_propagation"]
+
+async def identification_gnps_tool(
+    operation: GNPSOperation,
+    output_dir: str,
+    input_dir: str | None = None,
+    input_mgf: str | None = None,
+    input_feature_table: str | None = None,
+    network_edges_csv: str | None = None,
+    network_nodes_csv: str | None = None,
+    annotation_csv: str | None = None,
+    parameters: dict[str, Any] | None = None,
+) -> str:
+    """GNPS-owned script; operations report their actual local R/Python backend."""
+    resolve_run_dir(output_dir)
+    provided = {"input_dir": input_dir, "input_mgf": input_mgf,
+                "input_feature_table": input_feature_table,
+                "network_edges_csv": network_edges_csv,
+                "network_nodes_csv": network_nodes_csv, "annotation_csv": annotation_csv}
+    route = _route("identification_gnps", {"operation": operation})
+    endpoints = [route["primary_input"], *route["additional_inputs"]]
+    accepted = [endpoint["parameter"] for endpoint in endpoints]
+    missing = [key for key in accepted
+               if key in route["required_parameters"] and not provided[key]]
+    unexpected = [key for key, value in provided.items()
+                  if value is not None and key not in accepted]
+    if missing or unexpected:
+        raise ValueError(f"operation {operation}: missing inputs={missing}; inapplicable inputs={unexpected}")
+    fixed = {key: provided[key] for key in accepted}
+    fixed["output_dir"] = output_dir
+    return _dispatch("identification_gnps", fixed, parameters,
+                     {"operation": operation, "remote_GNPS": False})
+
+
+async def identification_sirius_tool(input_dir: str, output_dir: str,
+                                      parameters: dict[str, Any] | None = None) -> str:
+    return _dispatch("identification_sirius", {"input_dir": input_dir, "output_dir": output_dir}, parameters)
+
+
+async def identification_cfmid_tool(input_dir: str, output_dir: str,
+                                     parameters: dict[str, Any] | None = None) -> str:
+    return _dispatch("identification_cfmid", {"input_dir": input_dir, "output_dir": output_dir}, parameters)
+
+
+async def pathway_enrichment_ora_tool(
+    input_dir: str,
+    output_dir: str,
+    backend: Literal["metaboanalyst_style", "clusterprofiler", "reactome"],
+    database: Literal["kegg", "hmdb", "reactome", "biocyc"],
+    parameters: dict[str, Any] | None = None,
+) -> str:
+    """ORA with explicit backend/database; parameters.annotation_candidates_dir binds full 03 to 04."""
+    return _dispatch("pathway_enrichment_ora",
+                     {"input_dir": input_dir, "output_dir": output_dir}, parameters,
+                     {"backend": backend, "database": database})
+
+
+def register_preprocessing_frontdoors(mcp) -> list[str]:
+    names = []
+    for software, function in (("xcms", ms_preprocessing_xcms_tool),
+                               ("mzmine", ms_preprocessing_mzmine_tool),
+                               ("openms", ms_preprocessing_openms_tool)):
+        name = f"ms_preprocessing_{software}"
+        mcp.tool(name=name, description=f"[Category: data_preprocessing] 01 {software} existing full-software pipeline. parameters are validated against its real producer signature; defaults are unchanged. Requires its actual R/CLI runtime. Registration does not prove readiness.")(function)
+        names.append(name)
+    return names
+
+
+def register_identification_frontdoors(mcp) -> list[str]:
+    entries = (
+        ("identification_gnps", identification_gnps_tool,
+         "GNPS-owned operations: library_search (local R), classical_network/FBMN (local Python GNPS-derived), annotation_propagation (local chemical-class propagation). Explicit operation-specific inputs. Never claims remote GNPS execution; actual external dependencies and input resources remain required."),
+        ("identification_sirius", identification_sirius_tool,
+         "Existing SIRIUS CLI formulas/fingerprints/classes/structures/summary pipeline. Actual SIRIUS executable and CSI:FingerID account/service required; no generic replacement."),
+        ("identification_cfmid", identification_cfmid_tool,
+         "Existing CFM-ID prediction/scoring producer using Docker or native executable; explicit candidate structures and real runtime/model files required."),
+    )
+    for name, function, description in entries:
+        mcp.tool(name=name, description="[Category: library_matching] 04 " + description)(function)
+    return [entry[0] for entry in entries]
+
+
+def register_ora_frontdoor(mcp) -> list[str]:
+    mcp.tool(name="pathway_enrichment_ora", description="[Category: enrichment_analysis] 05 ORA single method script. Explicit backend/database pair: metaboanalyst_style/kegg, clusterprofiler/{kegg,hmdb,biocyc}, reactome/reactome. Retains each real producer's statistics, ID namespace, mapping, observed_universe and resource semantics. No backend substitution; missing resources do not prove a negative biological result.")(pathway_enrichment_ora_tool)
+    return ["pathway_enrichment_ora"]

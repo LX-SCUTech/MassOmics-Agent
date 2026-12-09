@@ -19,3 +19,11 @@
 - `skills/nature-figure/static/core/contract.md`
 - `skills/nature-statistics/SKILL.md` 与 `references/figure-statistics.md`
 - `skills/nature-writing` 的 Results 边界（claim 不超过证据）
+
+## Shared export implementation
+
+`journal_export.py` is a compatibility alias to `agent_c.plotting.journal_export`.
+Matplotlib and native Vega-Lite figures retain their existing data and geometry;
+the shared exporter writes PNG/PDF/editable SVG and actual resolution/font records.
+Final C figure and caption records carry the export report. Font or collision checks
+that did not execute remain explicitly unverified.

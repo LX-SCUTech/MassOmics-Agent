@@ -139,23 +139,35 @@ def _permutation_dependency_errors(plan: dict, requests: list[dict]) -> list[dic
     if not requested:
         return []
     from src.tool_registry import get_tool_registry
+    from plan.type_repair import find_entry, step_params
 
     registry = get_tool_registry()
     aliases = {"mixOmics": "statistical_analysis_mixomics", "SIMCA": "statistical_analysis_simca"}
-    supported = set(aliases.values())
+    # Current PLS/OPLS entries read the real nested `parameters` block and accept
+    # only an explicit positive integer; no assumed default is credited here.
+    nested_tools = {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}
+    supported = set(aliases.values()) | nested_tools
     producers = []
     for step in plan.get("steps", []):
+        stage = str(step.get("stage") or "")
         selected = step.get("selected_output_tool")
-        selected_name = aliases.get(selected, selected)
+        selected_entry = find_entry(stage, str(selected)) if selected else None
+        selected_name = selected_entry["keyword"] if selected_entry else aliases.get(selected, selected)
         for tool in step.get("tools", []):
-            name = aliases.get(tool, tool)
+            entry = find_entry(stage, str(tool))
+            name = entry["keyword"] if entry else aliases.get(tool, tool)
             if selected_name and name != selected_name:
                 continue
             if name in supported:
                 values = step.get("tool_parameters") or {}
-                params = values.get(tool, values.get(name, {}))
-                default = registry.get(name, {}).get("defaults", {}).get("n_permutations", 0)
-                producers.append((step.get("step_number"), name, params.get("n_permutations", default)))
+                params = step_params(step, entry) if entry else values.get(tool, values.get(name, {})) or {}
+                if name in nested_tools:
+                    nested = params.get("parameters")
+                    value = dict(nested).get("n_permutations", 0) if isinstance(nested, dict) else 0
+                else:
+                    default = registry.get(name, {}).get("defaults", {}).get("n_permutations", 0)
+                    value = params.get("n_permutations", default)
+                producers.append((step.get("step_number"), name, value))
     errors = []
     seen = set()
     for request in requested:
@@ -166,11 +178,17 @@ def _permutation_dependency_errors(plan: dict, requests: list[dict]) -> list[dic
         candidates = [item for item in producers if not source or item[0] == source]
         enabled = False
         if len(candidates) == 1:
-            try:
-                value = float(candidates[0][2])
-                enabled = value.is_integer() and value > 0
-            except (TypeError, ValueError):
-                pass
+            raw = candidates[0][2]
+            if candidates[0][1] in nested_tools:
+                # Current entries need a true positive integer; bool is not a count.
+                enabled = type(raw) is int and raw > 0
+            else:
+                # Retired entries keep their original float/is_integer semantics.
+                try:
+                    value = float(raw)
+                    enabled = value.is_integer() and value > 0
+                except (TypeError, ValueError):
+                    pass
         if not enabled:
             errors.append({
                 "step": source, "status": "error", "tool": "scientific_figure_dependencies",
@@ -178,7 +196,8 @@ def _permutation_dependency_errors(plan: dict, requests: list[dict]) -> list[dic
                 "note": (
                     "方案要求监督模型置换结果/图，但指定统计来源未明确启用置换计算。"
                     "请绑定唯一正确的统计source_step，并在该工具tool_parameters中设置有方法依据的"
-                    "正整数n_permutations；mixOmics默认0不生成置换数据，OPLS必须使用真实ropls置换输出。"
+                    "正整数n_permutations；新版statistics_supervised_pls_da/opls_da需写在嵌套parameters中且不默认启用；"
+                    "mixOmics默认0不生成置换数据，OPLS必须使用真实ropls置换输出。"
                     "保留已承诺的置换视图，不得仅删图或改文字来掩盖缺少计算。"
                 ),
             })
@@ -315,7 +334,7 @@ FIGURE_CAPABILITIES = """
 """ + _score_figure_capabilities() + "\n" + _statistical_figure_capabilities() + """
   名称、chart_type和source_step实际模型身份必须一致；PLS-DA与OPLS-DA不可替代。
   通用scatter可以由明确名称和唯一真实来源确定方法；PCA不由监督模型身份改名。
-  同时要求PLS与OPLS时需要各自真实模型来源。明确要求置换图时，绑定统计source_step并设置有依据的正整数n_permutations；mixOmics默认0不会产生置换数据。
+  同时要求PLS与OPLS时需要各自真实模型来源。明确要求置换图时，绑定统计source_step并设置有依据的正整数n_permutations（新版PLS/OPLS写入嵌套parameters.n_permutations）；mixOmics默认0不会产生置换数据。
 - hca_dendrogram: 真正样本聚类树，消费pca_scores.csv；plot_config_hint可选components整数、method=ward/average/complete/single、metric=euclidean，默认4成分/Ward/Euclidean，排QC/blank。
 - annotated_heatmap: 既有统计筛选集合的丰度聚类热图，保留原组和生物重复。selection=vip_only或joint须明确；默认vip_only。只显示统计特征时显式annotation_scope=all_selected、row_label=feature_id，无需MGF/谱库匹配，未注释项保留原ID，不能伪造名称或结构。annotation_scope=annotated_only（旧计划默认）只取真实已注释交集，要求候选注释；要求名称的row_label=annotated也要求候选注释。all_selected下row_label缺省为feature_id。展示transform=log2p1、row_scale=zscore，display_top_n/page_size只影响展示，不能改变筛选阈值或把展示数称为全部差异数。
 - annotated_network: 真正网络边/节点+化学类别颜色+真实候选结构标注。classification_method=existing（默认，只用已有类别）或heuristic（显式选择现有名称/SMILES规则推断，并标为候选推断，未知保留）；不等于鉴定。需网络和谱库候选。

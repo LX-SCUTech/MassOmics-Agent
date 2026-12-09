@@ -16,6 +16,11 @@ metadata:
 
 # Bayesian PCA：UHPLC-MS 预处理比较中的 pcaMethods（2016）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`bpca`
 > 版本（文中）：R 3.0.2；`pcaMethods`（Stacklies 2007）做 BPCA 填补
@@ -91,7 +96,7 @@ XCMS 峰表
 ### 2. 作者结论 vs MCP
 
 - 过滤后缺失与 m/z、RT、强度无相关是本文数据观察；推荐不填补仅限单变量。PCA/PLS-DA 的推荐不同，且 PLS-DA 摘要与 Discussion 对 PQN/SUM 的表述不一致。
-- MCP 仍提供 `missing_value_imputation_bpca`；若要用 BPCA，nPcs 需另找文献或自己交叉验证，**不能**用本文或 MCP 默认 5 冒充文献。
+- Python 备份保留 Python 备份（未注册 MCP）：`missing_value_imputation_bpca`；若要用 BPCA，nPcs 需另找文献或自己交叉验证，**不能**用本文或 MCP 默认 5 冒充文献。
 
 ## 使用边界
 
@@ -100,7 +105,7 @@ XCMS 峰表
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`missing_value_imputation_bpca`（`pcaMethods::pca(method="bpca")`）。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`missing_value_imputation_bpca`（`pcaMethods::pca(method="bpca")`）。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -120,7 +125,7 @@ Agent B 工具：`missing_value_imputation_bpca`（`pcaMethods::pca(method="bpca
 - 来源定位：Abstract Results; §2.1.2 MVI; §2.2.2; Discussion。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/diguida-2016-processing.xml`；SHA-256 `2bf53577ff1218765e99238060140bc9be8dc7b4ba666c205a07d9b58db83c01`（primary_article）。
 - 仍缺：PLS-DA摘要PQN与Discussion最终推荐SUM不一致；Round2取得出版社附件11却内部自称SI9 PCA结果表，推荐协议身份仍未解决，不能唯一配方化。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`missing_value_imputation_bpca`（`input_dir`,`output_dir`,`n_components`,`scale`,`seed`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`missing_value_imputation_bpca`（`input_dir`,`output_dir`,`n_components`,`scale`,`seed`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

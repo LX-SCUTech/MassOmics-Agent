@@ -30,6 +30,17 @@ metadata:
 
 # 都匀毛尖 LC-MS 方法参考
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前完整 MZmine 流程入口为 `ms_preprocessing_mzmine`：顶层 input_dir/output_dir，workflow/export_ms2/gap_filling 等生产者设置放在 parameters；部分算法与版本兼容能力仍须按真实生产者核查。
+- 当前同一局部 FBMN 生产者通过 `identification_gnps` 的 operation=fbmn 调用；顶层 input_mgf/input_feature_table/output_dir，构网阈值放在 parameters。需要 CSV 与 MGF 的 feature ID 对应；这是本地 GNPS-derived 方法，无远程提交声明。
+- 通用 cosine/Jaccard/entropy/模型匹配器继续留在未注册 Python 备份；不能把它们改称 GNPS 的 method 或 library_match operation。当前 GNPS 仅有 library_search、classical_network、fbmn、annotation_propagation，各自输入与真实算法独立核对。
+- 旧 SIMCA 包装器保留为未注册 Python 备份，不能机械改为当前 PLS-DA/OPLS-DA。当前 03 方法需另行选择与验证 view、metadata、样本/特征身份及后端；开源算法不证明商业 SIMCA 项目复现。
+- 独立原始格式转换没有当前 MCP 入口。需要真实外部工具/未注册 Python 备份并核对命令、MS1/MS2 保留和版本；新 01 完整流程不自动承担原论文的独立转换方法。
+
+
 
 ## 迁移与参数使用边界
 
@@ -56,8 +67,8 @@ metadata:
   → SI R 前处理/MetNormalizer → GNPS FBMN 与多库/自建谱库 → SIMCA 14.1 统计。
 - SI 列出 15 生物样本、5 QC、11 Blank，角色合计 31；这是作者附件设计，当前任务输入须另核对；SI 文字“32”与角色合计冲突，不伪造样本。
 - 本地 FBMN 与公共谱库候选是替代分析，不等于作者 GNPS 作业和 MSI level 2 注释集合。
-- `statistical_analysis_simca(model_type=plsda)`现提供真实开源ropls多响应PLS-DA、4成分及200置换，
-  名称不代表商业SIMCA。优先考虑该路径来复现论文PLS-DA设计；mixOmics仍是可选、可审计的替代，
+- 历史 Python 备份 statistical_analysis_simca(model_type=plsda) 描述过开源 ropls 多响应 PLS-DA、4 成分及 200 次置换，
+  名称不代表商业SIMCA。该包装器已不属于公开 MCP；若另行授权使用 Python 备份或 mixOmics 替代，
   选择理由及后端差异须报告。仅显式同论文比较才使用作者四组；新任务不得按该结果重分组。作者四组不能走二分类OPLS-DA或两成分Python近似。
   作者谱库、原始中间表、完整变换/缩放及CV设置未知；开源算法可用不等于作者项目文件已公开。
 
@@ -66,7 +77,9 @@ metadata:
 原始转换正文报告MS levels 1–2与peak picking，未报告vendor/cwt算法。下列vendor和1-是本地适配选择（1-可能保留高阶扫描），不是作者原样命令；数据含MS3时须明确范围。原始转换需保留MS1和MS2：`ms_level` 是保留扫描级别过滤，并非“含MS2”的布尔标记。
 只设 `2`/`"2"` 会删除后续峰提取需要的MS1。若选择可配置的ProteoWizard，使用：
 
-```yaml
+历史 Python 备份参数（未注册 MCP；只读参考，禁止直接 MCP 调用；是否具有完整后端须另核）：
+
+```text
 data_transformation_proteowizard:
   peak_picking:
     value: true
@@ -107,10 +120,53 @@ data_transformation_proteowizard:
 ```
 
 `centroid` 是峰表状态/检测器名称，不是ProteoWizard峰拾取算法值；可用算法是vendor/cwt。
-选择既有msconvert工具也可，但须按实际命令确认vendor峰拾取和MS1/MS2保留。
+独立 msconvert 仅能作为外部工具或未注册 Python 备份另行执行；须核对真实命令中的 vendor 峰拾取与 MS1/MS2 保留，不能提交为当前 MCP 步骤。
+
+当前入口声明只保留实际调用层级；下方只读证据逐参数保留原 source/evidence_kind/requirement。外层 method_relation 仅保留迁移限制，不充当单字段的 source/evidence_kind；parameters 对象不提供每个字段的独立证据，A 必须逐项审阅并写入计划的 ParameterEvidence；未知或不适用字段不得执行。输入资产与输出运行目录由实际计划绑定。
 
 ```yaml
-data_preprocessing_mzmine:
+ms_preprocessing_mzmine:
+  parameters:
+    value:
+      workflow: official
+      mass_detector: centroid
+      ms1_noise_level: 10000
+      ms2_noise_level: 0
+      min_consecutive_scans: 5
+      min_intensity_consecutive: 30000
+      min_absolute_height: 70000
+      min_feature_height: 70000
+      min_scans_per_peak: 5
+      peak_duration_min: 0
+      peak_duration_max: 1
+      mz_tolerance_scan_to_scan: 0.02
+      chromatographic_threshold: 0.9
+      min_ratio_peak_top_edge: 1.7
+      rt_start: 0
+      rt_end: 12
+      isotope_mz_tol: 0.02
+      isotope_rt_tol: 0.1
+      isotope_max_charge: 1
+      isotope_monotonic_shape: true
+      mz_tol_align: 0.02
+      group_mz_tol: 0.02
+      group_rt_tol: 0.1
+      weight_mz: 3
+      weight_rt: 1
+      require_same_charge: true
+      ms2_pairing_mz_tol: 0.02
+      ms2_pairing_mz_ppm_tol: 0
+      ms2_pairing_rt_tol: 0.1
+      ms2_pairing_rt_filter_mode: Use tolerance
+      export_ms2: true
+      gap_filling: false
+    method_relation: direct_method
+```
+
+参数依据（只读证据，不作为工具调用或自动参数声明解析）：
+
+```text
+producer_parameter_evidence:
   workflow:
     value: official
     requirement: required
@@ -433,7 +489,7 @@ MS2 mass list，可保留 MS2 全 RT 检测作为明确记录的版本兼容措�
 同位素 RT 通过 isotope_rt_tol=0.1 传递。同位素代表为最强峰，保留带 MS2 的 feature；不启用同位素图案/谱图相似度对齐。
 额外 ppm=0 用于落实纯 Da 容差，属实现映射，不声称是作者另报的参数。
 
-`data_preprocessing_mzmine` 的 `gap_filling` 是工具提供的显式开关（默认 true 保持既有补峰行为，导出 `*gapfilled`）。
+Python 备份（未注册 MCP）：`data_preprocessing_mzmine` 的 `gap_filling` 是工具提供的显式开关（默认 true 保持既有补峰行为，导出 `*gapfilled`）。
 这里给复现基线推荐 `false`：公开 SI 的步骤列表没有 gap filling，关闭后导出 JoinAligner
 的 `*_grouped` 对齐表，可比性更接近已报告流程。这是“未报告项按不额外补峰处理”的复现选择，
 不是作者明确禁止补峰；智能体若依据缺失峰比例、QC 重复性等证据选择开启，应作为方法偏差
@@ -452,7 +508,9 @@ MS2 mass list，可保留 MS2 全 RT 检测作为明确记录的版本兼容措�
 3. 保留 QC 零值比例严格 `< 0.1` 的特征；5 个 QC 下不能有零值。
 4. `MetNormalizer::metNor(minfrac.qc=0, minfrac.sample=0, optimization=TRUE, multiple=5, threads=4)`。
 
-```yaml
+历史 Python 备份参数（未注册 MCP；只读参考，禁止直接 MCP 调用；是否具有完整后端须另核）：
+
+```text
 feature_filtering_and_missing_value_imputation_knn:
   preprocessing_mode:
     value: fixed_background_qc
@@ -613,7 +671,9 @@ PCA 包含 QC。HCA 标 `t[1 2 3 4]` 和 Ward；监督模型四组为：
 Group1=DY-4，Group2=DY-3，Group3=DY-5，Group4=DY-1+DY-2。
 保留原始五等级列，另建分析分组；图 5D 明示 `200 permutations 4 components`。
 
-```yaml
+历史 Python 备份参数（未注册 MCP；只读参考，禁止直接 MCP 调用；是否具有完整后端须另核）：
+
+```text
 statistical_analysis_simca:
   model_type:
     value: plsda
@@ -695,7 +755,7 @@ statistical_analysis_simca:
 
 `scale_method`（autoscale/pareto/center/none）、`transform_method`（log2p1/none）与`cv_folds`
 由智能体明确选择并说明依据，作者完整设置未知。不得以“SIMCA默认”代替论文证据；不能按VIP数选赢家。
-该注册工具保留二分类OPLS-DA功能，论文多类分支必须选择PLS-DA。缺少ropls时由智能体显式选择
+上述历史 Python 备份曾保留二分类 OPLS-DA；论文多类设计不能直接套用。缺少 ropls 时如需另行选择
 mixOmics替代或报告依赖阻塞，不自动以Python近似冒充ropls。
 
 筛选是严格 `VIP > 1.2`。保留最后累积成分 VIP、全量统计、VIP-only 集合和 FDR+VIP 联合集合，
@@ -706,8 +766,30 @@ R²Y、折外 Q² 和置换需记录指标定义、一热 Y、seed、折划分�
 
 ## 网络与注释
 
+当前入口声明只保留实际调用层级；下方只读证据逐参数保留原 source/evidence_kind/requirement。外层 method_relation 仅保留迁移限制，不充当单字段的 source/evidence_kind；parameters 对象不提供每个字段的独立证据，A 必须逐项审阅并写入计划的 ParameterEvidence；未知或不适用字段不得执行。输入资产与输出运行目录由实际计划绑定。
+
 ```yaml
-molecular_networking_fbmn:
+identification_gnps:
+  operation:
+    value: fbmn
+    method_relation: alternative_method
+  parameters:
+    value:
+      precursor_tol_da: 0.02
+      fragment_tol: 0.02
+      min_cosine: 0.7
+      top_k: 10
+      min_matched_peaks: 6
+      max_precursor_shift: 500
+      allow_shifted_fragment_matching: true
+      filter_precursor_window: true
+    method_relation: alternative_method
+```
+
+参数依据（只读证据，不作为工具调用或自动参数声明解析）：
+
+```text
+producer_parameter_evidence:
   precursor_tol_da:
     value: 0.02
     requirement: required
@@ -799,9 +881,11 @@ molecular_networking_fbmn:
 这是公开库替代，不包含作者私有库；用户指定单库或方法理由不适用时保留选择并记录偏差。
 不把资源路径作为机器参数默认注入，工具层不强制五库。负离子须选对应模式的清单或单库。
 
-匹配方法参考（仅在选择谱库检索时使用）：
+未注册 Python 备份的 cosine 参数参考（不能作为 GNPS operation 或当前 MCP 参数注入）：
 
-```yaml
+历史 Python 备份参数（未注册 MCP；只读参考，禁止直接 MCP 调用；是否具有完整后端须另核）：
+
+```text
 library_match_cosine:
   mz_tol_da:
     value: 0.02

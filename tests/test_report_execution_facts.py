@@ -456,21 +456,37 @@ def test_generate_insights_validates_claims_with_mock_llm(tmp_path):
     from agent_c.report_insights import generate_report_insights
 
     _processing_audit(tmp_path, min_peaks=3)
-    mock = MagicMock()
-    mock.think_complete.return_value = json.dumps({
-        "summary": "总结", "key_findings": ["k"],
+    # Current drafting contract requires a complete manuscript and explicit figure evidence.
+    observation = "合成样本概览记录。"
+    figure = {"figure_id": "Figure 1", "plot_type": "pca", "status": "copied_existing",
+              "data_narrative": {"bullets": [observation]}}
+    response = {
+        "summary": observation, "key_findings": [observation],
+        "figure_interpretations": [{"figure_id": "Figure 1", "what_it_shows": observation,
+                                    "caveats": "仅用于内容合同测试。"}],
+        "manuscript_sections": {
+            "abstract": "核对合成样本概览记录。", "introduction": "未提供背景证据。",
+            "methods": "依据提供的图件记录整理。",
+            "results": [{"title": "样本概览", "text": observation, "figure_ids": ["Figure 1"],
+                         "evidence_refs": ["figure:Figure 1/data_narrative"]}],
+            "discussion": "记录仅用于内容合同测试。", "conclusion": "仅覆盖提供的记录。",
+        },
+        "analysis_role": "整理记录。", "scientific_value": "本例不评价科学准确性。",
+        "application_value": "仅用于合同测试。", "limitations": ["仅提供合成图件。"],
+        "next_steps": ["核验真实样本。"],
         "claims": [
             {"statement": "匹配峰为 7", "type": "fact"},
             {"statement": "该机制仍需验证", "type": "hypothesis"},
         ],
-    }, ensure_ascii=False)
+    }
+    mock = MagicMock(model="fixture", last_response_metadata={})
+    mock.think_complete.return_value = json.dumps(response, ensure_ascii=False)
     out = generate_report_insights(
         plan={"objective": "x"},
         inventory={"results_dir": str(tmp_path), "files": []},
-        figures=[],
-        llm_client=mock,
-        use_literature=False,
+        figures=[figure], llm_client=mock, use_literature=False,
     )
+    assert "error" not in out, out
     claims = out["claims"]
     assert claims[0]["type"] == "inference"
     assert claims[1]["type"] == "hypothesis"

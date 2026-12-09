@@ -17,7 +17,7 @@ dependencies = [
     "matplotlib>=3.7",
     "fpdf2>=2.7",
     "pymzml>=2.6",
-    "mcp>=1.27",
+    "mcp>=1.27,<2",
     "openai>=1.0",
     "pydantic>=2.0",
     "chromadb>=0.5",
@@ -57,7 +57,7 @@ py-modules = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["plan", "src", "src.*", "agent_b", "agent_c", "agent_c.*", "web_frontend", "web_frontend.*", "tools", "scripts", "scripts.compat", "scripts.diagnostics"]
+include = ["plan", "plan.*", "src", "src.*", "agent_b", "agent_c", "agent_c.*", "web_frontend", "web_frontend.*", "tools", "scripts", "scripts.compat", "scripts.diagnostics"]
 exclude = ["*.tests", "web_frontend.data", "web_frontend.static", "web_frontend.scripts", "agent_c.repro_recipes"]
 namespaces = true
 

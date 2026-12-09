@@ -14,6 +14,11 @@ metadata:
 
 # XCMS 与同位素 Credentialing 协议（2019）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 来源：Naser FJ et al., *A Protocol to Compare Methods for Untargeted Metabolomics*, DOI `10.1007/978-1-4939-8769-6_1`，PMID `30315456`，PMCID `PMC6482454`。当前正确资产 `temporary_script/paper_method_knowledge/continuation/credentialing.html`，开放作者稿，§3.7.2/3.7.4、Table 2、Notes。旧参数卡 PMID30378035 更正；历史 `pdf/xcms/...` 声明不是可达资产。
 
 ## 选择与前置条件
@@ -38,7 +43,7 @@ metadata:
 
 ## 本地合同与缺口（派生映射）
 
-`src/mcp_server/server.py:data_preprocessing_xcms_tool` 暴露 `ppm/peakwidth/snthresh/prefilter/noise/bw`；`src/tools/XCMS.py` 使用现代 `CentWaveParam`。旧 `minfrac` 可在明确分组scope后比较 `min_fraction`，旧 `mzwid` 与当前 `group_bin_size/group_ppm` 需要核查现代PeakDensity算法，不能仅名称替换。obiwarp是另一个MCP `peak_alignment_xcms_obiwarp`；旧 `profStep` 与 `bin_size` 只作待验证映射，不混进检测工具。MOA没有Credential3.1入口；输出credentialed/non-credentialed表属于外部能力缺口，不称当前MCP已实现完整协议。
+`src/mcp_server/server.py:data_preprocessing_xcms_tool` 暴露 `ppm/peakwidth/snthresh/prefilter/noise/bw`；`src/tools/XCMS.py` 使用现代 `CentWaveParam`。旧 `minfrac` 可在明确分组scope后比较 `min_fraction`，旧 `mzwid` 与当前 `group_bin_size/group_ppm` 需要核查现代PeakDensity算法，不能仅名称替换。独立 obiwarp 仅为 Python 备份（未注册 MCP）：`peak_alignment_xcms_obiwarp`；旧 `profStep` 与 `bin_size` 只作待验证映射，不混进检测工具。MOA没有Credential3.1入口；输出credentialed/non-credentialed表属于外部能力缺口，不称当前MCP已实现完整协议。
 
 输入/输出：XCMS组件需要正确mzML与样本身份，输出feature×sample/测量来源；外部Credentialing读取cc/rt/mz/i与两组混合表。无法满足混合设计时退出Credentialing分支，仅保留检测组件；gap filling再积分不是KNN插补。
 

@@ -17,7 +17,7 @@ def _step(number=1):
         "description": "XCMS feature detection",
         "input_filename": "raw",
         "output_filename": "features",
-        "tools": ["data_preprocessing_xcms"],
+        "tools": ["ms_preprocessing_xcms"],
     }
 
 
@@ -27,7 +27,7 @@ def test_plan_serializes_parameter_evidence_and_method_trace():
         "steps": [{
             **_step(),
             "parameter_evidence": [{
-                "tool": "data_preprocessing_xcms",
+                "tool": "ms_preprocessing_xcms",
                 "parameter": "ppm",
                 "value": 15,
                 "source_kind": "tool_default",
@@ -55,7 +55,11 @@ def test_preflight_records_existing_transformations_in_method_trace():
                 "description": "MS2 library matching",
                 "input_filename": "features",
                 "output_filename": "matches",
-                "tools": ["library_match_cosine"],
+                "tools": ["identification_gnps"],
+                "tool_parameters": {"identification_gnps": {
+                    "operation": "library_search",
+                    "output_dir": "matches",
+                }},
             },
         ],
     }
@@ -124,8 +128,8 @@ def test_sanitizer_deep_copies_input_without_mutation():
         "goal": "LC-MS",
         "steps": [{
             **_step(),
-            "tools": "data_preprocessing_xcms",
-            "tool_parameters": {"data_preprocessing_xcms": {"ppm": [15]}},
+            "tools": "ms_preprocessing_xcms",
+            "tool_parameters": {"ms_preprocessing_xcms": {"ppm": [15]}},
             "parameter_evidence": [{
                 "parameter": "ppm",
                 "value": {"candidates": [15]},
@@ -141,7 +145,7 @@ def test_sanitizer_deep_copies_input_without_mutation():
     sanitized = Planner._sanitize_plan_dict(raw)
 
     assert raw == original
-    sanitized["steps"][0]["tool_parameters"]["data_preprocessing_xcms"]["ppm"].append(25)
+    sanitized["steps"][0]["tool_parameters"]["ms_preprocessing_xcms"]["ppm"].append(25)
     sanitized["steps"][0]["parameter_evidence"][0]["value"]["candidates"].append(25)
     sanitized["method_trace"]["selection_basis"].append("new reason")
     assert raw == original
@@ -168,7 +172,11 @@ def test_revise_preserves_real_execution_trace_without_mutation(monkeypatch, llm
                 "description": "MS2 library matching",
                 "input_filename": "features",
                 "output_filename": "matches",
-                "tools": ["library_match_cosine"],
+                "tools": ["identification_gnps"],
+                "tool_parameters": {"identification_gnps": {
+                    "operation": "library_search",
+                    "output_dir": "matches",
+                }},
             },
         ],
         "method_trace": {"selection_basis": ["original basis"]},

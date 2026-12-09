@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+
 from src.table_contracts import (
     FEATURE_ALIASES,
     column_key,
@@ -35,6 +36,33 @@ from src.table_contracts import (
     read_table,
     sample_name,
 )
+
+
+def changed_scientific_parameters(before: Mapping, after: Mapping) -> set[str]:
+    """Compare scientific fields across direct and nested frontdoor arguments.
+
+    ``parameters`` is a transport envelope. Reasons must name each changed
+    scientific field inside it, including fields removed from the new request.
+    """
+    missing = object()
+
+    def changes(old, new, prefix=""):
+        if isinstance(old, Mapping) or isinstance(new, Mapping):
+            old_fields = old if isinstance(old, Mapping) else {}
+            new_fields = new if isinstance(new, Mapping) else {}
+            result = set()
+            for name in old_fields.keys() | new_fields.keys():
+                path = prefix if name == "parameters" and not prefix else (
+                    f"{prefix}.{name}" if prefix else str(name))
+                result.update(changes(old_fields.get(name, missing),
+                                      new_fields.get(name, missing), path))
+            return result
+        if old == new or prefix.rsplit(".", 1)[-1] in {"n_cores", "threads", "parallel"}:
+            return set()
+        return {prefix}
+
+    return changes(before, after)
+
 
 SCHEMA_VERSION = 1
 
@@ -1150,6 +1178,15 @@ def finite_input_issues(steps: Any, diagnostic: Mapping[str, Any], *,
             source_types[str(Path(source).resolve())] = {"artifact_types": ["mzml_directory"]}
     type_flow, _ = resolve_flow(rows, source_bindings=source_types)
 
+    def handles_missing_input(entry, parameters):
+        names = set(entry.get("mcp_tools") or [])
+        # Current 02 recipes always run KNN before publishing any consumer view.
+        if names & {"pre_statistics_qc_pipeline", "pre_statistics_batch_pipeline"}:
+            return True
+        if "preprocess_feature_matrix" in names:
+            return parameters.get("imputation_method") == "min_fraction"
+        return entry.get("stage") == "missing_value_imputation"
+
     def dependency_finite(target, before, seen, allow_missing=False, required_type=None):
         matched = matching(target)
         if matched:
@@ -1180,9 +1217,7 @@ def finite_input_issues(steps: Any, diagnostic: Mapping[str, Any], *,
                 and any(matrix_type(output) and artifact_compatible(output, required_type) for output in outputs)
                 and observed_acquisition(source)):
             return True  # deferred production permission only; no observed finite facts are created
-        handles_missing = entry.get("stage") == "missing_value_imputation"
-        if "preprocess_feature_matrix" in (entry.get("mcp_tools") or []):
-            handles_missing = producer_values.get("imputation_method") == "min_fraction"
+        handles_missing = handles_missing_input(entry, producer_values)
         return bool(source) and dependency_finite(source, index, seen | {key},
             allow_missing=allow_missing or handles_missing, required_type=input_type)
 
@@ -1195,7 +1230,9 @@ def finite_input_issues(steps: Any, diagnostic: Mapping[str, Any], *,
         source = primary(step)
         port = registered_port(step)
         required_type = port[2] if port else None
-        if not source or not dependency_finite(source, index, set(), required_type=required_type):
+        allow_missing = handles_missing_input(port[0], port[1]) if port else False
+        if not source or not dependency_finite(source, index, set(), allow_missing=allow_missing,
+                                                required_type=required_type):
             issues.append({"step": step.get("step_number"), "tool": ",".join(step.get("tools") or []),
                            "status": "error", "note":
                 "实测特征矩阵存在缺失值，或有限性尚未证实：该步骤实际依赖输入 "

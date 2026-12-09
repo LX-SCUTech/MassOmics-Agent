@@ -160,7 +160,7 @@ def test_network_outputs_keep_precursor_filter_independent(
     ("fbmn", fbmn.molecular_networking_fbmn_impl),
 ])
 def test_existing_mcp_wrapper_signature_and_forwarding_stay_compatible(tool, implementation):
-    server_path = Path(__file__).resolve().parents[1] / "src/mcp_server/server.py"
+    server_path = Path(__file__).resolve().parents[1] / "src/mcp_server/registrations/compatibility.py"
     tree = ast.parse(server_path.read_text(encoding="utf-8"))
     wrapper = next(
         node for node in tree.body

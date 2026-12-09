@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -20,13 +21,6 @@ MOA_TOOL_CATALOG_PATH = os.environ.get(
     "MOA_TOOL_CATALOG_PATH", str(PROJECT_ROOT / "src" / "tool_catalog.json")
 )
 MOA_OUTPUTSPACE = str(RUNTIME_PATHS.outputspace)
-try:
-    MOA_REFERENCE_MAX_CHARS = int(os.environ.get("MOA_REFERENCE_MAX_CHARS", "50000"))
-except ValueError as exc:
-    raise ValueError("MOA_REFERENCE_MAX_CHARS must be a positive integer") from exc
-if MOA_REFERENCE_MAX_CHARS <= 0:
-    raise ValueError("MOA_REFERENCE_MAX_CHARS must be a positive integer")
-
 KB_PATH = os.environ.get("MOA_KB_PATH", str(PROJECT_ROOT / "data" / "kb" / "workflows.json"))
 PLANS_DIR = str(RUNTIME_PATHS.plans)
 CHROMA_PATH = os.environ.get(
@@ -162,10 +156,21 @@ def prepare_knowledge_index(source: str) -> str:
     Published knowledge is immutable. Chroma initializes storage even for read
     queries, so the interactive runtime uses a content-addressed copy; source
     paragraphs, hashes and the review manifest are not rewritten.
+
+    Empty configuration is returned untouched for the retrieval layer to report,
+    and a source that contains (or is) the runtime copy root is rejected before
+    any traversal so a rerun can never recursively copy its own output.
     """
+    if not source or not str(source).strip():
+        return source  # normal retrieval boundary reports a missing resource
     root = Path(source)
     if not root.is_dir():
         return source  # normal retrieval boundary reports a missing resource
+    destination_root = (RUNTIME_PATHS.runtime / "knowledge_index").resolve()
+    resolved_root = root.resolve()
+    if resolved_root.is_relative_to(destination_root) or destination_root.is_relative_to(resolved_root):
+        raise ValueError(
+            f"knowledge index source {root} overlaps runtime copy root {destination_root}")
     files = sorted(path for path in root.rglob("*") if path.is_file())
     digest = hashlib.sha256()
     for path in files:
@@ -202,12 +207,20 @@ def _load_env_file() -> dict:
 
 _env = _load_env_file()
 
+try:
+    MOA_REFERENCE_MAX_CHARS = int(
+        os.environ.get("MOA_REFERENCE_MAX_CHARS") or _env.get("MOA_REFERENCE_MAX_CHARS") or "120000")
+except ValueError as exc:
+    raise ValueError("MOA_REFERENCE_MAX_CHARS must be a positive integer") from exc
+if MOA_REFERENCE_MAX_CHARS <= 0:
+    raise ValueError("MOA_REFERENCE_MAX_CHARS must be a positive integer")
+
 # 优先级：系统环境变量 > .env 文件 > 默认值
 DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY") or _env.get("DEEPSEEK_API_KEY", "")
 DEEPSEEK_BASE_URL = (os.environ.get("DEEPSEEK_BASE_URL") or _env.get(
     "DEEPSEEK_BASE_URL") or "https://api.deepseek.com")
 DEEPSEEK_MODEL = (os.environ.get("DEEPSEEK_MODEL") or _env.get(
-    "DEEPSEEK_MODEL") or "deepseek-chat")
+    "DEEPSEEK_MODEL") or "deepseek-reasoner")
 _planning_model_config_path = PROJECT_ROOT / "data" / "planning_model_config.json"
 _planning_model_settings = (json.loads(_planning_model_config_path.read_text(encoding="utf-8"))
                             if _planning_model_config_path.is_file() else {})
@@ -259,6 +272,13 @@ MOA_PLANNING_MODEL = (os.environ.get("MOA_PLANNING_MODEL") or _env.get(
     "MOA_PLANNING_MODEL") or _planning_transport.get("model")
     or _planning_models.get(urlsplit(MOA_PLANNING_BASE_URL).hostname)
     or DEEPSEEK_MODEL)
+try:
+    MOA_PLANNING_MAX_TOKENS = int(
+        os.environ.get("MOA_PLANNING_MAX_TOKENS") or _env.get("MOA_PLANNING_MAX_TOKENS") or "32768")
+except ValueError as exc:
+    raise ValueError("MOA_PLANNING_MAX_TOKENS must be a positive integer") from exc
+if MOA_PLANNING_MAX_TOKENS <= 0:
+    raise ValueError("MOA_PLANNING_MAX_TOKENS must be a positive integer")
 MOA_PLANNING_REQUEST_OPTIONS_BY_MODEL = _planning_model_settings.get("request_options_by_model", {})
 if not isinstance(MOA_PLANNING_REQUEST_OPTIONS_BY_MODEL, dict):
     raise ValueError("request_options_by_model must be an object")
@@ -275,7 +295,88 @@ for _planning_options in MOA_PLANNING_REQUEST_OPTIONS_BY_MODEL.values():
                  or not isinstance(_planning_options["thinking_budget"], int)
                  or _planning_options["thinking_budget"] <= 0))):
         raise ValueError("invalid model-specific planning request options")
+_planning_roles = _planning_model_settings.get("roles", {})
+_PLANNING_ROLE_NAMES = ("knowledge", "core_planner", "scientific_reviewer", "visualization_report")
+if not isinstance(_planning_roles, dict) or set(_planning_roles) - set(_PLANNING_ROLE_NAMES):
+    raise ValueError("planning_model_config.json roles must contain only supported role names")
+_PLANNING_ROLE_ENV_SUFFIX = {
+    "knowledge": "KNOWLEDGE", "core_planner": "CORE_PLANNER",
+    "scientific_reviewer": "SCIENTIFIC_REVIEWER", "visualization_report": "VISUALIZATION_REPORT",
+}
+
+
+def planning_role_config(role: str) -> dict:
+    """Resolve one planning role using environment > .env > JSON > global defaults."""
+    if role not in _PLANNING_ROLE_NAMES:
+        raise ValueError(f"unknown planning role: {role}")
+    configured = _planning_roles.get(role, {})
+    if not isinstance(configured, dict):
+        raise ValueError(f"planning role {role} must be an object")
+    allowed = {"model", "max_tokens", "context_budget_chars", "temperature", "request_options"}
+    if set(configured) - allowed:
+        raise ValueError(f"invalid planning role keys for {role}: {sorted(set(configured) - allowed)}")
+    suffix = _PLANNING_ROLE_ENV_SUFFIX[role]
+
+    def setting(name, default, parser=lambda value: value):
+        env_name = "CONTEXT_BUDGET" if name == "CONTEXT_BUDGET_CHARS" else name
+        key = f"MOA_PLANNING_{env_name}_{suffix}"
+        value = os.environ.get(key)
+        if value is None:
+            value = _env.get(key)
+        if value is None:
+            value = configured.get(name.lower())
+        if value is None:
+            value = default
+        try:
+            return parser(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid {key} for planning role {role}") from exc
+
+    def integer(value):
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise ValueError("expected an integer")
+        return int(value)
+
+    def number(value):
+        if isinstance(value, bool):
+            raise ValueError("expected a finite number")
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            raise ValueError("expected a finite number")
+        return parsed
+
+    def model_name(value):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("expected a nonempty model name")
+        return value.strip()
+
+    max_tokens = setting("MAX_TOKENS", MOA_PLANNING_MAX_TOKENS, integer)
+    context_budget = setting("CONTEXT_BUDGET_CHARS", 120000, integer)
+    temperature = setting("TEMPERATURE", TEMPERATURE if "TEMPERATURE" in globals() else 0.3, number)
+    model = setting("MODEL", MOA_PLANNING_MODEL, model_name)
+    if max_tokens <= 0 or context_budget <= 0 or not math.isfinite(temperature) or temperature < 0:
+        raise ValueError(f"planning role {role} limits and temperature must be nonnegative")
+    options = configured.get("request_options", {})
+    if (not isinstance(options, dict)
+            or set(options) - {"enable_thinking", "thinking_budget", "thinking", "reasoning_effort"}
+            or ("enable_thinking" in options and not isinstance(options["enable_thinking"], bool))
+            or ("thinking" in options and options["thinking"] not in ({"type": "enabled"}, {"type": "disabled"}))
+            or ("reasoning_effort" in options and options["reasoning_effort"] not in {"low", "medium", "high"})
+            or ("thinking_budget" in options and (isinstance(options["thinking_budget"], bool)
+                or not isinstance(options["thinking_budget"], int) or options["thinking_budget"] <= 0))):
+        raise ValueError(f"planning role {role} request_options must be an object")
+    model_options = MOA_PLANNING_REQUEST_OPTIONS_BY_MODEL.get(model, {})
+    return {
+        "model": model,
+        "max_tokens": max_tokens,
+        "context_budget_chars": context_budget,
+        "temperature": temperature,
+        "request_options": {**model_options, **options},
+    }
+
+
 TEMPERATURE = float(os.environ.get("TEMPERATURE") or _env.get("TEMPERATURE") or "0.3")
+MOA_PLANNING_ROLES = {role: planning_role_config(role) for role in _PLANNING_ROLE_NAMES}
 
 # 执行 Agent 使用通用 OpenAI 兼容变量；共享传输，规划模型可独立覆盖。
 if DEEPSEEK_API_KEY:

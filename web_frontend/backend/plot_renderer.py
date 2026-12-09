@@ -227,6 +227,8 @@ def render_score_plot_png(
     plot_config: dict[str, Any],
     output_path: str | Path,
     data_dir: str | Path | None = None,
+    plot_type: str = "",
+    metadata_csv: str | Path | None = None,
 ) -> Path:
     """PCA / PLS-DA 得分图；默认 SIMCA，显式 score_style=ggplot 时用 ggplot 风格。
 
@@ -1178,7 +1180,9 @@ def render_network_topology_png(
 
     graph = _networkx_from_tables(data_dir)
     title = str(plot_config.get("title") or "Molecular Network Topology")
-    _plot_network_topology(graph, output_path, title=title)
+    from agent_c.plotting.journal_export import export_matplotlib_figure
+
+    _plot_network_topology(graph, output_path, title=title, save_figure=export_matplotlib_figure)
     return Path(output_path)
 
 

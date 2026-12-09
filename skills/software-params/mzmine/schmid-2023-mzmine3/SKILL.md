@@ -16,6 +16,13 @@ metadata:
 
 # MZmine：MZmine 3 平台论文（2023）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前完整 MZmine 流程入口为 `ms_preprocessing_mzmine`：顶层 input_dir/output_dir，workflow/export_ms2/gap_filling 等生产者设置放在 parameters；部分算法与版本兼容能力仍须按真实生产者核查。
+
+
 > 类型：`software_params`（单篇文献参数）
 > 软件：`mzmine`
 > 版本（文中）：MZmine 3
@@ -93,7 +100,7 @@ metadata:
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
-| 全流程批处理 | `data_preprocessing_mzmine` |
+| 全流程批处理 | Python 备份（未注册 MCP）：`data_preprocessing_mzmine` |
 | 签名未在本文出现 | `mass_detector`, `ms1_noise_level`, `ms2_noise_level`, `min_height`, `mz_tolerance`, `min_peak_width`, `max_peak_width`, `smoothing_time`, `smoothing_mz`, `false_positive_ratio`, `ignore_times`, `rt_tolerance`, `mz_tol_align`, `group_mz_tol`, `group_rt_tol`, `workflow` |
 
 ## 参考
@@ -104,7 +111,7 @@ metadata:
 
 ## 本轮逐项核查
 
-本文开放作者稿 `temporary_script/paper_method_knowledge/continuation/mzmine3.html` 与本地 `docs/references/MZmine.md` 题名/DOI匹配；Introduction/Fig.1/Data and code availability逐项核对。250样本、89%、8273样本/47分钟、180+模块均为作者报告的性能/规模，不是本地承诺或新任务目标。RT/mobility/m/z多模态能力为作者平台事实；本地 `data_preprocessing_mzmine` 无完整IMS/成像输入输出合同，不能凭工具名宣称支持。算法/峰宽/噪声正文没有统一数字，后续2024 SI只支持它自己的示例，不能反填2023默认。
+本文开放作者稿 `temporary_script/paper_method_knowledge/continuation/mzmine3.html` 与本地 `docs/references/MZmine.md` 题名/DOI匹配；Introduction/Fig.1/Data and code availability逐项核对。250样本、89%、8273样本/47分钟、180+模块均为作者报告的性能/规模，不是本地承诺或新任务目标。RT/mobility/m/z多模态能力为作者平台事实；本地 Python 备份（未注册 MCP）：`data_preprocessing_mzmine` 无完整IMS/成像输入输出合同，不能凭工具名宣称支持。算法/峰宽/噪声正文没有统一数字，后续2024 SI只支持它自己的示例，不能反填2023默认。
 
 ## 已取得SI的进一步核查
 
@@ -124,7 +131,7 @@ metadata:
 
 共同RT resolver的peak duration range为0–1（参数名`min/mobility`、Dimension=Retention time，分钟语义；不是centWave秒尺度）；DOM/human chromatographic threshold0.85、plants0.9。Join isotope/spectra comparison和mobility tolerance在这三个LC批次均selected=false：储存cosine0.7或mobility0.01不能当有效条件。单位/语义需结合XML明确`unit=MINUTES`与所选Dimension，不凭同名字段互换。
 
-01/02 LC-IMS批次均有RT ADAP CWT和IMS expander；01的mobility resolver为Local minimum，02为mobility ADAP CWT，两者不能与普通LC全流程混为一种算法。04/06的多模态对齐、CCS与image I/O不在本地普通`data_preprocessing_mzmine`完整能力合同内。本地XML/MCP可覆盖部分ADAP/Local minimum/Join，但Advanced import、ADAP CWT、IMS与这些3.2.0批次不能直接声称等价。现代默认来自当前工具或官方文档时必须标`tool_default`/`protocol_start`，不能回填论文。
+01/02 LC-IMS批次均有RT ADAP CWT和IMS expander；01的mobility resolver为Local minimum，02为mobility ADAP CWT，两者不能与普通LC全流程混为一种算法。04/06的多模态对齐、CCS与image I/O不在本地普通Python 备份（未注册 MCP）：`data_preprocessing_mzmine`完整能力合同内。本地XML/MCP可覆盖部分ADAP/Local minimum/Join，但Advanced import、ADAP CWT、IMS与这些3.2.0批次不能直接声称等价。现代默认来自当前工具或官方文档时必须标`tool_default`/`protocol_start`，不能回填论文。
 
 版本：SI Note3明确性能比较MZmine2.53→3.2.0、JDK17.0.4（另说明3.3.0/JDK19.0.1）。这些XML根本身无mzmine_version属性，未锁commit/补丁构建。本文Supplementary Code数值/选择边界已实质审核，剩余是模块版本桥接、IMS/image本地能力和实际生效/科学执行unverified；本轮不执行batch、下载原始数据或采用作者处理速度作为验收。
 

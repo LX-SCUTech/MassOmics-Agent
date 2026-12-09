@@ -1,8 +1,11 @@
 """论文文件名 ↔ B 目录契约，以及 Skill 参数进入 tool_parameters。"""
 from __future__ import annotations
 
+import json
+import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from web_frontend.backend.agent_b.plan_normalize import normalize_plan_for_b
@@ -104,8 +107,8 @@ class BPaperFileMapTest(unittest.TestCase):
             nested.mkdir(parents=True)
             (nested / "pca_scores.csv").write_text("sample,PC1,PC2\nA,0.1,0.2\n", encoding="utf-8")
             inv = inventory_results(root)
-            self.assertEqual(inv["file_map"]["pca_scores.csv"]["status"], "present")
-            self.assertEqual(inv["file_map"]["volatile_pca_scores.csv"]["status"], "missing")
+            self.assertEqual(inv["standard_files"]["embeddings.csv"], "pca_scores.csv")
+            self.assertEqual(resolve_logical_record(root, "volatile_pca_scores.csv")["status"], "missing")
             plan = {
                 "required_visualization": [
                     {
@@ -124,9 +127,8 @@ class BPaperFileMapTest(unittest.TestCase):
             by_id = {j["figure_id"]: j for j in jobs}
             self.assertEqual(by_id["Fig 2A"]["status"], "missing_data")
             self.assertEqual(by_id["Fig 5A"]["status"], "ready")
-            contract = Path(inv["contract_dir"])
-            self.assertTrue((contract / "pca_scores.csv").is_file())
-            self.assertFalse((contract / "volatile_pca_scores.csv").is_file())
+            self.assertTrue((nested / "pca_scores.csv").is_file())
+            self.assertFalse(any(path.name == "volatile_pca_scores.csv" for path in root.rglob("*.csv")))
 
 
 class SkillParamInjectTest(unittest.TestCase):
@@ -137,7 +139,21 @@ class SkillParamInjectTest(unittest.TestCase):
         self.assertEqual(parsed.get("prefer_preprocess"), "mzmine")
 
     def test_recipe_lcms_vip_wins_and_rewrites_mzmine(self) -> None:
-        recipe = load_repro_recipe("duyun_maojian_fochx_2026")
+        # External recipes are deployment inputs; isolate the loader using explicit data.
+        recipe_data = {
+            "recipe_id": "duyun_maojian_fochx_2026",
+            "workflow_b": [
+                {"name": "GCMS", "parameters": {"vip_threshold": 1.5}},
+                {"name": "LCMS", "software": ["MZmine"],
+                 "parameters": {"vip_threshold": 1.2, "pca_scaling": "uv"}},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "duyun_maojian_fochx_2026.json").write_text(
+                json.dumps(recipe_data), encoding="utf-8"
+            )
+            with patch.dict(os.environ, {"MOA_REPRO_RECIPES_DIR": tmp}):
+                recipe = load_repro_recipe("duyun_maojian_fochx_2026")
         params = collect_skill_parameters(recipe=recipe)
         self.assertEqual(params.get("vip_threshold"), 1.2)
         self.assertEqual(params.get("volatile_vip_threshold"), 1.5)
@@ -167,7 +183,8 @@ class SkillParamInjectTest(unittest.TestCase):
             ],
         }
         normalized, _ = normalize_plan_for_b(plan, CATALOG)
-        apply_skill_parameters(normalized, CATALOG, sidecar=params)
+        with patch("web_frontend.backend.agent_b.skill_param_inject.mzmine_headless_ready", return_value=(True, "fixture MZmine 3")):
+            apply_skill_parameters(normalized, CATALOG, sidecar=params)
         tools = [step["tools"][0] for step in normalized["steps"] if step["tools"][0] != "kNN"]
         self.assertIn("MZMine-Pipeline", tools)
         stats = next(s for s in normalized["steps"] if "mixOmics" in s["tools"])
@@ -211,7 +228,7 @@ class SkillParamInjectTest(unittest.TestCase):
             "MZmine",
         )
 
-    def test_remap_mixomics_params_across_alias(self) -> None:
+    def test_normalize_then_inject_mixomics_params_across_alias(self) -> None:
         plan = {
             "goal": "g",
             "steps": [
@@ -227,6 +244,7 @@ class SkillParamInjectTest(unittest.TestCase):
             ],
         }
         normalized, _ = normalize_plan_for_b(plan, CATALOG)
+        apply_skill_parameters(normalized, CATALOG)
         stats = next(s for s in normalized["steps"] if "mixOmics" in s["tools"])
         self.assertEqual(stats["tool_parameters"]["mixOmics"]["vip_threshold"], 1.2)
         self.assertEqual(

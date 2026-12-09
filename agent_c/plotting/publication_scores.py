@@ -397,11 +397,14 @@ def render_publication_scores(*, scores, groups, sample_names, axis_names, plot_
         audit["model_metrics"] = metrics
         audit["model_metrics_text"] = metric_line
         audit["footer_notes"] = footer_notes
-        outputs = {}
-        for suffix in (".png", ".svg", ".pdf"):
-            path = out.with_suffix(suffix)
-            fig.savefig(path, dpi=450, facecolor="white")
-            outputs[suffix[1:]] = str(path)
+        from agent_c.plotting.journal_export import export_matplotlib_figure
+
+        report = export_matplotlib_figure(fig, out, bbox_inches=None)
+        svg = out.with_suffix(".svg")
+        if report.get("svg"):
+            svg.write_bytes(Path(report["svg"]).read_bytes())
+        outputs = {"png": str(out), "svg": str(svg) if report.get("svg") else None,
+                   "pdf": report["pdf"]}
         audit["outputs"] = outputs
         out.with_suffix(".render_audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2))
         plt.close(fig)

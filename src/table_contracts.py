@@ -175,6 +175,48 @@ FEATURE_ALIASES = {
     "rt_med": {"rt_med", "rt", "rtmed", "rt_mean", "retention_time", "rt_seconds", "rt_minutes",
                "row_retention_time"},
 }
+
+
+def normalize_inchikey(value: object) -> str | None:
+    """Return a syntactically complete InChIKey; partial connectivity keys are not exact IDs."""
+    if pd.isna(value) or not str(value).strip():
+        return None
+    token = str(value).strip().upper()
+    return token if re.fullmatch(r"[A-Z]{14}-[A-Z]{10}-[A-Z]", token) else None
+
+
+def validate_feature_keys(frame: pd.DataFrame, *, namespace: str | None = None,
+                          unique: bool = True) -> pd.DataFrame:
+    """Return a copy with explicit feature_namespace and string feature_id keys.
+
+    Numeric-looking IDs remain strings (including leading zeroes). A namespace is
+    required because feature identifiers are only unique within their producer.
+    """
+    if not isinstance(frame, pd.DataFrame):
+        raise TypeError("feature table must be a pandas DataFrame")
+    if "feature_id" not in frame.columns:
+        raise ValueError("feature table requires feature_id")
+    result = frame.copy()
+    values = result["feature_id"].astype("string").str.strip()
+    if values.isna().any() or values.eq("").any():
+        raise ValueError("feature_id must contain non-empty identifiers")
+    result["feature_id"] = values.astype(str)
+
+    if "feature_namespace" in result.columns:
+        existing = result["feature_namespace"].astype("string").str.strip()
+        if existing.isna().any() or existing.eq("").any():
+            raise ValueError("feature_namespace must contain non-empty identifiers")
+        if namespace is not None and not existing.eq(str(namespace).strip()).all():
+            raise ValueError("feature namespace conflicts with the requested namespace")
+        result["feature_namespace"] = existing.astype(str)
+    elif namespace is not None and str(namespace).strip():
+        result.insert(0, "feature_namespace", str(namespace).strip())
+    else:
+        raise ValueError("feature_namespace is required for feature identity")
+
+    if unique and result.duplicated(["feature_namespace", "feature_id"]).any():
+        raise ValueError("duplicate feature key (feature_namespace, feature_id)")
+    return result
 _ID_COLUMNS = FEATURE_ALIASES["feature_id"] | {
     "compound_id", "candidate_id", "ref_id", "source", "target", "sample", "sample_id",
     "chebi", "chebi_id", "hmdb", "hmdb_id", "kegg", "kegg_id", "biocyc_id", "metacyc_id",

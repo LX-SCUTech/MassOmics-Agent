@@ -16,6 +16,11 @@ metadata:
 
 # RAMClustR / RAMSearch：源内谱与保留时间预测注释（2016）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`ramclust`
 > 版本（文中）：RAMClustR + RAMSearch GUI；未写死包小版本
@@ -101,7 +106,7 @@ XCMS 峰表 → RAMClustR 聚成化合物谱（方法见 2014，本文不给 st/
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`redundant_feature_filtering_ramclust`。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`redundant_feature_filtering_ramclust`。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
@@ -123,7 +128,7 @@ Agent B 工具：`redundant_feature_filtering_ramclust`。
 - 来源定位：OSTI1438015 author/publisher PDF / Library processing; Building1-SToP; performance。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/broeckling-2016-ramsearch.pdf`；SHA-256 `7c9dafb01891f157f02cf3038e566d5fa1fa4b629c5ad10e001449d6fc108932`（primary_article）。
 - 仍缺：2014聚类原文尚未核查；本地聚类参数不能由2016注释文补数。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`redundant_feature_filtering_ramclust`（`input_dir`,`output_dir`,`file_pattern`,`st`,`sr`,`maxt`,`deep_split`,`min_module_size`,`cor_method`,`linkage_method`,`normalize_method`,`qc_tag`,`blank_tag`,`cv_threshold`,`feature_filter_blanks`,`feature_filter_cv`,`collapse_method`,`max_features`,`blocksize`,`engine`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`redundant_feature_filtering_ramclust`（`input_dir`,`output_dir`,`file_pattern`,`st`,`sr`,`maxt`,`deep_split`,`min_module_size`,`cor_method`,`linkage_method`,`normalize_method`,`qc_tag`,`blank_tag`,`cv_threshold`,`feature_filter_blanks`,`feature_filter_cv`,`collapse_method`,`max_features`,`blocksize`,`engine`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

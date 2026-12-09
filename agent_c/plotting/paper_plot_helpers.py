@@ -214,31 +214,22 @@ def save_figure_png_svg(
 
     Returns the SVG path when it was written, otherwise ``None`` so callers do
     not claim a vector output that does not exist. By default PDF is written alongside the
-    PNG for collision QA and publication packaging; failures leave an explicit
-    ``.pdf_error.txt`` sidecar.
+    PNG for collision QA and publication packaging. Required export failures
+    propagate to the caller; the sidecar records actual resolution and fonts.
     """
-    import matplotlib as mpl
+    from agent_c.plotting.journal_export import export_matplotlib_figure
 
     out = Path(png_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    export = {"facecolor": "white", "bbox_inches": bbox_inches}
-    fig.savefig(out, dpi=dpi, **export)
-    if write_pdf:
-        pdf = out.with_suffix(".pdf")
-        try:
-            fig.savefig(pdf, format="pdf", **export)
-        except Exception as exc:
-            pdf_error = out.with_suffix(".pdf_error.txt")
-            pdf_error.write_text(str(exc), encoding="utf-8")
-    if not write_svg:
+    report = export_matplotlib_figure(
+        fig, out, dpi=dpi, bbox_inches=bbox_inches,
+        write_pdf=write_pdf, write_svg=write_svg,
+    )
+    source = report.get("svg")
+    if not source:
         return None
     svg = out.with_suffix(".svg")
-    try:
-        with mpl.rc_context({"svg.fonttype": "none"}):
-            fig.savefig(svg, format="svg", **export)
-    except Exception:
-        return None
-    return svg if svg.is_file() else None
+    svg.write_bytes(Path(source).read_bytes())
+    return svg
 
 
 __all__ = [

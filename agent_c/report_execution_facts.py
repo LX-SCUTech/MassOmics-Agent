@@ -393,8 +393,15 @@ def bind_figure_execution_facts(figures: list[dict], *, zh: bool = True) -> None
         figure.setdefault("planned_caption", old)
         figure["core_conclusion"] = evidence.strip()
         kept = [line for line in old.splitlines() if line.startswith(("作图规范：", "PDF 碰撞检查：", "Style:", "PDF collision"))]
+        bound = figure.get("data_files") or {}
+        paths = bound.values() if isinstance(bound, dict) else []
+        sources = list(dict.fromkeys(Path(str(path)).name for path in paths
+                                    if path and Path(str(path)).is_file()))
+        source_lines = [("文件来源：" if zh else "Source files: ") + ", ".join(sources)] if sources else []
+        if pt == "volcano":
+            evidence = ("统计方法与阈值：" if zh else "Statistical methods and thresholds: ") + evidence
         figure["caption"] = "\n".join([f"**{figure.get('figure_id') or 'Figure'}.** {pt}", evidence.strip(),
-                                              *(figure.get("facts") or []), *kept])
+                                              *source_lines, *(figure.get("facts") or []), *kept])
 
 
 def _non_observation(text: str) -> bool:

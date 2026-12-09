@@ -26,7 +26,8 @@ def inputs(tmp_path, role_column="Role"):
         "B1": [1.1, np.nan], "Q1": [1.1, 999.], "Blank1": [1.1, 999.],
     })
     metadata = pd.DataFrame({"Sample": SAMPLES, "Group": ["A", "A", "B", "QC", "Blank"],
-                             role_column: ["sample", "sample", "sample", "QC", "blank"]})
+                             role_column: ["sample", "sample", "sample", "QC", "blank"],
+                             "InjectionOrder": [2, 3, 4, 1, 5]})
     source = tmp_path / "features.csv"
     meta = tmp_path / "metadata.csv"
     frame.to_csv(source, index=False)
@@ -34,16 +35,19 @@ def inputs(tmp_path, role_column="Role"):
     return frame, metadata, source, meta
 
 
-def plan():
+def plan(metadata_path):
+    """Current public 01 -> fixed QC-RLSC 02 contract; private KNN tests stay separate."""
     return {"goal": "preprocess", "plot_specs": [], "steps": [
-        {"step_number": 1, "stage": "feature_detection", "tools": ["data_preprocessing_xcms"],
+        {"step_number": 1, "stage": "feature_detection", "tools": ["ms_preprocessing_xcms"],
          "description": "Extract features", "mode": "sequential", "input_filename": "mzml",
          "output_filename": "not_yet_materialized_features"},
-        {"step_number": 2, "stage": "missing_value_imputation",
-         "tools": ["feature_filtering_and_missing_value_imputation_knn"],
-         "description": "Preprocess", "mode": "sequential",
-         "input_filename": "not_yet_materialized_features", "output_filename": "imputed",
-         "tool_parameters": {"feature_filtering_and_missing_value_imputation_knn": dict(CONFIG)}},
+        {"step_number": 2, "stage": "statistical_analysis",
+         "tools": ["pre_statistics_qc_pipeline"],
+         "description": "QC-RLSC preprocessing", "mode": "sequential",
+         "input_filename": ["not_yet_materialized_features", str(metadata_path)],
+         "output_filename": "processed",
+         "tool_parameters": {"pre_statistics_qc_pipeline": {
+             "recipe": "qc_rlsc_v1", "contrast_id": "A_vs_B"}}},
     ]}
 
 
@@ -84,10 +88,16 @@ def test_a_facts_and_b_preflight_accept_the_same_role_metadata_before_peak_extra
     facts = metadata_facts(str(meta))
     assert design["biological_groups"] == facts["replicates"]["value"] == {"A": 2, "B": 1}
     assert facts["sample_roles"]["value"] == dict(zip(SAMPLES, ["sample", "sample", "sample", "qc", "blank"]))
-    document = plan()
+    # Add two real QC rows so the current recipe has three QCs and endpoint coverage.
+    metadata = pd.read_csv(meta)
+    metadata = pd.concat([metadata, pd.DataFrame({
+        "Sample": ["Q2", "Q3"], "Group": ["QC", "QC"], "Role": ["QC", "QC"],
+        "InjectionOrder": [6, 7]})], ignore_index=True)
+    metadata.to_csv(meta, index=False)
+    document = plan(meta)
     execution, _ = prepare_execution_plan(document, data_path=str(acquisitions(tmp_path)),
                                            metadata_path=str(meta))
-    assert [step["stage"] for step in execution["steps"]] == ["feature_detection", "missing_value_imputation"]
+    assert [step["stage"] for step in execution["steps"]] == ["feature_detection", "statistical_analysis"]
 
 
 def test_explicit_role_column_overrides_auto_alias_without_changing_metadata():
@@ -144,8 +154,7 @@ def test_b_rejects_all_qc_metadata_for_default_knn_before_peak_extraction(tmp_pa
     _, metadata, _, meta = inputs(tmp_path)
     metadata["Role"] = "QC"
     metadata.to_csv(meta, index=False)
-    document = plan()
-    document["steps"][1]["tool_parameters"]["feature_filtering_and_missing_value_imputation_knn"] = {}
+    document = plan(meta)
 
     with pytest.raises(ValueError, match="sample|生物"):
         prepare_execution_plan(document, data_path=str(acquisitions(tmp_path)), metadata_path=str(meta))
@@ -153,10 +162,10 @@ def test_b_rejects_all_qc_metadata_for_default_knn_before_peak_extraction(tmp_pa
 
 def test_b_rejects_explicit_qc_filter_with_only_one_qc_before_peak_extraction(tmp_path):
     _, _, _, meta = inputs(tmp_path)
-    document = plan()
-    document["steps"][1]["tool_parameters"]["feature_filtering_and_missing_value_imputation_knn"] = {"qc_rsd_max": .2}
+    document = plan(meta)
+    # Current QC-RLSC always requires three QC samples; no retired qc_rsd_max option.
 
-    with pytest.raises(ValueError, match="至少 2|at least 2"):
+    with pytest.raises(ValueError, match="至少 3|at least 3"):
         prepare_execution_plan(document, data_path=str(acquisitions(tmp_path)), metadata_path=str(meta))
 
 
@@ -186,4 +195,4 @@ def test_b_rejects_missing_roles_even_when_upstream_peak_table_does_not_exist(tm
         metadata.loc[0, "Role"] = "unknown"
     metadata.to_csv(meta, index=False)
     with pytest.raises(ValueError, match="role|角色|SampleType"):
-        prepare_execution_plan(plan(), data_path=str(acquisitions(tmp_path)), metadata_path=str(meta))
+        prepare_execution_plan(plan(meta), data_path=str(acquisitions(tmp_path)), metadata_path=str(meta))

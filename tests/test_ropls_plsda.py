@@ -247,6 +247,49 @@ def test_stratified_folds_cover_every_class_and_are_reproducible():
     assert sorted(set(folds_a.tolist())) == [1, 2, 3]
 
 
+def test_subject_folds_keep_repeated_rows_together_and_preserve_strata():
+    groups = np.array(["A", "A", "A", "A", "B", "B", "B", "B"])
+    subjects = np.array(["a1", "a1", "a2", "a2", "b1", "b1", "b2", "b2"])
+    folds = rp._subject_folds(groups, subjects, 2, 123)
+    for subject in np.unique(subjects):
+        assert len(set(folds[subjects == subject].tolist())) == 1
+    for group in ("A", "B"):
+        assert sorted(set(folds[groups == group].tolist())) == [1, 2]
+
+
+def test_subject_folds_keep_paired_group_rows_together():
+    groups = np.array(["A", "B"] * 4)
+    subjects = np.repeat(["s1", "s2", "s3", "s4"], 2)
+    folds = rp._subject_folds(groups, subjects, 2, 123)
+    for subject in np.unique(subjects):
+        assert len(set(folds[subjects == subject].tolist())) == 1
+    for group in ("A", "B"):
+        assert sorted(set(folds[groups == group].tolist())) == [1, 2]
+
+
+def test_method_audit_records_subject_permutation_exchangeability(tmp_path):
+    ctx = {
+        "component_selection": "fixed", "pred_components": 1,
+        "transform_method": "log2p1", "scale_method": "autoscale",
+        "scale_code": "standard", "pca_sample_scope": "sample",
+        "levels_y": ["A", "B"], "cv_folds": 2, "seed": 123,
+        "n_permutations": 3, "subject_enabled": True,
+        "split_unit": "subject", "subject_permutation_exchangeable": True,
+    }
+    state = {
+        "group_map": {"A": "A", "B": "B"}, "original_groups": ["A", "B"],
+        "feature_info": pd.DataFrame({"feature_id": ["f1"]}),
+        "extra_metadata_samples": [], "role_present": True,
+        "n_dropped_zero_variance": 0,
+    }
+
+    rp._write_method_audit(str(tmp_path), ctx, state, {}, {})
+
+    audit = json.loads((tmp_path / "method_audit.json").read_text(encoding="utf-8"))
+    assert audit["permutations"]["exchangeability_unit"] == "subject"
+    assert audit["permutations"]["subject_permutation_exchangeable"] is True
+
+
 def test_cv_fold_table_is_written(tmp_path):
     _four_class_case(tmp_path)
     _prepare(tmp_path, pred_components=2, cv_folds=3, ncomp_pca=3)
@@ -373,6 +416,20 @@ def test_script_paths_are_json_quoted(tmp_path):
     assert 'outdir <- "' in script
     # The rendered script must not keep any template token.
     assert "@@" not in script
+
+
+def test_subject_script_requires_declared_exchangeability_and_uses_valid_blocks(tmp_path):
+    _four_class_case(tmp_path)
+    ctx, _ = _prepare(tmp_path, pred_components=2, cv_folds=3, ncomp_pca=3,
+                      n_permutations=2)
+    ctx["subject_enabled"] = True
+    ctx["subject_permutation_exchangeable"] = True
+    script = rp._build_ropls_script(ctx)
+    assert "subjectExchangeable <- TRUE" in script
+    assert "subjectPermutationMode <- \"within_subject\"" in script
+    assert "subjectPermutationMode <- \"subject_block\"" in script
+    assert "subject label permutation is blocked" in script
+    assert "a subject is split across CV folds" in script
 
 
 def test_script_rejects_unresolved_tokens(tmp_path):
@@ -628,6 +685,33 @@ def test_real_ropls_end_to_end(tmp_path):
                  "heatmap_differential_matrix.csv",
                  "heatmap_top_vip_matrix.csv"):
         assert (out / name).is_file()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not _RSCRIPT_AVAILABLE, reason="Rscript is not available")
+def test_real_ropls_paired_subject_folds_and_permutation(tmp_path):
+    rng = np.random.default_rng(891)
+    samples = [f"S{i + 1:02d}" for i in range(12)]
+    groups = ["A", "B"] * 6
+    _simple_case(tmp_path, rng.lognormal(6.0, 0.3, size=(6, 12)), groups)
+    metadata = pd.read_csv(tmp_path / "metadata.csv")
+    metadata["Subject"] = [f"P{i // 2 + 1}" for i in range(12)]
+    metadata.to_csv(tmp_path / "metadata.csv", index=False)
+
+    out = tmp_path / "paired-out"
+    rp.run_ropls_plsda(
+        str(tmp_path / "feature_table_filtered_imputed.csv"), str(out),
+        str(tmp_path / "metadata.csv"), pred_components=1, n_permutations=3,
+        cv_folds=3, ncomp_pca=3, subject_column="Subject",
+        subject_permutation_exchangeable=True,
+    )
+    folds = pd.read_csv(out / "plsda_cv_folds.csv")
+    assert folds.groupby("subject")["fold"].nunique().eq(1).all()
+    audit = json.loads((out / "method_audit.json").read_text(encoding="utf-8"))
+    assert audit["folds"]["split_unit"] == "subject"
+    assert audit["permutations"]["eligibility"]["status"] == "applicable"
+    assert audit["permutations"]["exchange_mode"] == "within_subject"
+    assert len(pd.read_csv(out / "plsda_permutation.csv")) == 3
 
 
 @pytest.mark.integration

@@ -1,0 +1,164 @@
+"""02 pre_statistics 注册：两个固定六步入口。
+
+真实实现只有 ``src.tools.pre_statistics.qc_pipeline.run_qc_pipeline`` 与
+``batch_pipeline.run_batch_pipeline``；本文件不复制六步流程，也不创建运行目录。
+
+``output_dir`` 是 ``src.run_directories`` 已分配的运行目录：生产者对非空目录直接
+``ValueError``（不复用一次运行），对不存在的嵌套路径交给官方分配器按北京时间时间戳分配。
+
+本模块接受外部传入的 ``mcp`` 实例，不导入 ``server``，因此不存在注册→服务器循环依赖。
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Any
+
+from pydantic import Field
+
+from src.mcp_server.registrations._result import tool_payload
+
+
+def register_pre_statistics(mcp) -> list[str]:
+    """把 02 两个入口注册到给定 FastMCP 实例，返回注册的工具名。"""
+
+    @mcp.tool(
+        name="pre_statistics_qc_pipeline",
+        description="""[Category: statistical_analysis]
+    02 六步预处理入口 A（recipe=qc_rlsc_v1）：过滤与 KNN 填补 → total_area 归一化 →
+    QC-RLSC（log 域 LOWESS 工程变体）→ 唯一一次 log2 → UV/Auto 标度化 → PCA 距离异常复核。
+    六步顺序固定、每步只用一个方法；任一步非 success 时不发布消费者视图。
+    QC < 3、缺/重复进样序、QC 未覆盖首尾、多批次 → 第 3 步 blocked（不跨批拟合）。
+    input_dir 必须是上游特征表目录/文件且不能是另一次 02 的输出；
+    output_dir 必须是 src.run_directories 分配的空运行目录（非空即拒绝）。
+    本工具只说明 Python 函数已可调用，不声明外部后端已实际执行。""",
+    )
+    async def pre_statistics_qc_pipeline_tool(
+        input_dir: str,
+        output_dir: str,
+        metadata_csv: str,
+        contrast_id: str,
+        recipe: str = "qc_rlsc_v1",
+        presence_basis: str = "legacy_finite",
+        missing_value_basis: str | None = None,
+        zero_policy: str = "error",
+        scaling: str = "uv",
+        qc_rlsc_frac: float = 0.67,
+        qc_rlsc_it: int = 3,
+        injection_order_column: str | None = None,
+        presence_filter: bool = True,
+        min_presence: float = 0.8,
+        presence_scope: str = "all_samples",
+        knn_neighbors: int = 5,
+        missing_value_policy: str = "preserve_zero",
+        exclude_constant_features: bool = False,
+        batch_column: str | None = None,
+        role_column: str | None = None,
+        pca_n_components: int = 2,
+    ) -> str:
+        from src.tools.pre_statistics.qc_pipeline import run_qc_pipeline
+
+        result = run_qc_pipeline(
+            input_dir,
+            output_dir,
+            metadata_csv=metadata_csv,
+            recipe=recipe,
+            presence_basis=presence_basis,
+            missing_value_basis=missing_value_basis,
+            zero_policy=zero_policy,
+            scaling=scaling,
+            qc_rlsc_frac=qc_rlsc_frac,
+            qc_rlsc_it=qc_rlsc_it,
+            contrast_id=contrast_id,
+            injection_order_column=injection_order_column,
+            presence_filter=presence_filter,
+            min_presence=min_presence,
+            presence_scope=presence_scope,
+            knn_neighbors=knn_neighbors,
+            missing_value_policy=missing_value_policy,
+            exclude_constant_features=exclude_constant_features,
+            batch_column=batch_column,
+            role_column=role_column,
+            pca_n_components=pca_n_components,
+        )
+        return tool_payload(
+            "pre_statistics_qc_pipeline",
+            _narrow_pipeline_result(result),
+            extra={"recipe_identity": "qc_rlsc_v1", "external_runtime": "python_only"},
+        )
+
+    @mcp.tool(
+        name="pre_statistics_batch_pipeline",
+        description="""[Category: statistical_analysis]
+    02 六步预处理入口 B（recipe=batch_ratio_v1）：过滤与 KNN 填补 → total_area 归一化 →
+    批内正峰中位数比例校正 → 唯一一次 log2 → UV/Auto 标度化 → PCA 距离异常复核。
+    第 3 步需要 batch_column、可核验的 batch_effect_evidence；multiplicative 还需要
+    group_column 以核验批次与分组不完全混杂。batch_effect_assumption="none_declared" 时
+    第 3 步 not_applicable，整体不冒充六步成功。缺批次/混杂 → blocked。
+    output_dir 必须是 src.run_directories 分配的空运行目录（非空即拒绝）。
+    本工具只说明 Python 函数已可调用，不声明外部后端已实际执行。""",
+    )
+    async def pre_statistics_batch_pipeline_tool(
+        input_dir: str,
+        output_dir: str,
+        metadata_csv: str,
+        contrast_id: str,
+        batch_column: str,
+        batch_effect_assumption: Annotated[str, Field(json_schema_extra={"enum": ["multiplicative", "none_declared"]})],
+        batch_effect_evidence: str,
+        recipe: str = "batch_ratio_v1",
+        group_column: str | None = None,
+        presence_basis: str = "legacy_finite",
+        missing_value_basis: str | None = None,
+        zero_policy: str = "error",
+        scaling: str = "uv",
+        presence_filter: bool = True,
+        min_presence: float = 0.8,
+        presence_scope: str = "all_samples",
+        knn_neighbors: int = 5,
+        missing_value_policy: str = "preserve_zero",
+        exclude_constant_features: bool = False,
+        role_column: str | None = None,
+        pca_n_components: int = 2,
+    ) -> str:
+        from src.tools.pre_statistics.batch_pipeline import run_batch_pipeline
+
+        result = run_batch_pipeline(
+            input_dir,
+            output_dir,
+            metadata_csv=metadata_csv,
+            recipe=recipe,
+            presence_basis=presence_basis,
+            missing_value_basis=missing_value_basis,
+            zero_policy=zero_policy,
+            scaling=scaling,
+            batch_column=batch_column,
+            group_column=group_column,
+            batch_effect_assumption=batch_effect_assumption,
+            batch_effect_evidence=batch_effect_evidence,
+            contrast_id=contrast_id,
+            presence_filter=presence_filter,
+            min_presence=min_presence,
+            presence_scope=presence_scope,
+            knn_neighbors=knn_neighbors,
+            missing_value_policy=missing_value_policy,
+            exclude_constant_features=exclude_constant_features,
+            role_column=role_column,
+            pca_n_components=pca_n_components,
+        )
+        return tool_payload(
+            "pre_statistics_batch_pipeline",
+            _narrow_pipeline_result(result),
+            extra={"recipe_identity": "batch_ratio_v1", "external_runtime": "python_only"},
+        )
+
+    return [
+        "pre_statistics_qc_pipeline",
+        "pre_statistics_batch_pipeline",
+    ]
+
+
+def _narrow_pipeline_result(result: Any) -> Any:
+    """原样返回生产者结果；仅在缺少 ``status`` 键时抛错，避免把未知形状当成功。"""
+    if not isinstance(result, dict) or "status" not in result:
+        raise TypeError("run_qc_pipeline/run_batch_pipeline must return a dict containing 'status'")
+    return result

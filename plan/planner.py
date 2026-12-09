@@ -10,6 +10,7 @@ from openai import OpenAI
 from pydantic import ValidationError
 
 import config as cfg
+from src.llm_client import gateway_session_headers
 from src.result_tables import STATISTICAL_OUTPUT_ROLES_PROMPT
 
 from .knowledge import KnowledgeBase
@@ -126,6 +127,36 @@ def _enum_domain_hint(param: str) -> str:
     return (
         f"参数 {param} 在不同工具下的可取值不同（以对应工具自己的列表为准，禁止跨工具套用）："
         + "；".join(entries) + "。"
+    )
+
+
+def _producer_enum_hint(keyword: str) -> str:
+    """列出某工具由真实生产者校验的枚举取值（单一来源＝生产者常量）。
+
+    ``statistics_differential_selection`` 的 fc_definition 等枚举只存在于生产者
+    ``src.tools.statistics.differential.feature_selection``：注册表 schema 与
+    plan/param_domains 都没有它，A 只能凭语义猜写法（例如 log2），执行期必失败。
+    这里直接读生产者常量，不在提示词里另抄一份；导入生产者不会运行任何分析。
+    """
+    if keyword != "statistics_differential_selection":
+        return ""
+    from src.tools.statistics.differential import feature_selection
+
+    return (
+        "  statistics_differential_selection 顶层参数取值以真实生产者"
+        " _validate_request 为准（规划期复用同一常量和函数，非法值提前报错）："
+        f"fc_definition={' | '.join(feature_selection.FC_DEFINITIONS)}；"
+        f"fdr_method={' | '.join(feature_selection.FDR_METHODS)}；"
+        f"test_method={' | '.join(feature_selection.TEST_METHODS)}；"
+        f"selection_rule={' | '.join(feature_selection.SELECTION_RULES)}；"
+        "use_fdr=true 时必须 fdr_method=benjamini_hochberg，use_fdr=false 时必须 "
+        "fdr_method=none；pvalue_threshold/padj_threshold 在 (0,1]，log2fc_threshold>=0。"
+        "tool_catalog 的 required_parameters 所列科学字段必须显式给出；"
+        "selection_rule/vip_threshold/vip_strict 在真实入口有默认值，"
+        "省略即用该默认，不省略时必须合法（程序不补值、不改值）。"
+        "使用statistics_and_vip时，vip_input_dir必须显式引用前面监督模型的artifact://输出逻辑名，"
+        "且模型parameters.contrast_id与差异筛选contrast_id相同。模型与单因素计算可分别进行；"
+        "联合筛选读取完整VIP表，不能把上游高阈值VIP子集当成完整分数。"
     )
 
 
@@ -400,20 +431,21 @@ class Planner:
   有效生物组排除BK、QC及metadata标记的blank/qc；>2组时先做一次全部生物组的PLS-DA，
   再将全部无序组对逐一做OPLS-DA，共G*(G-1)/2个组对；恰好2组只做一次OPLS-DA，不默认做PLS-DA。
   每个模型单独一个sequential步骤、唯一output_filename，各得分/置换图绑定各自source_step。
-  两两OPLS调用statistical_analysis_simca(model_type="oplsda", comparison_groups=["原组A","原组B"], pred_components=1)，
-  全组PLS-DA用model_type="plsda"、ortho_components=0且省略comparison_groups。
+  两两OPLS调用statistics_supervised_opls_da，parameters中设置comparison_groups=["原组A","原组B"]、pred_components=1；
+  全组PLS-DA调用statistics_supervised_pls_da，省略comparison_groups。两者入口已确定模型身份，不再传model_type。
+  capability_facts.effective_parameters中的model_type仅为宿主解析事实，禁止复制到可调用parameters。
   所有模型使用同一份上游预处理矩阵，不得把全组统计结果目录当作两两模型的输入；不通过合并其他组来构造组对。
   OPLS固定预测成分1，不继承全组PLS的多预测成分、ANOVA或nested/CV选成分配置；每个模型的检验按自身组数设定。
   仅提及PLS-DA或OPLS-DA不取消另一类默认分析，追加某个组对也不取消其余默认组对。
   “不要PLS-DA”只豁免PLS，“不要OPLS-DA”只豁免OPLS；“只做PCA/不做监督分析”才同时豁免两者。
   明确“仅比较这些组对”才按其范围排除其余组对；“按默认规则”仍走上述流程。
   样本不足或模型无法拟合须明确阻塞/失败，不得悄悄漏掉组对或冒充模型成功。
-  对参考方法为SIMCA多组PLS-DA的任务，可使用 `statistical_analysis_simca(model_type="plsda")` 的真实开源ropls实现。
+  对参考方法为SIMCA多组PLS-DA的任务，可使用 `statistics_supervised_pls_da` 的真实开源ropls实现。
   它支持pred_components、group_mapping、PCA含QC范围及真实置换，不能把多组写成OPLS-DA。
   group_mapping只用于有依据的分组重命名/合并，必须是原组到分析组的对象映射；
   直接使用metadata中的Group分组时省略group_mapping，不填写列名或分组数组。
   两种后端均不能宣称商业SIMCA等价，已有用户明确选择及有证据的替代判断仍优先；
-  确需通路富集时，可选择 `enrichment_analysis` 阶段的 `enrichment_analysis_mummichog`，
+  确需通路富集时，可选择 `enrichment_analysis` 阶段的 `pathway_enrichment_mummichog`，
   但必须说明全量统计背景与真实KEGG ID或质量映射资源的来源；仅有m/z不证明映射可用，
   打开网络开关也不证明服务可达。缺少映射依据时明确报告限制，不能承诺完成富集。
   统计工具的log变换和缩放不是QC响应校正。依据真实工具目录选归一化/校正，
@@ -423,21 +455,16 @@ class Planner:
   **方法知识与自主判断**
   - 当前用户要求优先；Skill是有来源的方法参考，不自动锁定工具和整条流程。
   - 明确复现任务时，优先落实已知论文条件；普通任务按数据与目标选取适用部分。
-  - 有证据要求矩阵检出过滤、最小正值比例填补或总峰面积归一化时，选择独立的
-    preprocess_feature_matrix（missing_value_imputation阶段），不要用KNN或内标比值冒充。
+  - 统计分析前预处理使用已注册的 pre_statistics_qc_pipeline 或 pre_statistics_batch_pipeline，
+    stage均为statistical_analysis。两者固定六步骤：过滤与KNN填补→total_area→校正→log2→UV→PCA复核。
+    qc_rlsc_v1执行QC-RLSC，batch_ratio_v1执行批内中位数比例校正；二者须按真实前提选择一个。
+    不支持的独立算法或配方须记录偏差或阻塞，不能承诺执行未注册工具。
     对每项已知要求在method_trace.method_requirements绑定实际步骤/参数或明确偏差/unknown；
-    parameter_evidence逐项区分原文、另一年份协议、用户假设和工具默认，不把补充协议阈值当主文原值。
-    源表有限不证明已预处理；zero_as_missing需missing_value_basis明确证据或assumption，
-    declared计算存在率不等于原始detected。来源缺少状态时不得自动声称detected。
-    min_fraction是逐特征最小正值的填补乘数，不是检出比例，不会执行min_presence过滤；
-    它需显式参考样本范围；原始表可能含该范围内全缺失/无正值的特征，不能承诺用此方法填补。
-    no_positive_policy默认error会报错；只有A明确选择exclude才会排除并审计对应特征。
-    由A根据证据选择过滤、填补、参考范围及无参考值策略，或明确阻塞，不得让程序自动改值/删行。
-    total_area要求执行归一化前所有保留样本强度有限；后续KNN不能补救已失败的归一化，
-    MZmine补峰不保证有限。由A根据实际输入和方法前置条件安排步骤顺序或明确阻塞。
-    total_area记录当前保留的记录集合分母；
+    parameter_evidence区分原文、用户假设和工具默认。源表有限不证明已预处理；
+    zero_as_missing需missing_value_basis明确证据或assumption，来源缺少状态时不得自动声称detected。
+    total_area要求填补后的保留强度有限，记录当前保留记录集合分母；MZmine补峰不保证有限。
     未确认峰身份时保留记录级分析边界，不合并同坐标记录或按论文计数调参。
-    后续统计必须依赖其输出，以统计工具显式执行一次所需log/scale，禁止原表旁路或双重变换。
+    后续统计依赖02的消费者视图：线性视图用于差异比较，模型视图已完成log2/UV，禁止重复变换或原表旁路。
   - 可选择有理由的替代或省略不适用方法；说明依据、预期信息收益、方法偏差和无法回答的问题。
   - 不支持的要求保留在 method_trace.method_requirements；不得塞未注册参数、伪造能力或静默丢弃。
   - 对已经存在的有限矩阵，不为类型名称强加过滤/填补。实际缺失时先诊断，再选择明确的方法。
@@ -462,7 +489,7 @@ class Planner:
   使用校验反馈提供的当前 fingerprint 填 reviewed_step_fingerprint，并填写 review_reason 解释审阅结论。
   不复制旧 stale 状态或旧 fingerprint，不因校验失败改成旧版本计划。
   多个候选均可行但无法区分时报告 unresolved，不能强制补默认工具。必要时提出有限 trial，只限 LC-MS 特征提取/必要前处理；默认2候选各1次、总预算1800秒，可在任务授权预算内明确max_candidates和预算调整理由，不能静默扩张。声明 unresolved_question、代表性 metadata 子集和评判指标，禁止论文相似度、VIP或组间分离为目标。
-  SIMCA 的 replacement 必须包含 method_correspondence、validation、differences 三项科学说明，不得声称商业 SIMCA 等价；
+  如需说明当前监督入口的ropls实现与参考资料中商业SIMCA的方法差异，replacement包含method_correspondence、validation、differences，不得声称商业SIMCA等价；
   专项审阅入口将从当前工具契约绑定 commercial_software=false、backend 和 parameters，不需重复生成这些机器字段。
   如显式提供重复机器字段，其值仍必须与当前工具契约完全一致；backend 不加版本、路径或说明文字。
 - 输出 ``method_trace.selection_basis``，用简短条目说明工具选择受哪些数据事实、用户要求或证据影响。
@@ -529,8 +556,8 @@ class Planner:
 - 每步输入必须用用户数据路径或上一步输出，形成一个不中断的数据流。
 - 多输入工具的 input_filename 必须是 JSON 数组，按工具目录 primary_input、additional_inputs 的顺序填写，
   不能用逗号拼接字符串。
-- **类型契约（务必遵守）**：逐运行峰检测工具（MZmine-ADAP / GridMass / KPIC / PITracer / TracMass / PeakOnly）产出的是**逐运行峰表**，不是跨样本特征矩阵；CAMERA / mzAnnotation / FFT / DTW / LOESS 只在输入已是矩阵时才保持矩阵身份。要进入缺失值填补、批次校正、统计与 FBMN，必须先有跨样本矩阵：用 XCMS-Centwave、MZmine 完整流程或对齐工具（XCMS-Obiwarp / MZmine-JointAligner / OpenMS-PeakGroup，输入为 mzML/featureXML）产出。
-- **MGF 不是峰检测的默认产物**：只有显式开启 MS2 导出才有（XCMS `extract_ms2=true`；MZmine ADAP `export_ms2=true` 且 `skip_resolver=false`；MZMine-Pipeline `workflow=official` 且 `export_ms2=true`，legacy 不导出 MS2）。library_matching 与 network_analysis 必须连接真实的 MGF 上游，不能拿特征表代替。
+- **类型契约（务必遵守）**：当前跨样本特征表由ms_preprocessing_xcms、ms_preprocessing_mzmine或ms_preprocessing_openms从mzML产出。逐运行peak_table_directory不能充当跨样本矩阵。03统计必须消费02六步预处理发布的processed_matrix视图及sidecar；分子网络须满足所选operation的MGF和特征表输入。
+- **MGF 不是峰检测的默认产物**：只有显式开启MS2导出才有：ms_preprocessing_xcms设置parameters.extract_ms2=true；ms_preprocessing_mzmine同时设置parameters.workflow=official与parameters.export_ms2=true，legacy不导出MS2。identification_gnps及其他谱图消费者必须连接真实MGF上游，不能拿特征表代替。
 - 研究问题涉及差异物鉴定和化学类别时，需要有证据的注释方法；根据可用MS2、谱库与当前数据选择。
   分子网络是否提供额外信息由你判断，不设默认软件路线；所选工具的真实输入要求必须满足。
   未观测离子模式不得从谱库名称推断；转换/首次处理后读取采集事实再决定模式依赖参数。
@@ -614,7 +641,8 @@ class Planner:
 - report.sections 与 decision_to_report 描述最终报告如何由上述结果构成。
 - 若提供了"历史经验"，优先沿袭用户之前认可的做法、避开其反感项。""" + STATISTICAL_OUTPUT_ROLES_PROMPT
 
-    def __init__(self, kb: KnowledgeBase, memory=None, *, completion=None, analysis_context=None):
+    def __init__(self, kb: KnowledgeBase, memory=None, *, completion=None, analysis_context=None,
+                 multi_agent: bool | None = None):
         self.kb = kb
         self.memory = memory
         self._context_override = analysis_context
@@ -622,6 +650,35 @@ class Planner:
         # Web supplies its configured transport; generation, JSON retries and
         # evidence revision remain shared with CLI planning.
         self._completion = completion
+        self.client = None
+        self.prompt_audit = []
+        self.planning_attempts = []
+        self._planning_outer_round = 0
+        self._logical_request_count = 0
+        self._request_audit_context = {}
+        self._reference_audit = []
+        self._data_profile = {}
+        self._source_bindings = {}
+        self._provenance = []
+        self._input_constraints = ''
+        self._original_goal = ''
+        self._task_reference_context = ''
+        self._figure_requirements = []
+        # Extended callbacks opt into the single-owner orchestration facade.
+        # Fixed one-argument callbacks remain on the legacy path for existing
+        # deterministic tests and downstream integrations.
+        import inspect
+        extended = False
+        if completion is not None:
+            try:
+                params = inspect.signature(completion).parameters
+                extended = (any(name in params for name in ("max_tokens", "model", "role"))
+                            or any(item.kind == inspect.Parameter.VAR_KEYWORD for item in params.values()))
+            except (TypeError, ValueError):
+                extended = False
+        from .orchestrator import PlanningOrchestrator
+        enabled = extended if multi_agent is None else multi_agent
+        self.orchestrator = PlanningOrchestrator(self) if enabled else None
         if completion is not None:
             return
         if not cfg.MOA_PLANNING_API_KEY:
@@ -633,9 +690,11 @@ class Planner:
         self._planning_session_id = str(uuid4())
         self._planning_provider_host = urlsplit(cfg.MOA_PLANNING_BASE_URL).hostname
         headers = ({cfg.MOA_PLANNING_CONVERSATION_HEADER: self._planning_session_id}
-                   if cfg.MOA_PLANNING_CONVERSATION_HEADER else {})
+                   if cfg.MOA_PLANNING_CONVERSATION_HEADER else
+                   gateway_session_headers(cfg.MOA_PLANNING_BASE_URL, self._planning_session_id))
         self.client = OpenAI(api_key=cfg.MOA_PLANNING_API_KEY, base_url=cfg.MOA_PLANNING_BASE_URL,
                              default_headers=headers, timeout=600, max_retries=2)
+        self.orchestrator = PlanningOrchestrator(self) if multi_agent is not False else None
 
     @staticmethod
     def _build_input_provenance(goal: str, user_description: str,
@@ -666,9 +725,10 @@ class Planner:
             })
         reference_text = str(references or "").strip()
         if reference_text:
+            import hashlib
             records.append({
                 "kind": "user_reference",
-                "text": reference_text[:2000],
+                "citation": f"User supplied reference. SHA-256 {hashlib.sha256(reference_text.encode()).hexdigest()}.",
                 "source": "user",
                 "group_requirement": "",
             })
@@ -701,6 +761,9 @@ class Planner:
     @staticmethod
     def _provenance_record(kind: str, text: str, origin: str,
                           group_requirement: str = "") -> dict:
+        if kind in {"reference_content", "user_reference"}:
+            import hashlib
+            text = f"[{origin}] SHA-256 {hashlib.sha256(str(text or '').encode()).hexdigest()}"
         return {
             "kind": kind,
             "text": str(text or "").strip(),
@@ -775,7 +838,7 @@ class Planner:
             return [_violation("", "模型响应顶层必须是 JSON 对象")]
         violations: list[dict] = []
         steps = raw.get("steps")
-        if steps is not None and not isinstance(steps, list):
+        if "steps" in raw and not isinstance(steps, list):
             violations.append(_violation(
                 "steps", f"steps 必须是数组，实际为 {type(steps).__name__}"
             ))
@@ -848,7 +911,7 @@ class Planner:
                 "\n上次专项审阅响应未通过。只输出 {\"tool_decisions\":[...]}，"
                 "或（如确有无法在当前证据下认可的科学问题）{\"scientific_concerns\":[...]}，"
                 "禁止输出整个计划。"
-                "reason_selected_tool只能是最终工具名称，不是句子；SIMCA必须有完整replacement；"
+                "reason_selected_tool只能是当前目录中的最终工具名称，解释写decision_reason；"
                 "scientific_concerns必须非空且逐条含step/reason/current_evidence/requested_action。\n"
                 + json.dumps(error.violations, ensure_ascii=False)
             )
@@ -922,8 +985,7 @@ class Planner:
     def _request_text(self, prompt: str, system_prompt: str | None) -> str:
         """取一次模型响应的原始文本；``_completion`` 注入与 SDK 传输共用。
 
-        传输/认证/超时错误在这里直接向上抛出，不进候选修订循环；只有
-        ``response_format`` 不被支持的既定兼容分支会重发一次请求。
+        传输、认证及接口能力错误直接向上抛出，不降低接口要求。
         """
         messages = [
             {"role": "system", "content": system_prompt or self.SYSTEM_PROMPT},
@@ -931,56 +993,67 @@ class Planner:
         ]
         if not hasattr(self, "prompt_audit"):
             self.prompt_audit = []
-        selected_model = cfg.MOA_PLANNING_MODEL
+        role = getattr(self, "_active_agent_role", "core_planner")
+        role_settings = cfg.planning_role_config(role)
+        selected_model = role_settings["model"]
         injected = getattr(self, "_completion", None)
-        audit = {"messages": messages,
+        # Prompt logs retain the contract and citations without persisting
+        # potentially large source excerpts embedded in the user payload.
+        audit_messages = [dict(messages[0]), {"role": "user", "content": "[planning input omitted; inspect citation metadata below]"}]
+        from plan.citations import CitationRegistry
+        registry = getattr(self, '_citation_registry', None) or CitationRegistry()
+        registry.add_reference_audit(getattr(self, '_reference_audit', []))
+        audit = {"messages": audit_messages,
+                                  "agent_role": role,
                                   "model": getattr(injected, "model", "injected/unknown") if injected else selected_model,
-                                  "temperature": cfg.TEMPERATURE,
-                                  "reference_processing": deepcopy(getattr(self, "_reference_audit", [])),
+                                  "temperature": role_settings["temperature"],
+                                  "max_tokens": role_settings["max_tokens"],
+                                  "references": registry.citations,
                                   **getattr(self, "_request_audit_context", {}),
                                   "knowledge_policy": getattr(getattr(self, "kb", None), "_knowledge_policy", "legacy")}
         self.prompt_audit.append(audit)
         if injected is not None:
-            return injected(messages)
+            from plan.agents.base import invoke_completion, unpack_response
+            settings = role_settings
+            response = invoke_completion(injected, messages, max_tokens=settings["max_tokens"],
+                                         temperature=settings["temperature"],
+                                         model=settings["model"], role=role)
+            content, metadata = unpack_response(response)
+            audit.update({key: value for key, value in metadata.items() if value is not None})
+            audit["truncation_detected"] = metadata.get("finish_reason") == "length"
+            return content
         audit["provider_host"] = getattr(self, "_planning_provider_host", None)
         audit["conversation_id"] = getattr(self, "_planning_session_id", None)
         request = {
             "model": selected_model,
-            "temperature": cfg.TEMPERATURE,
+            "temperature": role_settings["temperature"],
+            "max_tokens": role_settings["max_tokens"],
             "response_format": {"type": "json_object"},
             "messages": messages,
         }
-        model_options = cfg.MOA_PLANNING_REQUEST_OPTIONS_BY_MODEL.get(selected_model)
+        model_options = role_settings.get("request_options")
         if model_options:
             request["extra_body"] = deepcopy(model_options)
         audit["request_parameters"] = {k: deepcopy(v) for k,v in request.items() if k != "messages"}
-        try:
-            resp = self.client.chat.completions.create(**request)
-        except Exception as exc:
-            if "response_format" not in str(exc).lower():
-                raise
-            request.pop("response_format")
-            audit["request_parameters"].pop("response_format", None)
-            resp = self.client.chat.completions.create(**request)
+        resp = self.client.chat.completions.create(**request)
         audit["response_model"] = getattr(resp, "model", None)
         audit["response_id"] = getattr(resp, "id", None)
         usage = getattr(resp, "usage", None)
         audit["usage"] = usage.model_dump() if hasattr(usage, "model_dump") else None
         audit["finish_reason"] = getattr(resp.choices[0], "finish_reason", None)
+        audit["truncation_detected"] = audit["finish_reason"] == "length"
         return resp.choices[0].message.content
 
     def _record_planning_attempt(self, *, phase, candidate=None, violations=None, **metadata):
-        """Keep actual task-local snapshots; reference prose lives in prompt audit only."""
+        """Persist source-free task snapshots with host citation identities."""
         if not hasattr(self, "planning_attempts"):
             self.planning_attempts = []
         snapshot = deepcopy(candidate)
         if isinstance(snapshot, dict):
-            trace = snapshot.get("method_trace")
-            trace = trace if isinstance(trace, dict) else {}
-            for row in trace.get("input_provenance") or []:
-                if isinstance(row, dict) and row.get("kind") in {"user_reference", "reference_content"}:
-                    row["text"] = "[see planning_prompt_audit.json]"
-        self.planning_attempts.append({"phase": phase, "candidate": snapshot,
+            from plan.citations import sanitize_plan_references
+            registry = getattr(self, '_citation_registry', None)
+            snapshot = sanitize_plan_references(snapshot, registry or [])
+        self.planning_attempts.append({"phase": phase, "agent_role": getattr(self, "_active_agent_role", "core_planner"), "candidate": snapshot,
             "violations": deepcopy(violations or []),
             "outer_round": getattr(self, "_planning_outer_round", None), **metadata})
 
@@ -1025,10 +1098,16 @@ class Planner:
                         "只能输出一个完整、合法 JSON 对象，不要 Markdown、注释或说明文字。"
                     )
             elif isinstance(last_error, ValueError):
-                prompt += (
-                    "\n\n上一次响应无法解析为 JSON。请修正后重新输出，"
-                    "只能输出一个完整、合法 JSON 对象，不要 Markdown、注释或说明文字。"
-                )
+                if "finish_reason=length" in str(last_error):
+                    prompt += (
+                        "\n\n上一次响应达到输出长度上限。请减少解释文字和单次修改数量，"
+                        "优先保留完整、可解析且符合字段约束的 JSON 对象；不要截断字段、步骤或引用。"
+                    )
+                else:
+                    prompt += (
+                        "\n\n上一次响应无法解析为 JSON。请修正后重新输出，"
+                        "只能输出一个完整、合法 JSON 对象，不要 Markdown、注释或说明文字。"
+                    )
             self._request_audit_context = {"phase": phase, "logical_request": request_id,
                 "candidate_attempt": _attempt + 1,
                 "outer_round": getattr(self, "_planning_outer_round", None)}
@@ -1041,6 +1120,17 @@ class Planner:
                     candidate_attempt=_attempt + 1, status="request_failed",
                     violations=[{"type": "request_error", "note": f"{type(exc).__name__}: {exc}"}])
                 raise
+            request_audit = (getattr(self, "prompt_audit", []) or [{}])[-1]
+            if request_audit.get("finish_reason") == "length":
+                from plan.agents.base import PlanningOutputTruncatedError
+                self._record_planning_attempt(phase=phase, logical_request=request_id,
+                    candidate_attempt=_attempt + 1, status="truncated",
+                    truncation_detected=True, violations=[])
+                if _attempt == self._JSON_PARSE_ATTEMPTS - 1:
+                    raise PlanningOutputTruncatedError(
+                        f"{getattr(self, '_active_agent_role', 'core_planner')} output truncated after {_attempt + 1} attempts")
+                last_error = ValueError("finish_reason=length; reduce output size and return complete JSON")
+                continue
             try:
                 parsed = self._parse_json_content(content)
             except ValueError as exc:
@@ -1230,6 +1320,10 @@ class Planner:
             provenance_plan if provenance_plan is not None else plan
         )
         plan.analysis_context = getattr(self, "analysis_context", "expert")
+        registry = getattr(self, '_citation_registry', None)
+        if registry is not None:
+            from plan.citations import sanitize_plan_references
+            plan = PlanDocument.model_validate(sanitize_plan_references(plan.model_dump(mode='json'), registry))
         return plan
 
     def _apply_plan_postprocess(self, plan: PlanDocument, skill_id: str | None, *,
@@ -1448,10 +1542,22 @@ class Planner:
                     "qc_detection_is_zero_ratio_filter": False,
                 }
             return facts
-        if mcp_name != "statistical_analysis_simca":
+        if mcp_name in {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}:
+            supplied = deepcopy(parameters or {})
+            explicit = supplied.get("parameters", {}) if isinstance(supplied, dict) else {}
+            if not isinstance(explicit, dict):
+                explicit = {}
+            model = "plsda" if mcp_name == "statistics_supervised_pls_da" else "oplsda"
+            effective = {**facts["registered_defaults"], **explicit, "model_type": model}
+            # Both public adapters delegate to the shared ropls capability
+            # contract; expose those limits without changing the tool identity.
+            facts["conditional_capability"] = capability_contract("statistical_analysis_simca")
+        elif mcp_name == "statistical_analysis_simca":
+            explicit = deepcopy(parameters or {})
+            effective = {**facts["registered_defaults"], **explicit}
+            model = None
+        else:
             return facts
-        explicit = deepcopy(parameters or {})
-        effective = {**facts["registered_defaults"], **explicit}
         facts["class_response_rank_is_predictive_capacity_limit"] = False
         facts["effective_vip_comparison"] = {
             "threshold": effective.get("vip_threshold"),
@@ -1476,7 +1582,20 @@ class Planner:
             prior.update([output] if isinstance(output, str) else output or [])
         numeric = bound_statistical_numeric_facts(step or {}, effective, profile, prior_outputs=prior)
         from src.tool_capabilities import statistical_transform_applicability
-        facts.update(explicit_parameters=explicit, biological_groups=biological,
+        current_supervised = mcp_name in {
+            "statistics_supervised_pls_da", "statistics_supervised_opls_da"
+        }
+        shape_issues = []
+        if current_supervised:
+            supplied = deepcopy(parameters or {})
+            if not isinstance(supplied, dict) or not isinstance(supplied.get("parameters"), dict):
+                shape_issues.append({"status": "unsupported_capability", "parameter": "parameters",
+                    "note": "当前监督模型入口要求科学参数放在 parameters 对象中。"})
+            elif "model_type" in supplied["parameters"]:
+                shape_issues.append({"status": "unsupported_capability", "parameter": "model_type",
+                    "note": "PLS/OPLS 身份由已选 MCP 工具名固定；parameters 不接受 model_type。"})
+        facts.update(explicit_parameters=explicit, effective_parameters=deepcopy(effective),
+                     biological_groups=biological,
                      observed_groups=observed, analysis_group_count=count,
                      replicate_facts=deepcopy(profile.get("replicates") or {}),
                      numeric_facts={key: value for key, value in numeric.items()
@@ -1485,8 +1604,8 @@ class Planner:
                      transform_applicability=statistical_transform_applicability(effective,
                          group_count=count, numeric_facts=numeric,
                          transform_constraints=profile.get("transform_constraints")),
-                     resolved_model=resolve_statistical_model(effective, group_count=count),
-                     issues=statistical_capability_issues(effective, group_count=count, numeric_facts=numeric,
+                     resolved_model=model or resolve_statistical_model(effective, group_count=count),
+                     issues=shape_issues + statistical_capability_issues(effective, group_count=count, numeric_facts=numeric,
                          transform_constraints=profile.get("transform_constraints")))
         from src.tool_capabilities import feature_matrix_chain_issues
         facts["issues"].extend(issue for issue in feature_matrix_chain_issues(steps, profile)
@@ -1504,7 +1623,9 @@ class Planner:
             for tool in step.get("tools") or []:
                 entry = find_entry(step["stage"], tool)
                 for name in (entry or {}).get("mcp_tools") or []:
-                    if capability_contract(name):
+                    if capability_contract(name) or name in {
+                        "statistics_supervised_pls_da", "statistics_supervised_opls_da"
+                    }:
                         rows.append({"step_number": step["step_number"], "mcp_tool": name,
                                      "capability_facts": self._tool_capability_facts(name, step_params(step, entry), step, steps)})
         return "当前步骤条件能力与实际参数解析：" + json.dumps(rows, ensure_ascii=False)
@@ -1587,7 +1708,9 @@ class Planner:
                 if name in registry:
                     lines.append(f"  keyword={entry['keyword']}; mcp_tool={name}; backend={entry.get('backend') or name}")
                     conditions = capability_contract(name)
-                    if conditions:
+                    if conditions or name in {
+                        "statistics_supervised_pls_da", "statistics_supervised_opls_da"
+                    }:
                         lines.append("    共享条件能力（禁止将参数并集当作任意组合）：" + json.dumps(conditions, ensure_ascii=False))
                         capability_facts = self._tool_capability_facts(name)
                         # Parameter schemas are rendered once below as callable domains.
@@ -1607,17 +1730,18 @@ class Planner:
                     if numerical_contracts:
                         lines.append("    当前注册默认值（不是本任务必选配方；偏离时给出当前依据）：" +
                                      json.dumps(numerical_contracts, ensure_ascii=False))
-        lines.append("extract_differential_features 是差异谱图提取，必须有真实统计CSV与MGF两个输入。仅需差异表/热图时直接使用统计输出，不规划该谱图步骤。定量矩阵使用SIMCA的input_type=quantitative_matrix与实际matrix_schema，不补造mz/rt。")
-        lines.append("显式内标比值归一化可选择matrix_normalization/normalize_quantitative_matrix：读取保留内标的原量化矩阵，输出新quantitative_matrix及其sidecar；下游统计读取输出sidecar，不能沿用原始映射。SIMCA不做该操作，不可把其统计结果声明为归一化矩阵。不得无科学依据自动加入归一化。")
+        lines.append("差异筛选使用当前目录的statistics_differential_selection及其真实特征表、metadata输入；它产出统计结果，不产出MGF。当前可调用入口以当前目录为准，不能把历史生产者标签当独立工具；谱图消费者连接真实MGF。")
+        lines.append(_producer_enum_hint("statistics_differential_selection"))
+        lines.append("当前02预处理只使用下列两种固定六步配方。独立内标比值归一化未在当前目录注册；如用户要求，记录未满足的方法要求与阻塞，不虚构工具。不得把03统计结果声明为归一化矩阵或沿用原始映射。")
         lines.append("stage 必须是上面列出的阶段；每步 tools 只能选择该 stage 后面的 MCP 名称。")
-        lines.append("显式矩阵预处理preprocess_feature_matrix属于missing_value_imputation阶段，输入须有真实坐标和明确linear尺度；默认不启用过滤/填补/TIC。最小正值比例填补和total_area须显式选择，不能用KNN/内标归一化替代。声明0为计算缺失须有证据或assumption，并保留原始unknown状态。统计只消费它的线性输出，显式执行一次所需变换和缩放。")
+        lines.append("02统计分析前预处理使用pre_statistics_qc_pipeline或pre_statistics_batch_pipeline，stage=statistical_analysis；固定六步骤及前提见下文。下游消费其视图与sidecar，禁止重复log/scale或旁路原表。")
         lines.append(self._preprocessing_operation_ctx())
         lines.append(
             "tool_parameters 的 key 必须是该步 tools 中的 MCP 名称；"
             "selected_output_tool 也必须是该步 tools 中的 MCP 名称。"
         )
         lines.append(
-            "参数名只能从下面各工具列出的『可传参数』里取；不在其中的参数名会被丢弃。"
+            "参数名只能从下面各工具列出的『可传参数』里取；科学参数放在该工具声明的parameters对象中，不得使用未知字段或错误层级。"
             "但也不要为了填满而写：只填有依据（用户要求/skill/文献/数据特征）的参数，"
             "其余留空由工具默认值决定。"
         )
@@ -1643,9 +1767,10 @@ class Planner:
         lines.append("硬运行能力观测（unknown不是已验证可执行，缺依赖候选必须排除或明确blocked）：" +
                      json.dumps(inspect_candidates([entry["keyword"] for entry in catalog.get("tools", [])
                                 if entry.get("support_status") == "supported"]), ensure_ascii=False))
+        lines.append("下列输出文件说明含兼容的历史生产者标签；标签及文件名不新增可调用工具，调用入口仅以上述当前注册目录为准。")
         lines.append(STATISTICAL_OUTPUT_ROLES_PROMPT)
         lines.append(self._reference_library_ctx())
-        lines.append("例如随机森林必须使用 statistical_analysis_dl，并设置 model_type=rf；不要写 randomForest。")
+        lines.append("当前目录没有随机森林入口；用户明确要求时记录方法能力缺口，不得虚构工具或用PLS/OPLS冒充。")
         if artifacts:
             lines.append(f"已探测输入类型（高于 skills/RAG）: {', '.join(sorted(artifacts))}")
             lines.append("下游可达不代表可直接使用；必须逐步满足全部输入类型，不能把峰表视为 MGF。")
@@ -1674,15 +1799,32 @@ class Planner:
                             for name in params
                         ]
                         lines.append(f"  可传参数: {', '.join(rendered)}")
+                    if "parameters" in params:
+                        from src.tool_catalog import producer_parameter_contracts
+
+                        try:
+                            contracts = producer_parameter_contracts(entry)
+                            lines.append("  parameters对象内部的实际生产者字段（按when选择分支，禁止跨工具借用字段；"
+                                         "default仅说明实际默认值）：" +
+                                         json.dumps(contracts, ensure_ascii=False))
+                        except (ImportError, AttributeError, TypeError, ValueError) as exc:
+                            lines.append(f"  生产者参数契约未能加载，当前不能确认可执行：{type(exc).__name__}: {exc}")
+                        if entry["keyword"] == "ms_preprocessing_xcms":
+                            lines.append("  grouping_scope=metadata_groups时，parameters.metadata_csv必须为真实元数据路径，"
+                                         "并在input_filename中声明该输入依赖。")
+                        if entry["keyword"] == "identification_cfmid":
+                            lines.append("  CFM-ID需要逐特征候选结构（Feature_ID, SMILES）：parameters.candidate_csv、"
+                                         "输入目录cfmid_candidates.csv或输入特征表的SMILES列；普通谱库JSON不能代替候选表。"
+                                         "若XCMS上游尚无结构候选，先选择实际可执行的谱库匹配/结构预测步骤，不能假定候选已存在。")
             lines.append(
                 "分支提醒: peak_table_directory 是逐运行峰表的吸收态——一旦选择 CSV 峰检测工具，"
-                "缺失值填补/批次校正/统计分析/FBMN 都不可达；需要矩阵时必须选择 XCMS-Centwave、"
-                "MZmine 完整流程或 mzML/featureXML 级对齐工具。"
+                "需要跨样本矩阵时使用ms_preprocessing_xcms、ms_preprocessing_mzmine或ms_preprocessing_openms；"
+                "03统计还必须消费02固定六步预处理发布的视图与sidecar。"
             )
             lines.append(
-                "分支提醒: MGF 需要显式开启 MS2 导出（XCMS extract_ms2=true；MZmine ADAP "
-                "export_ms2=true 且 skip_resolver=false），否则 library_matching / network_analysis "
-                "没有可用输入，应删除这些步骤而不是拿特征表顶替。"
+                "分支提醒: MGF需要ms_preprocessing_xcms的parameters.extract_ms2=true，或"
+                "ms_preprocessing_mzmine的parameters.workflow=official与parameters.export_ms2=true。"
+                "未导出时谱图消费者缺少输入；必要分析应记录阻塞并修订上游，不得假称特征表是MGF。"
             )
         return "\n".join(lines)
 
@@ -1699,10 +1841,15 @@ class Planner:
             rows = []
             responses = []
             queries = [("method", query)]
-            parameter_terms = [
-                f"{tool} {' '.join(params)}"
-                for tool, params in step.tool_parameters.items() if params
-            ]
+            parameter_terms = []
+            for tool, params in step.tool_parameters.items():
+                if not params:
+                    continue
+                names = list(params)
+                nested = params.get("parameters")
+                if isinstance(nested, dict):
+                    names.extend(nested)
+                parameter_terms.append(f"{tool} {' '.join(dict.fromkeys(names))}")
             if parameter_terms:
                 queries.append(("parameter", " ".join([
                     step.stage, platform, data_desc, "parameters", *parameter_terms,
@@ -1729,6 +1876,11 @@ class Planner:
             )
         self._last_step_retrieval = (
             self._active_retrieval_context(), (goal, data_desc, platform), deepcopy(evidence))
+        registry = getattr(self, '_citation_registry', None)
+        if registry is not None:
+            for rows in evidence.values():
+                for _purpose, result in rows:
+                    registry.add_retrieval_result(result)
         return evidence
 
     def _active_retrieval_context(self):
@@ -1750,7 +1902,7 @@ class Planner:
             chunk_id=result.chunk_id, source_id=result.source_id,
             source_path=result.source_path, title=result.title, purpose=purpose,
             index_version=result.index_version, score=result.score,
-            quote=result.text[:280].strip(), entry_id=result.entry_id,
+            quote="", entry_id=result.entry_id,
             evidence_kind=result.evidence_kind,
             source_identity_status=result.source_identity_status,
             source_line=result.source_line, source_span=result.source_span,
@@ -1882,7 +2034,7 @@ class Planner:
                 purpose="figure",
                 index_version=result.index_version,
                 score=result.score,
-                quote=result.text[:280].strip(),
+                quote="",
                 entry_id=result.entry_id,
                 evidence_kind=result.evidence_kind,
                 source_identity_status=result.source_identity_status,
@@ -1900,6 +2052,8 @@ class Planner:
 
     def repair_compiled_contracts(self, plan: PlanDocument, failures: list[dict]) -> PlanDocument:
         """Let A repair concrete artifact failures in a bounded, narrow response."""
+        if getattr(self, 'orchestrator', None) is not None:
+            return self.orchestrator.revise_plan(plan, failures=failures, origin='validation')
         from plan import type_repair
         from plan.runtime_capabilities import inspect_tool
         from plan.tool_decisions import mark_changed_decisions
@@ -1951,8 +2105,8 @@ class Planner:
             "不要用逐运行 peak_table_directory 作为跨样本 feature_table_directory；先产出合法跨样本矩阵。"
             "路径引用用上游声明的 output_filename，不能拼接不存在的文件名。工具适配器会解析目录内契约文件。\n"
             "参数只使用注册schema，未知科学参数保留工具合法默认；不得臆测离子模式、批次或顺序。"
-            "但workflow是方法选择，必须由你明确决定：MZMine-Pipeline仅workflow=official且"
-            "export_ms2=true可产出MGF；legacy不能。描述中写ADAP不等于参数选择official。"
+            "但workflow是方法选择，必须由你明确决定：ms_preprocessing_mzmine仅parameters.workflow=official且"
+            "parameters.export_ms2=true可产出MGF；legacy不能。ms_preprocessing_xcms需parameters.extract_ms2=true。"
             "程序不会替你切换workflow；需要MGF时显式选择满足条件的配置或其他可行工具。"
             "comparison有下游必须填写selected_output_tool；若科学证据不足只能提交完整trial"
             "（candidates、budget_seconds=1800、unresolved_question、representative_inputs），"
@@ -2013,27 +2167,22 @@ class Planner:
     @staticmethod
     def _preprocessing_operation_ctx() -> str:
         return (
-            "预处理能力区别（能力事实，不是必选配方）：preprocess_feature_matrix不能做固定背景减法、"
-            "QC零比例过滤或QC响应校正；它的qc_rsd_max是RSD过滤，不是漂移校正。"
-            "feature_filtering_and_missing_value_imputation_knn支持preprocessing_mode=fixed_background_qc："
-            "需显式background_subtract，并将presence_filter/intensity_filter/background_ratio_filter/impute_missing"
-            "四开关设False；执行负值置零、全零剔除及qc_zero_ratio_max严格过滤，不执行KNN或TIC。"
-            "其standard模式的blank ratio过滤、强度阈值和KNN也不是固定背景减法。"
-            "standard的qc_detection_min计算有限且符合qc_measurement_basis的QC单元比例；"
-            "legacy_finite把有限0也计入非缺失，因此QC检出率与QC强度零值比例不等价，"
-            "不能只根据样本数或阈值的离散步长宣称复现零比例过滤。可以选择该替代，但需如实说明不同口径。"
-            "background_subtract是显式非负常数c，实际执行x-c，不是带符号增量；不要把原文减号拷入常数。"
-            "0只减0，不会自动估计背景；None不减法，工具默认值不是0。"
-            "fixed_background_qc也不是默认模式；默认standard。parameter_evidence的tool_default值必须等于注册默认，"
-            "自选模式和常数需按真实用户/文献/推断来源说明，不能冒称工具自动选择。"
-            "QC响应校正是独立batch_effect_correction_metnormalizer调用；TIC是另一项归一化，不能冒称metNor。"
-            "MetNormalizer不是一概依赖进样顺序：multiple=1使用真实且唯一的进样顺序；"
-            "multiple>=2使用相关峰强度作预测变量，不要求进样顺序或批次，不用软件行索引训练。"
-            "两种模式仍需至少3个QC、完整角色metadata与有限输入；相关峰模式至少2个特征。"
-            "缺进样顺序不代表所有metNor模式不可执行，也不证明校正有必要或已有效。"
-            "preprocess_feature_matrix使用当前共享表解析器，可直接读取feature_table_lcms_preprocessed.csv，"
-            "也接受显式表文件路径；不要从kNN旧版读表说明推导该工具必须改名或旁路上游。"
-            "按实际证据选择适用操作或说明替代；description不执行代码，未列入steps的后续方法不会发生。\n"
+            "当前02已注册两个完整六步脚本（stage=statistical_analysis）："
+            "pre_statistics_qc_pipeline(recipe=qc_rlsc_v1)与"
+            "pre_statistics_batch_pipeline(recipe=batch_ratio_v1)。"
+            "固定步骤为过滤与KNN填补、total_area归一化、校正、log2、UV标度化、PCA异常复核。"
+            "QC配方的第三步为QC-RLSC，须至少3个QC、真实唯一有限进样顺序、QC覆盖全部样本首尾且单批次；"
+            "batch配方第三步为批内中位数比例校正，按注册参数和实际批次/角色条件选择，不能称为QC-RLSC。"
+            "两个配方均要求真实metadata_csv与contrast_id；input_filename用数组同时列出真实特征表上游和元数据路径，"
+            "统计入口同样声明其全部必需输入；不能只在参数里出现metadata_csv却漏列输入依赖。"
+            "KNN是固定填补算法，missing_value_policy仅为"
+            "preserve_zero或zero_as_missing，用于确定零值处理，不能写knn。knn_neighbors是正整数，不能写auto。"
+            "presence_scope为all_samples或any_group，scaling为uv或auto，zero_policy仅error；"
+            "不支持独立固定背景扣除、QC零比例过滤或最小正值比例填补，"
+            "不能将KNN、total_area或QC-RLSC冒充这些方法。需要不受支持的方法时如实说明偏差或阻塞。"
+            "source有限不证明已预处理，legacy_finite不证明原始detected；zero_as_missing需明确依据。"
+            "02只执行一次log2/UV并发布线性与模型消费者视图；下游依赖真实输出及sidecar，禁止原表旁路或重复变换。"
+            "description只声明实际调用的操作，未列入steps的方法不会发生。\n"
         )
 
     def _scientific_review_payload(self, plan: PlanDocument) -> dict:
@@ -2071,6 +2220,9 @@ class Planner:
         as an unresolved ``PlanConstraintError`` and is never executed or
         silently approved.
         """
+        if getattr(self, 'orchestrator', None) is not None:
+            return self.orchestrator.review_core(plan, self.orchestrator.plan_inputs(plan),
+                prepare=prepare_revision, allow_revision=allow_revision)
         from plan.tool_decisions import decision_errors, step_fingerprint
         from plan.type_repair import find_entry, step_params
         from plan.validate_tools import PlanConstraintError
@@ -2100,17 +2252,17 @@ class Planner:
             "每个最终工具一条记录，必须包含 step_number、selected_tool、review_reason，以及 candidates、reason_selected_tool、"
             "data_facts、knowledge_refs、rejected_reasons、decision_reason、evidence_sufficiency、trial_evidence。\n"
             "科学理由由你根据当前数据事实、候选能力和核验知识判断；程序修复不是充分的科学依据。"
-            "reason_selected_tool只填canonical keyword（例如SIMCA），禁止填解释句子；解释写decision_reason。"
+            "reason_selected_tool只填当前目录canonical keyword（例如statistics_supervised_pls_da），禁止填解释句子；解释写decision_reason。"
             "运行能力unknown仅表示未执行验证，可选方案科学依据有限时填limited，并说明运行限制；"
             "unresolved表示无法作出工具选择，不能将所有未运行工具都标unresolved。"
             "知识引用只允许本步骤 evidence_refs 的 chunk_id，没引用填[]；未知事实填unavailable。\n"
             "如无法认可当前选择，返回 unresolved 并说明阻塞，不能虚构理由或改工具来隐藏冲突。"
-            "SIMCA本地替代的replacement只需method_correspondence、validation、differences三项科学说明。"
+            "如说明ropls实现与参考商业SIMCA方法的差异，可在replacement中填写method_correspondence、validation、differences三项科学说明。"
             "commercial_software=false、backend、parameters及hash由程序从当前已选工具的被审阅快照绑定。"
             "不要重复这些机器字段；若仍显式提供，值须完全一致，backend不得附版本、路径或说明；冲突仍拒绝。\n"
             "不追求论文结果数字、不使用历史默认软件，不预写显著差异；review_reason写本次审阅结论。\n"
             "审阅必须对照步骤description、expected_output、quality_check与实际参数/能力，不能只确认工具名。"
-            "例如SIMCA始终执行监督模型，不能批准声称仅PCA且不监督的步骤；sample_qc含生物样本和QC，"
+            "例如statistics_supervised_pls_da与statistics_supervised_opls_da执行监督模型，不能批准声称仅PCA且不监督的步骤；sample_qc含生物样本和QC，"
             "不能批准将其称为仅QC。输入来源尺度未知时不能在理由中声称已知线性或未预处理。"
             "发现此类矛盾应使用scientific_concerns修订科学设计与表述，不得编造认可理由。\n"
             f"最终身份契约：{json.dumps(contracts, ensure_ascii=False)}\n"
@@ -2151,8 +2303,8 @@ class Planner:
             )
         example = {
             "tool_decisions": [{"step_number": 1, "stage": "statistical_analysis",
-                "candidates": ["SIMCA", "scikit-learn"], "selected_tool": "SIMCA",
-                "reason_selected_tool": "SIMCA", "mcp_tool": "statistical_analysis_simca",
+                "candidates": ["statistics_supervised_pls_da"], "selected_tool": "statistics_supervised_pls_da",
+                "reason_selected_tool": "statistics_supervised_pls_da", "mcp_tool": "statistics_supervised_pls_da",
                 "data_facts": ["unavailable"],
                 "knowledge_refs": [], "rejected_reasons": {}, "decision_reason": "由你写当前科学选择理由",
                 "evidence_sufficiency": "limited", "trial_evidence": [], "review_reason": "由你写审阅结论",
@@ -2170,11 +2322,11 @@ class Planner:
             "（程序据此发起的单次有界修订除外）。"
             "必须按用户消息逐步审阅所有最终工具，真实科学取舍归你负责，不套用默认软件。"
             "reason_selected_tool是最终工具名字符串，不是理由；不要重复parameters或hash，程序绑定本次快照。"
-            "SIMCA必须含嵌套replacement的method_correspondence、validation、differences三项科学说明；"
+            "涉及参考商业SIMCA的方法替代时说明对应方法、验证方式和差异；"
             "commercial_software/backend/parameters由被审阅的真实工具契约绑定，不由模型重复生成。"
             "工具列表有多个工具时，对每个工具分别输出一条记录，不能按步骤只输出一条。\n"
             + self._SCIENTIFIC_REVIEW_GUIDANCE
-            + "下面仅示意JSON字段，不代表选择SIMCA或任何参数默认路线；工具数量和身份以当前计划为准："
+            + "下面仅示意JSON字段；工具数量和身份以当前计划和当前目录为准："
             + json.dumps(example, ensure_ascii=False)
         )
         if allow_revision:
@@ -2466,6 +2618,20 @@ class Planner:
                  references: str = "", data_inspect: str = "",
                  data_profile: dict | None = None,
                  user_description: str | None = None) -> PlanDocument:
+        if getattr(self, 'orchestrator', None) is not None:
+            from plan.validate_tools import validate_catalog_runtime
+            validate_catalog_runtime()
+            plan, _report = self.orchestrator.run_initial_planning(
+                kb=self.kb, goal=goal, data_path=data_path, data_desc=data_desc, references=references,
+                data_inspect=data_inspect, data_profile=data_profile, user_description=user_description)
+            return plan
+        return self._generate_legacy(data_path, data_desc, goal, references, data_inspect,
+                                     data_profile, user_description)
+
+    def _generate_legacy(self, data_path: str, data_desc: str, goal: str,
+                         references: str = '', data_inspect: str = '',
+                         data_profile: dict | None = None,
+                         user_description: str | None = None) -> PlanDocument:
         self.analysis_context = resolve_analysis_context(
             getattr(self, "_context_override", None),
             user_text=f"{goal}\n{data_desc if user_description is None else user_description}",
@@ -2500,6 +2666,13 @@ class Planner:
             references, goal=goal, data_desc=data_desc,
             max_chars=cfg.MOA_REFERENCE_MAX_CHARS,
             cache_dir=str(Path(cfg.RUNTIME_PATHS.runtime) / "reference_ocr_cache"))
+        from plan.citations import CitationRegistry
+        self._citation_registry = CitationRegistry()
+        if references:
+            self._citation_registry.add_user_reference(references)
+        if reference_context:
+            self._citation_registry.add_user_reference(reference_context)
+        self._citation_registry.add_reference_audit(self._reference_audit)
         from plan.method_packages import method_package_references
         package_context = dict(getattr(self.kb, "knowledge_context", {}) or {})
         package_context["analysis_context"] = self.analysis_context
@@ -2513,8 +2686,8 @@ class Planner:
         from plan.figure_requirements import FIGURE_CAPABILITIES, extract_reference_figures
         from plan.schema import FigureRequirement
 
-        self._figure_requirements = []
-        if reference_context and "本地参考资料:" in reference_context:
+        self._figure_requirements = list(getattr(self, "_figure_requirements", None) or [])
+        if not self._figure_requirements and reference_context and "本地参考资料:" in reference_context:
             figure_context = extract_reference_figures(
                 self._chat_json, reference_context,
                 f"\n用户目标：{goal}\n实际数据：{data_desc}\n{data_inspect}",
@@ -2675,6 +2848,8 @@ class Planner:
 
         if origin not in {"user", "validation"}:
             raise ValueError("origin must be user or validation")
+        if getattr(self, 'orchestrator', None) is not None:
+            return self.orchestrator.revise_plan(plan, feedback=feedback, origin=origin)
         is_user = origin == "user"
         # 完整候选接受前不提交任何共享状态：来源与图形需求都先做独立副本，
         # 只有最后的确定性后处理校验通过才写回 self；失败时必须保留旧状态。
@@ -2818,7 +2993,7 @@ class Planner:
                 continue
             for tool in step.get("tools") or []:
                 entry = find_entry(step.get("stage", ""), tool)
-                if not entry or entry.get("keyword") != "kNN":
+                if not entry or entry.get("module") != "02_pre_statistics":
                     continue
                 before = step_params(originals[key].model_dump(), entry)
                 after = step_params(step, entry)
@@ -3082,6 +3257,17 @@ class Planner:
                                 goal: str | None = None,
                                 data_profile: dict | None = None,
                                 *, executed: list[dict] | None = None) -> PlanDocument:
+        if getattr(self, 'orchestrator', None) is not None:
+            return self.orchestrator.run_replan(original_plan, scientific_diagnostic,
+                goal=goal, data_profile=data_profile, executed=executed)
+        return self._replan_from_diagnostics(original_plan, scientific_diagnostic,
+            goal=goal, data_profile=data_profile, executed=executed)
+
+    def _replan_from_diagnostics(self, original_plan: PlanDocument,
+                                scientific_diagnostic: dict,
+                                goal: str | None = None,
+                                data_profile: dict | None = None,
+                                *, executed: list[dict] | None = None) -> PlanDocument:
         """Replan the complete downstream analysis from B's observed facts.
 
         Reuses the initial planner's system prompt, tool catalog, parameter
@@ -3098,9 +3284,13 @@ class Planner:
             self._data_profile = data_profile
         if not isinstance(original_plan, PlanDocument):
             original_plan = PlanDocument(**dict(original_plan))
+        if (getattr(self, 'orchestrator', None) is not None
+                and original_plan.plan_version > original_plan.replanning_budget):
+            raise RuntimeError('replanning_budget exhausted')
         fixed_goal = (goal or getattr(self, "_original_goal", "") or original_plan.goal).strip()
         self._original_goal = fixed_goal or original_plan.goal
         diagnostic = scientific_diagnostic if isinstance(scientific_diagnostic, dict) else {}
+        from plan.validate_tools import PlanConstraintError
         from plan.diagnostic import materialized_source_bindings
         self._data_profile = deepcopy(getattr(self, "_data_profile", None) or {})
         current_bindings = materialized_source_bindings(diagnostic)
@@ -3128,12 +3318,52 @@ class Planner:
         prompt += "\n" + self._plan_capability_ctx(original_plan)
 
         def _prepare_replan(raw: dict) -> PlanDocument:
+            from plan.patch import PlanPatch, PatchApplyError, apply_plan_patch, renumber_replanned_plan
+            if "operations" in raw or "full_replace_plan" in raw:
+                completed_for_patch = {(item.get("phase"), row.get("step_number"))
+                    for item in (executed or []) for row in item.get("steps", [])}
+                patch = PlanPatch.model_validate(raw)
+                if not any(operation.op == 'append_replan_record' for operation in patch.operations):
+                    raise PlanConstraintError([{'type': 'replan_record', 'status': 'error',
+                        'note': 'Diagnostic PlanPatch requires append_replan_record with facts and reasons.'}],
+                        candidate=raw, phase='replan_from_diagnostics')
+                for operation in patch.operations:
+                    if operation.op == 'append_replan_record':
+                        record = operation.data.get('record', operation.data)
+                        if not record.get('trigger_phase'):
+                            record['trigger_phase'] = str(diagnostic.get('phase_id') or '')
+                try:
+                    applied = apply_plan_patch(original_plan, patch,
+                        completed_keys=completed_for_patch, replanning=True)
+                except PatchApplyError as exc:
+                    raise PlanConstraintError([{'type': 'patch', 'status': 'error',
+                        'operation_index': exc.operation_index, 'note': str(exc)}],
+                        candidate=original_plan.model_dump(mode='json'), phase='replan_from_diagnostics') from exc
+                raw = json.loads(applied.to_json())
+            if getattr(self, 'orchestrator', None) is not None:
+                locked = ('goal', 'analysis_context', 'execution_strategy', 'exploration_phase',
+                          'replanning_budget', 'group_design_policy', 'plan_version')
+                changed = [field for field in locked if raw.get(field) != getattr(original_plan, field)]
+                incoming_provenance = (raw.get('method_trace') or {}).get('input_provenance', [])
+                if incoming_provenance not in [original_plan.method_trace.input_provenance,
+                                               self._provenance_snapshot(original_plan)]:
+                    changed.append('method_trace.input_provenance')
+                if changed:
+                    raise PlanConstraintError([{'type': 'host_contract', 'status': 'error',
+                        'note': 'Replanning changed locked fields: ' + ', '.join(changed)}],
+                        candidate=raw, phase='replan_from_diagnostics')
             metadata_aliases = self._preserve_equivalent_metadata_bindings(
                 raw, original_plan, diagnostic, executed)
             candidate = self._build_plan_candidate(
                 raw, phase="replan_from_diagnostics", goal=self._original_goal,
                 provenance_plan=original_plan,
             )
+            if getattr(self, 'orchestrator', None) is not None:
+                from plan.validate_tools import _apply_skill_postprocess
+                skills = list(dict.fromkeys([*([original_plan.method_trace.applied_skill]
+                    if original_plan.method_trace.applied_skill else []), *original_plan.method_trace.applied_skills]))
+                if skills:
+                    candidate = _apply_skill_postprocess(candidate, skills, phase='replan_skill_merge', kb=self.kb)
             if metadata_aliases:
                 candidate.method_trace.execution_transformations.append(MethodTransformation(
                     kind="execution_adjustment", summary="Preserved executed equivalent metadata binding",
@@ -3158,7 +3388,9 @@ class Planner:
                 raise validate_tools.PlanConstraintError(
                     finite_issues, candidate=json.loads(candidate.to_json()),
                     phase="replan_from_diagnostics")
-            payload = validate_tools.compile_semantic_plan(json.loads(candidate.to_json()))
+            payload = (validate_tools.compile_semantic_plan(json.loads(candidate.to_json()), preserve_step_numbers=True)
+                if getattr(self, 'orchestrator', None) is not None
+                else validate_tools.compile_semantic_plan(json.loads(candidate.to_json())))
             try:
                 payload = validate_tools.to_mcp_plan(payload)
             except validate_tools.UnsupportedToolParameterError as exc:
@@ -3184,10 +3416,10 @@ class Planner:
                         continue
                     before = step_params(previous, entry)
                     after = step_params(step, entry)
-                    changed = {name for name in set(before) | set(after)
-                               if before.get(name) != after.get(name)}
-                    changed -= {"n_cores", "threads", "parallel"}
-                    missing_reasons = sorted(name for name in changed if not evidence or name not in rationale)
+                    from plan.diagnostic import changed_scientific_parameters
+                    changed = changed_scientific_parameters(before, after)
+                    missing_reasons = sorted(name for name in changed
+                                             if not evidence or name.rsplit(".", 1)[-1] not in rationale)
                     if missing_reasons:
                         unexplained.append({"step": step.get("step_number"), "tool": tool,
                             "status": "error", "type": "completed_parameter_change",
@@ -3211,12 +3443,44 @@ class Planner:
             if violations:
                 raise validate_tools.PlanConstraintError(violations, candidate=payload,
                                                         phase="replan_from_diagnostics")
-            return PlanDocument(**payload)
+            if getattr(self, 'orchestrator', None) is not None:
+                numbered, _step_number_map = renumber_replanned_plan(payload, completed_keys)
+                return numbered
+            return PlanDocument.model_validate(payload)
 
-        revised = self._chat_plan(prompt, phase="replan_from_diagnostics",
-                                  prepare_candidate=_prepare_replan)
+        if getattr(self, "orchestrator", None) is not None:
+            completed_keys = {(item.get("phase"), row.get("step_number"))
+                              for item in (executed or []) for row in item.get("steps", [])}
+            core = self.orchestrator.role_agents["core_planner"]
+            role_inputs = {
+                "goal": self._original_goal, "data_desc": getattr(self, "_input_constraints", ""),
+                "data_profile": self._data_profile, "analysis_context": self.analysis_context,
+                "tool_catalog": self._tool_catalog_ctx(),
+                "knowledge_brief": getattr(self, "_knowledge_brief", {}).model_dump(mode="json")
+                    if hasattr(getattr(self, "_knowledge_brief", None), "model_dump") else {},
+                "current_plan": json.loads(original_plan.to_json()),
+                "completed_steps": executed or [], "scientific_diagnostic": diagnostic,
+            }
+            last_errors = []
+            revised = None
+            for attempt in range(3):
+                role_inputs["validation_errors"] = last_errors
+                patch = core.replan(role_inputs)
+                candidate_raw = patch.model_dump(mode="json")
+                try:
+                    revised = _prepare_replan(candidate_raw)
+                    break
+                except PlanConstraintError as exc:
+                    last_errors = exc.violations
+                    if attempt == 2:
+                        raise
+            if revised is None:
+                raise RuntimeError("CorePlannerAgent exhausted replan validation budget")
+        else:
+            revised = self._chat_plan(prompt, phase="replan_from_diagnostics",
+                                      prepare_candidate=_prepare_replan)
         applied_skill = original_plan.method_trace.applied_skill
-        if applied_skill:
+        if getattr(self, 'orchestrator', None) is None and applied_skill:
             revised = self._apply_plan_postprocess(
                 revised, applied_skill, phase="replan_from_diagnostics"
             )
@@ -3227,7 +3491,28 @@ class Planner:
         # guard so completed-step reasons, invalidation and metadata-group policy
         # cannot be bypassed.
         from plan.tool_decisions import decision_errors
-        if decision_errors(json.loads(revised.to_json())):
+        replan_orchestrator = getattr(self, 'orchestrator', None)
+        if replan_orchestrator is not None:
+            review_inputs = {**role_inputs, 'data_desc': getattr(self, '_input_constraints', '')}
+            stale_steps = sorted({item.get('step') for item in decision_errors(json.loads(revised.to_json()))
+                                  if item.get('step')})
+            if stale_steps:
+                revised = replan_orchestrator.review_core(revised, review_inputs,
+                    prepare=_prepare_replan, review_steps=stale_steps)
+            from plan.patch import renumber_replanned_plan
+            revised, number_map = renumber_replanned_plan(revised, completed_keys)
+            from plan.tool_decisions import bind_review_contracts, step_fingerprint
+            old_steps = {step.step_number: step for step in original_plan.steps}
+            needs_visualization = (set(old_steps) != {step.step_number for step in revised.steps}
+                or any(old_steps.get(step.step_number) is None or
+                       step_fingerprint(old_steps[step.step_number].model_dump()) != step_fingerprint(step.model_dump())
+                       for step in revised.steps))
+            if needs_visualization:
+                revised = replan_orchestrator.visualize(revised, review_inputs, number_map=number_map,
+                    original_requirements=[item.model_dump(mode='json') for item in original_plan.figure_requirements])
+            # Always run the same runtime guards after generated visualization fields.
+            revised = _prepare_replan(revised.model_dump(mode='json'))
+        elif decision_errors(json.loads(revised.to_json())):
             print("  [A] 正在审阅诊断重规划后的工具决策……", flush=True)
             revised = self.review_tool_decisions(
                 revised, prepare_revision=_prepare_replan,
@@ -3250,7 +3535,8 @@ class Planner:
         revised.plan_version = original_plan.plan_version + 1
 
         changes = self._plan_change_summary(original_plan, revised)
-        model_records = list(revised.replan_records)
+        model_records = [record for record in revised.replan_records
+                         if record.version > original_plan.plan_version]
         for record in model_records:
             record.version = revised.plan_version
             if not record.trigger_phase:
@@ -3292,4 +3578,7 @@ class Planner:
             f"{revised.plan_version}，预算 {revised.replanning_budget}）",
         ]))
         revised.method_trace.input_provenance = self._provenance_snapshot(original_plan)
+        from plan.citations import sanitize_plan_references
+        revised = PlanDocument.model_validate(sanitize_plan_references(
+            revised.model_dump(mode='json'), getattr(self, '_citation_registry', None) or original_plan.references))
         return revised

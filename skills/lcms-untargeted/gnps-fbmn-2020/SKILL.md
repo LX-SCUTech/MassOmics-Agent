@@ -14,6 +14,13 @@ metadata:
 
 # FBMN：代表谱图与特征定量身份一致的网络决策（2020）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 当前同一局部 FBMN 生产者通过 `identification_gnps` 的 operation=fbmn 调用；顶层 input_mgf/input_feature_table/output_dir，构网阈值放在 parameters。需要 CSV 与 MGF 的 feature ID 对应；这是本地 GNPS-derived 方法，无远程提交声明。
+
+
 来源：Nothias LF et al., *Feature-based molecular networking in the GNPS analysis environment*, DOI `10.1038/s41592-020-0933-6`，PMID `32839597`，PMCID `PMC7885687`。审核开放作者稿 `temporary_script/paper_method_knowledge/source_checks/fbmn_paper.html`，正文、Online Methods各导出分支、EDTA案例。此前PMC/EuropePMC SI响应无效；第二批从出版社取得正确SI并核对新增GNPS作业，具体见本卡相应章节。
 
 ## 决策顺序与边界
@@ -38,10 +45,25 @@ metadata:
 
 ## 本地MCP与参数声明
 
-`molecular_networking_fbmn` 是本地构网（`src/mcp_server/server.py:molecular_networking_fbmn_tool`），不调用GNPS网页或自动做GNPS谱库搜索，输出本地网络/节点资产而非永久GNPS task。`allow_shifted_fragment_matching` 默认false；只有明确选择并核对算法后才比较源平台modified cosine。库匹配是独立已注册工具，须另查合同；网络`min_cosine`不是library阈值。
+Python 备份（未注册 MCP）：`molecular_networking_fbmn` 是本地构网（`src/mcp_server/server.py:molecular_networking_fbmn_tool`），不调用GNPS网页或自动做GNPS谱库搜索，输出本地网络/节点资产而非永久GNPS task。`allow_shifted_fragment_matching` 默认false；只有明确选择并核对算法后才比较源平台modified cosine。库匹配是独立已注册工具，须另查合同；网络`min_cosine`不是library阈值。
+
+当前入口声明只保留实际调用层级；下方只读证据逐参数保留原 source/evidence_kind/requirement。外层 method_relation 仅保留迁移限制，不充当单字段的 source/evidence_kind；parameters 对象不提供每个字段的独立证据，A 必须逐项审阅并写入计划的 ParameterEvidence；未知或不适用字段不得执行。输入资产与输出运行目录由实际计划绑定。
 
 ```yaml
-molecular_networking_fbmn:
+identification_gnps:
+  operation:
+    value: fbmn
+    method_relation: component_method
+  parameters:
+    value:
+      top_k: 10
+    method_relation: component_method
+```
+
+参数依据（只读证据，不作为工具调用或自动参数声明解析）：
+
+```text
+producer_parameter_evidence:
   top_k:
     value: 10
     evidence_kind: protocol_start

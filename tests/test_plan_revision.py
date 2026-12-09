@@ -240,7 +240,10 @@ class TestValidationIntercept:
 
     def test_out_of_template_param_fails(self):
         bad = _revised_plan()
-        bad["plan"][1]["parameters"] = {"pvalue_threshold": 0.9, "log2fc_threshold": 5.0}
+        # mixOmics accepts p-values across (0, 1); 1.1 violates its actual
+        # tool-specific template bound. The global 0.10 recommendation does
+        # not override that broader method domain.
+        bad["plan"][1]["parameters"] = {"pvalue_threshold": 1.1, "log2fc_threshold": 5.0}
         llm = FakeLLM([json.dumps(bad, ensure_ascii=False)])
         result = revise_plan(
             _sample_plan(),

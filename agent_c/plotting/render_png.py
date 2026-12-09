@@ -153,7 +153,9 @@ def _render_vip_bar_png(data_dir: Path, plot_config: dict[str, Any], output_path
     ax.set_ylabel("Feature (name / m/z / RT / ID)", fontsize=fs.get("axis", 10))
     ax.set_title(str(plot_config.get("title") or "VIP Scores"), fontsize=fs.get("title", 16))
     fig.tight_layout()
-    fig.savefig(output_path, dpi=200)
+    from agent_c.plotting.journal_export import export_matplotlib_figure
+
+    export_matplotlib_figure(fig, output_path)
     plt.close(fig)
 
 
@@ -179,7 +181,9 @@ def _render_heatmap_vip_png(data_dir: Path, plot_config: dict[str, Any], output_
     ax.set_title(str(plot_config.get("title") or "Top VIP Heatmap"), fontsize=fs.get("title", 16))
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     fig.tight_layout()
-    fig.savefig(output_path, dpi=200)
+    from agent_c.plotting.journal_export import export_matplotlib_figure
+
+    export_matplotlib_figure(fig, output_path)
     plt.close(fig)
 
 

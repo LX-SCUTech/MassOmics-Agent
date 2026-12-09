@@ -16,6 +16,13 @@ metadata:
 
 # matchms：谱图处理与相似度（2020）
 
+## 当前执行接口与历史备份
+
+本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
+
+- 通用 cosine/Jaccard/entropy/模型匹配器继续留在未注册 Python 备份；不能把它们改称 GNPS 的 method 或 library_match operation。当前 GNPS 仅有 library_search、classical_network、fbmn、annotation_propagation，各自输入与真实算法独立核对。
+
+
 > 类型：`software_params`（单篇文献参数，不是 MCP 默认卡）
 > 软件：`jaccard`
 > 版本（文中）：matchms Python 包；JOSS 软件论文，未写死小版本号
@@ -41,7 +48,7 @@ metadata:
 | 历史声明 PDF（本项目路径缺失；不是当前证据） | `pdf/jaccard/10.21105_joss.02411__huber-2020-matchms.pdf` |
 | PDF 类型 | `publisher` |
 
-面上项目库匹配列出 Cosine / Modified cosine，未单列 Jaccard。本卡覆盖 Agent B keyword **Jaccard**（`library_match_jaccard`）。**注意：本文 Jaccard 明确用于分子指纹（rdkit/morgan），不是谱峰集合 Jaccard。** 谱图相似度本文写的是 cosine / modified cosine（引用 Watrous 2012）。MCP 谱峰 Jaccard 的 0.01 Da / min 3 峰 / min_score=0.2 **不要填进文献表**。
+面上项目库匹配列出 Cosine / Modified cosine，未单列 Jaccard。本卡覆盖 Agent B keyword **Jaccard**（Python 备份（未注册 MCP）：`library_match_jaccard`）。**注意：本文 Jaccard 明确用于分子指纹（rdkit/morgan），不是谱峰集合 Jaccard。** 谱图相似度本文写的是 cosine / modified cosine（引用 Watrous 2012）。MCP 谱峰 Jaccard 的 0.01 Da / min 3 峰 / min_score=0.2 **不要填进文献表**。
 
 ## 软件身份（本文范围）
 
@@ -81,7 +88,7 @@ metadata:
 
 ### 1. 指纹 Jaccard ≠ MCP 谱 Jaccard
 
-- `library_match_jaccard` 按峰是否出现算集合 Jaccard。本文 Jaccard 在指纹段落。
+- Python 备份（未注册 MCP）：`library_match_jaccard` 按峰是否出现算集合 Jaccard。本文 Jaccard 在指纹段落。
 - 若规划要谱图 cosine，应走 Cosine 卡（Watrous）或 Spec2Vec 等，不要把本卡指纹 Jaccard 当谱匹配阈值。
 
 ## 使用边界
@@ -90,11 +97,11 @@ metadata:
 
 ## 与本仓库 MCP 的对应（非本文数字）
 
-Agent B 工具：`library_match_jaccard`。
+历史 Python 备份接口：Python 备份（未注册 MCP）：`library_match_jaccard`。
 
 | 本文参数名 | 可能对应的 MCP 工具 / 参数名 |
 |------------|------------------------------|
-| 指纹 Jaccard（概念） | `library_match_jaccard`（实现是谱峰集合，不完全同构） |
+| 指纹 Jaccard（概念） | Python 备份（未注册 MCP）：`library_match_jaccard`（实现是谱峰集合，不完全同构） |
 | 未写谱峰容差/分数 | `mz_tol_da`, `min_match_peaks`, `min_score`, `top_k`, `intensity_power` |
 | 签名未在本文出现 | `reference_path`, `precursor_mz_tol_da` |
 
@@ -109,7 +116,7 @@ Agent B 工具：`library_match_jaccard`。
 - 来源定位：JOSS PDF pp2–4 / similarity measures and code examples。
 - 来源快照：`temporary_script/paper_method_knowledge/continuation/sources_parameters/huber-2020-matchms.pdf`；SHA-256 `1fc12fe2ee2cb768c1b9b7261c15846500aa0d047048b14628c1ff7928f1b668`（primary_article）。
 - 仍缺：本地谱峰集合Jaccard仅related，无论文mz_tol/min_score依据。来源检查不等于整卡/SI全量批准，参考执行与独立迁移均 `unverified`。
-- 当前注册合同：`library_match_jaccard`（`input_dir`,`output_dir`,`reference_path`,`mz_tol_da`,`min_match_peaks`,`min_score`,`top_k`,`intensity_power`,`precursor_mz_tol_da`,`precursor_mass_policy`,`precursor_ppm_tolerance`,`precursor_mass_parameter_source`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
+- 历史 Python 接口（未注册 MCP）：Python 备份（未注册 MCP）：`library_match_jaccard`（`input_dir`,`output_dir`,`reference_path`,`mz_tol_da`,`min_match_peaks`,`min_score`,`top_k`,`intensity_power`,`precursor_mz_tol_da`,`precursor_mass_policy`,`precursor_ppm_tolerance`,`precursor_mass_parameter_source`）；见 `src/mcp_server/server.py`。此列表是本地接口事实，不是论文参数。
 
 1. 先识别来源算法、数据阶段、输入形式和极性/采集前提，再核对上面的本地工具关系；排除条件或缺口满足时记录不适用/阻塞。
 2. 只以具体Methods/SI定位支持当前决策。作者结果数量/趋势不能变成新任务目标；当前工具能力另以注册合同/owner证明。

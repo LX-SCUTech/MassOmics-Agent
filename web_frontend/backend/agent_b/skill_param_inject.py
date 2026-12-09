@@ -24,6 +24,7 @@ _MZMINE_KEYWORDS = frozenset(
     {"mzmine", "mzminepipeline", "mzmineadap", "datapreprocessingmzmine"}
 )
 _SIMCA_KEYWORDS = frozenset({"simca", "statisticalanalysissimca"})
+_CURRENT_SUPERVISED = frozenset({"statisticssupervisedplsda", "statisticssupervisedoplsda"})
 
 _SCALE_UV = frozenset({"uv", "unitvariance", "unit variance", "standard", "autoscale"})
 
@@ -207,6 +208,7 @@ def resolve_mzmine_entry(catalog: dict[str, Any]) -> dict[str, Any] | None:
         from web_frontend.backend.agent_b.plan_normalize import resolve_catalog_entry
 
     for name in (
+        "ms_preprocessing_mzmine",
         "data_preprocessing_mzmine",
         "MZMine-Pipeline",
         "MZmine-ADAP",
@@ -334,6 +336,25 @@ def apply_skill_parameters(
             mcp_name = ""
 
         changed: dict[str, Any] = {}
+        current_supervised = fold_name(primary) in _CURRENT_SUPERVISED
+        current_xcms = fold_name(primary) == "mspreprocessingxcms"
+        if current_supervised or current_xcms:
+            # Current frontdoors forward producer options inside parameters.
+            # Explicit plan values have precedence over extracted Skill values.
+            nested = slot.setdefault("parameters", {})
+            if not isinstance(nested, dict):
+                warnings.append(f"步骤 {step.get('step_number')} parameters 必须为对象")
+                continue
+            keys = (("vip_threshold", "scale_method", "n_permutations")
+                    if current_supervised else ("ppm",))
+            for key in keys:
+                if local.get(key) is not None and key not in nested:
+                    nested[key] = local[key]
+                    changed[key] = nested[key]
+            if changed:
+                applied.append({"step": step.get("step_number"), "tool": primary,
+                                "params": {"parameters": changed}})
+            continue
         if _is_stats_step(tools):
             if _setdefault_numeric(slot, "vip_threshold", local.get("vip_threshold")):
                 changed["vip_threshold"] = slot["vip_threshold"]

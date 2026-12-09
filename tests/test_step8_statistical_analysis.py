@@ -1007,12 +1007,13 @@ def test_contract_metaboanalyst_vip_heatmap_note(tmp_path, monkeypatch):
 
 
 def test_contract_mcp_descriptions_list_new_outputs():
-    """输出面补齐 contract：server.py 4 个工具 description 已罗列新增输出文件名（静态抽查）。"""
-    server_src = (ROOT / "src" / "mcp_server" / "server.py").read_text(encoding="utf-8")
+    """输出面补齐 contract：实际注册的四个工具 description 罗列新增输出文件名。"""
+    from src.mcp_server.server import mcp
 
     def tool_desc(name: str, impl: str) -> str:
-        start = server_src.index(f'name="{name}"')
-        return server_src[start: server_src.index(f"async def {impl}", start)]
+        registered = mcp._tool_manager._tools[name]
+        assert registered.fn.__name__ == impl
+        return registered.description
 
     mix = tool_desc("statistical_analysis_mixomics", "statistical_analysis_mixomics_tool")
     for f in ("pca_explained_variance.csv", "pca_loadings.csv",

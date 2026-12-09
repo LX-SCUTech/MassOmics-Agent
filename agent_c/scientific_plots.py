@@ -201,9 +201,9 @@ def _render_audit_path(png_path: Path) -> Path:
 
 def _save_figure(fig: plt.Figure, png_path: Path) -> tuple[str, str, str]:
     png_path.parent.mkdir(parents=True, exist_ok=True)
-    # 科研输出默认 300 dpi；超大面积图降低到 200 dpi 以避免大图内存峰值。
+    # 投稿输出使用 600 dpi；超大面积图保留 200 dpi 并如实记录，避免内存峰值。
     area = float(fig.get_figwidth() * fig.get_figheight())
-    dpi = 300 if area <= 150.0 else 200
+    dpi = 600 if area <= 150.0 else 200
     svg_path = png_path.with_suffix(".svg")
     pdf_path = png_path.with_suffix(".pdf")
     from fontTools.ttLib import TTFont
@@ -216,9 +216,11 @@ def _save_figure(fig: plt.Figure, png_path: Path) -> tuple[str, str, str]:
         pdf_fonttype = 3 if "CFF " in font or "CFF2" in font else 42
     with matplotlib.rc_context({"svg.fonttype": "none", "pdf.fonttype": pdf_fonttype,
                                 "ps.fonttype": pdf_fonttype}):
-        fig.savefig(png_path, dpi=dpi, bbox_inches="tight", facecolor="white")
-        fig.savefig(svg_path, bbox_inches="tight", facecolor="white")
-        fig.savefig(pdf_path, bbox_inches="tight", facecolor="white")
+        from agent_c.plotting.journal_export import export_matplotlib_figure
+
+        report = export_matplotlib_figure(fig, png_path, dpi=dpi)
+        if report.get("svg"):
+            svg_path.write_bytes(Path(report["svg"]).read_bytes())
     plt.close(fig)
     return str(png_path), str(svg_path), str(pdf_path)
 

@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from typing import Dict, Iterator, List, Optional
 
 from langchain_openai import ChatOpenAI
+from src.llm_client import gateway_session_headers
 
 # 单次请求内覆盖服务端 .env（浏览器弹窗配置的用户 API）
 _llm_override: ContextVar[dict | None] = ContextVar("llm_override", default=None)
@@ -150,6 +151,7 @@ class WebLLMClient:
             base_url=resolved_base,
             timeout=self.timeout,
             temperature=0.0,
+            default_headers=gateway_session_headers(resolved_base),
         )
 
     def think(
@@ -219,37 +221,61 @@ class WebLLMClient:
         }
         if extra_body:
             kwargs["extra_body"] = extra_body
-        resp = self.llm.invoke(**kwargs)
+        model = getattr(self, "_active_model", None)
+        client = self.llm.bind(model=model) if model and hasattr(self.llm, "bind") else self.llm
+        resp = client.invoke(**kwargs)
         meta = getattr(resp, "response_metadata", None) or {}
         self.last_finish_reason = meta.get("finish_reason")
+        usage = getattr(resp, "usage_metadata", None) or meta.get("token_usage") or meta.get("usage")
+        if hasattr(usage, "model_dump"):
+            usage = usage.model_dump()
+        metadata = getattr(self, "last_response_metadata", None)
+        if not isinstance(metadata, dict):
+            metadata = {}
+        metadata.update({
+            "finish_reason": self.last_finish_reason,
+            "usage": usage,
+            "model": meta.get("model_name") or meta.get("model") or model or getattr(self.llm, "model_name", None),
+        })
+        self.last_response_metadata = metadata
         return self._message_text(resp)
 
     def think_complete(
         self,
         messages: List[Dict[str, str]],
-        temperature: float = 0.0,
-        max_tokens: int = 8192,
-    ) -> Optional[str]:
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        *,
+        return_metadata: bool = False,
+        model: str | None = None,
+        role: str | None = None,
+    ) -> str | dict | None:
         """非流式调用，适合生成较长 JSON 计划，避免截断。"""
         try:
-            text = self._invoke_text(
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
-            if text and self.last_finish_reason != "length":
-                return text
-            # 推理模型会把 max_tokens 用在 reasoning 上，正文为空或被截断。
+            role_options = {}
+            import config as cfg
+            if role:
+                role_options = cfg.planning_role_config(role)
+            budget = max_tokens if max_tokens is not None else role_options.get(
+                "max_tokens", cfg.MOA_PLANNING_MAX_TOKENS)
+            selected_model = model or role_options.get("model")
+            selected_temperature = (temperature if temperature is not None else
+                                    role_options.get("temperature", 0.0))
+            previous_model = getattr(self, "_active_model", None)
+            self._active_model = selected_model
             try:
-                retry = self._invoke_text(
+                content = self._invoke_text(
                     messages,
-                    temperature=temperature,
-                    max_tokens=max(max_tokens, 4096),
-                    extra_body={"enable_thinking": False},
+                    temperature=selected_temperature,
+                    max_tokens=budget,
+                    extra_body=role_options.get("request_options"),
                 )
-            except Exception:
-                retry = ""
-            return retry or text or None
+            finally:
+                self._active_model = previous_model
+            result = {"content": content, **getattr(self, "last_response_metadata", {})}
+            if selected_model and not result.get("model"):
+                result["model"] = selected_model
+            return result if return_metadata else content or None
         except Exception as exc:
             msg = format_llm_api_error(exc)
             print(f"❌ {msg}", flush=True)

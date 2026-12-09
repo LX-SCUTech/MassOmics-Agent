@@ -33,8 +33,8 @@ from plan.schema import PlanDocument
 from plan.tool_decisions import refresh_tool_decisions
 from plan.validate_tools import PlanConstraintError
 
-XCMS = "data_preprocessing_xcms"
-MZMINE = "data_preprocessing_mzmine"
+XCMS = "ms_preprocessing_xcms"
+MZMINE = "ms_preprocessing_mzmine"
 
 CONCERN = {
     "step": 1,
@@ -62,7 +62,7 @@ def _plan_payload(tool=XCMS, stage="feature_detection", parameters=None, descrip
         "output_filename": "features",
     }
     if parameters is not None:
-        step["tool_parameters"] = {tool: parameters}
+        step["tool_parameters"] = {tool: {"parameters": parameters}}
     return {
         "goal": "Compare metabolites",
         "tool_selection_version": 1,
@@ -95,7 +95,8 @@ def _compiled_revision_rows(planner, original_plan, revised_raw, reason):
 
 
 def _step_parameter(plan, name):
-    for parameters in plan.steps[0].tool_parameters.values():
+    for configured in plan.steps[0].tool_parameters.values():
+        parameters = configured.get("parameters", configured)
         if name in parameters:
             return parameters[name]
     return None
@@ -147,7 +148,12 @@ def test_review_concern_revises_effective_scientific_parameter(monkeypatch):
     assert len(calls) == 3
     # The concern changes an actual executed scientific parameter, not wording.
     assert _step_parameter(result, "peakwidth") == [3, 30]
-    assert result.method_trace.tool_decisions[0]["parameters"]["peakwidth"] == [3, 30]
+    decision = result.method_trace.tool_decisions[0]
+    assert decision["selected_tool"] == XCMS
+    producer_parameters = result.steps[0].tool_parameters[XCMS]
+    assert producer_parameters["parameters"]["peakwidth"] == [3, 30]
+    assert decision["parameters"] == producer_parameters
+    assert decision["parameters"]["parameters"]["peakwidth"] == [3, 30]
     assert result.method_trace.tool_decisions[0]["decision_reason"] == final_rows[0]["decision_reason"]
     assert any(t.summary == "依据专项科学审阅的结构化科学关切修订了完整计划"
                for t in result.method_trace.execution_transformations)
@@ -297,7 +303,7 @@ def test_replan_review_revision_reuses_prepare_replan_completed_step_guard(monke
         description="Extract measured features",
     )
     changed = json.loads(json.dumps(base))
-    changed["steps"][0]["tool_parameters"][MZMINE]["group_mz_ppm_tol"] = 5
+    changed["steps"][0]["tool_parameters"][MZMINE]["parameters"]["group_mz_ppm_tol"] = 5
     changed["replan_records"] = [{
         "version": 2,
         "trigger_phase": "prepare",

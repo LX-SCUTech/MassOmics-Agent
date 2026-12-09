@@ -232,3 +232,22 @@ def test_explicit_all_and_none_modes_do_not_apply_density_budget():
             _resolve_label_mode(ax, samples, 8, {"sample_label_mode": "random_subset"})
     finally:
         plt.close(fig)
+
+
+@pytest.mark.parametrize("show_labels", [False, True])
+def test_simca_pdf_honors_explicit_sample_labels_without_edit_instruction(tmp_path, show_labels):
+    import fitz
+    from agent_c.plotting.simca_score_plot import render_simca_score_png
+
+    samples = ["LabelProbe_A", "LabelProbe_B", "LabelProbe_C"]
+    output = tmp_path / "simca.png"
+    render_simca_score_png(
+        scores=np.array([[0.0, 0.0], [2.0, 1.0], [1.0, 3.0]]),
+        groups=["A", "A", "B"], sample_names=samples,
+        axis_names=["PC1", "PC2"], plot_type="pca",
+        plot_config={"show_sample_labels": show_labels, "ellipse": False},
+        output_path=output,
+    )
+    with fitz.open(output.with_suffix(".pdf")) as document:
+        text = "\n".join(page.get_text() for page in document)
+    assert all((sample in text) == show_labels for sample in samples)

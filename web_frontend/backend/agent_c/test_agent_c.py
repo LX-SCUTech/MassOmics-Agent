@@ -328,6 +328,28 @@ class FigureVisionGateTests(unittest.TestCase):
         self.assertNotIn("use_llm", reason)
         self.assertIn("读图观察", reason)
 
+    def test_vision_placeholders_preserve_actual_state(self):
+        import os
+        from unittest.mock import patch
+        from agent_c.figure_ecb import build_ecb_blocks
+
+        fig = {"status": "rendered", "png": "x.png"}
+        for zh in (True, False):
+            with self.subTest(zh=zh), patch.dict(os.environ, {"MASSAGENT_FIGURE_VISION": "0"}):
+                off = build_ecb_blocks(fig, insights_enabled=False, zh=zh)["c"]
+                self.assertIn("未请求" if zh else "not requested", off["placeholder_reason"])
+                off = build_ecb_blocks(fig, insights_enabled=True, zh=zh)["c"]
+                self.assertIn("MASSAGENT_FIGURE_VISION=0", off["placeholder_reason"])
+                ready = dict(fig, vision_observation={"visible_patterns": ["Observed pattern"]})
+                self.assertEqual(build_ecb_blocks(ready, insights_enabled=False, zh=zh)["c"]["status"], "ready")
+                failed = dict(fig, vision_observation={"error": "image unavailable"})
+                self.assertIn("image unavailable", build_ecb_blocks(failed, zh=zh)["c"]["placeholder_reason"])
+            with patch.dict(os.environ, {"MASSAGENT_FIGURE_VISION": "1"}):
+                skipped = dict(fig, vision_observation={"skipped": True, "reason": "budget limit"})
+                self.assertIn("budget limit", build_ecb_blocks(skipped, insights_enabled=True, zh=zh)["c"]["placeholder_reason"])
+                empty = build_ecb_blocks(fig, insights_enabled=True, zh=zh)["c"]
+                self.assertIn("未产生" if zh else "No visual", empty["placeholder_reason"])
+
     def test_should_attach_follows_env(self):
         import os
         from unittest.mock import patch

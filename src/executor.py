@@ -35,6 +35,10 @@ from src.artifact_manifest import ArtifactManifest
 from src.pipeline_template import PIPELINE_TEMPLATE
 from src.plan_parser import Stage
 from src.run_directories import create_run_directory
+from src.module_handoff import (
+    materialize_module_input, normalize_callable_result, prepare_module_outputs,
+    snapshot_output_files,
+)
 from src.plan_validation import ValidatedStage, validate_stage
 from src.quality_engine import apply_retry_fix, run_quality_checks
 from src.tool_registry import get_tool_registry
@@ -376,6 +380,7 @@ async def _execute_stage(
 ) -> StageResult:
     """组装参数 → MCP 调用 → QC 判定 → 纯程序化修正重试（≤max_retries）。"""
     tool_name = vs.tool_name or ""
+    module_method = bool(st.extra.get("module_method")) or tool_name.startswith(("statistics_", "pre_statistics_"))
     try:
         # 参数组装内含值域归一化/校验（plan/param_domains）：非法参数值在此抛
         # ValueError，按阶段失败处理（记 issues 并继续后续阶段），不让整个 run 崩掉。
@@ -383,8 +388,13 @@ async def _execute_stage(
         if vs.output_dir:
             params["output_dir"] = vs.output_dir
         params = prepare_tool_args(tool_name, params, run_output_dir=cfg.run_output_dir)
-        from src.measurement_provenance import copy_acquisition_provenance
-        copy_acquisition_provenance(params.get("input_dir"), params.get("output_dir"))
+        params = prepare_module_outputs(tool_name, params, (reg.get(tool_name) or {}).get("params", {}))
+        if module_method and params.get("output_dir"):
+            params["output_dir"] = os.path.abspath(params["output_dir"])
+        # 02 owns an empty allocated directory and writes its own provenance.
+        if not tool_name.startswith("pre_statistics_"):
+            from src.measurement_provenance import copy_acquisition_provenance
+            copy_acquisition_provenance(params.get("input_dir"), params.get("output_dir"))
     except Exception as exc:
         stats["failed"] = stats.get("failed", 0) + 1
         return StageResult(
@@ -410,6 +420,10 @@ async def _execute_stage(
     while attempts < cfg.max_retries:
         attempts += 1
         try:
+            actual_output = str(params.get("output_dir") or vs.output_dir or "")
+            if actual_output and module_method:
+                os.makedirs(actual_output, exist_ok=True)
+            before_files = snapshot_output_files(actual_output) if actual_output and module_method else {}
             result = await call_tool(tool_name, params)
         except Exception as e:  # MCP 调用层异常（连接/序列化失败等）
             structured = {
@@ -427,6 +441,11 @@ async def _execute_stage(
             mcp_is_error = True
         else:
             structured, mcp_is_error = _parse_tool_result(result, tool_name)
+            try:
+                structured = normalize_callable_result(structured, output_dir=actual_output, before=before_files)
+            except (OSError, ValueError, TypeError) as exc:
+                structured = {**structured, "success": False, "errors": [f"模块结果衔接失败: {exc}"],
+                              "files_created": [], "total_files": 0, "csv_summaries": {}}
 
         qc = run_quality_checks(
             structured,
@@ -447,6 +466,12 @@ async def _execute_stage(
                         tool_name=tool_name,
                         output_dir=actual_out or str(vs.output_dir or ""),
                         structured=structured,
+                        # Five-module annotations come from the plan step (adapter
+                        # ``Stage.extra``); undeclared steps stay "" (legacy).
+                        module=str(st.extra.get("module") or ""),
+                        submodule=str(st.extra.get("submodule") or ""),
+                        contrast_id=str(structured.get("contrast_id") or params.get("contrast_id") or ""),
+                        preprocessing_leakage=str(structured.get("preprocessing_leakage") or ""),
                     )
                 except ValueError as exc:
                     stats["failed"] = stats.get("failed", 0) + 1
@@ -462,14 +487,16 @@ async def _execute_stage(
                     )
             if actual_out:
                 input_paths = {k: v for k, v in params.items() if k in _INPUT_PATH_KEYS}
-                stage_output_dirs.append(
-                    {
-                        "stage": st.stage,
-                        "tool": tool_name,
-                        "output_dir": actual_out,
-                        "inputs": input_paths,
-                    }
-                )
+                record = {
+                    "stage": st.stage,
+                    "tool": tool_name,
+                    "output_dir": actual_out,
+                    "inputs": input_paths,
+                }
+                for key in ("module", "submodule"):
+                    if st.extra.get(key):
+                        record[key] = str(st.extra[key])
+                stage_output_dirs.append(record)
             stats["success"] = stats.get("success", 0) + 1
             return StageResult(
                 stage=st.stage,
@@ -594,10 +621,19 @@ async def _execute_with(
         # 回归对比：把计划里的历史运行路径前缀重映射到本次运行目录
         if cfg.path_remap:
             st.parameters = _apply_path_remap(st.parameters, cfg.path_remap)
-        if cfg.artifact_manifest is not None:
+        if cfg.artifact_manifest is not None or st.extra.get("module_input_binding"):
             try:
-                st.parameters = cfg.artifact_manifest.resolve_parameters(st.parameters)
-            except ValueError as exc:
+                if st.extra.get("module_input_binding"):
+                    binding = dict(st.extra["module_input_binding"])
+                    if cfg.path_remap:
+                        binding = _apply_path_remap(binding, cfg.path_remap)
+                    st.parameters = materialize_module_input(
+                        binding, st.parameters,
+                        manifest=cfg.artifact_manifest, metadata_path=cfg.metadata_csv_path,
+                    )
+                if cfg.artifact_manifest is not None:
+                    st.parameters = cfg.artifact_manifest.resolve_parameters(st.parameters)
+            except (OSError, ValueError, TypeError) as exc:
                 results.append(StageResult(
                     stage=st.stage,
                     status="skipped",
@@ -781,7 +817,7 @@ async def _execute_with(
                                            skip_reason="trial candidate excluded or already executed"))
                 stats["skipped"] += 1
                 continue
-            capability = inspect_tool(candidate)
+            capability = inspect_tool(candidate, parameters=st.parameters)
             if capability.status == "unavailable":
                 controller.status = "blocked"
                 trial_results[group] = controller.summary()

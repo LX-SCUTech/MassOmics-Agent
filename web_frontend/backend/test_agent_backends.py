@@ -192,15 +192,15 @@ class AgentBPlanNormalizeTest(unittest.TestCase):
         from pathlib import Path
 
         catalog = load_tool_catalog(Path(__file__).resolve().parents[2] / "src" / "tool_catalog.json")
-        spectral = resolve_catalog_entry("spectral_annotation", catalog)
-        kegg = resolve_catalog_entry("kegg_compound_enrichment", catalog)
+        spectral = resolve_catalog_entry("identification_gnps", catalog)
+        kegg = resolve_catalog_entry("pathway_enrichment_ora", catalog)
         self.assertIsNotNone(spectral)
         self.assertIsNotNone(kegg)
         assert spectral is not None and kegg is not None
         self.assertEqual(spectral["stage"], "library_matching")
-        self.assertIn("differential_spectra.mgf", spectral["primary_input"]["contract_note"])
-        self.assertEqual(kegg["stage"], "pathway_analysis")
-        self.assertIn("KEGG", kegg["primary_input"]["contract_note"])
+        self.assertEqual(spectral["primary_input"]["artifact_type"], "spectra_directory")
+        self.assertEqual(kegg["stage"], "enrichment_analysis")
+        self.assertIn("annotation_candidates_dir", kegg["primary_input"]["contract_note"])
 
     def test_ms2_export_turns_on_for_downstream_annotation(self) -> None:
         catalog = {
