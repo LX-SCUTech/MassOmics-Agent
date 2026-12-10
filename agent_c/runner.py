@@ -1,7 +1,9 @@
 """Agent C 主入口：A 的方案 + B 的结果 → 图 + 报告。"""
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +63,113 @@ def _literature_summary(figures: list[dict[str, Any]], goal: str) -> dict[str, A
     }
 
 
+def _load_final_execution_plan(results_dir: Path) -> dict[str, Any] | None:
+    """Build C's plan view from B's durable final facts, when present."""
+    path = results_dir / "plan_final.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"无法读取最终执行计划 {path}: {exc}") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("steps"), list):
+        raise ValueError(f"最终执行计划格式无效: {path}")
+    workflow = []
+    for index, step in enumerate(payload["steps"], 1):
+        if not isinstance(step, dict):
+            continue
+        execution = step.get("execution") or {}
+        workflow.append({
+            "step_id": step.get("step_number", index),
+            "stage": str(execution.get("tool_name") or ", ".join(step.get("tool_candidates") or [])),
+            "objective": str(step.get("purpose") or ""),
+            "task": str(step.get("purpose") or ""),
+            "operations": str(execution.get("method_identity") or execution.get("tool_name") or ""),
+            "method_identity": str(execution.get("method_identity") or execution.get("tool_name") or ""),
+            "tools": str(execution.get("tool_name") or ""),
+            "execution_status": str(execution.get("status") or "pending"),
+            "input": "; ".join(map(str, execution.get("input_paths") or [])),
+            "output": "; ".join(map(str, execution.get("output_paths") or [])),
+            "expected_output": "; ".join(map(str, execution.get("output_paths") or [])),
+            "effective_parameters": execution.get("effective_parameters") or {},
+            "input_paths": execution.get("input_paths") or [],
+            "output_paths": execution.get("output_paths") or [],
+            "metrics": execution.get("metrics") or {},
+            "error": str(execution.get("error") or ""),
+        })
+    return {
+        "objective": str(payload.get("goal") or ""),
+        "workflow": workflow,
+        "required_visualization": [],
+        "references": [],
+        "reporting_plan": {"language": "zh", "sections": [], "notes": ""},
+        "source": {"format": "plan_final", "path": str(path)},
+        "warnings": [],
+        "contract_version": CONTRACT_VERSION,
+    }
+
+
+def _restrict_inventory_to_successful_outputs(inventory: dict[str, Any], plan: dict[str, Any]) -> None:
+    """Keep C's candidate plots inside paths recorded by successful B calls."""
+    workflow = plan.get("workflow") or []
+    if not workflow or not any(item.get("execution_status") for item in workflow):
+        return
+    roots: list[Path] = []
+    for item in workflow:
+        if item.get("execution_status") != "success":
+            continue
+        for raw in item.get("output_paths") or []:
+            path = Path(str(raw))
+            if path.is_file():
+                roots.append(path.resolve().parent)
+            elif path.is_dir():
+                roots.append(path.resolve())
+
+    def allowed(raw: str) -> bool:
+        directory = Path(raw).resolve()
+        return any(directory == root or root in directory.parents for root in roots)
+    inventory["plottable"] = [item for item in inventory.get("plottable") or []
+                              if allowed(item.get("data_dir") or "")]
+
+
+def _record_supplied_references(results_dir: Path, goal: str, *, enabled: bool) -> None:
+    """Put verified user-supplied reference files into the shared evidence ledger."""
+    if not enabled or not goal:
+        return
+    from agent_c.report_manuscript import local_reference_evidence
+    from plan.knowledge_service import append_evidence
+
+    evidence = local_reference_evidence(goal, enabled=True)
+    for source in evidence.get("sources") or []:
+        path = Path(source["source_path"])
+        try:
+            body = path.read_bytes()
+        except OSError:
+            continue
+        digest = hashlib.sha256(body).hexdigest()
+        if digest != source.get("sha256"):
+            continue
+        match = re.search(
+            rf"\[{re.escape(str(source.get('source_id') or ''))}\][^\n]*\nBackground source lines:\n(.*?)(?=\n\[L\d+\]|\Z)",
+            evidence.get("text") or "", re.S,
+        )
+        passage = (match.group(1).strip() if match else "")
+        if not passage:
+            continue
+        line_numbers = re.findall(r"(?m)^(\d+):", passage)
+        append_evidence(results_dir, {
+            "chunk_id": f"user-supplied:{digest}:{source.get('source_id')}",
+            "source_id": source.get("source_id"),
+            "source_path": str(path.resolve()),
+            "title": source.get("title"),
+            "source_content_hash": digest,
+            "source_span": (f"lines {line_numbers[0]}-{line_numbers[-1]}" if line_numbers else "background excerpt"),
+            "content_hash": hashlib.sha256(passage.encode("utf-8")).hexdigest(),
+            "text": passage,
+            "purpose": "user_supplied_reference",
+        })
+
+
 def run_agent_c(
     *,
     plan: str | Path | dict[str, Any] | None = None,
@@ -79,10 +188,10 @@ def run_agent_c(
     export_publication: bool = True,
     report_only: bool = False,
 ) -> dict[str, Any]:
-    """执行 C：出图并写 ``final_report.md``。
+    """执行 C：按运行目录中的 ``plan_final.json`` 优先出图并写报告。
 
     Args:
-        plan: A 的 analysis_plan.md / .json / dict
+        plan: 历史运行的 A 计划；有 ``plan_final.json`` 时由执行事实替代
         results_dir: B 的结果目录
         output_dir: C 产出目录，默认 ``<results_dir>/agent_c_output``
         metadata_csv: 样本分组表；空则在结果目录查找
@@ -110,6 +219,10 @@ def run_agent_c(
     if repro_recipe_id and read_run_knowledge_context(results_dir)["knowledge_policy"] == "generic_only":
         raise ValueError("generic_only execution cannot load a reproduction recipe")
     results = Path(results_dir)
+    from plan.knowledge_service import prepare_run_knowledge, read_evidence
+    project_root = Path(__file__).resolve().parents[1]
+    prepare_run_knowledge(results, [project_root / "skills", project_root / "agent_c" / "skills"])
+    shared_evidence = read_evidence(results)
     inv = inventory_results(results, metadata_csv=metadata_csv)
     try:
         from web_frontend.backend.agent_c.lx_preserved_features import index_run_tables
@@ -117,20 +230,29 @@ def run_agent_c(
         index_run_tables(inv, results, metadata_csv)
     except Exception as exc:
         warnings.append(f"外部表登记未完成: {exc}")
+    final_plan = None if repro_recipe_id else _load_final_execution_plan(results)
+    if final_plan is not None:
+        _restrict_inventory_to_successful_outputs(inv, final_plan)
     producer_facts = supervised_producer_facts(inv)
     if repro_recipe_id:
         recipe = load_repro_recipe(repro_recipe_id)
         parsed = recipe_to_canonical_plan(recipe)
+    elif final_plan is not None:
+        parsed = final_plan
+        figure_mode = "available"
     elif plan is not None:
         parsed = parse_plan(plan, producer_facts=producer_facts)
     else:
         raise ValueError("必须提供 plan 或 repro_recipe_id")
+    parsed["references"] = []
     from agent_c.publication_defaults import publication_plan
 
     parsed = publication_plan(parsed)
     from agent_c.report_manuscript import research_context
 
-    original_report_goal = original_goal or goal_text or parsed.get("objective", "")
+    original_report_goal = (parsed.get("objective", "") if final_plan is not None
+                            else original_goal or goal_text or parsed.get("objective", ""))
+    _record_supplied_references(results, original_report_goal, enabled=use_literature)
     task_context = research_context(original_report_goal)
     parsed["original_objective"] = original_report_goal
     parsed["objective"] = task_context["objective"]
@@ -139,6 +261,10 @@ def run_agent_c(
     from agent_c.compat.knowledge import read_run_knowledge_context
 
     knowledge_context = read_run_knowledge_context(results)
+    shared_evidence = read_evidence(results)
+    knowledge_context["run_skill_index"] = str(results / "knowledge_index.json")
+    knowledge_context["evidence_ledger"] = str(results / "evidence_ledger.jsonl")
+    knowledge_context["evidence_count"] = len(shared_evidence)
     generic_only_run = knowledge_context["knowledge_policy"] == "generic_only"
     interpretation_literature = use_literature
     if generic_only_run:
@@ -335,6 +461,25 @@ def run_agent_c(
         insights_enabled=insights_enabled,
         method_facts=execution_method_facts,
     )
+    from plan.knowledge_service import read_evidence
+
+    evidence_ledger = read_evidence(results)
+    parsed["references"] = [
+        {"source_id": record.get("source_id"), "chunk_id": record.get("chunk_id"),
+         "title": record.get("title") or record.get("source_id") or "Retrieved source",
+         "source_path": record.get("source_path"),
+         "source_span": record.get("source_span") or record.get("source_line"),
+         "content_hash": record.get("content_hash")}
+        for record in evidence_ledger
+    ]
+    if evidence_ledger:
+        markdown += "\n\n## References\n\n"
+        for index, record in enumerate(evidence_ledger, 1):
+            title = str(record.get("title") or record.get("source_id") or "Retrieved source")
+            source = str(record.get("source_path") or "")
+            span = str(record.get("source_span") or record.get("source_line") or "")
+            detail = " — ".join(value for value in (source, span) if value)
+            markdown += f"[{index}] {title}" + (f". {detail}" if detail else "") + "\n"
     report_checklist = figure_checklist_md.translate(str.maketrans("", "", "📋✅⚠️"))
     markdown += "\n\n## Figure coverage\n\n" + report_checklist + "\n"
 
@@ -522,6 +667,16 @@ def run_agent_c(
         "missing_required_formats": missing_required_formats,
         "delivery_failures": delivery_failures,
         "plan_warnings": parsed.get("warnings") or [],
+        "execution_plan": str(results / "plan_final.json") if final_plan is not None else None,
+        "evidence_ledger": str(results / "evidence_ledger.jsonl"),
+        "evidence_count": len(evidence_ledger),
+        "references": [{"source_id": item.get("source_id"),
+                        "chunk_id": item.get("chunk_id"),
+                        "title": item.get("title"),
+                        "source_path": item.get("source_path"),
+                        "source_span": item.get("source_span"),
+                        "content_hash": item.get("content_hash")}
+                       for item in evidence_ledger],
         "results_dir": str(results.resolve()) if results.exists() else str(results),
         "output_dir": str(out.resolve()),
         "metadata_csv": str(meta) if meta else None,

@@ -106,7 +106,6 @@ def test_rf_plot_spec_reaches_real_runner_and_preserves_evidence(tmp_path, monke
 
     monkeypatch.setattr(literature_plot_knowledge, "supplement_plot_literature_rag", retrieve)
     monkeypatch.setattr(semantic_plot_renderer, "is_vl_convert_available", lambda: False)
-    monkeypatch.setattr(runner, "markdown_file_to_pdf", lambda *args, **kwargs: None)
     manifest = runner.run_agent_c(
         plan={"goal": "RF ranking", "steps": [], "plot_specs": [{
             "plot_id": "rf-ranking", "chart_type": "bar", "source_step": 1,
@@ -161,20 +160,23 @@ def test_rf_renderer_rejects_escaping_source_file(tmp_path):
                             plot_config={"source_file": "../data.csv"})
 
 
-def test_rf_without_task_record_keeps_generic_boundary_and_renders(tmp_path, monkeypatch):
+def test_generic_only_task_record_disables_application_plot_styles(tmp_path, monkeypatch):
     from agent_c import runner
     from agent_c.plotting import literature_plot_knowledge, semantic_plot_renderer
 
     (tmp_path / "statistical_analysis_dl_result.csv").write_text(
         "feature_id,importance\nF1,0.1\nF2,0.9\n", encoding="utf-8"
     )
-    monkeypatch.setenv("MOA_KNOWLEDGE_POLICY", "legacy")
+    (tmp_path / "knowledge_policy.json").write_text(json.dumps({
+        "analysis_context": "expert", "knowledge_policy": "generic_only",
+        "curated_chroma_path": "", "source_review_manifest": "",
+        "enabled_method_packages": [], "method_packages": [],
+    }), encoding="utf-8")
     monkeypatch.setattr(
         literature_plot_knowledge, "supplement_plot_literature_rag",
         lambda **kwargs: pytest.fail("missing context must not load application styles"),
     )
     monkeypatch.setattr(semantic_plot_renderer, "is_vl_convert_available", lambda: False)
-    monkeypatch.setattr(runner, "markdown_file_to_pdf", lambda *args, **kwargs: None)
     manifest = runner.run_agent_c(
         plan={"goal": "RF ranking", "steps": [], "plot_specs": [{
             "plot_id": "rf-ranking", "chart_type": "bar", "source_step": 1,

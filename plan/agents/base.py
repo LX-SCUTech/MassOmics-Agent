@@ -7,6 +7,27 @@ from copy import deepcopy
 
 import config as cfg
 
+JSON_OUTPUT_CONTRACT = ('Return exactly one JSON object per reply. Never output multiple JSON values, '
+                        'prose before or after the JSON, or markdown code fences.')
+
+
+def json_error_diagnostic(content, cleaned, error):
+    """Describe invalid output without retaining any response text."""
+    diagnostic = {'response_len': len(content), 'parsed_text_len': len(cleaned),
+                  'is_empty': not content.strip(), 'has_code_fence': '```' in content,
+                  'error_pos': error.pos, 'error_msg': error.msg}
+    try:
+        _, end = json.JSONDecoder().raw_decode(cleaned)
+    except json.JSONDecodeError:
+        return diagnostic
+    remaining = cleaned[end:].lstrip()
+    if remaining:
+        char = remaining[0]
+        category = {'{': 'object_start', '[': 'array_start', '"': 'quote', '`': 'backtick'}.get(char)
+        diagnostic.update(remaining_len=len(remaining), remaining_first_char_category=(
+            category or ('letter' if char.isalpha() else 'digit' if char.isdigit() else 'other')))
+    return diagnostic
+
 
 class PlanningOutputTruncatedError(RuntimeError):
     """The provider exhausted its output budget on three consecutive candidates."""
@@ -48,13 +69,25 @@ class BasePlanningAgent:
     def context(self, inputs):
         return {key: deepcopy(value) for key, value in inputs.items() if key in self.allowed_fields}
 
-    def ask(self, inputs, *, instruction='', validator=None):
+    def ask(self, inputs, *, instruction='', validator=None, system_prompt=None):
         settings = cfg.planning_role_config(self.role)
         context = self.context(inputs)
         body = json.dumps(context, ensure_ascii=False, default=str)
         if len(body) > settings['context_budget_chars']:
-            raise ValueError(f'{self.role} context exceeds configured context_budget_chars')
-        original = [{'role': 'system', 'content': self.system_prompt + '\n' + instruction},
+            diagnostic = {'actual_chars': len(body), 'budget_chars': settings['context_budget_chars'],
+                          'field_value_chars': {key: len(json.dumps(value, ensure_ascii=False, default=str))
+                                                for key, value in context.items()}}
+            record = {'agent_role': self.role, 'status': 'context_budget_exceeded',
+                      'context_diagnostic': diagnostic}
+            self.attempts.append(deepcopy(record))
+            self.audit.append(deepcopy(record))
+            fields = ', '.join(f'{key}={length}' for key, length in diagnostic['field_value_chars'].items())
+            raise ValueError(f'{self.role} context exceeds configured context_budget_chars: '
+                             f'actual_chars={len(body)}, budget_chars={settings["context_budget_chars"]}, '
+                             f'field_value_chars=({fields})')
+        prompt = self.system_prompt if system_prompt is None else system_prompt
+        original = [{'role': 'system', 'content': JSON_OUTPUT_CONTRACT + '\n' + prompt
+                     + ('\n' + instruction if instruction else '')},
                     {'role': 'user', 'content': body}]
         last = None
         for attempt in range(3):
@@ -87,8 +120,6 @@ class BasePlanningAgent:
                 continue
             try:
                 cleaned = content.strip()
-                if cleaned.startswith('```'):
-                    cleaned = cleaned.split('\n', 1)[1].rsplit('```', 1)[0]
                 result = json.loads(cleaned)
                 if not isinstance(result, dict):
                     raise ValueError('expected one JSON object')
@@ -103,7 +134,11 @@ class BasePlanningAgent:
                 else:
                     detail = str(exc)
                 record.update(status='rejected', error=detail)
+                if isinstance(exc, json.JSONDecodeError):
+                    record['json_diagnostic'] = json_error_diagnostic(content, cleaned, exc)
                 if attempt == 2:
                     raise
                 last = 'Correct this JSON/schema error without changing unrelated facts: ' + detail
+                if isinstance(exc, json.JSONDecodeError):
+                    last += '\n' + JSON_OUTPUT_CONTRACT + ' For action requests, select exactly one action.'
         raise RuntimeError('unreachable planning attempt state')

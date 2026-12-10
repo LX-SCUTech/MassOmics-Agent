@@ -6,6 +6,7 @@ from plan.agents.visualization_report_agent import VisualizationReportPlan
 from plan.orchestrator import PlanningOrchestrator
 from plan.schema import PlanDocument
 from plan.planner import Planner
+from plan.reviewer import review_loop
 
 
 def test_orchestrator_calls_roles_in_order_and_merges_verified_skills(monkeypatch):
@@ -65,36 +66,39 @@ def test_orchestrator_calls_roles_in_order_and_merges_verified_skills(monkeypatc
 
     result, report = orchestrator.run_initial_planning(
         kb=planner.kb, goal="task", data_path="raw", data_desc="facts")
-    assert [event[0] for event in events] == ["knowledge", "core", "skills", "review", "visualization"]
-    assert events[2][1] == ["workflow", "parameters"]
-    assert result.steps[0].step_number == 1
+    assert [event[0] for event in events] == ["knowledge", "core"]
+    assert result.steps[0].step_number == 4
     assert result.method_trace.applied_skill == "workflow"
     assert result.method_trace.applied_skills == ["workflow", "parameters"]
+    assert result.steps[0].tool_parameters == {}
     assert report == []
 
 
-def test_skill_conflict_requires_core_decision_before_repair_returns(monkeypatch):
-    from plan.patch import PlanPatch
+def test_route_validation_accepts_multiple_tools_and_candidate_free_direction():
+    route = {"goal": "compare samples", "steps": [
+        {"step_number": 1, "description": "Inspect sample structure", "tools": [], "depends_on": []},
+        {"step_number": 2, "description": "Compare groups", "tools": ["statistics_unsupervised_pca", "statistics_unsupervised_hca"],
+         "depends_on": [1]},
+    ]}
+    assert PlanningOrchestrator._route_errors(route) == []
 
-    conflict = {"tool": "ms_preprocessing_xcms", "parameter": "parameters.ppm",
-        "requested_value": 8, "actual_value": 12, "status": "deviation", "source": "support"}
-    plan = PlanDocument(goal="task", steps=[], method_trace={"method_requirements": [conflict]})
-    seen = []
 
-    class Core:
-        def revise(self, inputs):
-            seen.append(inputs)
-            decided = {**conflict, "decision": "retain", "decision_reason": "Primary ppm matches instrument mass accuracy."}
-            return PlanPatch.model_validate({"patch_reason": "Resolve evidence conflict", "operations": [
-                {"op": "update_plan_fields", "data": {"fields": {
-                    "method_trace.method_requirements": [decided]}}}]})
+def test_route_validation_rejects_dependency_cycle():
+    route = {"steps": [
+        {"step_number": 1, "description": "first", "tools": [], "depends_on": [2]},
+        {"step_number": 2, "description": "second", "tools": [], "depends_on": [1]},
+    ]}
+    assert any(item["type"] == "dependency_cycle"
+               for item in PlanningOrchestrator._route_errors(route))
 
-    planner = SimpleNamespace(_record_planning_attempt=lambda **kwargs: None)
-    orchestrator = PlanningOrchestrator(planner, role_agents={"core_planner": Core()})
-    monkeypatch.setattr(orchestrator, "_compile", lambda current, profile:
-        (current.model_dump(mode="json"), current.model_dump(mode="json"), []))
-    result = orchestrator._repair(plan, {"goal": "task"})
-    assert len(seen) == 1
-    assert seen[0]["validation_errors"][0]["type"] == "skill_parameter_conflict"
-    assert seen[0]["validation_errors"][0]["parameter"] == "parameters.ppm"
-    assert result.method_trace.method_requirements[0]["decision_reason"]
+
+def test_review_loop_renders_and_accepts_plan_document(monkeypatch, capsys):
+    plan = PlanDocument(goal="compare tea grades")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "ok")
+
+    reviewed, feedbacks = review_loop(SimpleNamespace(), plan)
+
+    assert reviewed is plan
+    assert feedbacks == []
+    assert "compare tea grades" in capsys.readouterr().out
+    assert '"goal": "compare tea grades"' in plan.to_json()

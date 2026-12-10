@@ -9,7 +9,7 @@ def test_role_config_inherits_global_values_and_supports_json_overrides(monkeypa
                       "request_options": {"reasoning_effort": "low"}},
     })
     monkeypatch.setattr(config, "MOA_PLANNING_MODEL", "global-model")
-    monkeypatch.setattr(config, "MOA_PLANNING_MAX_TOKENS", 32768)
+    monkeypatch.setattr(config, "MOA_PLANNING_MAX_TOKENS", 65536)
     monkeypatch.setattr(config, "TEMPERATURE", 0.3)
     monkeypatch.setattr(config, "_env", {})
 
@@ -18,7 +18,7 @@ def test_role_config_inherits_global_values_and_supports_json_overrides(monkeypa
         "temperature": 0.1, "request_options": {"reasoning_effort": "low"},
     }
     assert config.planning_role_config("core_planner") == {
-        "model": "global-model", "max_tokens": 32768, "context_budget_chars": 120000,
+        "model": "global-model", "max_tokens": 65536, "context_budget_chars": 524288,
         "temperature": 0.3, "request_options": {},
     }
 

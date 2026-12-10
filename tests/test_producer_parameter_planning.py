@@ -131,3 +131,28 @@ def test_reviewed_recipe_remains_fresh_after_another_compile(tool, recipe):
     assert sanitize_tool_parameters(repeated["steps"]) == []
     assert step_fingerprint(repeated["steps"][0]) == fingerprint
     assert repeated["method_trace"]["tool_decisions"][0].get("status") != "stale"
+
+
+def test_catalog_keeps_each_supervised_nested_contract_once(monkeypatch):
+    import json
+    from plan.planner import Planner
+    from plan import runtime_capabilities
+    from plan.validate_tools import _find_any_supported
+    from src.tool_catalog import producer_parameter_contracts
+    monkeypatch.setattr(runtime_capabilities, 'inspect_tool', lambda name, **kwargs:
+        runtime_capabilities.Capability(name, 'fixture', None, 'unknown'))
+    monkeypatch.setattr(runtime_capabilities, 'inspect_candidates', lambda names: [])
+    monkeypatch.setattr(Planner, '_reference_library_ctx', lambda self: '')
+    planner = Planner.__new__(Planner)
+    planner._data_profile = {'stage': 'converted', 'kinds': ['converted_mzml']}
+    text = planner._tool_catalog_ctx()
+    assert '"nested_parameter_contract"' not in text
+    capability_rows = [json.loads(line[line.index('{'):]) for line in text.splitlines()
+                       if line.startswith('    完整注册参数/默认值')]
+    compacted_rows = [row for row in capability_rows
+                       if 'parameters 内层选项见下方完整生产者契约。' in row['description']]
+    assert len(compacted_rows) == 2
+    for name in ('statistics_supervised_pls_da', 'statistics_supervised_opls_da'):
+        contract, = producer_parameter_contracts(_find_any_supported(name))
+        assert text.count(json.dumps(contract, ensure_ascii=False)) == 1
+        assert all(contract['producer'] not in row['description'] for row in compacted_rows)

@@ -164,6 +164,7 @@ class PlanStep(BaseModel):
         "05_pathway_enrichment",
     ] = Field(default="", description="转换前置步骤或五模块归属；与执行 phase 和旧 stage 字段分开")
     phase: str = ""
+    depends_on: List[int] = Field(default_factory=list)
     description: str
     input_filename: Union[str, List[str]] = ""
     output_filename: Union[str, List[str]] = ""
@@ -194,8 +195,8 @@ class PlanStep(BaseModel):
     @field_validator("tools")
     @classmethod
     def tools_nonempty(cls, v: List[str]) -> List[str]:
-        if not v or any(not tool.strip() for tool in v):
-            raise ValueError("每个步骤至少需要一个非空工具名")
+        if any(not tool.strip() for tool in v):
+            raise ValueError("工具候选名称不能为空")
         return [tool.strip() for tool in v]
 
     @field_validator("stage")
@@ -337,9 +338,11 @@ class ReportPlan(BaseModel):
 
 class PlanDocument(BaseModel):
     goal: str
+    constraints: List[str] = Field(default_factory=list)
     analysis_context: Literal["expert", "benchmark_blind"] = "expert"
     steps: List[PlanStep] = Field(default_factory=list)
     visualizations: List[VisualizationItem] = Field(default_factory=list)
+    figure_hints: List[VisualizationItem] = Field(default_factory=list)
     figure_requirements: List[FigureRequirement] = Field(default_factory=list)
     plot_specs: List[PlotSpec] = Field(default_factory=list)
     interpretations: List[InterpretationItem] = Field(default_factory=list)
@@ -358,40 +361,6 @@ class PlanDocument(BaseModel):
     # Audit trail of autonomous replanning decisions (empty for one-shot plans).
     replan_records: List[ReplanRecord] = Field(default_factory=list)
 
-    @model_validator(mode="after")
-    def staged_contract(self):
-        if self.execution_strategy != STAGED_EXECUTION_STRATEGY:
-            return self
-        if not self.steps or any(not step.phase for step in self.steps):
-            raise ValueError("staged plan must assign every step to a phase")
-        if len({step.step_number for step in self.steps}) != len(self.steps):
-            raise ValueError("staged step numbers must be unique")
-        phases = self.ordered_phases()
-        if self.exploration_phase != phases[0]:
-            raise ValueError("exploration_phase must be the first dependency-ordered phase")
-        seen = set()
-        previous = None
-        for step in self.steps:
-            if step.phase != previous and step.phase in seen:
-                layout = [(item.step_number, item.phase) for item in self.steps]
-                raise ValueError(
-                    "steps in each phase must be contiguous: "
-                    f"step {step.step_number} reopens phase {step.phase!r} after {previous!r}; "
-                    f"actual (step_number, phase) order={layout}. "
-                    "Revise the actual steps array into dependency-ordered contiguous phase blocks; "
-                    "keep every required analysis and update step numbers and figure source_step "
-                    "references consistently. A must choose the order; the program will not reorder steps."
-                )
-            seen.add(step.phase)
-            previous = step.phase
-        return self
-
-    @field_validator("goal")
-    @classmethod
-    def goal_nonempty(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("goal 不能为空")
-        return v.strip()
 
     def is_staged(self) -> bool:
         """True only for an explicit staged plan with at least one phased step."""
@@ -571,3 +540,25 @@ class PlanDocument(BaseModel):
             lines.append("\n参考文献:")
             lines += [f"  - {r}" for r in self.references]
         return "\n".join(lines)
+
+
+class LightweightPlanStep(BaseModel):
+    """Agent A route skeleton; execution parameters and artifact paths belong to B."""
+    purpose: str
+    reason: str = ""
+    tool_candidates: List[str] = Field(default_factory=list)
+    depends_on: List[int] = Field(default_factory=list)
+
+
+class LightweightPlan(BaseModel):
+    goal: str
+    constraints: List[str] = Field(default_factory=list)
+    steps: List[LightweightPlanStep] = Field(min_length=1)
+    figure_hints: List[VisualizationItem] = Field(default_factory=list)
+
+    @field_validator("goal")
+    @classmethod
+    def goal_nonempty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("goal 不能为空")
+        return v.strip()

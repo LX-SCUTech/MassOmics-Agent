@@ -5,7 +5,11 @@ configuration and bounds JSON/truncation retries. Each role whitelists its conte
 Knowledge queries are host-mediated and evidence identity remains in EvidenceLedger.
 No role may invoke another role or run scientific tools directly.
 
-- `knowledge_agent.py`: bounded JSON read_skill/search_rag/finalize loop and ledger.
-- `core_planner_agent.py`: core plans, core figure hints and local revision patches.
-- `scientific_reviewer_agent.py`: independent tool decisions and scientific concerns.
-- `visualization_report_agent.py`: graph/report completion and gated plotting skills.
+- `knowledge_agent.py`: run-scoped skill discovery and sourced evidence lookup.
+- `core_planner_agent.py`: lightweight route skeletons and whole-route rewrites.
+- `scientific_reviewer_agent.py`: legacy optional reviewer; not part of the default A flow.
+- `visualization_report_agent.py`: legacy optional planner; figure and report decisions belong to C.
+
+Agent A does not select numeric parameters, bind artifact paths, merge Skill values,
+or generate report specifications. Route checks only cover nonempty steps, known
+tool candidates when present, and dependency integrity.

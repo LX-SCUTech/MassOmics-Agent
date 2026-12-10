@@ -1,4 +1,5 @@
 """Scientific review in an independent, evidence-bound context."""
+import json
 from typing import Any, Literal
 from pydantic import BaseModel, Field
 from plan.agents.base import BasePlanningAgent
@@ -34,12 +35,15 @@ class ScientificReviewerAgent(BasePlanningAgent):
         'data and evidence. Skill priority is a merge rule, never scientific justification for a parameter value.')
 
     def review(self, inputs):
-        result = self.ask(inputs, validator=ScientificReviewResult.model_validate)
         numbers = {step['step_number'] for step in inputs['plan'].get('steps', [])}
-        if any(row.step_number not in numbers for row in result.scientific_concerns):
-            raise ValueError('scientific concern references an absent step')
-        if result.verdict == 'revise' and not result.scientific_concerns:
-            raise ValueError('revise verdict requires scientific concerns')
-        if result.verdict == 'pass' and any(row.severity == 'blocking' for row in result.scientific_concerns):
-            raise ValueError('pass verdict cannot contain blocking concerns')
-        return result
+        def validate(raw):
+            result = ScientificReviewResult.model_validate(raw)
+            if any(row.step_number not in numbers for row in result.scientific_concerns):
+                raise ValueError('scientific concern references an absent step')
+            if result.verdict == 'revise' and not result.scientific_concerns:
+                raise ValueError('revise verdict requires scientific concerns')
+            if result.verdict == 'pass' and any(row.severity == 'blocking' for row in result.scientific_concerns):
+                raise ValueError('pass verdict cannot contain blocking concerns')
+            return result
+        return self.ask(inputs, instruction='ScientificReviewResult JSON schema:\n' + json.dumps(
+            ScientificReviewResult.model_json_schema(), ensure_ascii=False), validator=validate)

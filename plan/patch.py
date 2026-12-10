@@ -96,10 +96,33 @@ def _apply(doc, op, completed, replanning, version):
         params = step.setdefault("tool_parameters", {})
         key = next((item for item in aliases if item in params), tool)
         values = params.setdefault(key, {})
+        normalized = {}
+        for param, value in sets.items():
+            if param == 'parameters' and isinstance(value, dict):
+                for leaf, item in value.items():
+                    path = 'parameters.' + leaf
+                    if path in normalized or path in sets:
+                        raise ValueError('duplicate nested parameter update')
+                    normalized[path] = item
+            else:
+                normalized[param] = value
+        def parts(param):
+            path = param.split('.')
+            if len(path) > 1 and (len(path) != 2 or path[0] != 'parameters' or not path[1]):
+                raise ValueError('only parameters.<leaf> nested paths are supported')
+            return path
         for param in unsets:
-            values.pop(param, None)
-        values.update(deepcopy(sets))
-        touched = set(sets) | set(unsets)
+            path = parts(param)
+            target = values.get('parameters') if len(path) == 2 else values
+            if isinstance(target, dict):
+                target.pop(path[-1], None)
+        for param, value in normalized.items():
+            path = parts(param)
+            target = values.setdefault('parameters', {}) if len(path) == 2 else values
+            if not isinstance(target, dict):
+                raise ValueError('parameters must be an object for leaf updates')
+            target[path[-1]] = deepcopy(value)
+        touched = set(normalized) | set(unsets)
         evidence = step.setdefault("parameter_evidence", [])
         evidence[:] = [row for row in evidence if not (row.get("tool") in aliases and any(
             row.get("parameter") == param or str(row.get("parameter", "")).startswith(param + ".")
@@ -107,14 +130,7 @@ def _apply(doc, op, completed, replanning, version):
         for item in data.get("parameter_evidence", []):
             row = ParameterEvidence.model_validate(item).model_dump(mode="json")
             parameter = row["parameter"]
-            if parameter in sets:
-                present, value = True, sets[parameter]
-            elif parameter.startswith("parameters.") and isinstance(sets.get("parameters"), dict):
-                leaf = parameter.split(".", 1)[1]
-                present = leaf in sets["parameters"]
-                value = sets["parameters"].get(leaf)
-            else:
-                present, value = False, None
+            present, value = parameter in normalized, normalized.get(parameter)
             if row["tool"] not in aliases or not present or row["value"] != value:
                 raise ValueError("parameter evidence must match this tool and its updated parameter value")
             evidence.append(row)
@@ -136,6 +152,10 @@ def _apply(doc, op, completed, replanning, version):
         if (step.get("phase", ""), number) in completed:
             raise ValueError("cannot remove a completed step")
         doc["steps"].pop(index)
+        trace = doc.get('method_trace') or {}
+        if isinstance(trace.get('tool_decisions'), list):
+            trace['tool_decisions'] = [row for row in trace['tool_decisions']
+                                       if row.get('step_number') != number]
     elif name == "update_plan_fields":
         fields = data.get("fields")
         if not isinstance(fields, dict) or set(fields) - _PLAN_FIELDS:

@@ -1,0 +1,81 @@
+"""Single-step model decision loop for data-aware, recoverable tool execution."""
+from __future__ import annotations
+
+import json
+from typing import Any, Callable, Literal
+
+from pydantic import BaseModel, Field
+
+from plan.agents.base import BasePlanningAgent
+
+
+class StepAction(BaseModel):
+    action: Literal["inspect_data", "read_tool_manual", "execute", "retry",
+                    "switch_tool", "insert_step", "reorder_steps", "skip_scientific"]
+    tool_name: str = ""
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    reason: str = ""
+
+
+class SingleStepDecisionAgent(BasePlanningAgent):
+    role = "single_step_decision"
+    allowed_fields = frozenset({"goal", "step", "available_tool_candidates", "attempted_tool_names",
+                                "data_facts", "tool_contract", "tool_manual", "last_result",
+                                "route_context", "repeated_error_hint", "current_parameters"})
+    system_prompt = (
+        "Decide one action for the current analysis step using supplied data facts and tool contract. "
+        "When switching tools, choose only from available_tool_candidates and never revisit attempted_tool_names. "
+        "Return one StepAction. Do not alter scientific data. If evidence shows scientific infeasibility, "
+        "choose skip_scientific and explain the objective reason. If the current step, tool signature and "
+        "inputs are clear and no prior error exists, choose execute immediately; request inspection or a "
+        "manual only when an unknown table structure or an observed tool error needs that evidence."
+    )
+
+    def decide(self, context: dict[str, Any]) -> StepAction:
+        return self.ask(context,
+            instruction="StepAction JSON schema:\n" + json.dumps(StepAction.model_json_schema(), ensure_ascii=False),
+            validator=StepAction.model_validate)
+
+    def run_step(self, context: dict[str, Any], *, inspect: Callable[[str], dict],
+                 manual: Callable[[str], list[dict]], execute: Callable[[str, dict], dict],
+                 on_success: Callable[[dict[str, Any]], None] | None = None,
+                 max_actions: int = 40) -> dict[str, Any]:
+        """Drive one step; retries are model-directed with a broad loop guard."""
+        state = dict(context)
+        identical_failures: dict[str, int] = {}
+        history: list[dict[str, Any]] = []
+        for _ in range(max(1, max_actions)):
+            action = self.decide(state)
+            if action.action == "inspect_data":
+                state["data_facts"] = inspect(str(action.parameters.get("path") or ""))
+            elif action.action == "read_tool_manual":
+                step = state.get("step") if isinstance(state.get("step"), dict) else {}
+                tool = action.tool_name or str(step.get("tool_name") or "")
+                state["tool_manual"] = manual(tool)
+            elif action.action in {"execute", "retry", "switch_tool"}:
+                step = state.get("step") if isinstance(state.get("step"), dict) else {}
+                tool = action.tool_name or str(step.get("tool_name") or "")
+                outcome = execute(tool, action.parameters)
+                history.append({"action": action.action, "tool_name": tool,
+                                "parameters": action.parameters, "outcome": outcome})
+                if outcome.get("success") is True:
+                    if on_success is not None:
+                        on_success({"tool_name": tool, "effective_parameters": outcome.get(
+                            "effective_parameters", action.parameters),
+                            "method_identity": outcome.get("method_identity", tool),
+                            "input_paths": outcome.get("input_paths", []),
+                            "output_paths": outcome.get("output_paths", []),
+                            "metrics": outcome.get("metrics", {})})
+                    return {"status": "success", "history": history, "outcome": outcome}
+                error_key = json.dumps([tool, action.parameters, outcome.get("error")],
+                                       sort_keys=True, ensure_ascii=False, default=str)
+                identical_failures[error_key] = identical_failures.get(error_key, 0) + 1
+                state["last_result"] = outcome
+                if identical_failures[error_key] >= 3:
+                    state["repeated_error_hint"] = (
+                        "相同工具、参数和错误已连续出现三次；请更换参数或工具，并按工具名查阅手册。")
+            elif action.action in {"insert_step", "skip_scientific"}:
+                return {"status": "route_change", "action": action.model_dump(mode="json"),
+                        "history": history}
+        return {"status": "action_budget_exhausted", "history": history,
+                "last_result": state.get("last_result")}

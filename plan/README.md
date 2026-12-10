@@ -1,18 +1,16 @@
 # Agent A planning
 
-This package inspects actual inputs, retrieves method evidence, asks the configured
-model for a plan, and validates registered tool, parameter, artifact and scientific
-operation contracts before execution.
+This package prepares shared knowledge and evidence for the A/B/C workflow. Agent A
+produces and minimally checks a route skeleton; Agent B selects parameters and binds
+artifacts during execution, while Agent C plans figures and reports from actual results.
 
-Skill parameters merge per producer field inside nested `parameters` objects.
-Primary values retain priority and supporting Skills fill missing fields; explicit
-choices remain intact. Conflicts require a CorePlannerAgent decision and reason
-before independent scientific review. Merge priority alone provides no scientific
-justification, and changed parameter values invalidate prior conflict decisions.
+Workflow Skills inform route design and report narration. Tool-documentation Skills
+are indexed by tool name for Agent B; they do not supply or override Agent A parameters.
 
 - `inspect_data.py`: file, matrix and explicit metadata facts.
-- `planner.py`: bounded model requests, planning prompts and scientific review.
-- `validate_tools.py`: active catalog/type checks and claims bound to real operations.
+- `knowledge_service.py`: run-scoped Skill index and append-only evidence ledger shared across processes.
+- `planner.py`: planning prompts and route generation compatibility facade.
+- `validate_tools.py`: executor-side tool and artifact contracts.
 - `schema.py`, `type_repair.py`, `param_domains.py`: plan and parameter contracts.
 
 Observed sample-role metadata with a real source file exposes `sample_metadata_csv`
@@ -49,9 +47,8 @@ entry defaults without rewriting the scientific request. Explicit VIP auxiliary 
 must refer to a preceding supervised producer with the same comparison identifier;
 execution resolves the published artifact directory and checks actual evidence.
 
-`patch.py` applies atomic PlanPatch batches with schema, completed-step and dependency
-protection. It also finalizes step numbers and remaps figure/decision references.
-`MethodTrace.applied_skills` records admitted primary and supporting method skills.
+`schema.py` defines the lightweight A route and the execution plan container.
+`MethodTrace.applied_skills` records admitted workflow references.
 Planning defaults are deepseek-reasoner with 32768 output tokens and a 120000-character
 reference budget; roles can independently override model, output and context budgets.
 
@@ -64,9 +61,7 @@ and manifest fingerprint; model-supplied citation scores cannot populate it.
 real retrieval results. Its plan and prompt-audit sanitizers retain concise
 citations while removing source passages; actual user goals remain intact.
 
-`orchestrator.py` owns the four-role planning, hard-validation, scientific-review
-and bounded figure backflow cycle. The `Planner` facade routes generation,
-revision and diagnostic replanning through it. SDK and extended callbacks use this
-path by default; fixed single-argument callbacks retain the compatibility path,
-with `multi_agent=True/False` available explicitly. Roles exchange fresh structured
-contexts and never share conversation histories.
+`orchestrator.py` owns the knowledge lookup and lightweight route cycle. Agent A
+checks that the route has steps, names known tools when candidates are supplied, and
+contains no dependency cycle. Roles exchange fresh structured contexts and do not
+share conversation histories.

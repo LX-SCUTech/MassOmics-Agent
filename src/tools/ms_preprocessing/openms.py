@@ -705,13 +705,26 @@ TextExporter \
         script = f.name
 
     try:
-        subprocess.run(
-            ['bash', script],
-            capture_output=False,
-            text=True,
-            encoding='utf-8',
-            check=True,
-        )
+        try:
+            subprocess.run(
+                ['bash', script],
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            stdout = (exc.stdout or exc.output or "").strip()
+            stderr = (exc.stderr or "").strip()
+            details = []
+            if stdout:
+                details.append(f"stdout: {stdout[-3000:]}")
+            if stderr:
+                details.append(f"stderr: {stderr[-3000:]}")
+            diagnostic = "\n".join(details) or "no subprocess output captured"
+            raise RuntimeError(
+                f"OpenMS preprocessing pipeline failed (exit code {exc.returncode}):\n{diagnostic}"
+            ) from exc
 
         feature_files = sorted(glob.glob(os.path.join(output_abs, "featureXML", "*.featureXML")))
         if len(feature_files) != len(mzml_inputs) or any(os.path.getsize(path) == 0 for path in feature_files):

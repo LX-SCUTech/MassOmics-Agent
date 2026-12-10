@@ -20,24 +20,69 @@ def _plan(steps):
     return {"goal": "test integration", "steps": steps}
 
 
-def test_sequential_tools_expand_and_chain_artifacts():
+def test_single_tool_stage_keeps_alternatives_as_candidates_without_chaining():
     stages = adapt_massomics_plan(_plan([{
         "step_number": 1,
         "stage": "feature_detection",
         "mode": "sequential",
         "input_filename": "raw",
         "output_filename": "features",
-        "tools": ["XCMS-Centwave", "KPIC"],
+        "tools": ["ms_preprocessing_xcms", "ms_preprocessing_mzmine"],
     }]), data_path="/input/raw", registry=_registry(
-        "data_preprocessing_xcms", "data_preprocessing_kpic"
+        "ms_preprocessing_xcms", "ms_preprocessing_mzmine"
     ))
 
-    assert [stage.tool for stage in stages] == [
-        "data_preprocessing_xcms", "data_preprocessing_kpic"
-    ]
+    assert [stage.tool for stage in stages] == ["ms_preprocessing_xcms"]
+    assert stages[0].parameters["input_dir"] == "/input/raw"
+    assert "ms_preprocessing_mzmine" in stages[0].extra["tool_candidates"]
+    assert "features" in stages[0].extra["publish_artifacts"]
+
+
+def test_missing_input_uses_declared_dependency_output_alias():
+    stages = adapt_massomics_plan(_plan([
+        {
+            "step_number": 1, "stage": "data_conversion", "mode": "sequential",
+            "tools": ["convert_raw_to_mzml_ThermoRawFileParser"], "output_filename": "mzml",
+        },
+        {
+            "step_number": 2, "stage": "feature_detection", "mode": "sequential",
+            "tools": ["ms_preprocessing_xcms"], "depends_on": [1], "output_filename": "features",
+        },
+    ]), data_path="/input/raw", registry=_registry(
+        "convert_raw_to_mzml_ThermoRawFileParser", "ms_preprocessing_xcms",
+    ))
+
+    assert stages[1].parameters["input_dir"] == ARTIFACT_URI_PREFIX + "__step_1_tool_1"
+
+
+def test_downstream_missing_input_and_capability_facts_are_deferred_to_execution(monkeypatch):
+    import plan.runtime_capabilities
+    from plan.tool_decisions import refresh_tool_decisions
+
+    def fail_if_preflighted(*args, **kwargs):
+        raise AssertionError("B must observe capability at the current step, not plan startup")
+
+    monkeypatch.setattr(plan.runtime_capabilities, "inspect_tool", fail_if_preflighted)
+    document = {
+        "goal": "g",
+        "tool_selection_version": 1,
+        "steps": [
+            {"step_number": 1, "stage": "data_conversion", "tools": [
+                "convert_raw_to_mzml_ThermoRawFileParser"], "output_filename": "mzml"},
+            {"step_number": 2, "stage": "feature_detection", "tools": [
+                "ms_preprocessing_xcms"], "output_filename": "features"},
+        ],
+    }
+    refresh_tool_decisions(document)
+    for decision in document["method_trace"]["tool_decisions"]:
+        decision.update(decision_reason="B will validate this tool against the live step",
+                        evidence_sufficiency="limited")
+    stages = adapt_massomics_plan(document, data_path="/input/raw", registry=_registry(
+        "convert_raw_to_mzml_ThermoRawFileParser", "ms_preprocessing_xcms",
+    ))
+
     assert stages[0].parameters["input_dir"] == "/input/raw"
     assert stages[1].parameters["input_dir"] == ARTIFACT_URI_PREFIX + "__step_1_tool_1"
-    assert "features" in stages[1].extra["publish_artifacts"]
 
 
 def test_registered_mcp_names_are_accepted_directly():
@@ -108,13 +153,7 @@ def test_adapter_rejects_unsupported_and_executor_owned_parameters():
         }]), data_path="/input/raw", registry=_registry("data_preprocessing_xcms"))
 
 
-def test_adapter_rejects_fractional_value_for_integer_parameter():
-    """run_20260917_144141：`multiple=1.5` 一路透传到 FastMCP，pydantic 抛
-    int_from_float，第 5 步未执行、下游 3 步因 artifact 链断裂跳过（720s 白跑）。
-
-    直跑入口（run_executor.py）不构造 PlanDocument，适配器是执行前的最后一道门，
-    必须在装载期就报出含工具/参数/期望类型的错误（run_executor 转成退出码 2）。
-    """
+def test_adapter_defers_parameter_type_errors_to_tool_execution():
     plan = _plan([{
         "step_number": 1, "stage": "batch_correction", "tools": ["MetNormalizer"],
         "tool_parameters": {"MetNormalizer": {"multiple": 1.5}},
@@ -130,8 +169,8 @@ def test_adapter_rejects_fractional_value_for_integer_parameter():
         }
     }
 
-    with pytest.raises(ValueError, match="multiple"):
-        adapt_massomics_plan(plan, data_path="/input", registry=registry)
+    stages = adapt_massomics_plan(plan, data_path="/input", registry=registry)
+    assert stages[0].parameters["multiple"] == 1.5
 
     # 合法值（含整数值 float）不拦：判据与 pydantic 对齐，避免误伤能跑通的计划
     for value in (5, 5.0, "5"):

@@ -61,6 +61,21 @@ def retrieve_literature(query: str, *, purpose: str = "figure", top_k: int = 3,
                               context.get("review_fingerprint", "missing")).retrieve(
             RetrievalRequest(purpose=purpose, query=query, top_k=top_k, knowledge_policy=policy)
         )
+        if results_dir is not None:
+            from plan.knowledge_service import append_evidence
+            for result in response.results:
+                append_evidence(results_dir, {
+                    "chunk_id": result.chunk_id,
+                    "source_id": result.source_id,
+                    "source_path": result.source_path,
+                    "title": result.title,
+                    "source_span": result.source_span,
+                    "source_line": result.source_line,
+                    "index_version": result.index_version,
+                    "content_hash": result.content_hash or hashlib.sha256(result.text.encode()).hexdigest(),
+                    "text": result.text,
+                    "purpose": purpose,
+                })
         payload["context_status"] = context.get("context_status", "recorded")
         payload["status"] = response.status
         payload["reason"] = getattr(response, "reason", "")

@@ -129,20 +129,64 @@ def test_feature_finder_raises_on_nonzero_subprocess(tmp_path, monkeypatch):
         )
 
 
-def test_pipeline_raises_on_nonzero_subprocess(tmp_path, monkeypatch):
+def test_pipeline_captures_shell_output_without_leaking_to_stdout(tmp_path, monkeypatch, capsys):
     input_dir = tmp_path / "in"
     input_dir.mkdir()
-    (input_dir / "sample.mzML").write_text("", encoding="utf-8")
-    (input_dir / "sample2.mzML").write_text("", encoding="utf-8")
+    for name in ("sample1", "sample2"):
+        (input_dir / f"{name}.mzML").write_text("", encoding="utf-8")
+    output_dir = tmp_path / "out"
+
+    def succeed(*args, **kwargs):
+        assert kwargs["capture_output"] is True
+        for name in ("sample1", "sample2"):
+            for subdir, suffix, content in (
+                ("featureXML", ".featureXML", "<featureMap/>"),
+                ("aligned", "_aligned.featureXML", "<featureMap/>"),
+                ("trafo", ".trafoXML", "<TransformationXML/>"),
+            ):
+                path = output_dir / subdir / f"{name}{suffix}"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+        consensus = output_dir / "consensus" / "consensus.consensusXML"
+        consensus.parent.mkdir(parents=True, exist_ok=True)
+        consensus.write_text(
+            '<consensusXML><mapList count="2">'
+            '<map id="0" name="sample1_aligned.featureXML"/>'
+            '<map id="1" name="sample2_aligned.featureXML"/>'
+            '</mapList><consensusElementList><consensusElement id="e1">'
+            '<centroid mz="100" rt="10" it="5"/><groupedElementList>'
+            '<element map="0" it="5"/><element map="1" it="7"/>'
+            '</groupedElementList></consensusElement></consensusElementList></consensusXML>',
+            encoding="utf-8",
+        )
+        (output_dir / "feature_table.csv").write_text("native output\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="=== 峰检测（质心化 + FeatureFinder）===\n", stderr="")
+
+    monkeypatch.setattr(OpenMS.subprocess, "run", succeed)
+    OpenMS.data_preprocessing_openms_impl(str(input_dir), str(output_dir), openms_path="/bin")
+    assert "=== 峰检测（质心化 + FeatureFinder）===" not in capsys.readouterr().out
+
+
+def test_pipeline_includes_captured_output_in_failure(tmp_path, monkeypatch):
+    input_dir = tmp_path / "in"
+    input_dir.mkdir()
+    for name in ("sample1", "sample2"):
+        (input_dir / f"{name}.mzML").write_text("", encoding="utf-8")
 
     def fail(*args, **kwargs):
-        raise subprocess.CalledProcessError(2, args[0])
+        assert kwargs["capture_output"] is True
+        raise subprocess.CalledProcessError(
+            127, args[0], output="=== 峰检测阶段 ===", stderr="PeakPickerHiRes: command not found"
+        )
 
     monkeypatch.setattr(OpenMS.subprocess, "run", fail)
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(RuntimeError) as error:
         OpenMS.data_preprocessing_openms_impl(
             str(input_dir), str(tmp_path / "out"), openms_path="/bin"
         )
+    assert "exit code 127" in str(error.value)
+    assert "=== 峰检测阶段 ===" in str(error.value)
+    assert "PeakPickerHiRes: command not found" in str(error.value)
 
 
 def test_pipeline_rejects_single_input_before_openms(tmp_path, monkeypatch):

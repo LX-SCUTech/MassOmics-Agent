@@ -178,6 +178,7 @@ def _completion_adapter(llm_client, *, temperature=0.0):
             return_metadata=True,
             model=model or settings["model"],
             role=selected_role,
+            response_format={"type": "json_object"},
         )
     return completion
 

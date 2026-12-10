@@ -1,6 +1,7 @@
 """按方案与出图结果组装 final_report.md，默认不调用 LLM。"""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -334,16 +335,32 @@ def build_report_markdown(
             if isinstance(step, dict):
                 label = step.get("stage") or step.get("step_id") or ""
                 task = step.get("task") or step.get("operations") or step.get("objective") or ""
+                status = step.get("execution_status")
                 inp = step.get("input") or ""
                 out = step.get("output") or step.get("expected_output") or ""
                 tools = step.get("tools") or ""
                 workflow_lines.append(f"- **{label}** {task}".strip())
+                if status:
+                    workflow_lines.append(f"  - {'执行状态' if zh else 'Execution status'}: {status}")
+                method = step.get("method_identity")
+                if status and method:
+                    workflow_lines.append(f"  - {'实际方法身份' if zh else 'Actual method identity'}: {method}")
                 if inp:
                     workflow_lines.append(f"  - {'输入' if zh else 'Input'}: {inp}")
                 if tools:
                     workflow_lines.append(f"  - {'工具' if zh else 'Tools'}: {tools}")
                 if out:
-                    workflow_lines.append(f"  - {'预期输出' if zh else 'Expected output'}: {out}")
+                    label = (("实际产物" if zh else "Observed output") if status else
+                             ("预期输出" if zh else "Expected output"))
+                    workflow_lines.append(f"  - {label}: {out}")
+                parameters = step.get("effective_parameters") or {}
+                if status and parameters:
+                    workflow_lines.append(
+                        f"  - {'生效参数' if zh else 'Effective parameters'}: "
+                        + json.dumps(parameters, ensure_ascii=False, sort_keys=True)
+                    )
+                if status and step.get("error"):
+                    workflow_lines.append(f"  - {'执行说明' if zh else 'Execution note'}: {step['error']}")
             else:
                 workflow_lines.append(f"- {step}")
     else:

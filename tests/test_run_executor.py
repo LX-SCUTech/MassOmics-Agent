@@ -14,6 +14,99 @@ from src.executor import RunResult, StageResult  # noqa: E402
 from src.plan_parser import Stage  # noqa: E402
 
 
+def test_step_decision_client_uses_opencode_gateway_session(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import config
+
+    calls = []
+    monkeypatch.setattr(config, "MOA_PLANNING_BASE_URL", "https://opencode.ai/zen/go/v1")
+    monkeypatch.setattr(config, "MOA_PLANNING_API_KEY", "fixture-key")
+    monkeypatch.setattr(config, "planning_role_config", lambda _role: {
+        "model": "fixture-model", "max_tokens": 100, "temperature": 0, "request_options": {},
+    })
+    monkeypatch.setattr("openai.OpenAI", lambda **kwargs: calls.append(kwargs) or SimpleNamespace())
+
+    run_executor._build_step_decision_callback(str(tmp_path), enabled=True)
+
+    assert calls[0]["default_headers"]["x-opencode-session"]
+
+
+def test_standalone_executor_reuses_a_timestamp_plan_run_directory(tmp_path):
+    from src.run_directories import create_run_directory
+
+    output = tmp_path / 'outputspace'
+    run_dir = create_run_directory(output)
+    plan = run_dir / 'plan_initial.json'
+    plan.write_text('{}', encoding='utf-8')
+
+    assert run_executor._select_run_directory(output, plan) == run_dir
+
+
+def test_standalone_executor_allocates_for_external_plan(tmp_path):
+    output = tmp_path / 'outputspace'
+    source = tmp_path / 'plan.json'
+    source.write_text('{}', encoding='utf-8')
+
+    run_dir = run_executor._select_run_directory(output, source)
+
+    assert run_dir.parent == output
+    assert run_dir.is_dir()
+
+
+def test_resume_prefers_persisted_execution_plan_without_replacing_final_facts(tmp_path):
+    run_dir = tmp_path / "20261210_000000_000000"
+    run_dir.mkdir()
+    initial = run_dir / "plan_initial.json"
+    initial.write_text("{}", encoding="utf-8")
+    (run_dir / "plan_execution.json").write_text('{"steps": []}', encoding="utf-8")
+    (run_dir / "plan_final.json").write_text(
+        '{"steps": [{"step_number": 1, "execution": {"status": "success"}}]}',
+        encoding="utf-8",
+    )
+
+    selected, resumed = run_executor._select_resume_plan(run_dir, initial)
+
+    assert selected == run_dir / "plan_execution.json"
+    assert resumed is True
+    assert json.loads((run_dir / "plan_final.json").read_text(encoding="utf-8"))["steps"][0]["execution"]["status"] == "success"
+
+
+def test_resume_overlays_final_route_and_marks_successful_steps_complete(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "plan_final.json").write_text(json.dumps({"steps": [
+        {"step_number": 1, "selected_tool": "convert_raw_to_mzml_ThermoRawFileParser",
+         "execution": {"status": "success"}},
+        {"step_number": 2, "selected_tool": "ms_preprocessing_mzmine",
+         "execution": {"status": "failed"}, "route_changes": [{
+             "action": "switch_tool", "reason": "XCMS failed"}]},
+    ]}), encoding="utf-8")
+    document = {"goal": "g", "steps": [
+        {"step_number": 1, "tools": ["convert_raw_to_mzml_ThermoRawFileParser", "convert_raw_to_mzml_msconvert"]},
+        {"step_number": 2, "tools": ["ms_preprocessing_xcms"]},
+    ]}
+
+    resolved, completed = run_executor._apply_final_plan_routes(document, run_dir)
+
+    assert resolved["steps"][0]["tools"] == ["convert_raw_to_mzml_ThermoRawFileParser"]
+    assert resolved["steps"][1]["tools"] == ["ms_preprocessing_mzmine"]
+    assert resolved["steps"][1]["resume_error"] == "XCMS failed"
+    assert completed == {1}
+
+
+def test_resume_keeps_requested_plan_when_execution_document_is_missing(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    requested = run_dir / "plan_final.json"
+    requested.write_text('{"steps": []}', encoding="utf-8")
+
+    selected, resumed = run_executor._select_resume_plan(run_dir, requested)
+
+    assert selected == requested.resolve()
+    assert resumed is False
+
+
 class TestCliErrors:
     def test_missing_plan_file_returns_2(self):
         rc = run_executor.main(["--plan", "/nonexistent/plan.json", "--data", "/tmp"])

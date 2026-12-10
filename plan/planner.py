@@ -326,6 +326,18 @@ class Planner:
                 if isinstance(item, str)
             ]
             method_trace["execution_transformations"] = []
+            numbers = {step.get('step_number') for step in out.get('steps', [])
+                       if isinstance(step, dict) and type(step.get('step_number')) is int}
+            decisions = method_trace.get('tool_decisions')
+            if isinstance(decisions, list):
+                retained = [row for row in decisions if isinstance(row, dict)
+                            and type(row.get('step_number')) is int and row['step_number'] in numbers]
+                removed = len(decisions) - len(retained)
+                method_trace['tool_decisions'] = retained
+                if removed:
+                    method_trace['execution_transformations'].append({
+                        'kind': 'execution_adjustment', 'summary': 'Removed unbound tool decisions',
+                        'reason': f'{removed} records lacked a valid retained step_number'})
             # 来源边界只能由程序按真实调用方回填；LLM 自述的 "用户要求" 一律丢弃。
             method_trace["input_provenance"] = []
             method_trace.pop("applied_skill", None)
@@ -1266,11 +1278,6 @@ class Planner:
                              and item.get("group_requirement") == "merge" for item in provenance)
         sanitized["group_design_policy"] = "explicit_user_defined" if explicit_merge else "preserve_input"
         sanitized.setdefault("method_trace", {})["input_provenance"] = provenance
-        from plan.validate_tools import _explicit_statistical_request_errors, _scientific_operation_errors
-        explicit_errors = (_explicit_statistical_request_errors(sanitized)
-                           + _scientific_operation_errors(sanitized))
-        if explicit_errors:
-            raise PlanConstraintError(explicit_errors, candidate=sanitized, phase=phase, origin=origin)
         # A candidate must use the same evidence decision as plan validation.
         # Metadata labels remain immutable; a reasoned AnalysisGroup mapping is
         # allowed only when its parameter-specific evidence is traceable.
@@ -1306,9 +1313,7 @@ class Planner:
         # Fill the auditable tool decision records from the final model tool
         # identities.  Semantic compilation may refresh them later after
         # alias normalization or deterministic contract repairs.
-        from plan.tool_decisions import accept_model_reviews, refresh_tool_decisions
-        accept_model_reviews(sanitized)
-        refresh_tool_decisions(sanitized)
+        trace.pop("tool_decisions", None)
         try:
             plan = PlanDocument(**sanitized)
         except ValidationError as exc:
@@ -1723,6 +1728,26 @@ class Planner:
                         # Parameter schemas are rendered once below as callable domains.
                         # Keep all defaults/conditions here, without a second full schema.
                         capability_facts.pop("registered_parameters", None)
+                        nested_contract = capability_facts.pop("nested_parameter_contract", None)
+                        if nested_contract is not None:
+                            # The full nested fields/defaults are rendered with the
+                            # callable tool below, where their parameter locations are explicit.
+                            capability_facts.pop("nested_defaults", None)
+                            lines.append("    嵌套参数契约见该工具下方的parameters对象字段清单。")
+                            description = capability_facts.get("description", "")
+                            marker = "parameters 内层选项（名称、类型、默认值与适用条件；资源字段只在外层声明）："
+                            prefix, separator, suffix = description.partition(marker)
+                            if separator:
+                                try:
+                                    embedded, end = json.JSONDecoder().raw_decode(suffix)
+                                except (ValueError, TypeError):
+                                    pass
+                                else:
+                                    if embedded == [nested_contract]:
+                                        capability_facts["description"] = (
+                                            prefix + "parameters 内层选项见下方完整生产者契约。" + suffix[end:])
+                        if capability_facts.get("conditional_capability") == conditions:
+                            capability_facts.pop("conditional_capability", None)
                         lines.append("    完整注册参数/默认值与当前输入有效模型（默认值不是推荐配方，能力问题不能靠改变科学决定消除）：" +
                                      json.dumps(capability_facts, ensure_ascii=False))
                     numerical_contracts = {key: spec.get("default")

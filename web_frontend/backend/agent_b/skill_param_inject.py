@@ -155,6 +155,17 @@ def _setdefault_numeric(slot: dict[str, Any], key: str, value: Any) -> bool:
 
 
 def _default_mzmine_binary() -> str:
+    configured = os.environ.get("MZMINE_PATH", "").strip()
+    if configured:
+        path = Path(configured).expanduser()
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    portable = os.environ.get("MZMINE_PORTABLE_PATH", "").strip()
+    if portable:
+        path = Path(portable).expanduser()
+        candidate = path / "bin" / "mzmine" if path.is_dir() else path
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
     found = shutil.which("mzmine")
     if found:
         return found
@@ -165,6 +176,13 @@ def _default_mzmine_binary() -> str:
         Path.home() / "miniconda3/envs/MOA/bin/mzmine",
         Path("/data3/chenyihang/miniconda3/envs/MOA/bin/mzmine"),
     ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    project_root = Path(__file__).resolve().parents[3]
+    portable_launchers = sorted(
+        project_root.glob("outputspace/*/mzmine-portable/bin/mzmine")
+    )
+    for candidate in portable_launchers:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return ""
@@ -185,7 +203,7 @@ def _mzmine_major(binary: str) -> str:
 
 
 def mzmine_headless_ready() -> tuple[bool, str]:
-    """MZmine 4.7 的 GridMass/导出要 .mzuser；没有登录文件时批处理一定失败。"""
+    """区分 MZmine 未定位、已定位但未认证、以及可直接运行。"""
     user = os.environ.get("MZMINE_USER_FILE", "").strip()
     if user and Path(user).is_file():
         return True, "已配置 MZMINE_USER_FILE"
@@ -195,10 +213,12 @@ def mzmine_headless_ready() -> tuple[bool, str]:
         return True, f"MZmine 3 无需登录（{binary}）"
     if major == "4":
         return False, (
-            f"当前 MZmine 是 4.x（{binary}），峰检测和导出需要 .mzuser，"
+            f"已找到 MZmine 4.x launcher（{binary}），峰检测和导出需要 .mzuser，"
             "且未设置 MZMINE_USER_FILE"
         )
-    return False, "未找到可无登录运行的 MZmine"
+    if not binary:
+        return False, "未找到 MZmine launcher；请设置 MZMINE_PATH 或 MZMINE_PORTABLE_PATH"
+    return False, f"已找到 MZmine launcher（{binary}），但未配置 MZMINE_USER_FILE"
 
 
 def resolve_mzmine_entry(catalog: dict[str, Any]) -> dict[str, Any] | None:

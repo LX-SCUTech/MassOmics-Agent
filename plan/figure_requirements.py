@@ -5,6 +5,17 @@ import json
 import re
 
 
+def _validate_figure_requirements(result):
+    from plan.schema import FigureRequirement
+    rows = result.get('figure_requirements')
+    if not isinstance(rows, list):
+        raise ValueError('figure_requirements must be a list')
+    for row in rows:
+        FigureRequirement.model_validate(row)
+    # Keep auxiliary source_caption_id for panel coverage accounting.
+    return result
+
+
 def reference_caption_targets(text: str) -> list[dict]:
     """Enumerate actual caption panels, without deciding their scientific scope."""
     targets = []
@@ -28,7 +39,8 @@ def extract_reference_figures(chat_json, reference_context: str, task_context: s
     targets = reference_caption_targets(reference_context)
     if not targets:
         result = chat_json(REFERENCE_FIGURES_PROMPT + task_context + "\n参考资料：\n" + reference_context,
-                           system_prompt="依据用户范围和参考资料返回figure_requirements JSON，不生成分析步骤。")
+                           system_prompt="依据用户范围和参考资料返回figure_requirements JSON，不生成分析步骤。",
+                           validate_candidate=_validate_figure_requirements)
         return (audit_figure_observations(chat_json, result["figure_requirements"], task_context)
                 if "figure_requirements" in result else result)
     pending = {item["source_caption_id"]: item for item in targets}
@@ -44,6 +56,7 @@ def extract_reference_figures(chat_json, reference_context: str, task_context: s
               "只核对下列尚未覆盖的面板，不编造图号；分类统计和网络拓扑分别判断。\n"
             + json.dumps(list(pending.values()), ensure_ascii=False),
             system_prompt="你是科研作图需求分析智能体。逐个分析实际图注面板，完整返回figure_requirements JSON。",
+            validate_candidate=_validate_figure_requirements,
         )
         covered = set()
         for item in result.get("figure_requirements", []):
@@ -79,6 +92,25 @@ def audit_figure_observations(chat_json, requirements: list[dict], task_context:
                 if item.get("applicability", "applicable") == "applicable"}
     if not selected:
         return {"figure_requirements": requirements}
+    def validate_audit(result):
+        rows = result.get('input_audit')
+        if not isinstance(rows, list):
+            raise ValueError('input_audit must be a list')
+        covered = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError('input_audit entries must be objects')
+            key = str(row.get('audit_id', ''))
+            if key not in selected:
+                raise ValueError('input_audit references an unknown audit_id')
+            if row.get('applicability') not in {'applicable', 'blocked', 'not_applicable'}:
+                raise ValueError('invalid input_audit applicability')
+            if not isinstance(row.get('reason'), str) or not row['reason'].strip():
+                raise ValueError('input_audit requires a nonempty reason')
+            covered.add(key)
+        if covered != set(selected):
+            raise ValueError('input_audit must cover every audit_id')
+        return result
     result = chat_json(
         "只审查每张图所需观测值是否真实存在或可由本次数据生成，不选择图型、不删需求。\n"
         "图型可绘制不代表测量值可获得；把柱图换成热图不能补出缺失的观测。"
@@ -98,6 +130,7 @@ def audit_figure_observations(chat_json, requirements: list[dict], task_context:
         + task_context + "\n待审查需求：\n"
         + json.dumps([{"audit_id": key, **item} for key, item in selected.items()], ensure_ascii=False),
         system_prompt="你是科研数据来源审查智能体。独立核查观测值依据，不以用户期望或绘图能力代替实测数据。",
+        validate_candidate=validate_audit,
     )
     covered = set()
     for item in result.get("input_audit", []):

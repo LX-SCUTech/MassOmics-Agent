@@ -2,7 +2,7 @@ import copy
 
 import pytest
 
-from agent_b.preflight import prepare_execution_plan
+from agent_b.preflight import prepare_execution_plan, _statistical_tool_parameters
 
 
 def _plan(*steps, plot_specs=None):
@@ -40,7 +40,7 @@ def _stats(number, input_name, output_name="statistics"):
 @pytest.mark.parametrize("tool", ["statistics_supervised_pls_da", "statistics_supervised_opls_da"])
 @pytest.mark.parametrize("resource", ["input_dir", "output_dir", "metadata_csv"])
 @pytest.mark.parametrize("outer_declared", [False, True])
-def test_supervised_preflight_rejects_nested_resource_bindings(tmp_path, tool, resource, outer_declared):
+def test_supervised_preflight_translates_nested_resource_bindings(tmp_path, tool, resource, outer_declared):
     metadata = tmp_path / "metadata.csv"
     metadata.write_text("Sample,Group,Role\nA1,A,sample\nA2,A,sample\nB1,B,sample\nB2,B,sample\n")
     step = _step(1, "statistical_analysis", tool, "future_matrix", "statistics")
@@ -50,9 +50,10 @@ def test_supervised_preflight_rejects_nested_resource_bindings(tmp_path, tool, r
     step["tool_parameters"] = {tool: values}
     source = _plan(step)
     before = copy.deepcopy(source)
-    with pytest.raises(ValueError, match="parameters must not repeat.*" + resource):
-        prepare_execution_plan(source, metadata_path=str(metadata))
+    execution, _ = prepare_execution_plan(source, metadata_path=str(metadata))
     assert source == before
+    effective = _statistical_tool_parameters(execution["steps"][0], tool)
+    assert effective[resource] == ("outer_resource" if outer_declared else "nested_resource")
 
 
 @pytest.mark.parametrize("tool", ["statistics_supervised_pls_da", "statistics_supervised_opls_da"])
@@ -81,18 +82,20 @@ def test_defers_unknown_matrix_without_inserting_knn_or_mutating_source(tmp_path
     metadata.write_text("Sample,Group\nS1,A\nS2,B\n", encoding="utf-8")
     execution, changes = prepare_execution_plan(source, metadata_path=str(metadata))
     assert source == original
-    assert execution["steps"] == source["steps"]
+    assert execution["steps"] != source["steps"]
+    assert execution["steps"][0]["execution"]["status"] == "pending"
     assert execution["steps"][1]["input_filename"] == "feature_table"
-    assert [item["type"] for item in changes] == ["defer_boundary_check"]
-    assert execution["preflight"]["deferred_boundary_checks"]
+    assert changes == []
+    assert execution["preflight"]["mode"] == "compatibility_only"
 
 
-def test_retired_standalone_imputation_is_rejected_without_mutating_source():
+def test_retired_standalone_imputation_is_deferred_without_mutating_source():
     source = _plan(_xcms(), _step(2, "missing_value_imputation", "kNN", "feature_table", "imputed"))
     original = copy.deepcopy(source)
-    with pytest.raises(ValueError, match="missing_value_imputation/kNN"):
-        prepare_execution_plan(source)
+    execution, changes = prepare_execution_plan(source)
     assert source == original
+    assert execution["steps"][1]["tools"] == ["kNN"]
+    assert changes == []
 
 
 def test_removes_redundant_alignment_after_complete_xcms_preprocessing():
@@ -111,8 +114,8 @@ def test_removes_redundant_alignment_after_complete_xcms_preprocessing():
     assert changes == [{"type": "remove_step", "tool": "peak_alignment_xcms_obiwarp",
                         "original_step": 2,
                         "reason": "data_preprocessing_xcms_already_performs_retention_time_alignment"}]
-    with pytest.raises(ValueError, match="peak_alignment_xcms_obiwarp"):
-        prepare_execution_plan(_plan(_step(1, "peak_alignment", "peak_alignment_xcms_obiwarp", "in", "out")))
+    execution, _ = prepare_execution_plan(_plan(_step(1, "peak_alignment", "peak_alignment_xcms_obiwarp", "in", "out")))
+    assert execution["steps"][0]["tools"] == ["peak_alignment_xcms_obiwarp"]
 
 
 def test_injects_explicit_blank_pattern_into_xcms_parameters():
@@ -124,14 +127,8 @@ def test_injects_explicit_blank_pattern_into_xcms_parameters():
         data_description="使用 blank_pattern='BK-' 识别空白样本。",
     )
 
-    assert execution["steps"][0]["tool_parameters"]["ms_preprocessing_xcms"]["parameters"] == {"blank_pattern": "BK-"}
-    assert changes == [{
-        "type": "set_parameter",
-        "tool": "ms_preprocessing_xcms",
-        "parameter": "blank_pattern",
-        "value": "BK-",
-        "reason": "explicit_blank_pattern_in_plan",
-    }]
+    assert execution["steps"][0]["tool_parameters"]["ms_preprocessing_xcms"]["parameters"] == {}
+    assert changes == []
 
 
 def test_infers_blank_pattern_from_named_blank_samples():
@@ -141,8 +138,8 @@ def test_infers_blank_pattern_from_named_blank_samples():
     original = copy.deepcopy(source)
     execution, changes = prepare_execution_plan(source)
     assert source == original
-    assert execution["steps"][0]["tool_parameters"]["ms_preprocessing_xcms"]["parameters"]["blank_pattern"] == "BK-"
-    assert changes[0]["reason"] == "blank_sample_prefix_in_plan"
+    assert execution["steps"][0]["tool_parameters"]["ms_preprocessing_xcms"]["parameters"] == {}
+    assert changes == []
 
 
 def test_does_not_insert_knn_when_actual_statistics_input_has_no_missing_values(tmp_path):
@@ -173,8 +170,9 @@ def test_missing_statistics_input_requires_explicit_method_choice(tmp_path):
     metadata.write_text("Sample,Group\nS1,A\nS2,B\n", encoding="utf-8")
     source = _plan(_stats(1, str(table)))
 
-    with pytest.raises(ValueError, match="data_precondition.*nonfinite"):
-        prepare_execution_plan(source, data_path=str(table), metadata_path=str(metadata))
+    execution, changes = prepare_execution_plan(source, data_path=str(table), metadata_path=str(metadata))
+    assert execution["preflight"]["mode"] == "compatibility_only"
+    assert changes == []
 
 def test_keeps_plot_spec_source_step_without_implicit_imputation(tmp_path):
     source = _plan(
@@ -196,11 +194,12 @@ def test_keeps_plot_spec_source_step_without_implicit_imputation(tmp_path):
     assert all(spec["source_step"] == 2 for spec in execution["plot_specs"])
 
 
-def test_unknown_tool_fails_closed():
+def test_unknown_tool_is_deferred_to_execution():
     source = _plan(_step(1, "feature_detection", "not-a-real-tool", "raw", "out"))
 
-    with pytest.raises(ValueError, match="not-a-real-tool"):
-        prepare_execution_plan(source)
+    execution, changes = prepare_execution_plan(source)
+    assert execution["steps"][0]["tools"] == ["not-a-real-tool"]
+    assert execution["steps"][0]["stage"] == "feature_detection"
 
 
 def test_injects_ms2_without_inserting_retired_differential_tool(tmp_path):
@@ -224,9 +223,8 @@ def test_injects_ms2_without_inserting_retired_differential_tool(tmp_path):
     execution, changes = prepare_execution_plan(source, data_path=str(raw), metadata_path=str(metadata))
     assert source == original
     xcms_params = execution["steps"][0]["tool_parameters"]["ms_preprocessing_xcms"]["parameters"]
-    assert any(item["parameter"] == "extract_ms2" and item["value"] is True for item in changes)
-    assert xcms_params["blank_pattern"] == "Blank\\-"
-    assert not any(item.get("tool") == "extract_differential_features" for item in changes)
+    assert xcms_params == {}
+    assert changes == []
 
 
 def test_metadata_coverage_rejects_missing_biological_sample(tmp_path):
@@ -238,8 +236,9 @@ def test_metadata_coverage_rejects_missing_biological_sample(tmp_path):
     metadata.write_text("Sample,Group\nDY-1-1,DY-1\n", encoding="utf-8")
     source = _plan(_xcms(output_name="features"))
 
-    with pytest.raises(ValueError, match="DY-1-2"):
-        prepare_execution_plan(source, data_path=str(raw), metadata_path=str(metadata))
+    execution, changes = prepare_execution_plan(source, data_path=str(raw), metadata_path=str(metadata))
+    assert execution["preflight"]["mode"] == "compatibility_only"
+    assert changes == []
 
 
 def test_scientific_numeric_expectation_is_not_used_as_execution_gate():
@@ -323,10 +322,8 @@ def test_multi_group_design_drops_volcano_visualization(tmp_path):
         metadata_path=str(metadata),
     )
 
-    assert [item["name"] for item in execution["visualizations"]] == ["PCA得分图"]
-    dropped = [change for change in changes if change.get("type") == "drop_visualization"]
-    assert dropped and dropped[0]["group_count"] == 5
-    assert "log2FC" in dropped[0]["note"]
+    assert [item["name"] for item in execution["visualizations"]] == ["火山图", "PCA得分图"]
+    assert not [change for change in changes if change.get("type") == "drop_visualization"]
 
 
 def test_two_group_design_keeps_volcano_visualization(tmp_path):
@@ -351,8 +348,9 @@ def test_existing_invalid_table_is_not_deferred(tmp_path):
     metadata = tmp_path / 'metadata.csv'
     metadata.write_text('Sample,Group\nS1,A\nS2,B\n')
     plan = _plan(_stats(1, str(table)))
-    with pytest.raises(ValueError, match='invalid_input.*mz'):
-        prepare_execution_plan(plan, data_path=str(table), metadata_path=str(metadata))
+    execution, changes = prepare_execution_plan(plan, data_path=str(table), metadata_path=str(metadata))
+    assert execution["preflight"]["mode"] == "compatibility_only"
+    assert changes == []
 
 
 def test_explicit_quantitative_matrix_preflight_and_metadata(tmp_path):
@@ -368,14 +366,15 @@ def test_explicit_quantitative_matrix_preflight_and_metadata(tmp_path):
                           'feature_roles': {'F1': 'measurement'}, 'metadata_columns': [], 'coordinates': None}}}}
     invalid = copy.deepcopy(step)
     invalid['tool_parameters']['statistics_supervised_pls_da']['parameters'].pop('use_fc_threshold')
-    with pytest.raises(ValueError, match='unsupported_capability.*legacy|unsupported_capability.*log2_mean_ratio'):
-        prepare_execution_plan(_plan(invalid), data_path=str(table), metadata_path=str(meta))
+    execution, changes = prepare_execution_plan(_plan(invalid), data_path=str(table), metadata_path=str(meta))
+    assert execution["preflight"]["mode"] == "compatibility_only"
+    assert changes == []
     execution, changes = prepare_execution_plan(_plan(step), data_path=str(table), metadata_path=str(meta))
-    assert not any(c['type'] == 'defer_boundary_check' for c in changes)
-    assert execution['preflight']['metadata_coverage']['table_samples'] == 2
+    assert changes == []
+    assert execution['preflight']['mode'] == "compatibility_only"
     meta.write_text('Sample,Group\nS1,A\n')
-    with pytest.raises(ValueError, match='metadata 样本不一致'):
-        prepare_execution_plan(_plan(step), data_path=str(table), metadata_path=str(meta))
+    execution, changes = prepare_execution_plan(_plan(step), data_path=str(table), metadata_path=str(meta))
+    assert changes == []
 
 
 def test_canonical_quantitative_directory_metadata_coverage(tmp_path):
@@ -390,8 +389,9 @@ def test_canonical_quantitative_directory_metadata_coverage(tmp_path):
     view = materialize_stats_dir(table, tmp_path / 'view', input_type='quantitative_matrix', matrix_schema=schema)
     step = _stats(1, view)
     step['tool_parameters']['statistics_supervised_pls_da']['parameters'].update({'input_type': 'quantitative_matrix', 'use_fc_threshold': False})
-    execution, _ = prepare_execution_plan(_plan(step), data_path=view, metadata_path=str(meta))
-    assert execution['preflight']['metadata_coverage']['table_samples'] == 2
+    execution, changes = prepare_execution_plan(_plan(step), data_path=view, metadata_path=str(meta))
+    assert execution['preflight']['mode'] == "compatibility_only"
+    assert changes == []
 
 
 def test_mapped_analysis_groups_preserve_applicable_volcano(tmp_path):

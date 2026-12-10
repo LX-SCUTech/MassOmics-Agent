@@ -1,4 +1,5 @@
 """Visualization/report completion with a gated SkillLibrary extension point."""
+import json
 from pydantic import BaseModel, Field
 from plan.agents.base import BasePlanningAgent
 from plan.schema import FigureRequirement, VisualizationItem, InterpretationItem, ReportPlan
@@ -42,7 +43,9 @@ class VisualizationReportAgent(BasePlanningAgent):
         return selected
 
     def generate(self, inputs):
-        result = self.ask(inputs, validator=VisualizationReportPlan.model_validate)
+        result = self.ask(inputs, instruction='VisualizationReportPlan JSON schema:\n' + json.dumps(
+            VisualizationReportPlan.model_json_schema(), ensure_ascii=False),
+            validator=VisualizationReportPlan.model_validate)
         original = inputs.get('reference_figure_requirements') or inputs.get('figure_requirements') or []
         for requirement in original:
             original_row = requirement.model_dump() if hasattr(requirement, 'model_dump') else requirement

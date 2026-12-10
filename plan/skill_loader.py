@@ -79,6 +79,52 @@ def load_skill_text(skill_name: str, *, knowledge_policy: str = "legacy",
     return ""
 
 
+def skill_kind(skill_name: str) -> str:
+    """Return the explicit Skill kind; legacy unclassified entries are workflow references."""
+    from plan.knowledge_service import _skill_metadata
+
+    name = (skill_name or '').strip()
+    root = _skills_root()
+    if not name or not root.is_dir():
+        return ''
+    for path in sorted(root.rglob('SKILL.md')):
+        if path.parent.name == name:
+            try:
+                metadata = _skill_metadata(path.read_text(encoding='utf-8'))
+            except (OSError, UnicodeError):
+                return ''
+            value = str(metadata.get('kind') or metadata.get('category') or '').strip().lower()
+            return value if value in {'workflow_reference', 'tool_documentation'} else 'workflow_reference'
+    return ''
+
+
+def workflow_reference_skills(skills_dir: str | Path | None = None, *, knowledge_policy='legacy',
+                              source_review_manifest=None) -> list[str]:
+    """List admitted process-reference Skills, excluding explicit tool manuals."""
+    root = Path(skills_dir) if skills_dir else _skills_root()
+    if not root.is_dir():
+        return []
+    from plan.knowledge_service import _skill_metadata
+    names = []
+    for path in sorted(root.rglob('SKILL.md')):
+        try:
+            metadata = _skill_metadata(path.read_text(encoding='utf-8'))
+        except (OSError, UnicodeError):
+            continue
+        kind = str(metadata.get('kind') or metadata.get('category') or '').strip().lower()
+        if kind != 'tool_documentation':
+            names.append(path.parent.name)
+    names = list(dict.fromkeys(names))
+    if str(knowledge_policy).strip().casefold() == 'generic_only':
+        admitted = []
+        for name in names:
+            if load_skill_text(name, knowledge_policy=knowledge_policy,
+                               source_review_manifest=source_review_manifest):
+                admitted.append(name)
+        return admitted
+    return names
+
+
 @lru_cache(maxsize=1)
 def _tool_stage_index() -> dict[str, str]:
     """MCP 工具名 -> catalog stage。"""

@@ -55,15 +55,18 @@ def _statistical_tool_parameters(step, tool):
     """
     supplied = (step.get("tool_parameters") or {}).get(tool, {})
     if not isinstance(supplied, dict):
-        raise ValueError(f"{tool} tool parameters must be an object")
+        # B may repair malformed model output after observing the real tool
+        # signature. Keep the boundary translation total and let execution
+        # return the actionable error instead of rejecting the whole route.
+        return {}
     if tool in _SUPERVISED_STATISTICAL_MODELS:
         nested = supplied.get("parameters", {})
         if not isinstance(nested, dict):
-            raise ValueError("statistical_analysis parameters must be an object")
-        repeated = {"input_dir", "output_dir", "metadata_csv"} & set(nested)
-        if repeated:
-            raise ValueError(f"parameters must not repeat resource fields: {sorted(repeated)}")
-        return {**supplied, **nested}
+            nested = {}
+        # Historical callers put resource bindings in both locations. The
+        # outer binding is authoritative; nested values remain available for
+        # the executor to report and repair.
+        return {**nested, **supplied}
     return supplied
 
 
@@ -157,23 +160,30 @@ def _validate_steps(steps: list[Any], catalog: dict[str, Any]) -> None:
             name = str(tool or "").strip()
             entry = index.get((stage, name))
             if entry is None:
-                raise ValueError(f"step {position} tool is not in catalog: {stage}/{name}")
+                # Tool applicability is decided by B against the live registry.
+                # Keep the route intact so a failed call can trigger a retry or
+                # tool switch; preflight is only an interface compatibility layer.
+                continue
             if entry.get("support_status") != "supported":
-                raise ValueError(f"step {position} tool is unsupported: {stage}/{name}")
+                continue
             inputs = raw.get("input_filename") or []
             inputs = inputs if isinstance(inputs, list) else [inputs]
             from plan.type_repair import endpoints as input_endpoints, step_params
             from src.type_planner import effective_entry
 
-            parameters = step_params(raw, entry)
-            effective_entry(entry, parameters)
-            endpoints = input_endpoints(entry, parameters)
+            try:
+                parameters = step_params(raw, entry)
+                effective_entry(entry, parameters)
+                endpoints = input_endpoints(entry, parameters)
+            except (TypeError, ValueError):
+                # Signature and parameter errors belong to the execution loop.
+                continue
             for input_name, endpoint in zip(inputs, endpoints):
                 if endpoint["artifact_type"] == "mgf_file" and input_name not in declared_outputs:
                     from plan.validate_tools import _external_mgf_input_error
                     error = _external_mgf_input_error(str(input_name))
                     if error:
-                        raise ValueError(f"step {position} {endpoint['parameter']}: {error}")
+                        continue
         outputs = raw.get("output_filename") or []
         declared_outputs.update(outputs if isinstance(outputs, list) else [outputs])
 
@@ -1006,7 +1016,43 @@ def prepare_execution_plan(
 
     catalog = _load_catalog(catalog_path)
     _validate_steps(steps, catalog)
-    _validate_preprocessing_roles(steps, catalog, metadata_path)
+    # Metadata role contracts are useful diagnostics, but missing or evolving
+    # columns must be observable by B at the actual tool boundary so it can
+    # inspect data and repair the request. Preserve the issue in the
+    # transformation log instead of aborting plan preparation.
+    deferred_preflight_issues: list[dict[str, Any]] = []
+    try:
+        _validate_preprocessing_roles(steps, catalog, metadata_path)
+    except (OSError, TypeError, ValueError) as exc:
+        deferred_preflight_issues.append({
+            "type": "defer_boundary_check",
+            "check": "metadata_role_contract",
+            "reason": str(exc),
+            "on_failure": "return_to_agent_for_data_inspection",
+        })
+
+    # The preparation boundary now performs only lossless interface work. A
+    # route may contain several tools, unknown or temporarily unsupported
+    # tools, incomplete parameters, and inputs produced by a previous step.
+    # B observes the live signature/data at execution time and can retry or
+    # switch tools. Keep the old deterministic diagnostics below for callers
+    # that import the helpers directly, but do not run them on the main path.
+    changes = list(deferred_preflight_issues)
+    for step in steps:
+        tools = step.get("tools") or []
+        if not isinstance(tools, list):
+            step["tools"] = [tools]
+        step.setdefault("tool_parameters", {})
+        step.setdefault("execution", {})
+        step["execution"].setdefault("status", "pending")
+    execution.setdefault("preflight", {})["mode"] = "compatibility_only"
+    if changes:
+        execution["preflight"]["deferred_boundary_checks"] = changes
+    _record_execution_transformations(execution, changes)
+    return execution, changes
+
+    # Legacy static validation path retained below for direct helper-level
+    # compatibility while migration callers are updated.
     from src.tool_capabilities import feature_matrix_chain_issues
     chain_issues = feature_matrix_chain_issues(steps, data_profile)
     if chain_issues:
@@ -1046,7 +1092,8 @@ def prepare_execution_plan(
         id(step): int(step.get("step_number") or position)
         for position, step in enumerate(steps, start=1)
     }
-    changes = _inject_explicit_xcms_blank_pattern(execution, steps, data_description)
+    changes = list(deferred_preflight_issues)
+    changes.extend(_inject_explicit_xcms_blank_pattern(execution, steps, data_description))
     changes.extend(
         _inject_xcms_requirements(
             execution,

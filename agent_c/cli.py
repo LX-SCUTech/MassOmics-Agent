@@ -31,7 +31,7 @@ def resolve_path(raw: str | Path, *, project_root: Path) -> Path:
 def find_plan_file(results_dir: Path, plan_hint: str | None, project_root: Path) -> Path | None:
     if plan_hint:
         return resolve_path(plan_hint, project_root=project_root)
-    for name in ("analysis_plan.json", "analysis_plan.md"):
+    for name in ("plan_final.json", "analysis_plan.json", "analysis_plan.md"):
         cand = results_dir / name
         if cand.is_file():
             return cand

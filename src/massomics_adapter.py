@@ -11,9 +11,8 @@ from src.plan_parser import Stage
 from src.module_handoff import (
     COLLECTION_INPUTS, MATRIX_DERIVED_PARAMETERS, executor_owned_parameters, file_input_parameters,
 )
-from src.tool_catalog import get_catalog_entry
+from src.tool_catalog import CATALOG_ENTRIES, get_catalog_entry
 from src.tool_registry import get_tool_registry
-from plan.param_domains import check_params_against_schema
 
 _MODES = {"sequential", "comparison"}
 _PLOT_REQUIRED_FIELDS = {
@@ -199,6 +198,8 @@ def adapt_massomics_plan(
 
     adapted: list[Stage] = []
     prior_output_tokens: dict[str, str] = {}
+    step_output_tokens: dict[int, str] = {}
+    last_sequential_token: str | None = None
 
     def remember_output_aliases(names: list[str], token: str | None) -> None:
         if not token:
@@ -225,15 +226,6 @@ def adapt_massomics_plan(
             raise ValueError(f"步骤 {step_number} 的 comparison 至少需要两个工具")
 
         entries = [_resolve_entry(stage, keyword, step_number) for keyword in tools]
-        if document.get("tool_selection_version"):
-            from plan.runtime_capabilities import inspect_tool
-            for requested, entry in zip(tools, entries):
-                step_parameters = raw_step.get("tool_parameters") or {}
-                capability = inspect_tool(entry["keyword"], parameters=step_parameters.get(
-                    requested, step_parameters.get(entry["keyword"], {})))
-                if capability.status == "unavailable":
-                    raise ValueError(f"步骤 {step_number} 的候选运行条件不满足: "
-                                     + "; ".join(capability.reasons))
         canonical_tools = [entry["keyword"] for entry in entries]
         if len(set(canonical_tools)) != len(canonical_tools):
             raise ValueError(f"步骤 {step_number} 的 tools 包含重复工具")
@@ -311,6 +303,17 @@ def adapt_massomics_plan(
             allowed = set(trial_config["candidates"])
             stage_entries = [(requested, entry) for requested, entry in stage_entries
                              if entry["keyword"] in allowed]
+        single_tool_stage = (
+            mode != "comparison" and trial_config is None and len(stage_entries) > 1
+            and (stage in {"data_conversion", "feature_detection"}
+                 or all(_entry_module(entry) == "02_pre_statistics" for _, entry in stage_entries))
+        )
+        if single_tool_stage:
+            selected_entry = stage_entries[0]
+            stage_entries = [selected_entry]
+            alternate_tools = [entry["mcp_tools"][0] for _, entry in list(zip(tools, entries))[1:]]
+        else:
+            alternate_tools = []
         declared_module = str(raw_step.get("module") or "").strip()
         for tool_index, (requested_keyword, entry) in enumerate(stage_entries):
             keyword = entry["keyword"]
@@ -329,17 +332,10 @@ def adapt_massomics_plan(
             required = list(dict.fromkeys([*registry[mcp_tool].get("required", []),
                                            *entry.get("required_parameters", [])]))
             file_inputs = file_input_parameters(entry, registry[mcp_tool], params)
-            forbidden = executor_owned_parameters(entry, registry[mcp_tool], params)
             nested = params.get("parameters") or {}
             if not isinstance(nested, dict):
                 raise ValueError(f"步骤 {step_number} 的生产者 parameters 必须是对象")
-            missing_science = [name for name in entry.get("parameters_required", []) if name not in nested]
-            if missing_science:
-                raise ValueError(f"步骤 {step_number} 缺少显式科学参数: {missing_science}")
-            if (metadata_path and "metadata_csv" in entry.get("resource_parameters", [])
-                    and "parameters" in registry[mcp_tool].get("params", {})):
-                params["parameters"] = {"metadata_csv": metadata_path, **nested}
-            controlled = sorted(forbidden.intersection(params))
+            controlled = sorted(executor_owned_parameters(entry, registry[mcp_tool], params).intersection(params))
             if controlled:
                 raise ValueError(
                     f"步骤 {step_number} 工具 {keyword} 不能设置执行器托管参数: {controlled}"
@@ -347,20 +343,13 @@ def adapt_massomics_plan(
             unknown = sorted(set(params) - set(registry[mcp_tool].get("params", {})))
             if unknown:
                 raise ValueError(f"步骤 {step_number} 工具 {keyword} 包含未知参数: {unknown}")
-            # 参数值类型门（run_20260917_144141）：直跑路径不构造 PlanDocument，
-            # 此前的唯一防线只查枚举值域，integer 参数被写成小数时一路透传到 MCP，
-            # 由 pydantic 在工具签名处抛 int_from_float，阶段白跑、下游连锁跳过。
-            # 在这里按注册表的 type 判定并 fail-fast，报错含工具/参数/期望类型。
-            type_errors = check_params_against_schema(
-                registry[mcp_tool].get("params", {}), params
-            )
-            if type_errors:
-                raise ValueError(
-                    f"步骤 {step_number} 工具 {keyword} 参数类型非法: "
-                    + "；".join(type_errors)
-                )
+            if (metadata_path and "metadata_csv" in entry.get("resource_parameters", [])
+                    and "parameters" in registry[mcp_tool].get("params", {})):
+                params["parameters"] = {"metadata_csv": metadata_path, **nested}
 
-            if mode == "sequential" and previous_token:
+            if params.get(primary_input):
+                source = params[primary_input]
+            elif mode == "sequential" and previous_token:
                 source = ARTIFACT_URI_PREFIX + previous_token
             elif step_index == 0:
                 source = _first_input_source(
@@ -370,7 +359,12 @@ def adapt_massomics_plan(
             elif input_names:
                 source = source_for_input(input_names[0])
             else:
-                raise ValueError(f"步骤 {step_number} 缺少可解析的 input_filename")
+                dependencies = raw_step.get("depends_on") or []
+                token = next((step_output_tokens[number] for number in dependencies
+                              if number in step_output_tokens), None)
+                if token is None and mode == "sequential":
+                    token = last_sequential_token
+                source = ARTIFACT_URI_PREFIX + token if token else ""
             input_binding = None
             if primary_input in COLLECTION_INPUTS:
                 input_binding = {"parameter": primary_input, "source": source,
@@ -388,11 +382,8 @@ def adapt_massomics_plan(
                     continue
                 if required_name in params:
                     continue
-                if not remaining_inputs:
-                    raise ValueError(
-                        f"步骤 {step_number} 工具 {keyword} 缺少必需输入参数: {required_name}"
-                    )
-                params[required_name] = source_for_input(remaining_inputs.pop(0))
+                if remaining_inputs:
+                    params[required_name] = source_for_input(remaining_inputs.pop(0))
 
             for endpoint in entry.get("additional_inputs", []):
                 name = endpoint["parameter"]
@@ -403,19 +394,21 @@ def adapt_massomics_plan(
                 deferred.update(MATRIX_DERIVED_PARAMETERS)
             elif primary_input == "labels":
                 deferred.add("samples")
-            missing_required = [
-                name for name in required
-                if name != "output_dir" and name not in params and name not in deferred
-                and "default" not in registry[mcp_tool].get("params", {}).get(name, {})
-            ]
-            if missing_required:
-                raise ValueError(
-                    f"步骤 {step_number} 工具 {keyword} 缺少必需参数: {missing_required}"
-                )
 
             internal_token = f"__step_{step_number}_tool_{tool_index + 1}"
+            candidate_tools = [mcp_tool]
+            for candidate_entry in CATALOG_ENTRIES:
+                if (_entry_module(candidate_entry) == _entry_module(entry)
+                        and candidate_entry.get("stage") == entry.get("stage")
+                        and candidate_entry.get("support_status") == "supported"):
+                    candidate_mcp = (candidate_entry.get("mcp_tools") or [""])[0]
+                    if candidate_mcp in registry and candidate_mcp not in candidate_tools:
+                        candidate_tools.append(candidate_mcp)
+            for candidate_mcp in alternate_tools:
+                if candidate_mcp in registry and candidate_mcp not in candidate_tools:
+                    candidate_tools.append(candidate_mcp)
             publish = [internal_token]
-            if mode == "sequential" and tool_index == len(entries) - 1 and trial_config is None:
+            if mode == "sequential" and tool_index == len(stage_entries) - 1 and trial_config is None:
                 publish.extend(output_names)
             elif mode == "comparison":
                 publish.extend(f"{name}#{keyword}" for name in output_names)
@@ -448,6 +441,9 @@ def adapt_massomics_plan(
                     "submodule": str(entry.get("submodule") or ""),
                     "tool_selection_version": int(document.get("tool_selection_version") or 0),
                     "publish_artifacts": list(dict.fromkeys(publish)),
+                    "tool_candidates": candidate_tools,
+                    "resume_error": str(raw_step.get("resume_error") or ""),
+                    "attempted_tool_names": list(raw_step.get("attempted_tool_names") or []),
                 },
             ))
             if input_binding:
@@ -468,6 +464,11 @@ def adapt_massomics_plan(
             output_names,
             selected_token if mode == "comparison" else previous_token,
         )
+        token = selected_token if mode == "comparison" else previous_token
+        if token:
+            step_output_tokens[step_number] = token
+            if mode == "sequential":
+                last_sequential_token = token
     return adapted
 
 

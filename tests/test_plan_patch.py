@@ -236,3 +236,31 @@ def test_nested_parameter_patch_clears_stale_leaf_evidence(replacement):
     evidence = result.steps[0].parameter_evidence
     assert [row.value for row in evidence] == ([12] if replacement else [])
     assert source.steps[0].parameter_evidence[0].value == 8
+
+
+def test_sanitize_discards_only_unbound_decisions():
+    from plan.planner import Planner
+    source = _plan().model_dump(mode='json')
+    source['method_trace']['tool_decisions'] += [{'step_number': None}, {'step_number': 999}]
+    clean = Planner._sanitize_plan_dict(source)
+    assert [r['step_number'] for r in clean['method_trace']['tool_decisions']] == [9]
+    assert len(source['method_trace']['tool_decisions']) == 3
+
+
+def test_remove_step_removes_its_decision_only():
+    source = _plan()
+    source.visualizations = []
+    source.figure_requirements = []
+    result = apply_plan_patch(source, {'patch_reason': 'remove', 'operations': [{'op': 'remove_step', 'step_number': 9}]})
+    assert result.method_trace.tool_decisions == []
+    assert source.method_trace.tool_decisions
+
+
+@pytest.mark.parametrize('sets', [{'parameters.ppm': 12}, {'parameters': {'ppm': 12}}])
+def test_nested_leaf_patch_preserves_siblings(sets):
+    source = PlanDocument(goal='task', steps=[{'step_number': 1, 'stage': 'feature_detection', 'description': 'extract', 'tools': ['ms_preprocessing_xcms'], 'tool_parameters': {'ms_preprocessing_xcms': {'parameters': {'ppm': 8, 'snthresh': 10}}}}])
+    result = apply_plan_patch(source, {'patch_reason': 'update', 'operations': [{'op':'update_tool_parameters','step_number':1,'tool':'ms_preprocessing_xcms','set_parameters':sets,'parameter_evidence':[{'tool':'ms_preprocessing_xcms','parameter':'parameters.ppm','value':12}]}]})
+    assert result.steps[0].tool_parameters['ms_preprocessing_xcms']['parameters'] == {'ppm':12,'snthresh':10}
+    result = apply_plan_patch(result, {'patch_reason':'unset','operations':[{'op':'update_tool_parameters','step_number':1,'tool':'ms_preprocessing_xcms','unset_parameters':['parameters.ppm']}]})
+    assert result.steps[0].tool_parameters['ms_preprocessing_xcms']['parameters'] == {'snthresh':10}
+    assert result.steps[0].parameter_evidence == []

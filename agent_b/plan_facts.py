@@ -1,0 +1,82 @@
+"""Durable final-plan state and executor-owned successful-call facts."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+
+def _atomic_json(path: Path, value: dict[str, Any]) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def initialize_final_plan(run_dir: str | Path, initial_plan: dict[str, Any]) -> Path:
+    root = Path(run_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "plan_final.json"
+    if path.exists():
+        return path
+    steps = []
+    for number, item in enumerate(initial_plan.get("steps") or [], 1):
+        steps.append({"step_number": item.get("step_number", number),
+                      "purpose": item.get("purpose") or item.get("expected_output") or item.get("description", ""),
+                      "reason": item.get("reason", ""),
+                      "tool_candidates": list(item.get("tool_candidates") or item.get("tools") or []),
+                      "depends_on": list(item.get("depends_on") or []),
+                      "execution": {"status": "pending", "tool_name": "",
+                                    "method_identity": "", "effective_parameters": {},
+                                    "input_paths": [], "output_paths": [], "metrics": {}},
+                      "execution_history": []})
+    _atomic_json(path, {"version": 1, "goal": initial_plan.get("goal", ""),
+                        "constraints": list(initial_plan.get("constraints") or []),
+                        "steps": steps})
+    return path
+
+
+def record_successful_step(run_dir: str | Path, step_number: int,
+                           facts: dict[str, Any]) -> dict[str, Any]:
+    path = Path(run_dir) / "plan_final.json"
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    step = next((item for item in plan.get("steps", [])
+                 if item.get("step_number") == step_number), None)
+    if step is None:
+        raise ValueError(f"plan_final has no step {step_number}")
+    receipt = {"tool_name": str(facts.get("tool_name") or ""),
+               "method_identity": str(facts.get("method_identity") or facts.get("tool_name") or ""),
+               "effective_parameters": dict(facts.get("effective_parameters") or {}),
+               "input_paths": list(facts.get("input_paths") or []),
+               "output_paths": list(facts.get("output_paths") or []),
+               "metrics": dict(facts.get("metrics") or {})}
+    if not receipt["tool_name"]:
+        raise ValueError("successful execution facts require the actual tool name")
+    step["execution"] = {"status": "success", **receipt}
+    step.setdefault("execution_history", []).append(receipt)
+    if receipt["tool_name"] not in step["tool_candidates"]:
+        step["route_change"] = {"tool_name": receipt["tool_name"],
+                                 "reason": "successful executor receipt superseded the initial candidates"}
+    _atomic_json(path, plan)
+    return plan
+
+
+def record_step_failure(run_dir: str | Path, step_number: int, *, error: str,
+                        tool_name: str = "", parameters: dict[str, Any] | None = None,
+                        scientific: bool = False) -> dict[str, Any]:
+    """Persist an observed failure without inventing a successful result."""
+    path = Path(run_dir) / "plan_final.json"
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    step = next((item for item in plan.get("steps", []) if item.get("step_number") == step_number), None)
+    if step is None:
+        raise ValueError(f"plan_final has no step {step_number}")
+    message = str(error or "").strip()
+    if not message:
+        raise ValueError("failure requires an error summary")
+    receipt = {"status": "scientific_infeasible" if scientific else "failed",
+               "tool_name": str(tool_name or ""), "error": message,
+               "effective_parameters": dict(parameters or {})}
+    step["execution"] = {**receipt}
+    step.setdefault("execution_history", []).append(receipt)
+    _atomic_json(path, plan)
+    return plan

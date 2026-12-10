@@ -9,6 +9,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from web_frontend.backend.agent_b.plan_normalize import normalize_plan_for_b
+from web_frontend.backend.agent_b import skill_param_inject
 from web_frontend.backend.agent_b.skill_param_inject import apply_skill_parameters, parse_skill_parameters
 from web_frontend.backend.agent_c.figure_pipeline import match_figures
 from web_frontend.backend.agent_c.paper_reproduction import load_repro_recipe
@@ -67,6 +68,26 @@ CATALOG = {
 
 
 class BPaperFileMapTest(unittest.TestCase):
+    def test_mzmine_binary_uses_explicit_path_before_path_lookup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            launcher = Path(tmp) / "mzmine"
+            launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+            launcher.chmod(0o755)
+            with patch.dict(os.environ, {"MZMINE_PATH": str(launcher)}, clear=False):
+                self.assertEqual(skill_param_inject._default_mzmine_binary(), str(launcher))
+
+    def test_mzmine_ready_distinguishes_found_launcher_from_missing_launcher(self) -> None:
+        with patch.object(skill_param_inject, "_default_mzmine_binary", return_value=""):
+            ready, reason = skill_param_inject.mzmine_headless_ready()
+            self.assertFalse(ready)
+            self.assertIn("未找到 MZmine launcher", reason)
+        with patch.object(skill_param_inject, "_default_mzmine_binary", return_value="/tmp/mzmine"):
+            with patch.object(skill_param_inject, "_mzmine_major", return_value="4"):
+                with patch.dict(os.environ, {}, clear=True):
+                    ready, reason = skill_param_inject.mzmine_headless_ready()
+                    self.assertFalse(ready)
+                    self.assertIn("已找到 MZmine", reason)
+
     def test_mixomics_pca_maps_and_does_not_fill_volatile(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

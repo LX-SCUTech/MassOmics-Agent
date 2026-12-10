@@ -8,6 +8,47 @@ class Agent(BasePlanningAgent):
     allowed_fields = frozenset({'goal'})
 
 
+@pytest.mark.parametrize('raw,remaining', [('  ', None), ('secret prose', None),
+    ('{"ok":true}\n\n{"secret":"private reference"}', 'object_start'),
+    ('{"ok":true}\nprivate reference', 'letter'), ('```json\n{}\n```', None)])
+def test_json_errors_have_structural_diagnostics_and_explicit_correction(raw, remaining):
+    import json
+    seen = []
+    replies = iter([raw, '{"ok":true}'])
+    def completion(messages):
+        seen.append(messages)
+        return next(replies)
+    agent = Agent(completion)
+    assert agent.ask({'goal': 'test'}) == {'ok': True}
+    assert len(seen) == 2
+    diagnostic = agent.attempts[0]['json_diagnostic']
+    assert diagnostic['response_len'] == len(raw)
+    assert diagnostic['is_empty'] == (not raw.strip())
+    assert diagnostic['has_code_fence'] == ('```' in raw)
+    if remaining:
+        assert diagnostic['remaining_first_char_category'] == remaining
+        assert diagnostic['remaining_len'] > 0
+    assert 'private reference' not in json.dumps(agent.attempts)
+    assert 'secret prose' not in json.dumps(agent.attempts)
+    assert 'exactly one JSON object' in seen[1][-1]['content']
+
+
+def test_common_json_contract_survives_role_and_independent_system_overrides():
+    from plan.agents.knowledge_agent import KnowledgeAgent
+    from plan.agents.core_planner_agent import CorePlannerAgent
+    from plan.agents.scientific_reviewer_agent import ScientificReviewerAgent
+    from plan.agents.visualization_report_agent import VisualizationReportAgent
+    for cls in (CorePlannerAgent, ScientificReviewerAgent, VisualizationReportAgent):
+        agent = cls(lambda messages: '{}')
+        agent.ask({})
+        assert 'exactly one JSON object' in agent.audit[0]['messages'][0]['content']
+    agent = KnowledgeAgent(lambda messages: '{}', KnowledgeStub())
+    agent.ask({}, system_prompt='Independent audit task')
+    prompt = agent.audit[0]['messages'][0]['content']
+    assert 'exactly one JSON object' in prompt
+    assert 'Independent audit task' in prompt and 'read_skill' not in prompt
+
+
 def test_single_argument_callbacks_and_context_isolation():
     seen = []
     agent = Agent(lambda messages: seen.append(messages) or '{"ok":true}')
@@ -24,7 +65,7 @@ def test_extended_callbacks_receive_role_options_and_usage():
         return {'content': '{"ok":true}', 'finish_reason': 'stop', 'usage': {'total_tokens': 4}}
     agent = Agent(completion)
     assert agent.ask({'goal': 'test'}) == {'ok': True}
-    assert seen[0][0] == 32768
+    assert seen[0][0] == 65536
     assert seen[0][3] == 'core_planner'
     assert agent.audit[0]['usage'] == {'total_tokens': 4}
 
@@ -160,3 +201,220 @@ def test_visualization_preserves_reference_identity_and_unavailable_observation_
     result = agent.generate({'goal': 'task', 'reference_figure_requirements': [original]})
     assert result.figure_requirements[0].applicability == 'blocked'
     assert result.figure_requirements[0].reason == 'unavailable_observations'
+
+
+def test_knowledge_bad_figure_shape_is_retried_and_final_round_requires_finalize(monkeypatch):
+    import json
+    from plan.agents.knowledge_agent import KnowledgeAgent
+    monkeypatch.setattr('plan.agents.knowledge_agent.load_skill_text', lambda *a, **k: 'skill')
+    replies = iter([
+        {'action': 'finalize', 'brief': {'reference_figure_requirements': ['bad']}},
+        {'action': 'finalize', 'brief': {'reference_figure_requirements': []}},
+    ])
+    seen = []
+    def completion(messages):
+        seen.append(messages[0]['content'])
+        return json.dumps(next(replies))
+    agent = KnowledgeAgent(completion, KnowledgeStub())
+    result = agent.run({'goal': 'tea'}, direct=True)
+    assert result.reference_figure_requirements == []
+    assert len(seen) == 2
+    assert 'FigureRequirement' in seen[0]
+    assert '留空' in seen[0] or '[]' in seen[0]
+
+
+def test_knowledge_actions_final_round_must_finalize():
+    import json
+    from plan.agents.knowledge_agent import KnowledgeAgent
+    agent = KnowledgeAgent(lambda messages: json.dumps({'action': 'search_rag', 'query': 'x'}), KnowledgeStub())
+    with pytest.raises(ValueError, match='finalize'):
+        agent.run({'goal': 'tea'})
+    assert agent.attempts[-1]['status'] == 'rejected'
+
+
+def test_reference_extraction_uses_stage_specific_validators_and_system_prompts(monkeypatch):
+    import json
+    from plan.agents.knowledge_agent import KnowledgeAgent
+    monkeypatch.setattr('plan.agents.knowledge_agent.load_skill_text', lambda *a, **k: 'skill')
+    calls = []
+    replies = iter([
+        {'figure_requirements': [{'name': 'PCA', 'reference_panel': 'Fig. 1A', 'chart_type': 'pca_score'}]},
+        {'input_audit': [{'audit_id': '0', 'applicability': 'applicable', 'reason': 'LC-MS profile'}]},
+    ])
+    def completion(messages):
+        calls.append(messages[0]['content'])
+        return json.dumps(next(replies))
+    agent = KnowledgeAgent(completion, KnowledgeStub())
+    result = agent.extract_reference_requirements('**Fig. 1.** (A) PCA.', 'tea')
+    assert len(result) == 1
+    assert len(calls) == 2
+    assert '科研数据来源审查智能体' in calls[1]
+    assert 'read_skill' not in calls[1]
+
+
+@pytest.mark.parametrize('invalid', [
+    {'verdict': 'pass', 'scientific_concerns': [{'step_number': 9, 'reason': 'bad', 'suggested_fix': 'x'}]},
+    {'verdict': 'revise'},
+    {'verdict': 'pass', 'scientific_concerns': [{'step_number': 1, 'reason': 'bad', 'suggested_fix': 'x'}]},
+])
+def test_scientific_reviewer_retries_invalid_verdict_constraints(invalid):
+    import json
+    from plan.agents.scientific_reviewer_agent import ScientificReviewerAgent
+    replies = iter([
+        invalid,
+        {'verdict': 'revise', 'scientific_concerns': [{'step_number': 1, 'reason': 'bad', 'suggested_fix': 'x'}]},
+    ])
+    agent = ScientificReviewerAgent(lambda messages: json.dumps(next(replies)))
+    result = agent.review({'plan': {'steps': [{'step_number': 1}]}})
+    assert result.verdict == 'revise'
+    assert [a['status'] for a in agent.attempts] == ['rejected', 'validated']
+
+
+@pytest.mark.parametrize('brief', [
+    {'primary_skill': 'forged'}, {'supporting_skills': ['forged']},
+    {'conflicts_and_unknowns': ['x' * 12001]},
+])
+def test_knowledge_finalize_limits_retry_without_skill_side_effects(monkeypatch, brief):
+    import json
+    from plan.agents.knowledge_agent import KnowledgeAgent
+    loaded = []
+    monkeypatch.setattr('plan.agents.knowledge_agent.load_skill_text', lambda *a, **k: loaded.append(a) or 'skill')
+    replies = iter([brief, {}])
+    agent = KnowledgeAgent(lambda messages: json.dumps(next(replies)), KnowledgeStub())
+    assert agent.run({'goal': 'tea'}, direct=True).primary_skill is None
+    assert loaded == []
+    assert [a['status'] for a in agent.attempts] == ['rejected', 'validated']
+
+
+def test_reference_extraction_and_audit_retry_separately():
+    import json
+    from plan.agents.knowledge_agent import KnowledgeAgent
+    replies = iter([
+        {'figure_requirements': ['bad']},
+        {'figure_requirements': [{'source_caption_id': 'caption_1', 'name': 'total', 'chart_type': 'bar'}]},
+        {'input_audit': []},
+        {'input_audit': [{'audit_id': '0', 'applicability': 'blocked',
+                          'blocking_input_kind': 'external_measurement', 'reason': 'missing measurement'}]},
+    ])
+    agent = KnowledgeAgent(lambda messages: json.dumps(next(replies)), KnowledgeStub())
+    result = agent.extract_reference_requirements('**Fig. 1.** (A) total.', 'tea')
+    assert result[0].reference_panel == 'Fig. 1A'
+    assert result[0].plot_config_hint['unavailable_observations'] == 'missing measurement'
+    assert [a['status'] for a in agent.attempts] == ['rejected', 'validated', 'rejected', 'validated']
+
+
+def test_visualization_receives_nested_schema_and_retries_bad_requirement():
+    import json
+    from plan.agents.visualization_report_agent import VisualizationReportAgent
+    replies = iter([{'figure_requirements': ['bad']}, {'figure_requirements': []}])
+    seen = []
+    def completion(messages):
+        seen.append(messages[0]['content'])
+        return json.dumps(next(replies))
+    agent = VisualizationReportAgent(completion)
+    assert agent.generate({'goal': 'tea'}).figure_requirements == []
+    schema = json.loads(seen[0].split('VisualizationReportPlan JSON schema:\n')[1])
+    assert {'FigureRequirement', 'VisualizationItem', 'ReportPlan'} <= set(schema['$defs'])
+    assert [a['status'] for a in agent.attempts] == ['rejected', 'validated']
+
+
+def test_core_schema_requests_lightweight_route_and_retries_invalid_step():
+    import json
+    from plan.agents.core_planner_agent import CorePlannerAgent
+    bad = {'goal': 'tea', 'steps': []}
+    good = {'goal': 'tea', 'constraints': [], 'steps': [
+        {'purpose': 'Explore sample grouping', 'reason': 'Check overall structure',
+         'tool_candidates': ['statistics_unsupervised_pca'], 'depends_on': []}], 'figure_hints': []}
+    replies = iter([bad, good])
+    seen = []
+    def completion(messages):
+        seen.append(messages[0]['content'])
+        return json.dumps(next(replies))
+    agent = CorePlannerAgent(completion)
+    result = agent.generate({'goal': 'tea'})
+    assert result['steps'][0]['tools'] == ['statistics_unsupervised_pca']
+    assert result['steps'][0]['description'] == 'Explore sample grouping — Check overall structure'
+    schema_text = seen[0].split('LightweightPlan JSON schema:\n', 1)[1]
+    schema = json.loads(schema_text.split('\nRewrite the route directly.', 1)[0])
+    assert 'tool_candidates' in json.dumps(schema)
+    assert 'tool_parameters' not in json.dumps(schema)
+    assert [a['status'] for a in agent.attempts] == ['rejected', 'validated']
+
+
+def test_context_budget_rejection_records_lengths_without_values(monkeypatch):
+    import json
+    import config
+    monkeypatch.setattr(config, 'planning_role_config', lambda role: {
+        'context_budget_chars': 20, 'model': 'test', 'max_tokens': 100, 'temperature': 0})
+    calls = []
+    agent = Agent(lambda messages: calls.append(messages))
+    with pytest.raises(ValueError, match='actual_chars='):
+        agent.ask({'goal': 'private reference passage'})
+    assert not calls
+    record = agent.attempts[0]
+    assert record['status'] == 'context_budget_exceeded'
+    assert record['context_diagnostic']['actual_chars'] == len(json.dumps({'goal': 'private reference passage'}, ensure_ascii=False))
+    assert record['context_diagnostic']['budget_chars'] == 20
+    assert record['context_diagnostic']['field_value_chars'] == {'goal': len(json.dumps('private reference passage'))}
+    assert 'private reference' not in json.dumps(agent.attempts + agent.audit)
+
+
+def test_context_budget_rejection_message_reports_lengths_without_context_values(monkeypatch):
+    import config
+    monkeypatch.setattr(config, 'planning_role_config', lambda role: {
+        'context_budget_chars': 20, 'model': 'test', 'max_tokens': 100, 'temperature': 0})
+    with pytest.raises(ValueError) as caught:
+        Agent(lambda messages: '{}').ask({'goal': 'private reference passage'})
+    assert 'actual_chars=' in str(caught.value)
+    assert 'budget_chars=20' in str(caught.value)
+    assert 'goal=' in str(caught.value)
+    assert 'private reference' not in str(caught.value)
+
+
+def test_core_context_omits_only_library_copy_already_in_catalog():
+    from plan.agents.core_planner_agent import CorePlannerAgent
+    agent = CorePlannerAgent(lambda messages: '{}')
+    assert 'reference_libraries' not in agent.context({
+        'reference_libraries': 'library facts', 'tool_catalog': 'tools\nlibrary facts'})
+    assert agent.context({'reference_libraries': 'library facts', 'tool_catalog': 'tools'})['reference_libraries'] == 'library facts'
+
+
+@pytest.mark.parametrize('scientific', [False, True])
+def test_core_revision_context_omits_host_duplicates_without_mutating_input(scientific):
+    from copy import deepcopy
+    from plan.agents.core_planner_agent import CorePlannerAgent
+    provenance = [{'source': 'user', 'text': 'facts'}]
+    decisions = [{'step_number': 1, 'evidence_sufficiency': 'unresolved'}]
+    inputs = {'goal': 'task', 'source_boundaries': provenance, 'current_plan': {
+        'goal': 'task', 'steps': [{'step_number': 1}], 'method_trace': {
+            'input_provenance': provenance, 'tool_decisions': decisions,
+            'method_requirements': [{'parameter': 'ppm'}], 'selection_basis': 'keep'}}}
+    if scientific:
+        inputs['scientific_concerns'] = [{'step_number': 1, 'reason': 'review'}]
+    original = deepcopy(inputs)
+    context = CorePlannerAgent(lambda messages: '{}').context(inputs)
+    current = context['current_plan']
+    assert 'goal' not in current
+    assert 'input_provenance' not in current['method_trace']
+    assert ('tool_decisions' in current['method_trace']) == scientific
+    assert current['steps'] == original['current_plan']['steps']
+    assert current['method_trace']['method_requirements'] == [{'parameter': 'ppm'}]
+    assert current['method_trace']['selection_basis'] == 'keep'
+    assert inputs == original
+
+
+def test_core_revision_context_preserves_nonduplicate_host_fields():
+    from plan.agents.core_planner_agent import CorePlannerAgent
+    context = CorePlannerAgent(lambda messages: '{}').context({
+        'goal': 'outer', 'source_boundaries': [], 'current_plan': {
+            'goal': 'different', 'method_trace': {'input_provenance': [{'source': 'other'}]}}})
+    assert context['current_plan']['goal'] == 'different'
+    assert context['current_plan']['method_trace']['input_provenance'] == [{'source': 'other'}]
+
+
+def test_core_revision_context_preserves_substantive_decisions_without_concerns():
+    from plan.agents.core_planner_agent import CorePlannerAgent
+    decisions = [{'step_number': 1, 'decision_reason': 'scientific basis', 'evidence_sufficiency': 'sufficient'}]
+    context = CorePlannerAgent(lambda messages: '{}').context({
+        'current_plan': {'method_trace': {'tool_decisions': decisions}}})
+    assert context['current_plan']['method_trace']['tool_decisions'] == decisions

@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 
 from pydantic import ValidationError
 from openai import APIError
@@ -13,11 +14,25 @@ from plan.manifest import save_plan
 from plan.memory import Memory
 from plan.planner import Planner
 from plan.reviewer import review_loop
+from plan.schema import LightweightPlan, LightweightPlanStep
 from src.run_directories import create_run_directory
 
 
 class MetadataPathError(ValueError):
     """用户输入的 metadata 路径无法解析为单个 CSV 文件。"""
+
+
+def _lightweight_plan_payload(plan):
+    """Serialize the immutable A handoff without execution parameters or paths."""
+    steps = []
+    for step in plan.steps:
+        description = step.description or step.expected_output
+        purpose = step.expected_output or description
+        reason = description[len(purpose):].lstrip(" —") if description.startswith(purpose) else ""
+        steps.append(LightweightPlanStep(purpose=purpose, reason=reason,
+            tool_candidates=list(step.tools), depends_on=list(step.depends_on)))
+    return LightweightPlan(goal=plan.goal, constraints=list(plan.constraints), steps=steps,
+        figure_hints=list(plan.figure_hints))
 
 
 def _resolve_metadata_path(raw: str) -> str:
@@ -167,6 +182,13 @@ def main():
         print("盲测任务参考字段须留空；日常论文分析请使用expert语境。")
         return 2
     knowledge_resources = cfg.knowledge_context(analysis_context=analysis_context)
+    run_dir = create_run_directory(cfg.MOA_OUTPUTSPACE)
+    from plan.knowledge_service import prepare_run_knowledge
+    skill_index = prepare_run_knowledge(run_dir, [
+        os.path.join(os.path.dirname(__file__), 'skills'),
+        os.path.join(os.path.dirname(__file__), 'agent_c', 'skills'),
+    ], refs)
+    knowledge_resources['run_skill_index'] = str(run_dir / 'knowledge_index.json')
     knowledge_policy = knowledge_resources["knowledge_policy"]
     print(f"  通用知识索引: {knowledge_resources['curated_chroma_path']}")
     print(f"  来源核验清单: {knowledge_resources['source_review_manifest'] or 'unavailable'}")
@@ -180,6 +202,7 @@ def main():
                        knowledge_policy=knowledge_policy,
                        source_review_manifest=knowledge_resources["source_review_manifest"])
     kb.knowledge_context = knowledge_resources
+    kb.run_dir = Path(run_dir)
     _print_rag_status(kb)
     skills = kb.available_skills()
     if skills:
@@ -231,59 +254,9 @@ def main():
         print(f"  [D] 计划校验: 仍有 {n_failed} 个不可执行问题。")
     try:
         final, feedbacks = review_loop(planner, draft)
-        final = planner.reground(final, goal, data_desc, i_profile)
     except (RuntimeError, ValidationError, APIError) as exc:
         _report_planning_failure("计划复审", exc, planner, phase="review")
         return 2
-    # 分阶段契约必须在语义/MCP 编译后恢复：编译会重建计划字典，可选字段可能被丢弃。
-    staged_meta = {
-        "analysis_context": analysis_context,
-        "execution_strategy": final.execution_strategy,
-        "exploration_phase": final.exploration_phase,
-        "replanning_budget": final.replanning_budget,
-        "group_design_policy": final.group_design_policy,
-        "plan_version": final.plan_version,
-        "replan_records": list(final.replan_records),
-        "phases": [step.phase for step in final.steps],
-        "step_phases": {step.step_number: step.phase for step in final.steps},
-    }
-    try:
-        final_payload = validate_tools.compile_semantic_plan(json.loads(final.to_json()))
-        final_semantic_report = validate_tools.validate_plan(final_payload, data_profile=i_profile)
-        final_payload = validate_tools.to_mcp_plan(final_payload)
-        final_payload = validate_tools.compile_registered_plot_specs(final_payload)
-        final_payload = validate_tools.enrich_plan_contracts(final_payload)
-        final = type(final)(**final_payload)
-        final.analysis_context = analysis_context
-        final_tool_report = validate_tools.validate_mcp_plan(final_payload, data_profile=i_profile)
-    except (RuntimeError, ValidationError, validate_tools.UnsupportedToolParameterError) as exc:
-        _report_planning_failure("最终计划处理", exc, planner, phase="finalization")
-        return 2
-    if staged_meta["execution_strategy"]:
-        final.execution_strategy = staged_meta["execution_strategy"]
-        final.exploration_phase = staged_meta["exploration_phase"]
-        final.replanning_budget = staged_meta["replanning_budget"]
-        final.group_design_policy = staged_meta["group_design_policy"]
-        final.plan_version = staged_meta["plan_version"]
-        final.replan_records = staged_meta["replan_records"]
-        for index, step in enumerate(final.steps):
-            if step.phase:
-                continue
-            phase = staged_meta["step_phases"].get(step.step_number, "")
-            if not phase and index < len(staged_meta["phases"]):
-                phase = staged_meta["phases"][index]
-            if phase:
-                step.phase = phase
-    final_failures = [
-        item for item in [*final_semantic_report, *final_tool_report]
-        if item["status"] != "ok"
-    ]
-    if final_failures:
-        _report_planning_failure_details(
-            "最终计划校验", planner, phase="final_validation", origin="mcp_contract",
-            attempts=0, violations=final_failures, candidate=final_payload)
-        return 2
-
     # 记录会话(短期+长期偏好)
     mem.record_session(
         goal=goal,
@@ -291,7 +264,6 @@ def main():
         feedback="; ".join(feedbacks) if feedbacks else "",
         final=json.loads(final.to_json()),
     )
-    run_dir = create_run_directory(cfg.MOA_OUTPUTSPACE)
     with open(os.path.join(run_dir, "knowledge_policy.json"), "w", encoding="utf-8") as policy_file:
         json.dump({**knowledge_resources, "analysis_context": analysis_context,
                    "knowledge_policy": knowledge_policy, "memory_isolated": mem.isolated,
@@ -300,12 +272,38 @@ def main():
         json.dump(getattr(planner, "prompt_audit", []), audit_file, ensure_ascii=False, indent=2)
     with open(run_dir / "reference_processing_audit.json", "w", encoding="utf-8") as reference_file:
         json.dump(getattr(planner, "_reference_audit", []), reference_file, ensure_ascii=False, indent=2)
-    path = save_plan(final, str(run_dir))
+    path = str(run_dir / "plan_initial.json")
+    initial_plan = _lightweight_plan_payload(final)
+    with open(path, "w", encoding="utf-8") as plan_file:
+        json.dump(initial_plan.model_dump(mode="json"), plan_file, ensure_ascii=False, indent=2)
+    from agent_b.plan_facts import initialize_final_plan
+    initialize_final_plan(run_dir, initial_plan.model_dump(mode="json"))
+    with open(run_dir / "plan_initial.md", "w", encoding="utf-8") as plan_file:
+        plan_file.write(f"# {initial_plan.goal}\n\n")
+        if initial_plan.constraints:
+            plan_file.write("## 用户约束\n\n" + "\n".join(f"- {item}" for item in initial_plan.constraints) + "\n\n")
+        plan_file.write("## 分析路线\n\n")
+        for number, step in enumerate(initial_plan.steps, 1):
+            plan_file.write(f"{number}. {step.purpose}")
+            if step.reason:
+                plan_file.write(f"（{step.reason}）")
+            if step.tool_candidates:
+                plan_file.write(f"；候选工具：{', '.join(step.tool_candidates)}")
+            if step.depends_on:
+                plan_file.write(f"；依赖步骤：{', '.join(map(str, step.depends_on))}")
+            plan_file.write("\n")
+        if initial_plan.figure_hints:
+            plan_file.write("\n## 图表方向（供参考）\n\n")
+            plan_file.write("\n".join(
+                f"- {item.name}: {item.description}" for item in initial_plan.figure_hints) + "\n")
+    execution_plan_path = str(run_dir / "plan_execution.json")
+    with open(execution_plan_path, "w", encoding="utf-8") as plan_file:
+        json.dump(json.loads(final.to_json()), plan_file, ensure_ascii=False, indent=2)
     if os.environ.get("MOA_PLANS_DIR", "").strip():
         save_plan(final, cfg.PLANS_DIR)
     print(f"\n计划已保存: {path}")
 
-    act = ActAgent(final, plan_path=path, data_path=data_path, metadata_path=metadata_path,
+    act = ActAgent(final, plan_path=execution_plan_path, data_path=data_path, metadata_path=metadata_path,
                    data_description=data_desc,
                    outputspace=cfg.MOA_OUTPUTSPACE, run_output_dir=str(run_dir),
                    planner=planner, data_profile=i_profile)
@@ -334,7 +332,7 @@ def _finish_reporting(outcome, plan_path, metadata_path):
     print("\n[C] 开始生成图表与报告……", flush=True)
     try:
         report = run_agent_c(
-            plan=outcome.get("execution_plan_path") or plan_path,
+            plan=os.path.join(outcome["run_dir"], "plan_final.json"),
             results_dir=outcome["run_dir"],
             output_dir=os.path.join(outcome["run_dir"], "agent_c_output"),
             metadata_csv=metadata_path or None,

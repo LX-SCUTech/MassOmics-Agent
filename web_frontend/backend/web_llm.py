@@ -135,9 +135,9 @@ class WebLLMClient:
             or override.get("base_url")
             or (os.getenv("LLM_BASE_URL") or "").strip().rstrip("/")
         )
-        env_timeout = int(timeout if timeout is not None else os.getenv("LLM_TIMEOUT", "180"))
+        env_timeout = int(timeout if timeout is not None else os.getenv("LLM_TIMEOUT", "600"))
         # 规划/报告常超过 60s；过小会变成「调用 LLM 超时 / Request timed out」
-        self.timeout = max(env_timeout, 180) if timeout is None else env_timeout
+        self.timeout = env_timeout
         self.last_finish_reason: str | None = None
 
         if not all([self.model, resolved_key, resolved_base]):
@@ -213,6 +213,7 @@ class WebLLMClient:
         temperature: float,
         max_tokens: int,
         extra_body: dict | None = None,
+        response_format: dict | None = None,
     ) -> str:
         kwargs: dict = {
             "input": messages,
@@ -221,6 +222,8 @@ class WebLLMClient:
         }
         if extra_body:
             kwargs["extra_body"] = extra_body
+        if response_format is not None:
+            kwargs["response_format"] = response_format
         model = getattr(self, "_active_model", None)
         client = self.llm.bind(model=model) if model and hasattr(self.llm, "bind") else self.llm
         resp = client.invoke(**kwargs)
@@ -249,6 +252,7 @@ class WebLLMClient:
         return_metadata: bool = False,
         model: str | None = None,
         role: str | None = None,
+        response_format: dict | None = None,
     ) -> str | dict | None:
         """非流式调用，适合生成较长 JSON 计划，避免截断。"""
         try:
@@ -269,6 +273,7 @@ class WebLLMClient:
                     temperature=selected_temperature,
                     max_tokens=budget,
                     extra_body=role_options.get("request_options"),
+                    response_format=response_format,
                 )
             finally:
                 self._active_model = previous_model

@@ -274,7 +274,7 @@ MOA_PLANNING_MODEL = (os.environ.get("MOA_PLANNING_MODEL") or _env.get(
     or DEEPSEEK_MODEL)
 try:
     MOA_PLANNING_MAX_TOKENS = int(
-        os.environ.get("MOA_PLANNING_MAX_TOKENS") or _env.get("MOA_PLANNING_MAX_TOKENS") or "32768")
+        os.environ.get("MOA_PLANNING_MAX_TOKENS") or _env.get("MOA_PLANNING_MAX_TOKENS") or "65536")
 except ValueError as exc:
     raise ValueError("MOA_PLANNING_MAX_TOKENS must be a positive integer") from exc
 if MOA_PLANNING_MAX_TOKENS <= 0:
@@ -296,12 +296,14 @@ for _planning_options in MOA_PLANNING_REQUEST_OPTIONS_BY_MODEL.values():
                  or _planning_options["thinking_budget"] <= 0))):
         raise ValueError("invalid model-specific planning request options")
 _planning_roles = _planning_model_settings.get("roles", {})
-_PLANNING_ROLE_NAMES = ("knowledge", "core_planner", "scientific_reviewer", "visualization_report")
+_PLANNING_ROLE_NAMES = ("knowledge", "core_planner", "scientific_reviewer", "visualization_report",
+                       "single_step_decision")
 if not isinstance(_planning_roles, dict) or set(_planning_roles) - set(_PLANNING_ROLE_NAMES):
     raise ValueError("planning_model_config.json roles must contain only supported role names")
 _PLANNING_ROLE_ENV_SUFFIX = {
     "knowledge": "KNOWLEDGE", "core_planner": "CORE_PLANNER",
     "scientific_reviewer": "SCIENTIFIC_REVIEWER", "visualization_report": "VISUALIZATION_REPORT",
+    "single_step_decision": "SINGLE_STEP_DECISION",
 }
 
 
@@ -351,7 +353,7 @@ def planning_role_config(role: str) -> dict:
         return value.strip()
 
     max_tokens = setting("MAX_TOKENS", MOA_PLANNING_MAX_TOKENS, integer)
-    context_budget = setting("CONTEXT_BUDGET_CHARS", 120000, integer)
+    context_budget = setting("CONTEXT_BUDGET_CHARS", 524288, integer)
     temperature = setting("TEMPERATURE", TEMPERATURE if "TEMPERATURE" in globals() else 0.3, number)
     model = setting("MODEL", MOA_PLANNING_MODEL, model_name)
     if max_tokens <= 0 or context_budget <= 0 or not math.isfinite(temperature) or temperature < 0:
@@ -385,5 +387,5 @@ os.environ.setdefault("LLM_BASE_URL", DEEPSEEK_BASE_URL)
 os.environ.setdefault("LLM_MODEL_ID", DEEPSEEK_MODEL)
 os.environ.setdefault(
     "LLM_TIMEOUT",
-    os.environ.get("LLM_TIMEOUT") or _env.get("LLM_TIMEOUT") or "180",
+    os.environ.get("LLM_TIMEOUT") or _env.get("LLM_TIMEOUT") or "600",
 )

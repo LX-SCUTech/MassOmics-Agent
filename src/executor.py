@@ -27,6 +27,7 @@ import sys
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from agent_b.artifact_bridge import prepare_tool_args
@@ -62,6 +63,8 @@ _TOOLS_REQUIRING_METADATA = {
     "statistical_analysis_simca",
     "statistical_analysis_dl",
     "molecular_networking_fbmn",
+    "statistics_supervised_pls_da",
+    "statistics_supervised_opls_da",
 }
 
 # FR-2.3/3.6 输入路径参数键（与 plan_validation._INPUT_PATH_KEYS 对齐）
@@ -102,6 +105,8 @@ class RunConfig:
     isolate_steps: bool = False
     output_attempt: int = 1
     cancel_tool: CancelTool | None = None
+    successful_call_callback: Callable[[dict[str, Any]], None] | None = None
+    step_decision_callback: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
 
 @dataclass
@@ -109,7 +114,7 @@ class StageResult:
     """单个阶段的执行结果（成功 / 失败 / 跳过）。"""
 
     stage: str
-    status: str  # success / failed / skipped
+    status: str  # success / failed / skipped / route_changed
     tool_name: str | None = None
     task: str = ""
     output_dir: str | None = None
@@ -366,6 +371,26 @@ def _extract_all_tools(task: str, reg: dict[str, Any]) -> list[str]:
     ]
 
 
+def _stage_from_route_edit(raw_step: dict[str, Any], template: Stage) -> Stage:
+    candidates = list(raw_step.get("tool_candidates") or [])
+    tool_name = str(raw_step.get("selected_tool") or (candidates[0] if candidates else "")).strip()
+    if not tool_name:
+        raise ValueError("inserted B step requires a selected registered tool")
+    step_number = int(raw_step.get("step_number"))
+    params = raw_step.get("parameters") or {}
+    if not isinstance(params, dict):
+        raise ValueError("inserted B step parameters must be an object")
+    return Stage(
+        stage=f"Agent B recovery:{step_number}:{tool_name}", mode="standard",
+        task=f"Use {tool_name} for Agent B recovery step {step_number}",
+        parameters=dict(params), expected_output=str(raw_step.get("purpose") or ""),
+        tool=tool_name,
+        extra={"massomics_step_number": step_number, "massomics_tool": tool_name,
+               "module_method": tool_name.startswith(("ms_preprocessing_", "statistics_", "pre_statistics_")),
+               "_b_route_replay": False},
+    )
+
+
 # ---------------------------------------------------------------- 单阶段执行
 
 
@@ -397,7 +422,7 @@ async def _execute_stage(
             copy_acquisition_provenance(params.get("input_dir"), params.get("output_dir"))
     except Exception as exc:
         stats["failed"] = stats.get("failed", 0) + 1
-        return StageResult(
+        failed = StageResult(
             stage=st.stage,
             status="failed",
             tool_name=tool_name,
@@ -414,11 +439,70 @@ async def _execute_stage(
                 "errors": [f"输入准备失败: {exc}"],
             },
         )
+        if cfg.successful_call_callback is not None:
+            cfg.successful_call_callback({"step_number": st.extra.get("massomics_step_number"),
+                "status": "failed", "tool_name": tool_name,
+                "error": f"输入准备失败: {exc}", "effective_parameters": dict(st.parameters or {})})
+        return failed
 
     last_qc: dict[str, Any] | None = None
     attempts = 0
+    repeated_errors: dict[str, int] = {}
     while attempts < cfg.max_retries:
         attempts += 1
+        if cfg.step_decision_callback is not None and not st.extra.get("_b_route_replay"):
+            try:
+                decision = cfg.step_decision_callback({
+                    "stage": st.stage, "tool_name": tool_name, "parameters": dict(params),
+                    "step_number": st.extra.get("massomics_step_number"),
+                    "tool_candidates": list(st.extra.get("tool_candidates") or [tool_name]),
+                    "attempted_tool_names": list(st.extra.get("attempted_tool_names") or []),
+                    "resume_error": st.extra.get("resume_error", ""),
+                    "attempt": attempts, "last_result": last_qc,
+                    "repeated_error_hint": "相同错误已连续出现三次，请调整参数或方法。"
+                        if max(repeated_errors.values(), default=0) >= 3 else "",
+                })
+                action = str(decision.get("action") or "execute")
+                if action == "skip_scientific":
+                    reason = str(decision.get("reason") or "科学条件不满足")
+                    if cfg.successful_call_callback is not None:
+                        cfg.successful_call_callback({"step_number": st.extra.get("massomics_step_number"),
+                            "status": "scientific_infeasible", "tool_name": tool_name,
+                            "error": reason, "effective_parameters": params})
+                    return StageResult(stage=st.stage, status="skipped", tool_name=tool_name,
+                        task=st.task, skip_reason=reason)
+                if action in {"insert_step", "reorder_steps"}:
+                    return StageResult(stage=st.stage, status="route_changed", tool_name=tool_name,
+                        task=st.task, structured={"route_change": decision.get("route_change") or {}})
+                if action == "switch_tool":
+                    return StageResult(stage=st.stage, status="route_changed", tool_name=tool_name,
+                        task=st.task, structured={"route_change": decision.get("route_change") or {
+                            "action": action, "tool_name": decision.get("tool_name"),
+                            "parameters": decision.get("parameters") or {},
+                            "reason": decision.get("reason", "")}})
+                if action not in {"execute", "retry"}:
+                    raise ValueError(f"unsupported B step action at executor boundary: {action}")
+                overrides = decision.get("parameters") or {}
+                if not isinstance(overrides, dict):
+                    raise ValueError("B step decision parameters must be an object")
+                params.update(overrides)
+                requested_tool = str(decision.get("tool_name") or tool_name)
+                if requested_tool != tool_name:
+                    tool_name = requested_tool
+                    module_method = bool(st.extra.get("module_method")) or tool_name.startswith(("statistics_", "pre_statistics_"))
+                    params = _assemble_parameters(tool_name, params, reg, cfg.metadata_csv_path)
+                    params = prepare_tool_args(tool_name, params, run_output_dir=cfg.run_output_dir)
+                    params = prepare_module_outputs(tool_name, params, (reg.get(tool_name) or {}).get("params", {}))
+            except Exception as exc:
+                stats["failed"] = stats.get("failed", 0) + 1
+                failed = StageResult(stage=st.stage, status="failed", tool_name=tool_name,
+                    task=st.task, output_dir=vs.output_dir,
+                    issues=[f"单步决策失败: {exc}"])
+                if cfg.successful_call_callback is not None:
+                    cfg.successful_call_callback({"step_number": st.extra.get("massomics_step_number"),
+                        "status": "failed", "tool_name": tool_name,
+                        "error": f"单步决策失败: {exc}", "effective_parameters": params})
+                return failed
         try:
             actual_output = str(params.get("output_dir") or vs.output_dir or "")
             if actual_output and module_method:
@@ -497,6 +581,38 @@ async def _execute_stage(
                     if st.extra.get(key):
                         record[key] = str(st.extra[key])
                 stage_output_dirs.append(record)
+            if cfg.successful_call_callback is not None:
+                input_paths = [str(value) for key, value in params.items()
+                               if key in _INPUT_PATH_KEYS and isinstance(value, (str, os.PathLike))]
+                output_paths = [str(Path(actual_out).resolve())] if actual_out else []
+                created = structured.get("files_created") or []
+                if isinstance(created, (str, os.PathLike)):
+                    created = [created]
+                for value in created:
+                    if isinstance(value, dict):
+                        file_path = value.get("path")
+                        file_root = value.get("directory") or actual_out
+                        if file_path:
+                            candidate = Path(file_path)
+                            if not candidate.is_absolute() and file_root:
+                                candidate = Path(file_root) / candidate
+                            output_paths.append(str(candidate.resolve()))
+                        continue
+                    if not isinstance(value, (str, os.PathLike)):
+                        continue
+                    candidate = Path(value)
+                    if not candidate.is_absolute() and actual_out:
+                        candidate = Path(actual_out) / candidate
+                    output_paths.append(str(candidate.resolve()))
+                cfg.successful_call_callback({
+                    "step_number": st.extra.get("massomics_step_number"),
+                    "tool_name": tool_name,
+                    "method_identity": st.extra.get("massomics_tool") or tool_name,
+                    "effective_parameters": params,
+                    "input_paths": input_paths,
+                    "output_paths": list(dict.fromkeys(output_paths)),
+                    "metrics": dict(structured.get("metrics") or qc.get("metrics") or {}),
+                })
             stats["success"] = stats.get("success", 0) + 1
             return StageResult(
                 stage=st.stage,
@@ -514,6 +630,9 @@ async def _execute_stage(
             )
 
         # 失败 → 纯程序化修正（FR-4.4），LLM 不参与
+        error_fingerprint = json.dumps([tool_name, params, qc.get("issues"), structured.get("errors")],
+                                       sort_keys=True, ensure_ascii=False, default=str)
+        repeated_errors[error_fingerprint] = repeated_errors.get(error_fingerprint, 0) + 1
         # Keep the final attempt's outputs for diagnosis; there is no next
         # invocation whose outputs need a clean directory.
         if attempts >= cfg.max_retries:
@@ -526,10 +645,14 @@ async def _execute_stage(
             )
         params = fix["params"]
         if action == "no_fix":
-            break
+            if cfg.step_decision_callback is None:
+                break
+            # The deterministic retry layer has no safe parameter change. Let
+            # B observe this tool error on its next action instead of turning
+            # a recoverable engineering error into an immediate step failure.
 
     stats["failed"] = stats.get("failed", 0) + 1
-    return StageResult(
+    failed = StageResult(
         stage=st.stage,
         status="failed",
         tool_name=tool_name,
@@ -539,6 +662,12 @@ async def _execute_stage(
         qc=last_qc,
         structured=structured,
     )
+    if cfg.successful_call_callback is not None:
+        cfg.successful_call_callback({"step_number": st.extra.get("massomics_step_number"),
+            "status": "failed", "tool_name": tool_name,
+            "error": "; ".join(failed.issues) or "工具执行失败",
+            "effective_parameters": params})
+    return failed
 
 
 # ---------------------------------------------------------------- 主循环
@@ -857,6 +986,75 @@ async def _execute_with(
                                  trials=trial_results)
         else:
             stage_result = await _execute_stage(st, vs, cfg, reg, call_tool, stage_output_dirs, stats)
+        if stage_result.status == "route_changed":
+            change = (stage_result.structured or {}).get("route_change") or {}
+            inserted = change.get("inserted_step") if isinstance(change, dict) else None
+            if isinstance(inserted, dict):
+                try:
+                    replay = replace(st, extra={**st.extra, "_b_route_replay": True})
+                    plan_stages[stage_index + 1:stage_index + 1] = [
+                        _stage_from_route_edit(inserted, st), replay]
+                    stats["route_changes"] = stats.get("route_changes", 0) + 1
+                except (TypeError, ValueError) as exc:
+                    stats["failed"] = stats.get("failed", 0) + 1
+                    stage_result.status = "failed"
+                    stage_result.issues.append(f"B 路线变更无法执行: {exc}")
+            elif isinstance(change, dict) and change.get("action") == "switch_tool":
+                replacement = str(change.get("tool_name") or "").strip()
+                if not replacement:
+                    stage_result.status = "failed"
+                    stage_result.issues.append("B 路线变更缺少替换工具名")
+                    stats["failed"] = stats.get("failed", 0) + 1
+                    continue
+                target_info = reg.get(replacement)
+                if target_info is None:
+                    stage_result.status = "failed"
+                    stage_result.issues.append(f"B 选择的替代工具未注册: {replacement}")
+                    stats["failed"] = stats.get("failed", 0) + 1
+                    results.append(stage_result)
+                    continue
+                allowed = set((target_info.get("params") or {}).keys())
+                clean_parameters = {key: value for key, value in (st.parameters or {}).items()
+                                    if key in allowed}
+                requested_parameters = change.get("parameters") or {}
+                if isinstance(requested_parameters, dict):
+                    clean_parameters.update(requested_parameters)
+                step_number = st.extra.get("massomics_step_number")
+                stage_name = str(st.extra.get("massomics_stage") or st.stage.split(":", 1)[0])
+                switched_stage = f"{stage_name}:{step_number}:{replacement}" if step_number is not None else st.stage
+                attempted_tools = set(map(str, st.extra.get("attempted_tool_names") or []))
+                attempted_tools.update({str(st.tool or ""), replacement})
+                attempted_tools.discard("")
+                switched = replace(st, stage=switched_stage, tool=replacement,
+                                   task=f"Use {replacement} for {stage_name}",
+                                   parameters=clean_parameters,
+                                   extra={**st.extra, "massomics_tool": replacement,
+                                          "attempted_tool_names": sorted(attempted_tools),
+                                          "resume_error": str(change.get("reason") or ""),
+                                          "module_method": replacement.startswith(("ms_preprocessing_", "statistics_", "pre_statistics_")),
+                                          "_b_route_replay": False})
+                plan_stages.insert(stage_index + 1, switched)
+                stats["route_changes"] = stats.get("route_changes", 0) + 1
+            elif isinstance(change, dict) and change.get("action") == "reorder_steps":
+                order = [int(item) for item in (change.get("order") or [])]
+                pending = [st, *plan_stages[stage_index + 1:]]
+                by_number = {int(item.extra.get("massomics_step_number")): item
+                             for item in pending if item.extra.get("massomics_step_number") is not None}
+                movable = [number for number in order if number in by_number]
+                if movable:
+                    reordered = [replace(by_number[number],
+                                         extra={**by_number[number].extra, "_b_route_replay": True})
+                                 for number in movable]
+                    remainder = [item for item in pending if item not in reordered]
+                    plan_stages[stage_index + 1:] = reordered + remainder
+                stats["route_changes"] = stats.get("route_changes", 0) + 1
+            else:
+                stats["failed"] = stats.get("failed", 0) + 1
+                stage_result.status = "failed"
+                stage_result.issues.append("B 路线变更没有可执行操作")
+                results.append(stage_result)
+            continue
+
         results.append(stage_result)
 
         if isinstance(trial_meta, dict):
