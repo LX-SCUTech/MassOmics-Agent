@@ -79,6 +79,16 @@ def _metadata(path: str) -> tuple[list[str], list[str]]:
     return samples, labels
 
 
+def _metadata_roles(path: str) -> dict[str, str | None]:
+    from src.metadata_roles import resolve_metadata_roles
+
+    metadata = read_table(path)
+    roles, sample_column, _ = resolve_metadata_roles(metadata, [])
+    if roles is None:
+        raise ValueError("分组统计需要 metadata 明确声明 sample/qc/blank 角色")
+    return roles
+
+
 def _bound_source(source: str, manifest) -> tuple[Path, list[dict]]:
     if source.startswith(ARTIFACT_URI_PREFIX):
         if manifest is None:
@@ -100,6 +110,10 @@ def _bound_source(source: str, manifest) -> tuple[Path, list[dict]]:
     path = Path(source)
     from src.measurement_provenance import load_feature_views
     return path, load_feature_views(str(path if path.is_dir() else path.parent))
+
+
+class ViewSelectionError(ValueError):
+    """The selected scientific view can be corrected without changing input identity."""
 
 
 def materialize_module_input(binding: dict, parameters: dict, *, manifest=None, metadata_path="") -> dict:
@@ -125,11 +139,15 @@ def materialize_module_input(binding: dict, parameters: dict, *, manifest=None, 
     requested_view = params.get("view")
     if requested_view is None and params.get("linear_view") is True:
         requested_view = "linear"
+    if requested_view is None and binding.get("tool_name") in {
+        "statistics_univariate_two_group", "statistics_univariate_multi_group",
+    }:
+        requested_view = "linear"
     kind = {"linear": "preprocessing_linear", "scaled": "preprocessing_model"}.get(requested_view)
     if source.is_dir():
         candidates = [v for v in views if kind and v.get("kind") == kind]
         if len(candidates) != 1:
-            raise ValueError("矩阵目录需要唯一的显式 view；请绑定明确的输入 CSV")
+            raise ViewSelectionError("矩阵目录需要唯一的显式 view；请绑定明确的输入 CSV")
         selected = Path(candidates[0]["path"])
         if not selected.resolve().is_relative_to(source.resolve()):
             raise ValueError("生产者视图越过绑定输入目录")
@@ -141,8 +159,14 @@ def materialize_module_input(binding: dict, parameters: dict, *, manifest=None, 
         raise ValueError("输入文件对应多个生产者视图，无法确定身份")
     view = matching[0] if matching else {}
     if kind and view and view.get("kind") != kind:
-        raise ValueError("声明的 view 与生产者输入视图不一致")
-    frame, samples = normalize_feature_table(read_table(source), require_coordinates=False)
+        raise ViewSelectionError("声明的 view 与生产者输入视图不一致")
+    metadata_binding = None
+    if metadata_path:
+        metadata_binding = _metadata(metadata_path)
+    explicit_samples = metadata_binding[0] if metadata_binding else view.get("sample_ids")
+    frame, samples = normalize_feature_table(
+        read_table(source), require_coordinates=False, sample_names=explicit_samples,
+    )
     features = frame["feature_id"].astype(str).tolist()
     if "feature_namespace" in frame:
         namespaces = frame["feature_namespace"].dropna().astype(str).unique().tolist()
@@ -161,11 +185,26 @@ def materialize_module_input(binding: dict, parameters: dict, *, manifest=None, 
         raise ValueError("矩阵输入缺少显式 feature_namespace 或可信生产者声明")
     _same_or_set(params, "feature_ids", features)
     _same_or_set(params, "sample_ids", samples)
-    if metadata_path and (binding.get("requires_rows") or "rows" in params):
-        metadata_samples, labels = _metadata(metadata_path)
-        if set(metadata_samples) != set(samples):
+    if metadata_binding:
+        metadata_samples, labels = metadata_binding
+        from src.metadata_roles import resolve_metadata_roles
+
+        roles, _sample_column, _role_column = resolve_metadata_roles(read_table(metadata_path), [])
+        roles = roles or {}
+        nonblank_metadata = {sample for sample in metadata_samples if roles.get(sample) != "blank"}
+        nonblank_samples = {sample for sample in samples if roles.get(sample) != "blank"}
+        if nonblank_metadata != nonblank_samples or not set(samples).issubset(set(metadata_samples)):
             raise ValueError("metadata 与矩阵的样本集合不一致")
         by_sample = dict(zip(metadata_samples, labels))
+        if binding.get("tool_name") in {"statistics_univariate_two_group", "statistics_univariate_multi_group"}:
+            if not roles:
+                roles = _metadata_roles(metadata_path)
+            selected = [sample for sample in samples if roles.get(sample) == "sample"]
+            if not selected:
+                raise ValueError("分组统计在排除 QC/blank 后没有生物样本")
+            frame = frame[[*([c for c in frame.columns if c not in samples]), *selected]]
+            samples = selected
+            params["sample_ids"] = list(samples)
         labels = [by_sample[sample] for sample in samples]
         if binding.get("requires_rows") or "rows" in params:
             _same_or_set(params, "rows", labels)

@@ -660,6 +660,48 @@ def test_qc_not_covering_injection_ends_blocks_step3(tmp_path, monkeypatch):
     assert audit["qc_injection_max"] < audit["injection_max"]
 
 
+def test_qc_blank_injection_outside_biological_range_does_not_block(tmp_path, monkeypatch):
+    source, metadata = build_feature_table(tmp_path)
+    install_faked_modules(monkeypatch)
+    install_shared(monkeypatch)
+    meta = pd.read_csv(metadata)
+    meta.loc[meta["Sample"] == "B1", "InjectionOrder"] = -10.0
+    meta.to_csv(metadata, index=False)
+
+    result = run_qc_pipeline(str(source), str(allocate_run(tmp_path)), metadata_csv=str(metadata),
+                             contrast_id="A_vs_B")
+
+    assert result["status"] == "success"
+    assert result["steps"][2]["audit"]["injection_min"] == 1.0
+    assert result["steps"][2]["audit"]["injection_max"] == 9.0
+    output = Path(result["output_dir"]) / "pre_statistics"
+    for name in ("feature_table_linear.csv", "feature_table_model.csv", "feature_table_pre_imputation.csv"):
+        assert "B1" not in pd.read_csv(output / name).columns
+
+
+def test_general_preprocessing_runs_without_qc_injection_or_batch(tmp_path, monkeypatch):
+    from src.tools.pre_statistics.general_pipeline import run_general_pipeline
+
+    source, metadata = build_feature_table(tmp_path, values=BASE[:, :6], samples=SAMPLES)
+    install_faked_modules(monkeypatch)
+    install_shared(monkeypatch)
+    meta = pd.read_csv(metadata).drop(columns="InjectionOrder")
+    meta.to_csv(metadata, index=False)
+
+    result = run_general_pipeline(str(source), str(allocate_run(tmp_path)), metadata_csv=str(metadata),
+                                  contrast_id="A_vs_B")
+
+    assert result["status"] == "success"
+    assert result["preprocessing_leakage"] == "no_drift_or_batch_correction"
+    assert result["steps"][2]["method"] == "none_declared"
+    assert result["steps"][2]["audit"]["correction_applied"] is False
+    assert (Path(result["output_dir"]) / "pre_statistics" / "feature_table_linear.csv").is_file()
+    assert (Path(result["output_dir"]) / "pre_statistics" / "feature_table_model.csv").is_file()
+    for view in result["feature_views"]:
+        assert "batch_ratio" not in view.get("transform_history", [])
+        assert "qc_rlsc" not in view.get("transform_history", [])
+
+
 def test_fewer_than_three_qc_blocks_step3(tmp_path, monkeypatch):
     source, metadata = build_feature_table(tmp_path)
     install_faked_modules(monkeypatch)

@@ -1181,7 +1181,8 @@ def finite_input_issues(steps: Any, diagnostic: Mapping[str, Any], *,
     def handles_missing_input(entry, parameters):
         names = set(entry.get("mcp_tools") or [])
         # Current 02 recipes always run KNN before publishing any consumer view.
-        if names & {"pre_statistics_qc_pipeline", "pre_statistics_batch_pipeline"}:
+        if names & {"pre_statistics_qc_pipeline", "pre_statistics_batch_pipeline",
+                    "pre_statistics_general_pipeline"}:
             return True
         if "preprocess_feature_matrix" in names:
             return parameters.get("imputation_method") == "min_fraction"

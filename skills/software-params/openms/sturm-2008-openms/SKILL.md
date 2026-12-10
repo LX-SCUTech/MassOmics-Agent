@@ -3,6 +3,9 @@ name: sturm-2008-openms
 description: >
   从 Sturm 2008 OpenMS 论文提取的平台与 PeakPickerCWT 用法。当提到 OpenMS、
   openms、TOPP、PeakPickerCWT、FeatureFinder 时触发。参数只来自这一篇论文。
+kind: tool_documentation
+tools:
+  - ms_preprocessing_openms
 metadata:
   source_type: tool_reference
   method_relation: direct_method

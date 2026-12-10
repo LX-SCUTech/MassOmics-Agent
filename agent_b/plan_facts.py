@@ -7,6 +7,17 @@ from pathlib import Path
 from typing import Any
 
 
+def _public_parameters(parameters: dict[str, Any] | None) -> dict[str, Any]:
+    """Keep execution facts useful without persisting materialized measurement arrays."""
+    values = dict(parameters or {})
+    for name in ("table", "data", "candidates"):
+        values.pop(name, None)
+    for name, value in list(values.items()):
+        if name in {"rows", "feature_ids", "sample_ids"} and isinstance(value, list) and len(value) > 500:
+            values.pop(name)
+    return values
+
+
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -46,13 +57,14 @@ def record_successful_step(run_dir: str | Path, step_number: int,
         raise ValueError(f"plan_final has no step {step_number}")
     receipt = {"tool_name": str(facts.get("tool_name") or ""),
                "method_identity": str(facts.get("method_identity") or facts.get("tool_name") or ""),
-               "effective_parameters": dict(facts.get("effective_parameters") or {}),
+               "effective_parameters": _public_parameters(facts.get("effective_parameters")),
                "input_paths": list(facts.get("input_paths") or []),
                "output_paths": list(facts.get("output_paths") or []),
                "metrics": dict(facts.get("metrics") or {})}
     if not receipt["tool_name"]:
         raise ValueError("successful execution facts require the actual tool name")
     step["execution"] = {"status": "success", **receipt}
+    step["selected_tool"] = receipt["tool_name"]
     step.setdefault("execution_history", []).append(receipt)
     if receipt["tool_name"] not in step["tool_candidates"]:
         step["route_change"] = {"tool_name": receipt["tool_name"],
@@ -63,7 +75,7 @@ def record_successful_step(run_dir: str | Path, step_number: int,
 
 def record_step_failure(run_dir: str | Path, step_number: int, *, error: str,
                         tool_name: str = "", parameters: dict[str, Any] | None = None,
-                        scientific: bool = False) -> dict[str, Any]:
+                        scientific: bool = False, tool_invoked: bool = False) -> dict[str, Any]:
     """Persist an observed failure without inventing a successful result."""
     path = Path(run_dir) / "plan_final.json"
     plan = json.loads(path.read_text(encoding="utf-8"))
@@ -75,7 +87,8 @@ def record_step_failure(run_dir: str | Path, step_number: int, *, error: str,
         raise ValueError("failure requires an error summary")
     receipt = {"status": "scientific_infeasible" if scientific else "failed",
                "tool_name": str(tool_name or ""), "error": message,
-               "effective_parameters": dict(parameters or {})}
+               "effective_parameters": _public_parameters(parameters)}
+    receipt["tool_invoked"] = bool(tool_invoked)
     step["execution"] = {**receipt}
     step.setdefault("execution_history", []).append(receipt)
     _atomic_json(path, plan)

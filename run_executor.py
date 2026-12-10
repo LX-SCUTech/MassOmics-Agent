@@ -72,6 +72,17 @@ def _json_compatible(value):
     return value
 
 
+def _without_inline_matrices(value):
+    """Keep plan snapshots and model state free of full matrix payloads."""
+    if isinstance(value, list):
+        return [_without_inline_matrices(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _without_inline_matrices(item) for key, item in value.items()
+                if not (key in {"table", "matrix"} and isinstance(item, dict)
+                        and {"columns", "rows"} <= set(item))}
+    return value
+
+
 def _select_run_directory(output_root: str | Path, plan_path: str | Path,
                           run_output_dir: str | Path = "") -> Path:
     """Reuse the A run directory when executing its saved plan in a later process."""
@@ -98,7 +109,7 @@ def _select_resume_plan(run_dir: str | Path, requested_plan: str | Path) -> tupl
     """
     root = Path(run_dir)
     requested = Path(requested_plan).expanduser().resolve()
-    if requested.name in {"plan_initial.json", "plan_final.json"}:
+    if requested.name in {"plan_initial.json", "plan_final.json", "plan_execution.json"}:
         execution = root / "plan_execution.json"
         if execution.is_file():
             return execution, True
@@ -112,22 +123,66 @@ def _apply_final_plan_routes(document: dict[str, Any], run_dir: str | Path) -> t
         return document, set()
     final = json.loads(final_path.read_text(encoding="utf-8"))
     by_number = {int(step.get("step_number", 0)): step for step in final.get("steps", [])}
+    original_steps = {int(step.get("step_number", index)): step
+                      for index, step in enumerate(document.get("steps", []), 1)}
+    restored = []
+    for number, fact in by_number.items():
+        step = original_steps.get(number)
+        if step is None:
+            from src.tool_catalog import CATALOG_ENTRIES
+
+            candidate = fact.get("selected_tool") or next(iter(fact.get("tool_candidates") or []), "")
+            entry = next((item for item in CATALOG_ENTRIES if candidate in item.get("mcp_tools", [])
+                          or candidate == item.get("keyword")), {})
+            step = {"step_number": number, "stage": str(fact.get("stage") or entry.get("stage") or "statistical_analysis"),
+                    "description": fact.get("purpose", ""),
+                    "tools": list(fact.get("tool_candidates") or []), "mode": "sequential",
+                    "depends_on": list(fact.get("depends_on") or []),
+                    "tool_parameters": {}}
+            if candidate and fact.get("parameters"):
+                step["tool_parameters"] = {candidate: dict(fact["parameters"])}
+        restored.append(step)
+    restored.extend(step for number, step in original_steps.items() if number not in by_number)
+    document["steps"] = restored
     completed: set[int] = set()
     for index, step in enumerate(document.get("steps", []), 1):
         number = int(step.get("step_number", index))
         fact = by_number.get(number) or {}
-        selected = str(fact.get("selected_tool") or "").strip()
+        execution_fact = fact.get("execution") or {}
+        selected = str((execution_fact.get("tool_name") if execution_fact.get("status") == "success" else "")
+                       or fact.get("selected_tool")
+                       or next(iter(fact.get("tool_candidates") or step.get("tools") or []), "")).strip()
         if selected:
+            step["selected_tool"] = selected
             step["tools"] = [selected]
             step["mode"] = "sequential"
-        route_attempts = [str(item.get("tool_name") or "") for item in fact.get("route_changes", [])
-                          if item.get("action") == "switch_tool"]
+            from src.module_handoff import MATRIX_DERIVED_PARAMETERS, executor_owned_parameters
+            from src.tool_catalog import CATALOG_ENTRIES
+            from src.tool_registry import get_tool_registry
+
+            entry = next((item for item in CATALOG_ENTRIES if selected in item.get("mcp_tools", [])), None)
+            effective = dict((execution_fact.get("effective_parameters")
+                              if execution_fact.get("tool_name") == selected else None)
+                             or fact.get("parameters") or {})
+            if entry and effective:
+                protected = executor_owned_parameters(entry, get_tool_registry().get(selected, {}), effective)
+                protected.update(MATRIX_DERIVED_PARAMETERS)
+                primary = entry.get("primary_input", {}).get("parameter")
+                if isinstance(effective.get(primary), str) and effective[primary]:
+                    step["input_filename"] = effective[primary]
+                scientific = {key: value for key, value in effective.items() if key not in protected}
+                if isinstance(scientific.get("parameters"), dict):
+                    scientific["parameters"] = {key: value for key, value in scientific["parameters"].items()
+                                                if key not in protected}
+                step["tool_parameters"] = {selected: scientific}
         failed_attempts = [str(item.get("tool_name") or "") for item in fact.get("execution_history", [])
-                           if item.get("status") == "failed"]
-        attempted = list(dict.fromkeys([*route_attempts, *failed_attempts]))
+                           if item.get("status") == "failed" and item.get("tool_invoked", False)]
+        attempted = list(dict.fromkeys(failed_attempts))
         attempted = [tool for tool in attempted if tool != selected]
         if attempted:
             step["attempted_tool_names"] = attempted
+        else:
+            step.pop("attempted_tool_names", None)
         if (fact.get("execution") or {}).get("status") in {"failed", "skipped"}:
             history = fact.get("execution_history") or []
             prior_error = next((str(item.get("error") or item.get("skip_reason") or "")
@@ -174,7 +229,7 @@ def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str
 def _save_plan(run_dir: str, stages) -> str:
     path = os.path.join(run_dir, "analysis_plan.json")
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(_json_compatible(stages), f, ensure_ascii=False, indent=1)
+        json.dump(_without_inline_matrices(_json_compatible(stages)), f, ensure_ascii=False, indent=1)
     return path
 
 
@@ -200,7 +255,33 @@ def _phase_slug(phase_id: str) -> str:
     return slug or "phase"
 
 
-def _build_step_decision_callback(run_dir: str, *, enabled: bool):
+def _decision_probe_path(path: str, parameter: str, view: str, artifact_manifest=None) -> str:
+    """Resolve only the published table path needed for bounded B inspection."""
+    from src.artifact_manifest import ARTIFACT_URI_PREFIX
+
+    if not path.startswith(ARTIFACT_URI_PREFIX) or artifact_manifest is None:
+        return path
+    logical_name = path[len(ARTIFACT_URI_PREFIX):]
+    record = getattr(artifact_manifest, "_records", {}).get(logical_name)
+    if record is None:
+        return ""
+    if parameter == "table":
+        wanted = "preprocessing_model" if view in {"scaled", "model"} else "preprocessing_linear"
+        matches = [item.get("path", "") for item in record.feature_views
+                   if item.get("kind") == wanted and item.get("path")]
+        if len(matches) == 1:
+            return str(matches[0])
+        if matches:
+            return ""
+    try:
+        return artifact_manifest.resolve(path, parameter or "input_dir")
+    except (OSError, ValueError, TypeError):
+        return ""
+
+
+def _build_step_decision_callback(run_dir: str, *, enabled: bool,
+                                  goal: str = "", constraints: list[str] | None = None,
+                                  artifact_manifest=None):
     if not enabled:
         return None
     import config as cfg
@@ -233,14 +314,34 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool):
         attempted = set(map(str, context.get("attempted_tool_names") or []))
         candidate_names = [str(name) for name in context.get("tool_candidates") or []
                            if str(name) != tool and str(name) not in attempted]
-        state = {"goal": "Execute the current analysis step against observed data",
+        raw_parameters = dict(context.get("parameters") or {})
+        for field in ("table", "data", "candidates", "feature_ids", "sample_ids"):
+            raw_parameters.pop(field, None)
+        from src.module_handoff import executor_owned_parameters
+        from src.tool_catalog import CATALOG_ENTRIES
+        selected_entry = next((entry for entry in CATALOG_ENTRIES
+                               if tool in entry.get("mcp_tools", [])), None)
+        managed_parameters = (executor_owned_parameters(selected_entry, info, raw_parameters)
+                              if selected_entry else {"output_dir", "metadata_csv"})
+        if selected_entry and selected_entry.get("primary_input", {}).get("parameter") == "table":
+            from src.module_handoff import MATRIX_DERIVED_PARAMETERS
+
+            managed_parameters.update(MATRIX_DERIVED_PARAMETERS)
+        state = {"goal": str(context.get("goal") or goal or "Execute the current analysis step"),
+            "executor_owned_parameters": sorted(managed_parameters),
+            "constraints": list(context.get("constraints") or constraints or []),
             "step": {"stage": context.get("stage"), "tool_name": tool,
+                     "description": context.get("description", ""),
+                     "expected_output": context.get("expected_output", ""),
                      "attempt": context.get("attempt")},
-            "available_tool_candidates": candidate_names,
+            "selected_tool": tool,
+            "alternative_tools": candidate_names,
             "attempted_tool_names": sorted(attempted),
-            "route_context": {"available_tool_candidates": candidate_names,
+            "route_context": {"selected_tool": tool, "alternative_tools": candidate_names,
                               "attempted_tool_names": sorted(attempted)},
-            "current_parameters": context.get("parameters", {}),
+            "current_parameters": raw_parameters,
+            "data_probe_path": context.get("data_probe_path", ""),
+            "data_probe_parameter": context.get("data_probe_parameter", ""),
             "data_facts": {}, "tool_contract": {"name": tool,
                 "description": info.get("description", ""), "parameters": info.get("params", {}),
                 "defaults": info.get("defaults", {})}, "tool_manual": [],
@@ -250,16 +351,68 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool):
             "repeated_error_hint": context.get("repeated_error_hint", "")}
         for _ in range(20):
             action = agent.decide(state)
+            with Path(run_dir, "b_model_actions.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"step_number": context.get("step_number"),
+                    "action": _without_inline_matrices(action.model_dump(mode="json")),
+                    "last_result": state.get("last_result"),
+                    "data_facts_status": state.get("data_facts", {}).get("status")},
+                    ensure_ascii=False, default=str) + "\n")
             if action.action == "inspect_data":
-                state["data_facts"] = probe_table(str(action.parameters.get("path") or ""))
+                requested_path = next((action.parameters.get(key) for key in
+                    ("path", "input_dir", "metadata_csv") if action.parameters.get(key)), None)
+                probe_path = _decision_probe_path(
+                    str(requested_path or state.get("data_probe_path") or ""),
+                    str(state.get("data_probe_parameter") or ""),
+                    str(raw_parameters.get("view") or ""), artifact_manifest,
+                )
+                state["data_facts"] = probe_table(probe_path)
                 continue
             if action.action == "read_tool_manual":
                 requested_tool = action.tool_name or tool
                 state["tool_manual"] = load_skill_for_tool(run_dir, requested_tool)
                 continue
             if action.action in {"execute", "retry", "switch_tool"}:
+                requested_tool = action.tool_name or tool
+                if action.action in {"execute", "retry"} and requested_tool != tool:
+                    state["last_result"] = {"issues": ["更换工具必须使用 switch_tool 动作"]}
+                    continue
+                requested_info = registry.get(requested_tool) or {}
+                from src.module_handoff import executor_owned_parameters
+                from src.tool_catalog import CATALOG_ENTRIES
+                entry = next((item for item in CATALOG_ENTRIES
+                              if requested_tool in item.get("mcp_tools", [])), None)
+                supplied = action.parameters or {}
+                if not isinstance(supplied, dict):
+                    state["last_result"] = {"issues": ["parameters 必须是对象"]}
+                    continue
+                protected = (executor_owned_parameters(entry, requested_info, raw_parameters)
+                             if entry else {"output_dir", "metadata_csv"})
+                if entry and entry.get("primary_input", {}).get("parameter") == "table":
+                    from src.module_handoff import MATRIX_DERIVED_PARAMETERS
+
+                    protected.update(MATRIX_DERIVED_PARAMETERS)
+                conflicts = sorted(name for name in protected & supplied.keys()
+                                   if name not in raw_parameters or supplied[name] != raw_parameters[name])
+                unknown = sorted(set(supplied) - set(requested_info.get("params", {})) - protected)
+                if conflicts or unknown:
+                    state["last_result"] = {"issues": [
+                        *(f"执行器托管参数不能修改: {conflicts}" for _ in [0] if conflicts),
+                        *(f"工具参数不在当前接口中: {unknown}" for _ in [0] if unknown)]}
+                    continue
+                from plan.param_domains import check_value_type
+                invalid = []
+                for name, value in supplied.items():
+                    error = check_value_type((requested_info.get("params") or {}).get(name),
+                                             value, param=name)
+                    enum = (requested_info.get("params") or {}).get(name, {}).get("enum")
+                    if error:
+                        invalid.append(error)
+                    elif enum and value not in enum:
+                        invalid.append(f"{name} must be one of {enum}; got {value!r}")
+                if invalid:
+                    state["last_result"] = {"issues": invalid}
+                    continue
                 if action.action == "switch_tool":
-                    requested_tool = action.tool_name or tool
                     if requested_tool not in candidate_names:
                         state["last_result"] = {"issues": [
                             f"Cannot switch to {requested_tool}; choose an available, untried tool: {candidate_names}"]}
@@ -267,6 +420,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool):
                     plan = apply_action(run_dir, {"action": action.action,
                                                   "step_number": context.get("step_number"),
                                                   "tool_name": requested_tool,
+                                                  "parameters": action.parameters,
                                                   "reason": action.reason})
                     return {"action": action.action, "tool_name": requested_tool,
                             "parameters": action.parameters, "reason": action.reason,
@@ -275,7 +429,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool):
                                              "tool_name": requested_tool,
                                              "parameters": action.parameters,
                                              "reason": action.reason}}
-                return {"action": action.action, "tool_name": action.tool_name or tool,
+                return {"action": action.action, "tool_name": tool,
                         "parameters": action.parameters, "reason": action.reason}
             if action.action == "skip_scientific":
                 apply_action(run_dir, {"action": action.action,
@@ -539,6 +693,22 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
             stages = adapt_massomics_plan(
                 source_document, data_path=args.data, metadata_path=args.metadata
             )
+            source_steps = {int(item.get("step_number", index)): item
+                            for index, item in enumerate(source_document.get("steps") or [], 1)}
+            for stage in stages:
+                number = stage.extra.get("massomics_step_number")
+                source_step = source_steps.get(int(number)) if number is not None else None
+                stage.extra.update({
+                    "plan_goal": str(source_document.get("goal") or ""),
+                    "plan_constraints": list(source_document.get("constraints") or []),
+                    "step_description": str((source_step or {}).get("description") or
+                                             (source_step or {}).get("purpose") or stage.task or ""),
+                    "data_probe_path": str((stage.extra.get("module_input_binding") or {}).get("source") or
+                                            stage.parameters.get("input_dir") or
+                                            stage.parameters.get("metadata_csv") or args.metadata or ""),
+                    "data_probe_parameter": str((stage.extra.get("module_input_binding") or {}).get("parameter") or
+                                                 "input_dir"),
+                })
             if completed_steps and resume_final is not None:
                 manifest = artifact_manifest or ArtifactManifest()
                 stages = _prime_completed_artifacts(stages, completed_steps, resume_final, manifest)
@@ -601,9 +771,11 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
                         error=str(facts.get("error") or facts.get("status")),
                         tool_name=str(facts.get("tool_name") or ""),
                         parameters=facts.get("effective_parameters") or {},
+                        tool_invoked=bool(facts.get("tool_invoked")),
                         scientific=facts.get("status") == "scientific_infeasible")
 
-        plan_copy = _save_json(os.path.join(run_dir, "analysis_plan.json"), source_document)
+        plan_copy = _save_json(os.path.join(run_dir, "analysis_plan.json"),
+                               _without_inline_matrices(source_document))
         adapted_copy = _save_json(os.path.join(run_dir, "adapted_plan.json"), stages)
     else:
         plan_copy = _save_plan(run_dir, stages)
@@ -621,7 +793,12 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
     # previously published artifacts resolvable instead of resetting each phase.
     manifest = artifact_manifest if artifact_manifest is not None else (
         ArtifactManifest() if massomics_plan else None)
-    step_decision_callback = _build_step_decision_callback(run_dir, enabled=massomics_plan)
+    step_decision_callback = _build_step_decision_callback(
+        run_dir, enabled=massomics_plan,
+        goal=str(source_document.get("goal") or args.goal) if isinstance(source_document, dict) else args.goal,
+        constraints=list(source_document.get("constraints") or []) if isinstance(source_document, dict) else [],
+        artifact_manifest=manifest,
+    )
     cfg = RunConfig(
         run_output_dir=run_dir,
         metadata_csv_path=args.metadata,
@@ -669,8 +846,19 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
                     step_number = getattr(stage, "extra", {}).get("massomics_step_number")
                     break
             if step_number is None:
+                # Route edits create new stage labels while retaining the
+                # MassOmics step number in the `stage:number:tool` form.
+                match = re.search(r":(\d+):[^:]+$", str(result.stage or ""))
+                if match:
+                    step_number = int(match.group(1))
+            if step_number is None:
                 continue
             if result.status == "failed":
+                current = json.loads(Path(run_dir, "plan_final.json").read_text(encoding="utf-8"))
+                final_step = next((item for item in current.get("steps", [])
+                                   if item.get("step_number") == int(step_number)), {})
+                if final_step.get("execution", {}).get("status") in {"success", "failed", "scientific_infeasible"}:
+                    continue
                 issues = list(result.issues or [])
                 errors = (result.structured or {}).get("errors", []) if isinstance(result.structured, dict) else []
                 message = "; ".join(str(item) for item in (issues + list(errors)) if str(item).strip()) or "执行失败"

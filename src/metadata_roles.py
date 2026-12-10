@@ -119,7 +119,8 @@ def validate_batch_preprocessing_metadata(metadata, parameters):
     indexed = metadata.copy()
     indexed[sample_column] = indexed[sample_column].map(sample_name)
     indexed = indexed.set_index(sample_column)
-    samples = list(indexed.index)
+    samples = [sample for sample in indexed.index if roles.get(sample) != "blank"]
+    indexed = indexed.loc[samples]
     context = {"group_column": None, **deepcopy(parameters), "samples": samples,
                "role_by_col": roles, "effective_parameters": {}}
     result = prepare_batch_recipe(context, None, samples, indexed, roles)

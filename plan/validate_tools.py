@@ -480,7 +480,9 @@ def _compact(value: Any) -> str:
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", str(value or "").casefold())
 
 
-_FIXED_PRE_STATISTICS_RECIPES = {"prestatisticsqcpipeline", "prestatisticsbatchpipeline"}
+_FIXED_PRE_STATISTICS_RECIPES = {
+    "prestatisticsqcpipeline", "prestatisticsbatchpipeline", "prestatisticsgeneralpipeline",
+}
 
 
 def _canonical_stage(stage: Any) -> str:
@@ -1118,7 +1120,7 @@ def _normalize_simca_capacity(parameters: dict[str, Any]) -> None:
 
 
 def _uses_fixed_pre_statistics_recipe(step: dict[str, Any]) -> bool:
-    """Detect the two fixed 02 recipes, whose fields are their own contracts.
+    """Detect fixed 02 recipes, whose fields are their own contracts.
 
     Their PCA text names a recipe stage, not a PCA capacity choice: inserting
     an unsupported ``ncomp_pca`` here would be stripped again downstream and
@@ -2074,7 +2076,9 @@ def _metadata_role_errors(plan: dict, data_profile: dict[str, Any] | None) -> li
     for step in plan.get("steps", []):
         for tool in step.get("tools", []):
             entry = type_repair.find_entry(step.get("stage", ""), tool)
-            if not entry or entry.get("keyword") not in {"kNN", "pre_statistics_qc_pipeline", "pre_statistics_batch_pipeline"}:
+            if not entry or entry.get("keyword") not in {"kNN", "pre_statistics_qc_pipeline",
+                                                          "pre_statistics_batch_pipeline",
+                                                          "pre_statistics_general_pipeline"}:
                 continue
             parameters = type_repair.step_params(step, entry)
             path = parameters.get("metadata_csv") or source
@@ -2082,7 +2086,9 @@ def _metadata_role_errors(plan: dict, data_profile: dict[str, Any] | None) -> li
                 continue
             try:
                 role_parameters = ({**parameters, "neighbor_scope": "sample_only"}
-                                   if entry.get("keyword") == "pre_statistics_qc_pipeline" else parameters)
+                                   if entry.get("keyword") in {"pre_statistics_qc_pipeline",
+                                                               "pre_statistics_general_pipeline"}
+                                   else parameters)
                 metadata = read_table(path)
                 if entry.get("keyword") == "pre_statistics_batch_pipeline":
                     validate_batch_preprocessing_metadata(metadata, parameters)
@@ -2168,7 +2174,8 @@ def _presence_count_claim_errors(step: dict, data_profile: dict | None) -> list[
         entry = type_repair.find_entry(step.get('stage', ''), tool)
         if not entry or not isinstance(values, dict):
             continue
-        if not ({'preprocess_feature_matrix', 'pre_statistics_qc_pipeline', 'pre_statistics_batch_pipeline'}
+        if not ({'preprocess_feature_matrix', 'pre_statistics_qc_pipeline', 'pre_statistics_batch_pipeline',
+                 'pre_statistics_general_pipeline'}
                 & set(entry.get('mcp_tools', []))) or not values.get('presence_filter', True):
             continue
         facts = feature_presence_facts(values, data_profile)
@@ -3026,9 +3033,11 @@ def _scientific_operation_errors(plan: dict) -> list[dict]:
     from src.tools.pre_statistics._pipeline import STEP_METHODS
     from src.tools.pre_statistics.qc_pipeline import RECIPE as QC_RECIPE
     from src.tools.pre_statistics.batch_pipeline import RECIPE as BATCH_RECIPE
+    from src.tools.pre_statistics.general_pipeline import RECIPE as GENERAL_RECIPE
 
     recipes = {"pre_statistics_qc_pipeline": QC_RECIPE,
-               "pre_statistics_batch_pipeline": BATCH_RECIPE}
+               "pre_statistics_batch_pipeline": BATCH_RECIPE,
+               "pre_statistics_general_pipeline": GENERAL_RECIPE}
     fixed_methods = [STEP_METHODS[recipes[n]] for _, _, n, p in bound
                      if n in recipes and p.get("recipe") == recipes[n]]
     operations = {

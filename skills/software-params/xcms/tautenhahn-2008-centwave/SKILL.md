@@ -4,6 +4,9 @@ description: >
   从 Tautenhahn 2008 centWave 论文提取的 XCMS 峰检测参数。当提到 XCMS、xcms、
   centWave、ppm、peakwidth、snthresh、prefilter、SNRThr、wmin、wmax 时触发。
   参数只来自这一篇论文。
+kind: tool_documentation
+tools:
+  - ms_preprocessing_xcms
 metadata:
   source_type: tool_reference
   method_relation: direct_method

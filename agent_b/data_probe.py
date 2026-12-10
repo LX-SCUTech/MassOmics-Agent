@@ -8,7 +8,10 @@ from typing import Any
 
 
 def probe_table(path: str | Path, *, sample_rows: int = 5000, head_rows: int = 5) -> dict[str, Any]:
-    source = Path(path).expanduser().resolve()
+    requested = str(path or "").strip()
+    if not requested:
+        return {"status": "missing_input", "reason": "inspect_data requires path, input_dir, or metadata_csv"}
+    source = Path(requested).expanduser().resolve()
     if source.is_dir():
         candidates = sorted(source.glob("*.csv")) + sorted(source.glob("*.tsv"))
         if len(candidates) != 1:

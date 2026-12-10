@@ -4,6 +4,9 @@ description: >
   从 Hulstaert 2020 ThermoRawFileParser 论文提取的 RAW→mzML/MGF 转换与 Thermo API 峰检测。
   当提到 ThermoRawFileParser、Thermo RAW conversion、native peak picking 时触发。
   参数只来自这一篇论文；缺的标 not_reported，禁止用 MCP 默认值填表。
+kind: tool_documentation
+tools:
+  - convert_raw_to_mzml_ThermoRawFileParser
 metadata:
   source_type: tool_reference
   method_relation: direct_method

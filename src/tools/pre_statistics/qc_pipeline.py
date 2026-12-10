@@ -134,6 +134,7 @@ def run_qc_pipeline(
 # ============================================================ recipe 前置判定
 def prepare_qc_recipe(params, frame, samples, metadata, role_by_col):
     """推导步骤 1/3 参数；条件不满足时返回步骤 3 的 blocked（不静默改配方）。"""
+    samples = [sample for sample in samples if role_by_col.get(sample) != "blank"]
     params["fit_samples"] = core._knn_config(params)
     params["effective_parameters"]["step2_sample_ids"] = core._step2_scope(params, role_by_col)
     qc = [s for s in samples if role_by_col.get(s) == "qc"]

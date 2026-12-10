@@ -1,5 +1,7 @@
+import json
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from src.artifact_manifest import ArtifactManifest
@@ -67,6 +69,40 @@ def test_complete_mzmine_matrix_wins_over_its_paired_quant_view(tmp_path):
     _feature_table(tmp_path / "feature_table_mzmine_full.csv")
     _feature_table(tmp_path / "feature_table_mzmine_full_quant_full.csv")
     assert resolve_feature_table_csv(tmp_path).endswith("feature_table_mzmine_full.csv")
+
+
+def test_completed_preprocessing_view_wins_over_intermediate_feature_table(tmp_path):
+    from src.tools.shared.artifact_resolve import materialize_stats_dir, resolve_feature_table_csv
+    from src.measurement_provenance import write_feature_views
+
+    module_dir = tmp_path / "pre_statistics"
+    module_dir.mkdir()
+    linear = module_dir / "feature_table_linear.csv"
+    linear.write_text("feature_id,mz,rt,S1,S2\nf1,100,60,2,4\n")
+    (module_dir / "feature_table_filtered_imputed.csv").write_text(
+        "feature_id,mz,rt,S1,S2\nf1,100,60,20,40\n")
+    write_feature_views(module_dir, [{"view_id": "linear", "kind": "preprocessing_linear",
+        "path": str(linear), "feature_namespace": "n", "feature_ids": ["f1"],
+        "sample_ids": ["S1", "S2"], "contrast_id": "A_vs_B"}])
+
+    assert resolve_feature_table_csv(tmp_path).endswith("feature_table_linear.csv")
+    output = Path(materialize_stats_dir(tmp_path, tmp_path / "materialized", view="linear"))
+    assert (output / "feature_table.csv").read_text().splitlines()[1].endswith(",2,4")
+    views = json.loads((output / "_provenance" / "feature_views.json").read_text())["views"]
+    assert views[0]["path"] == str(output / "feature_table.csv")
+
+
+def test_stats_materialization_uses_explicit_sample_names_not_numeric_attributes(tmp_path):
+    from src.tools.shared.artifact_resolve import materialize_stats_dir
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "feature_table.csv").write_text(
+        "feature_id,mz,rt,area,fragment_scans,S1,S2\nf1,100,60,999,8,2,4\n")
+    output = Path(materialize_stats_dir(source, tmp_path / "stats", sample_names=["S1", "S2"]))
+    frame = pd.read_csv(output / "feature_table.csv")
+    assert frame.columns.tolist() == ["feature_id", "mz", "rt_med", "S1", "S2"]
+    assert frame[["S1", "S2"]].values.tolist() == [[2, 4]]
 
 
 def test_unrelated_complete_and_paired_matrices_stay_ambiguous(tmp_path):

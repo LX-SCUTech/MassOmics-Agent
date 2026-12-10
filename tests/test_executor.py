@@ -273,15 +273,12 @@ class TestRetryAndFailure:
         (output / "result.csv").write_text("a,b\nx,1\n")
         monkeypatch.setattr(shutil, "rmtree", lambda *a, **kw: pytest.fail("retry must retain evidence"))
         _clean_failed_output_dir(str(output), str(run), [])
-        assert not output.exists()
-        retained = list(run.parent.glob("[0-9]*/_failed_attempts/" + run.name + "/**/result.csv"))
+        assert output.is_dir() and not list(output.iterdir())
+        retained = list((run / "_invalidated").rglob("result.csv"))
         assert len(retained) == 1
         assert retained[0].read_text() == "a,b\nx,1\n"
-        assert not list(run.rglob("result.csv"))
-        archive = next(p for p in run.parent.iterdir() if p != run)
-        from src.run_directories import TIMESTAMP_PATTERN
-        assert TIMESTAMP_PATTERN.fullmatch(archive.name)
-        assert json.loads((archive / "failed_attempt.json").read_text())["run_dir"] == str(run)
+        assert list(run.parent.iterdir()) == [run]
+        assert json.loads((retained[0].parent / "attempt.json").read_text())["run_dir"] == str(run)
 
     def test_retry_recoverable_via_clean_output(self, tmp_path):
         # R4 行数不足（R1/R2 通过）→ clean_output 重跑 → 第二次行数达标成功

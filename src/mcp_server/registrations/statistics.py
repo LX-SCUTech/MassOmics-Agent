@@ -96,6 +96,7 @@ def register_statistics(mcp) -> list[str]:
         feature_namespace: str,
         contrast_id: str,
         sample_ids: list[str] | None = None,
+        view: Annotated[str, Field(json_schema_extra={"enum": ["linear", "scaled"]})] = "linear",
         test_method: Annotated[str, Field(json_schema_extra={"enum": ["welch_t", "mannwhitney_u"]})] = "welch_t",
         group1: str | None = None,
         group2: str | None = None,
@@ -118,7 +119,7 @@ def register_statistics(mcp) -> list[str]:
             feature_namespace=feature_namespace,
             contrast_id=contrast_id,
             fdr_method=fdr_method,
-            linear_view=linear_view,
+            linear_view=linear_view or view == "linear",
         )
         return tool_payload(
             "statistics_univariate_two_group",
@@ -142,6 +143,7 @@ def register_statistics(mcp) -> list[str]:
         feature_namespace: str,
         contrast_id: str,
         sample_ids: list[str] | None = None,
+        view: Annotated[str, Field(json_schema_extra={"enum": ["linear", "scaled"]})] = "linear",
         test_method: Annotated[str, Field(json_schema_extra={"enum": ["one_way_anova", "kruskal_wallis"]})] = "one_way_anova",
         fdr_method: str = "fdr_bh",
         min_group_size: int = 2,

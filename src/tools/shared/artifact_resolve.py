@@ -19,6 +19,8 @@ from src.table_contracts import FEATURE_ALIASES, column_key, normalize_feature_t
 
 # 统计分析 / 填补 / CAMERA 读取峰表时的优先级（先到先用）
 FEATURE_TABLE_CANDIDATES: tuple[str, ...] = (
+    "feature_table_linear.csv",
+    "feature_table_model.csv",
     "feature_table_openms.csv",
     "batch_effect_correction_waveica_result.csv",
     "batch_effect_correction_metnormalizer_result.csv",
@@ -128,6 +130,7 @@ def resolve_feature_table_csv(
     input_dir: str | os.PathLike[str],
     *,
     extra_roots: Iterable[str | os.PathLike[str]] = (),
+    view: str | None = "linear",
 ) -> str:
     """Resolve an explicit producer's table without borrowing another stage's data."""
     root = Path(input_dir)
@@ -137,6 +140,26 @@ def resolve_feature_table_csv(
         return str(root.resolve())
     if not root.is_dir():
         raise FileNotFoundError(f"特征表输入目录不存在: {root}")
+    from src.measurement_provenance import load_feature_views
+
+    if view is not None:
+        from src.module_handoff import ViewSelectionError
+
+        kinds = {"linear": "preprocessing_linear", "scaled": "preprocessing_model",
+                 "model": "preprocessing_model"}
+        if view not in kinds:
+            raise ViewSelectionError("view 必须是 linear 或 scaled")
+        available_views = load_feature_views(root)
+        if not available_views and (root / "pre_statistics").is_dir():
+            available_views = load_feature_views(root / "pre_statistics")
+        views = [item for item in available_views if item.get("kind") == kinds[view]]
+        if len(views) > 1:
+            raise ViewSelectionError(f"输入目录含多个 {view} 预处理视图，无法唯一选择")
+        if views:
+            path = Path(views[0].get("path") or "")
+            if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+                raise ValueError(f"正式 {view} 预处理视图缺失或越过输入目录: {path}")
+            return str(path.resolve())
     # extra_roots is retained for callers, but never overrides an explicitly selected producer.
     for name in FEATURE_TABLE_CANDIDATES:
         direct = root / name
@@ -409,8 +432,12 @@ def materialize_stats_dir(
     input_type: str = "feature_table",
     matrix_schema: object = None,
     metadata_path: str | os.PathLike[str] | None = None,
+    view: str | None = "linear",
+    sample_names: Iterable[str] | None = None,
 ) -> str:
     """Write the same verified matrix under the statistical tools' legacy filenames."""
+    from src.measurement_provenance import load_feature_views
+
     dest = Path(dest_dir)
     root = Path(input_dir)
     if input_type == "quantitative_matrix":
@@ -453,12 +480,29 @@ def materialize_stats_dir(
         materialize_peak_table_dir(input_dir, dest / "_compound_input", require_samples=True)
         src = dest / "_compound_input" / "feature_table.csv"
     else:
-        src = Path(resolve_feature_table_csv(input_dir, extra_roots=extra_roots))
-    _write_feature_view(src, dest / "feature_table_filtered_imputed.csv", require_samples=True)
-    _write_feature_view(src, dest / "feature_table.csv", require_samples=True)
+        src = Path(resolve_feature_table_csv(input_dir, extra_roots=extra_roots, view=view))
+    frame, samples = normalize_feature_table(read_table(src), require_samples=True, sample_names=sample_names)
+    if sample_names is not None:
+        requested = {str(name) for name in sample_names}
+        if set(samples) != requested:
+            raise ValueError(f"显式样本名与特征表列不一致: missing={sorted(requested - set(samples))}")
+    frame = frame[[*([column for column in ("feature_id", "mz", "rt_med") if column in frame]), *samples]]
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in ("feature_table_filtered_imputed.csv", "feature_table.csv"):
+        frame.to_csv(dest / name, index=False)
     if (src.parent / "spectra.mgf").is_file():
         _link_or_copy(src.parent / "spectra.mgf", dest / "spectra.mgf")
-    _propagate_provenance([src.parent], dest)
+    propagated = _propagate_provenance([src.parent], dest)
+    views = [item for item in load_feature_views(src.parent)
+             if item.get("path") and Path(item["path"]).resolve() == src.resolve()]
+    if views:
+        from src.measurement_provenance import write_feature_views
+
+        copied = []
+        for item in views:
+            copied.append({**item, "path": str((dest / "feature_table.csv").resolve()),
+                           "sample_ids": list(samples), "feature_ids": frame.feature_id.astype(str).tolist()})
+        write_feature_views(dest, copied)
     (dest / "handoff_note.txt").write_text(f"stats_feature_table={src}\n", encoding="utf-8")
     return str(dest.resolve())
 

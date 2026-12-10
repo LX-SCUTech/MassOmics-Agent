@@ -2,6 +2,9 @@
 name: heuckeroth-2024-reproducible-processing
 description: >
   MZmine2024完整协议与官方SI参数证据；先区分protocol_start、literature_example与本地默认，核单位/采集/算法映射。
+kind: tool_documentation
+tools:
+  - ms_preprocessing_mzmine
 metadata:
   source_type: tool_reference
   method_relation: component_method

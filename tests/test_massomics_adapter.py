@@ -9,6 +9,8 @@ from src.artifact_manifest import ARTIFACT_URI_PREFIX, ArtifactManifest
 from src.executor import RunConfig, execute_plan
 from agent_b.artifact_bridge import prepare_tool_args
 from src.massomics_adapter import adapt_massomics_plan, adapt_plot_specs
+from src.tool_catalog import get_catalog_entry
+from src.tool_registry import get_tool_registry
 
 
 def _registry(*tools):
@@ -16,25 +18,32 @@ def _registry(*tools):
             for name in tools}
 
 
+def _live_registry(*tools):
+    registry = get_tool_registry()
+    return {name: registry[name] for name in tools}
+
+
 def _plan(steps):
     return {"goal": "test integration", "steps": steps}
 
 
-def test_single_tool_stage_keeps_alternatives_as_candidates_without_chaining():
+@pytest.mark.parametrize("stage, tools", [
+    ("feature_detection", ["ms_preprocessing_xcms", "ms_preprocessing_mzmine"]),
+    ("statistical_analysis", ["pre_statistics_qc_pipeline", "pre_statistics_batch_pipeline"]),
+])
+def test_single_tool_stage_does_not_add_cross_submodule_candidates(stage, tools):
     stages = adapt_massomics_plan(_plan([{
         "step_number": 1,
-        "stage": "feature_detection",
+        "stage": stage,
         "mode": "sequential",
         "input_filename": "raw",
         "output_filename": "features",
-        "tools": ["ms_preprocessing_xcms", "ms_preprocessing_mzmine"],
-    }]), data_path="/input/raw", registry=_registry(
-        "ms_preprocessing_xcms", "ms_preprocessing_mzmine"
-    ))
+        "tools": tools,
+    }]), data_path="/input/raw", registry=get_tool_registry())
 
-    assert [stage.tool for stage in stages] == ["ms_preprocessing_xcms"]
+    assert [item.tool for item in stages] == [tools[0]]
     assert stages[0].parameters["input_dir"] == "/input/raw"
-    assert "ms_preprocessing_mzmine" in stages[0].extra["tool_candidates"]
+    assert stages[0].extra["tool_candidates"] == [tools[0]]
     assert "features" in stages[0].extra["publish_artifacts"]
 
 
@@ -55,6 +64,68 @@ def test_missing_input_uses_declared_dependency_output_alias():
     assert stages[1].parameters["input_dir"] == ARTIFACT_URI_PREFIX + "__step_1_tool_1"
 
 
+def test_step_without_declared_dependency_does_not_chain_previous_step_output():
+    stages = adapt_massomics_plan(_plan([
+        {"step_number": 1, "stage": "data_conversion",
+         "tools": ["ThermoRawFileParser"], "output_filename": "mzml"},
+        {"step_number": 2, "stage": "data_conversion",
+         "tools": ["ThermoRawFileParser"], "output_filename": "other_mzml"},
+    ]), data_path="/input/raw", registry=_registry(
+        "convert_raw_to_mzml_ThermoRawFileParser",
+    ))
+
+    assert stages[1].parameters["input_dir"] == ""
+
+
+@pytest.mark.parametrize("input_names", [None, "mzml_a"])
+def test_explicit_multiple_dependencies_are_preserved(input_names):
+    stages = adapt_massomics_plan(_plan([
+        {"step_number": 1, "stage": "data_conversion",
+         "tools": ["ThermoRawFileParser"], "output_filename": "mzml_a"},
+        {"step_number": 2, "stage": "data_conversion",
+         "tools": ["ThermoRawFileParser"], "output_filename": "mzml_b"},
+        {"step_number": 3, "stage": "library_matching", "tools": ["identification_gnps"],
+         "depends_on": [1, 2], "input_filename": input_names,
+         "tool_parameters": {"identification_gnps": {"operation": "fbmn"}}},
+    ]), data_path="/input/raw", registry=_live_registry(
+        "convert_raw_to_mzml_ThermoRawFileParser", "identification_gnps"))
+
+    child = stages[2]
+    assert child.parameters["input_mgf"] == ARTIFACT_URI_PREFIX + "__step_1_tool_1"
+    assert child.parameters["input_feature_table"] == ARTIFACT_URI_PREFIX + "__step_2_tool_1"
+    assert child.extra["depends_on"] == [1, 2]
+    assert child.extra["dependency_artifacts"] == [
+        ARTIFACT_URI_PREFIX + "__step_1_tool_1",
+        ARTIFACT_URI_PREFIX + "__step_2_tool_1",
+    ]
+
+
+def test_multiple_tools_in_one_step_receive_the_same_declared_input():
+    stages = adapt_massomics_plan(_plan([{
+        "step_number": 1, "stage": "statistical_analysis",
+        "tools": ["PLS-DA", "OPLS-DA"], "input_filename": "features",
+        "output_filename": "models",
+    }]), data_path="/input", registry=_registry(
+        "statistics_supervised_pls_da", "statistics_supervised_opls_da",
+    ))
+
+    assert [stage.tool for stage in stages] == [
+        "statistics_supervised_pls_da", "statistics_supervised_opls_da",
+    ]
+    assert stages[0].parameters["input_dir"] == stages[1].parameters["input_dir"] == "/input"
+
+
+def test_tool_candidates_do_not_cross_catalog_submodules():
+    stages = adapt_massomics_plan(_plan([{
+        "step_number": 1, "stage": "statistical_analysis",
+        "tools": ["statistics_unsupervised_pca"], "output_filename": "pca",
+    }]), data_path="/input/features.csv", registry=get_tool_registry())
+
+    assert set(stages[0].extra["tool_candidates"]) == {
+        "statistics_unsupervised_pca", "statistics_unsupervised_hca",
+    }
+
+
 def test_downstream_missing_input_and_capability_facts_are_deferred_to_execution(monkeypatch):
     import plan.runtime_capabilities
     from plan.tool_decisions import refresh_tool_decisions
@@ -70,7 +141,7 @@ def test_downstream_missing_input_and_capability_facts_are_deferred_to_execution
             {"step_number": 1, "stage": "data_conversion", "tools": [
                 "convert_raw_to_mzml_ThermoRawFileParser"], "output_filename": "mzml"},
             {"step_number": 2, "stage": "feature_detection", "tools": [
-                "ms_preprocessing_xcms"], "output_filename": "features"},
+                "ms_preprocessing_xcms"], "depends_on": [1], "output_filename": "features"},
         ],
     }
     refresh_tool_decisions(document)
@@ -85,25 +156,22 @@ def test_downstream_missing_input_and_capability_facts_are_deferred_to_execution
     assert stages[1].parameters["input_dir"] == ARTIFACT_URI_PREFIX + "__step_1_tool_1"
 
 
-def test_registered_mcp_names_are_accepted_directly():
+def test_registered_mcp_names_are_accepted_directly(tmp_path):
+    source = tmp_path / "features.csv"
+    source.write_text("feature_id,S1\nf1,1\n", encoding="utf-8")
     stages = adapt_massomics_plan(_plan([{
         "step_number": 1,
         "stage": "statistical_analysis",
-        "tools": ["statistical_analysis_dl"],
-        "tool_parameters": {"statistical_analysis_dl": {"model_type": "rf"}},
-        "input_filename": "features",
+        "tools": ["statistics_unsupervised_pca"],
+        "tool_parameters": {"statistics_unsupervised_pca": {"n_components": 3, "view": "scaled"}},
+        "input_filename": str(source),
         "output_filename": "statistics",
-    }]), data_path="/input", metadata_path="/meta.csv", registry={
-        "statistical_analysis_dl": {
-            "params": {
-                "input_dir": {}, "output_dir": {}, "metadata_csv": {}, "model_type": {}
-            },
-            "required": ["input_dir", "metadata_csv", "output_dir"],
-        }
-    })
+    }]), data_path=str(source), registry=_live_registry("statistics_unsupervised_pca"))
 
-    assert stages[0].tool == "statistical_analysis_dl"
-    assert stages[0].parameters["model_type"] == "rf"
+    assert stages[0].tool == "statistics_unsupervised_pca"
+    assert stages[0].parameters["n_components"] == 3
+    assert stages[0].parameters["view"] == "scaled"
+    assert stages[0].extra["module_input_binding"]["source"] == str(source)
 
 
 def test_comparison_requires_selected_output_for_downstream():
@@ -111,36 +179,49 @@ def test_comparison_requires_selected_output_for_downstream():
         adapt_massomics_plan(_plan([
             {
                 "step_number": 1, "stage": "feature_detection", "mode": "comparison",
-                "tools": ["XCMS-Centwave", "KPIC"], "output_filename": "features",
+                "tools": ["ms_preprocessing_xcms", "ms_preprocessing_mzmine"], "output_filename": "features",
             },
             {
-                "step_number": 2, "stage": "missing_value_imputation",
-                "tools": ["kNN"], "input_filename": "features",
+                "step_number": 2, "stage": "statistical_analysis",
+                "tools": ["pre_statistics_qc_pipeline"], "input_filename": "features",
             },
         ]), data_path="/input/raw", registry=_registry(
-            "data_preprocessing_xcms", "data_preprocessing_kpic",
-            "feature_filtering_and_missing_value_imputation_knn",
+            "ms_preprocessing_xcms", "ms_preprocessing_mzmine",
+            "pre_statistics_qc_pipeline",
         ))
 
 
-def test_adapter_rejects_unsupported_and_executor_owned_parameters():
-    with pytest.raises(ValueError, match="当前不可执行"):
+def test_adapter_rejects_unsupported_and_executor_owned_parameters(monkeypatch):
+    # The formal catalog has no unsupported entries. Isolate that rejection branch
+    # with a copy; never change the shared catalog object or accept removed tools.
+    import src.massomics_adapter as adapter
+
+    with monkeypatch.context() as patch:
+        entry = dict(get_catalog_entry("data_conversion", "ThermoRawFileParser"))
+        entry["support_status"] = "unsupported"
+        patch.setattr(adapter, "get_catalog_entry", lambda *args: entry)
+        with pytest.raises(ValueError, match="当前不可执行"):
+            adapt_massomics_plan(_plan([{
+                "step_number": 1, "stage": "data_conversion", "tools": ["ThermoRawFileParser"]
+            }]), data_path="/input/raw", registry={})
+
+    with pytest.raises(ValueError, match="不在规范目录"):
         adapt_massomics_plan(_plan([{
             "step_number": 1, "stage": "data_conversion", "tools": ["Bruker timsconvert"]
         }]), data_path="/input/raw", registry={})
 
     with pytest.raises(ValueError, match="托管参数"):
         adapt_massomics_plan(_plan([{
-            "step_number": 1, "stage": "feature_detection", "tools": ["XCMS-Centwave"],
-            "tool_parameters": {"XCMS-Centwave": {"output_dir": "/tmp/escape"}},
-        }]), data_path="/input/raw", registry=_registry("data_preprocessing_xcms"))
+            "step_number": 1, "stage": "feature_detection", "tools": ["ms_preprocessing_xcms"],
+            "tool_parameters": {"ms_preprocessing_xcms": {"output_dir": "/tmp/escape"}},
+        }]), data_path="/input/raw", registry=_registry("ms_preprocessing_xcms"))
 
     with pytest.raises(ValueError, match="托管参数"):
         adapt_massomics_plan(_plan([{
-            "step_number": 1, "stage": "statistical_analysis", "tools": ["mixOmics"],
-            "tool_parameters": {"mixOmics": {"metadata_csv": "/tmp/escape.csv"}},
+            "step_number": 1, "stage": "statistical_analysis", "tools": ["statistics_supervised_pls_da"],
+            "tool_parameters": {"statistics_supervised_pls_da": {"metadata_csv": "/tmp/escape.csv"}},
         }]), data_path="/input/raw", metadata_path="/meta.csv", registry={
-            "statistical_analysis_mixomics": {
+            "statistics_supervised_pls_da": {
                 "params": {"input_dir": {}, "metadata_csv": {}, "output_dir": {}},
                 "required": ["input_dir", "metadata_csv", "output_dir"],
             }
@@ -149,84 +230,57 @@ def test_adapter_rejects_unsupported_and_executor_owned_parameters():
     with pytest.raises(ValueError, match="重复工具"):
         adapt_massomics_plan(_plan([{
             "step_number": 1, "stage": "feature_detection",
-            "tools": ["XCMS-Centwave", "XCMS-Centwave"],
-        }]), data_path="/input/raw", registry=_registry("data_preprocessing_xcms"))
+            "tools": ["ms_preprocessing_xcms", "ms_preprocessing_xcms"],
+        }]), data_path="/input/raw", registry=_registry("ms_preprocessing_xcms"))
 
 
 def test_adapter_defers_parameter_type_errors_to_tool_execution():
     plan = _plan([{
-        "step_number": 1, "stage": "batch_correction", "tools": ["MetNormalizer"],
-        "tool_parameters": {"MetNormalizer": {"multiple": 1.5}},
+        "step_number": 1, "stage": "statistical_analysis", "tools": ["pre_statistics_qc_pipeline"],
+        "tool_parameters": {"pre_statistics_qc_pipeline": {"knn_neighbors": 1.5}},
         "input_filename": "features", "output_filename": "corrected",
     }])
-    registry = {
-        "batch_effect_correction_metnormalizer": {
-            "params": {
-                "input_dir": {}, "output_dir": {},
-                "multiple": {"type": "integer", "default": 5},
-            },
-            "required": ["input_dir", "output_dir"],
-        }
-    }
-
+    registry = _live_registry("pre_statistics_qc_pipeline")
+    assert registry["pre_statistics_qc_pipeline"]["params"]["knn_neighbors"]["type"] == "integer"
     stages = adapt_massomics_plan(plan, data_path="/input", registry=registry)
-    assert stages[0].parameters["multiple"] == 1.5
+    assert stages[0].parameters["knn_neighbors"] == 1.5
 
-    # 合法值（含整数值 float）不拦：判据与 pydantic 对齐，避免误伤能跑通的计划
     for value in (5, 5.0, "5"):
         stages = adapt_massomics_plan(
             {"goal": "g", "steps": [dict(plan["steps"][0],
-                                         tool_parameters={"MetNormalizer": {"multiple": value}})]},
+                tool_parameters={"pre_statistics_qc_pipeline": {"knn_neighbors": value}})]},
             data_path="/input", registry=registry,
         )
-        assert stages[0].parameters["multiple"] == value
+        assert stages[0].parameters["knn_neighbors"] == value
 
 
 def test_required_metadata_and_multi_input_are_bound():
-    registry = {
-        "statistical_analysis_mixomics": {
-            "params": {"input_dir": {}, "metadata_csv": {}, "output_dir": {}},
-            "required": ["input_dir", "metadata_csv", "output_dir"],
-        },
-        "molecular_networking_fbmn": {
-            "params": {"input_mgf": {}, "input_feature_table": {}, "metadata_csv": {}, "output_dir": {}},
-            "required": ["input_mgf", "input_feature_table", "output_dir"],
-        },
-    }
+    registry = _live_registry("statistics_supervised_pls_da", "identification_gnps")
     stages = adapt_massomics_plan(_plan([
-        {"step_number": 1, "stage": "statistical_analysis", "tools": ["mixOmics"],
+        {"step_number": 1, "stage": "statistical_analysis", "tools": ["statistics_supervised_pls_da"],
          "input_filename": "table", "output_filename": "stats"},
     ]), data_path="/input", metadata_path="/meta.csv", registry=registry)
     assert stages[0].parameters["metadata_csv"] == "/meta.csv"
 
     stages = adapt_massomics_plan(_plan([
-        {"step_number": 1, "stage": "network_analysis", "tools": ["FBMN"],
+        {"step_number": 1, "stage": "library_matching", "tools": ["identification_gnps"],
+         "tool_parameters": {"identification_gnps": {"operation": "fbmn"}},
          "input_filename": ["spectra.mgf", "features.csv"], "output_filename": "network"},
-    ]), data_path="/input", metadata_path="/meta.csv", registry={
-        "molecular_networking_fbmn": registry["molecular_networking_fbmn"]
-    })
+    ]), data_path="/input", registry=registry)
     assert stages[0].parameters["input_mgf"] == "/input/spectra.mgf"
     assert stages[0].parameters["input_feature_table"] == "/input/features.csv"
+    assert stages[0].parameters["operation"] == "fbmn"
 
 
 def test_molnetenhancer_binds_two_network_files_and_annotation():
-    registry = {
-        "molecular_networking_molnetenhancer": {
-            "params": {
-                "network_edges_csv": {}, "network_nodes_csv": {},
-                "annotation_csv": {}, "output_dir": {},
-            },
-            "required": [
-                "network_edges_csv", "network_nodes_csv", "annotation_csv", "output_dir"
-            ],
-        },
-    }
     stages = adapt_massomics_plan(_plan([{
-        "step_number": 1, "stage": "network_analysis", "tools": ["MolNetEnhancer"],
+        "step_number": 1, "stage": "library_matching", "tools": ["identification_gnps"],
+        "tool_parameters": {"identification_gnps": {"operation": "annotation_propagation"}},
         "input_filename": ["network", "network", "annotations"],
         "output_filename": "enhanced",
-    }]), data_path="/input", registry=registry)
+    }]), data_path="/input", registry=_live_registry("identification_gnps"))
     assert stages[0].parameters == {
+        "operation": "annotation_propagation",
         "network_edges_csv": "/input/network",
         "network_nodes_csv": "/input/network",
         "annotation_csv": "/input/annotations",
@@ -262,12 +316,12 @@ def test_molnetenhancer_handoff_resolves_semantic_csv_names(tmp_path):
 
 def test_later_step_preserves_explicit_absolute_input_path():
     stages = adapt_massomics_plan(_plan([
-        {"step_number": 1, "stage": "feature_detection", "tools": ["XCMS-Centwave"],
+        {"step_number": 1, "stage": "feature_detection", "tools": ["ms_preprocessing_xcms"],
          "output_filename": "features"},
-        {"step_number": 2, "stage": "missing_value_imputation", "tools": ["kNN"],
+        {"step_number": 2, "stage": "statistical_analysis", "tools": ["pre_statistics_qc_pipeline"],
          "input_filename": "/shared/features", "output_filename": "imputed"},
     ]), data_path="/input", registry=_registry(
-        "data_preprocessing_xcms", "feature_filtering_and_missing_value_imputation_knn"
+        "ms_preprocessing_xcms", "pre_statistics_qc_pipeline"
     ))
     assert stages[1].parameters["input_dir"] == "/shared/features"
 
@@ -276,10 +330,10 @@ def test_later_step_chains_when_input_matches_previous_declared_output():
     stages = adapt_massomics_plan(_plan([
         {"step_number": 1, "stage": "data_conversion", "tools": ["msconvert"],
          "input_filename": "/input/raw", "output_filename": "/input/mzml"},
-        {"step_number": 2, "stage": "feature_detection", "tools": ["XCMS-Centwave"],
+        {"step_number": 2, "stage": "feature_detection", "tools": ["ms_preprocessing_xcms"],
          "input_filename": "/input/mzml", "output_filename": "/input/peaks"},
     ]), data_path="/input/raw", registry=_registry(
-        "convert_raw_to_mzml_msconvert", "data_preprocessing_xcms"
+        "convert_raw_to_mzml_msconvert", "ms_preprocessing_xcms"
     ))
 
     assert stages[1].parameters["input_dir"] == (
@@ -325,7 +379,7 @@ def test_executor_publishes_then_resolves_artifact(tmp_path):
         seen.append(dict(params))
         output_dir = params["output_dir"]
         os.makedirs(output_dir, exist_ok=True)
-        filename = ("feature_table.csv" if tool_name == "data_preprocessing_xcms"
+        filename = ("feature_table.csv" if tool_name == "ms_preprocessing_xcms"
                     else "feature_table_filtered_imputed.csv")
         path = os.path.join(output_dir, filename)
         with open(path, "w", encoding="utf-8") as handle:
@@ -343,12 +397,12 @@ def test_executor_publishes_then_resolves_artifact(tmp_path):
                                isError=False)
 
     stages = adapt_massomics_plan(_plan([
-        {"step_number": 1, "stage": "feature_detection", "tools": ["XCMS-Centwave"],
+        {"step_number": 1, "stage": "feature_detection", "tools": ["ms_preprocessing_xcms"],
          "output_filename": "features"},
-        {"step_number": 2, "stage": "missing_value_imputation", "tools": ["kNN"],
+        {"step_number": 2, "stage": "statistical_analysis", "tools": ["pre_statistics_qc_pipeline"],
          "input_filename": "features", "output_filename": "imputed"},
     ]), data_path=str(raw_dir), registry=_registry(
-        "data_preprocessing_xcms", "feature_filtering_and_missing_value_imputation_knn"
+        "ms_preprocessing_xcms", "pre_statistics_qc_pipeline"
     ))
     result = asyncio.run(execute_plan(
         stages,
@@ -358,7 +412,7 @@ def test_executor_publishes_then_resolves_artifact(tmp_path):
 
     assert [item.status for item in result.results] == ["success", "success"]
     assert seen[1]["input_dir"].endswith(
-        "_abc_handoff/feature_filtering_and_missing_value_imputation_knn/peaks"
+        "_abc_handoff/pre_statistics_qc_pipeline/stats"
     )
     assert os.path.isfile(os.path.join(seen[1]["input_dir"], "feature_table.csv"))
     assert {item["logical_name"] for item in result.artifact_manifest["artifacts"]} >= {
@@ -379,10 +433,18 @@ def test_executor_publishes_then_resolves_artifact(tmp_path):
 def test_adapter_rejects_module_selection_errors_before_tool_execution():
     document = {"goal": "g", "tool_selection_version": 1, "steps": [{
         "step_number": 1, "stage": "feature_detection", "mode": "comparison",
-        "tools": ["XCMS-Centwave", "KPIC"], "output_filename": "features",
+        "tools": ["ms_preprocessing_xcms", "ms_preprocessing_mzmine"], "output_filename": "features",
     }]}
-    with pytest.raises(ValueError, match="最多选择一个"):
-        adapt_massomics_plan(document, data_path="/input/raw", registry={})
+    from plan.tool_decisions import refresh_tool_decisions
+
+    refresh_tool_decisions(document)
+    for decision in document["method_trace"]["tool_decisions"]:
+        decision.update(decision_reason="Test fixture deliberately requests two feature extractors",
+                        evidence_sufficiency="sufficient")
+    with pytest.raises(ValueError, match="最多选择一个") as error:
+        adapt_massomics_plan(document, data_path="/input/raw", registry=_live_registry(
+            "ms_preprocessing_xcms", "ms_preprocessing_mzmine"))
+    assert "tool_decision" not in str(error.value)
 
 
 def test_adapter_keeps_catalog_submodule_and_checks_declared_module():

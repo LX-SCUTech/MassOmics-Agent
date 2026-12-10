@@ -838,9 +838,9 @@ class Agent:
         from src.tool_registry import assert_runtime_unchanged, assert_session_registry
 
         assert_runtime_unchanged()
-        params = StdioServerParameters(
-            command=sys.executable, args=["-m", "src.mcp_server.server"]
-        )
+        from src.platform_utils import mcp_stdio_parameters
+
+        params = StdioServerParameters(**mcp_stdio_parameters(agent_label="MOA Agent"))
         async with stdio_client(params) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()

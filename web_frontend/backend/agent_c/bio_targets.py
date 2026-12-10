@@ -77,8 +77,23 @@ def _iter_files(root: Path):
 
     is_current = current_artifact_filter(root)
     stack = [(root, 0)]
+    manifest = root / "artifact_manifest.json"
+    if manifest.is_file():
+        try:
+            records = json.loads(manifest.read_text(encoding="utf-8")).get("artifacts", [])
+            for record in records:
+                directory = Path(record.get("output_dir") or "").resolve()
+                if directory.is_dir() and directory.is_relative_to(root.resolve()):
+                    stack.append((directory, 0))
+        except (OSError, ValueError, TypeError):
+            pass
+    visited = set()
     while stack:
         current, depth = stack.pop()
+        identity = current.resolve()
+        if identity in visited:
+            continue
+        visited.add(identity)
         try:
             entries = sorted(current.iterdir())
         except OSError:

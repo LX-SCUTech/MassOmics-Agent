@@ -636,8 +636,11 @@ def pre_statistics_recipe_precondition_issues(parameters=None, *, state_facts=No
     """Apply current 02 recipes' evidence requirements before tool execution."""
     parameters = parameters or {}
     issues = preprocessing_state_precondition_issues(parameters, state_facts=state_facts)
-    if tool_name in {"pre_statistics_qc_pipeline", "pre_statistics_batch_pipeline"}:
-        recipe = ("qc_rlsc_v1" if tool_name == "pre_statistics_qc_pipeline" else "batch_ratio_v1")
+    if tool_name in {"pre_statistics_qc_pipeline", "pre_statistics_batch_pipeline",
+                     "pre_statistics_general_pipeline"}:
+        recipe = {"pre_statistics_qc_pipeline": "qc_rlsc_v1",
+                  "pre_statistics_batch_pipeline": "batch_ratio_v1",
+                  "pre_statistics_general_pipeline": "general_v1"}[tool_name]
         # Mirror run_qc_pipeline/run_batch_pipeline's pre-allocation choices
         # and _pipeline's constants, keeping this shared rule module pure.
         domains = {"recipe": (recipe, (recipe,)),

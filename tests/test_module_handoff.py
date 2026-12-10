@@ -57,6 +57,24 @@ def test_matrix_rejects_metadata_mismatch_and_missing_groups(tmp_path):
         materialize_module_input(_binding(path, rows=True), {"feature_namespace": "n"})
 
 
+def test_group_statistics_excludes_qc_and_blank_from_matrix_and_rows(tmp_path):
+    path = tmp_path / "feature_table.csv"
+    path.write_text("feature_id,Q1,S1,S2,Q2,S3,S4,BK1\nf1,100,1,2,110,3,4,999\n")
+    metadata = tmp_path / "metadata.csv"
+    metadata.write_text(
+        "Sample,Group,SampleType\nQ1,QC,qc\nS1,A,sample\nS2,A,sample\n"
+        "Q2,QC,qc\nS3,B,sample\nS4,B,sample\nBK1,blank,blank\n")
+    binding = {"source": str(path), "parameter": "table", "requires_rows": True,
+               "tool_name": "statistics_univariate_two_group"}
+
+    params = materialize_module_input(binding, {"feature_namespace": "n"},
+                                      metadata_path=str(metadata))
+
+    assert params["sample_ids"] == ["S1", "S2", "S3", "S4"]
+    assert params["rows"] == ["A", "A", "B", "B"]
+    assert params["table"]["rows"] == [[1], [2], [3], [4]]
+
+
 def test_explicit_long_table_preserves_column_order_and_observations(tmp_path):
     path = tmp_path / "long.csv"
     path.write_text("sample_id,time,group,outcome\n001,1,A,2.5\n002,2,B,3.5\n")

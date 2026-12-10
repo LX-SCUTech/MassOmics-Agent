@@ -23,8 +23,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 # ═══════════════════════════════════════════════════════════════════════════════
 # 独立期望清单：全部是手写的当前契约，**不**从 CATALOG_ENTRIES / STAGE_DEFINITIONS /
 # 注册表反推，也不用运行输出去构造循环期望。当前目录的事实（已独立核实）：
-# 28 条 catalog 条目、全部带 ``module``、support_status 全部 supported、无 unsupported；
-# 正式 server 注册 28 个入口 = 2 + 3 + 2 + 12 + 4 + 5；旧 compat KEYWORDS/
+# 29 条 catalog 条目、全部带 ``module``、support_status 全部 supported、无 unsupported；
+# 正式 server 注册 29 个入口 = 2 + 3 + 3 + 12 + 4 + 5；旧 compat KEYWORDS/
 # PIPELINE_STAGES 为空（没有 legacy 条目）。catalog keyword 与 MCP 注册名是两套
 # 命名（00 转换前置 keyword 为 msconvert/ThermoRawFileParser），因此入口集合
 # 使用手写映射 ``EXPECTED_CATALOG_MCP_TOOLS`` 而不是 keyword 集合。
@@ -148,6 +148,7 @@ EXPECTED_CATALOG_MCP_TOOLS = {
     "ms_preprocessing_xcms": "ms_preprocessing_xcms",
     "ms_preprocessing_mzmine": "ms_preprocessing_mzmine",
     "ms_preprocessing_openms": "ms_preprocessing_openms",
+    "pre_statistics_general_pipeline": "pre_statistics_general_pipeline",
     "pre_statistics_qc_pipeline": "pre_statistics_qc_pipeline",
     "pre_statistics_batch_pipeline": "pre_statistics_batch_pipeline",
     "statistics_univariate_two_group": "statistics_univariate_two_group",
@@ -183,6 +184,7 @@ EXPECTED_CATALOG_ENTRIES = {
     "ms_preprocessing_mzmine": "feature_detection",
     "ms_preprocessing_openms": "feature_detection",
     # 02 预统计（当前 catalog 把 02 归入 statistical_analysis stage）。
+    "pre_statistics_general_pipeline": "statistical_analysis",
     "pre_statistics_qc_pipeline": "statistical_analysis",
     "pre_statistics_batch_pipeline": "statistical_analysis",
     # 03 统计。
@@ -211,7 +213,7 @@ EXPECTED_CATALOG_ENTRIES = {
     "pathway_enrichment_ora": "enrichment_analysis",
 }
 
-#: 正式 server（``src.mcp_server.server.mcp``）公开注册契约：28 = 2 + 3 + 2 + 12 + 4 + 5。
+#: 正式 server（``src.mcp_server.server.mcp``）公开注册契约：29 = 2 + 3 + 3 + 12 + 4 + 5。
 EXPECTED_SERVER_GROUPS = {
     "data_conversion": [
         "convert_raw_to_mzml_msconvert",
@@ -224,6 +226,7 @@ EXPECTED_SERVER_GROUPS = {
     ],
     "pre_statistics": [
         "pre_statistics_qc_pipeline",
+        "pre_statistics_general_pipeline",
         "pre_statistics_batch_pipeline",
     ],
     "statistics": [
@@ -260,7 +263,7 @@ EXPECTED_PUBLIC_TOOLS = {
 #: ``EXPECTED_CATALOG_MCP_TOOLS`` 的 value 端（catalog 声明的 MCP 名），
 #: 不是 key 端（catalog keyword）。只有入口集合才与公开注册集合比较。
 EXPECTED_CATALOG_MCP_NAMES = set(EXPECTED_CATALOG_MCP_TOOLS.values())
-EXPECTED_CATALOG_SIZE = 28
+EXPECTED_CATALOG_SIZE = 29
 
 #: 公开入口 → catalog 条目 keyword（由两组手写契约交叉得到，不读取 CATALOG_ENTRIES）。
 EXPECTED_TOOL_OWNERS = {
@@ -425,8 +428,8 @@ def _compatibility_registration_names(tree):
 
 
 def test_handwritten_contract_lists_are_internally_consistent():
-    # 手写契约彼此交叉校验：28 条 keyword ↔ 28 个 MCP 名 ↔ 28 个注册分组入口。
-    assert len(EXPECTED_CATALOG_ENTRIES) == EXPECTED_CATALOG_SIZE == 28
+    # 手写契约彼此交叉校验：29 条 keyword ↔ 29 个 MCP 名 ↔ 29 个注册分组入口。
+    assert len(EXPECTED_CATALOG_ENTRIES) == EXPECTED_CATALOG_SIZE == 29
     assert len(EXPECTED_CATALOG_MCP_TOOLS) == EXPECTED_CATALOG_SIZE
     # key 是 catalog keyword，value 是 MCP 名。
     assert set(EXPECTED_CATALOG_ENTRIES) == set(EXPECTED_CATALOG_MCP_TOOLS)
@@ -485,7 +488,7 @@ def test_catalog_stages_match_current_five_module_contract():
 
 def test_catalog_has_exactly_the_current_28_module_entries():
     # 当前 28 个条目全部带 module 元数据；少数 compatibility 名称保留旧 keyword。
-    assert len(CATALOG_ENTRIES) == EXPECTED_CATALOG_SIZE == 28
+    assert len(CATALOG_ENTRIES) == EXPECTED_CATALOG_SIZE == 29
     assert [entry["keyword"] for entry in CATALOG_ENTRIES] == list(EXPECTED_CATALOG_ENTRIES)
     assert {
         entry["keyword"]: entry["stage"] for entry in CATALOG_ENTRIES
@@ -636,10 +639,10 @@ def test_catalog_entries_only_use_declared_fields():
 def test_formal_server_registers_exactly_the_public_catalog_frontdoors():
     from src.mcp_server.server import REGISTERED_MODULE_TOOLS, mcp
 
-    # 每组返回值与分组契约一致（顺序即装配顺序），总数固定为 28。
+    # 每组返回值与分组契约一致（顺序即装配顺序），总数固定为 29。
     assert REGISTERED_MODULE_TOOLS == EXPECTED_SERVER_GROUPS
-    assert [len(names) for names in REGISTERED_MODULE_TOOLS.values()] == [2, 3, 2, 12, 4, 5]
-    assert sum(len(names) for names in REGISTERED_MODULE_TOOLS.values()) == 28
+    assert [len(names) for names in REGISTERED_MODULE_TOOLS.values()] == [2, 3, 3, 12, 4, 5]
+    assert sum(len(names) for names in REGISTERED_MODULE_TOOLS.values()) == 29
 
     registered = set(mcp._tool_manager._tools)
     assert registered == EXPECTED_PUBLIC_TOOLS
@@ -793,7 +796,7 @@ def test_catalog_entries_cover_exactly_the_server_frontdoors():
     assert set(entry_keywords) != EXPECTED_PUBLIC_TOOLS
     assert set(entry_tools) == EXPECTED_PUBLIC_TOOLS
     # 分组标签（``REGISTERED_MODULE_TOOLS``）与 catalog 的 stage 是两套命名，
-    # 但两组都必须覆盖完全相同的 28 个入口。
+    # 但两组都必须覆盖完全相同的 29 个入口。
     assert {name for names in EXPECTED_SERVER_GROUPS.values() for name in names} == set(entry_tools)
 
 

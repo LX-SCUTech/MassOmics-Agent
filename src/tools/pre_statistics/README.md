@@ -1,12 +1,12 @@
 # 02 pre_statistics：固定六步入口（P04）
 
-本目录只有两个公共入口，二者共享同一套私有编排 `_pipeline.py`：
+本目录有三个公共入口，共享私有编排 `_pipeline.py`：
 
 ```python
-from src.tools.pre_statistics import run_qc_pipeline, run_batch_pipeline
+from src.tools.pre_statistics import run_qc_pipeline, run_batch_pipeline, run_general_pipeline
 ```
 
-两个入口返回**同一组字段**（契约 §3.5），六步顺序固定且每步只用一个方法。
+三个入口返回**同一组字段**（契约 §3.5），六步顺序固定且每步只用一个方法。
 
 ## 1. 六步（顺序即执行顺序）
 
@@ -61,8 +61,8 @@ from src.tools.pre_statistics import run_qc_pipeline, run_batch_pipeline
   `median_of_batch_medians` 并断言 `median_of_batch_medians_used=False`（负向证据）。
 - **step4 只一次 log2**：`model_view == (log2(linear_view) - mean) / std`，`mean`/`std` 由
   `stages/scale/scaling_parameters.csv`（含 `ddof`）重建；步骤 3 的 ln/exp 是校正内部往返。
-- **泄漏**：只有六步全部成功才写 `preprocessing_leakage`（qc → `qc_rlsc_upstream`，
-  batch → `batch_ratio_upstream`）；失败/阻塞/不适用时为 `not_applicable`。
+- **方法身份**：只有六步全部成功才写 `preprocessing_leakage`（qc → `qc_rlsc_upstream`，
+  batch → `batch_ratio_upstream`，general → `no_drift_or_batch_correction`）；失败/阻塞/不适用时为 `not_applicable`。
   `pre_imputation` 消费者视图指向**步骤 1 输出**（KNN 之后、total_area 之前），即 03
   若从它折内重拟合即可覆盖步骤 2/3。
 
@@ -141,3 +141,5 @@ pre_statistics/                                        # 只有六步全部成�
 `tests/test_b_pre_statistics.py` 覆盖契约 §9.1 可测的 1/3/4/5/6/7/8 项及全 NA、缺 metadata、
 多批次、混杂、`none_declared`、缺共享模块等状态；需要共享模块数值结果的用例（测试 2）在
 共享模块缺失时断言 `not_applicable`，而不是用 skip 掩盖。运行命令见测试文件头。
+
+`general_pipeline.py` 提供 `general_v1`：执行过滤/填补、总面积归一化、log2、UV 标度和异常复核，第三步显式记录不执行漂移或批次校正。正式消费者表排除 blank 列，保留生物样本和 QC；原始空白证据保留在内部阶段产物中。

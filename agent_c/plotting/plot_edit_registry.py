@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import json
 from dataclasses import dataclass
 from pathlib import Path
 import os
@@ -400,6 +401,7 @@ UNSUPPORTED_EDIT_STEMS = frozenset()
 
 # FBMN / MolNetEnhancer / KEGG 数据文件别名
 _NETWORK_DATA_ALIASES: dict[str, tuple[str, ...]] = {
+    "pca_scores.csv": ("pca_scores.csv", "scores.csv"),
     # Agent B 的差异统计表随工具命名（mixOmics / extract_differential_features），
     # 列同构（pvalue / padj / log2fc / significant），仅文件名不同。
     "volcano_results.csv": ("volcano_results.csv", "differential_feature_table.csv"),
@@ -428,12 +430,72 @@ _NETWORK_DATA_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _current_pca_scores(path: Path) -> bool:
+    """Bind the generic score filename to its exact producer, never its folder name."""
+    expected = "statistics_unsupervised_pca"
+    root = path.parent.resolve()
+
+    def read_json(source):
+        try:
+            value = json.loads(source.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    receipt = root / "python_callable_result.json"
+    if receipt.is_file():
+        return read_json(receipt).get("tool") == expected
+
+    def bound(value, base, target):
+        if not isinstance(value, str) or not value:
+            return False
+        candidate = Path(value)
+        return (candidate if candidate.is_absolute() else base / candidate).resolve() == target
+
+    for ancestor in (root, *root.parents):
+        identities = set()
+        manifest = ancestor / "artifact_manifest.json"
+        plan = ancestor / "plan_final.json"
+        for record in read_json(manifest).get("artifacts", []):
+            if not isinstance(record, dict):
+                continue
+            if bound(record.get("output_dir"), ancestor, root) or any(
+                bound(value, ancestor, path.resolve()) for value in record.get("files", [])
+            ):
+                identities.add(record.get("tool_name") or record.get("method_identity") or "")
+        for step in read_json(plan).get("steps", []):
+            execution = step.get("execution") or {}
+            if execution.get("status") != "success":
+                continue
+            outputs = execution.get("output_paths") or []
+            if any(bound(value, ancestor, path.resolve()) or bound(value, ancestor, root) for value in outputs):
+                identities.update(value for value in (
+                    execution.get("tool_name"), execution.get("method_identity")) if value)
+        if manifest.is_file() or plan.is_file():
+            return identities == {expected}
+    return False
+
+
+def _has_volcano_fold_change(path: Path) -> bool:
+    """Require an observed finite log2 fold change; omnibus statistics have no FC."""
+    import numpy as np
+    import pandas as pd
+
+    try:
+        frame = pd.read_csv(path, usecols=lambda name: name in {"log2FC", "log2fc", "log2FoldChange"})
+        return any(np.isfinite(pd.to_numeric(frame[column], errors="coerce")).any() for column in frame)
+    except (OSError, ValueError):
+        return False
+
+
 def resolve_plot_data_file(data_dir: Path, filename: str) -> Path | None:
     """在 data_dir 中解析语义数据文件（含 FBMN 别名）。"""
     root = Path(data_dir)
     for candidate in _NETWORK_DATA_ALIASES.get(filename, (filename,)):
         path = root / candidate
         if path.is_file():
+            if filename == "pca_scores.csv" and candidate == "scores.csv" and not _current_pca_scores(path):
+                continue
             if filename == "statistical_analysis_simca_permutation.csv":
                 from src.plot_contract import supervised_permutation_file_schema
 
@@ -449,7 +511,11 @@ def resolve_plot_data_file(data_dir: Path, filename: str) -> Path | None:
 
 
 def plot_data_files_ready(data_dir: Path, data_files: tuple[str, ...]) -> bool:
-    return all(resolve_plot_data_file(data_dir, name) is not None for name in data_files)
+    for name in data_files:
+        path = resolve_plot_data_file(data_dir, name)
+        if path is None or (name == "volcano_results.csv" and not _has_volcano_fold_change(path)):
+            return False
+    return True
 
 
 # 仍走通用 Agent 改图（暂无稳定语义数据或布局过复杂）

@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RESTORED_CONVERSION_NAMES = {"convert_raw_to_mzml_msconvert", "convert_raw_to_mzml_ThermoRawFileParser"}
 EXPECTED = RESTORED_CONVERSION_NAMES | {
     "ms_preprocessing_xcms", "ms_preprocessing_mzmine", "ms_preprocessing_openms",
+    "pre_statistics_general_pipeline",
     "pre_statistics_qc_pipeline", "pre_statistics_batch_pipeline",
     "statistics_univariate_two_group", "statistics_univariate_multi_group",
     "statistics_unsupervised_pca", "statistics_unsupervised_hca",
@@ -45,8 +46,8 @@ RETAINED_SCHEMA_HASHES = {'identification_annotation_consensus': '8b55eb221922c1
  'statistics_longitudinal_two_factor_anova': 'c2f8f4669e53b10a0d40ae4a6b6f6913847d2de0bee9f411aa062944645bf1c5',
  'statistics_supervised_opls_da': '8dba9317c9497132af2aaabf9f6bb38ead29d7f0f5b69140fc464c650deca3c1',
  'statistics_supervised_pls_da': '9c86999dbb46a22a9dff1a6823803ce41ceec199260636cf4a4f236b6651f7f3',
- 'statistics_univariate_multi_group': '4fc3d4806b7ad770bc098a6caa72b5f51df49c88f6e7a44cd9fcb188bfee3ae5',
- 'statistics_univariate_two_group': 'e14445e1329aaf9a9d6e94c161fe9eb1d0452e5c940b13c930b1eea312cc75fb',
+ 'statistics_univariate_multi_group': '1ee84312a471334e9d7a1db2577e280cb3cd08889d0acc8d82b9a534d367e61f',
+ 'statistics_univariate_two_group': 'c02db9d2a850e76209802e722ae2a8d702e01b9bd78cd5b38dde069deab62b41',
  'statistics_unsupervised_hca': 'd751fa7f818efa32c95d0cb843127516f2681a8a9a3877eeac71962ebe2bab13',
  'statistics_unsupervised_pca': 'eb35b752f345b9efdbd4e96dc820dffe024818602a56677620da8a2d0837ab40',
  'statistics_validation_plsda_fold': '534dc9fd6f4af51568c47d7b7e490504d70771e2407e58ae91328e7e1491df3c',
@@ -149,7 +150,7 @@ def test_exact_public_names_and_active_catalog_are_one_source():
     raw = json.loads((ROOT / "src/tool_catalog.json").read_text())
     assert names == {n for e in raw["tools"] for n in e["mcp_tools"]}
     assert {k: len(v) for k, v in REGISTERED_TOOL_GROUPS.items()} == {
-        "data_conversion": 2, "ms_preprocessing": 3, "pre_statistics": 2, "statistics": 12,
+        "data_conversion": 2, "ms_preprocessing": 3, "pre_statistics": 3, "statistics": 12,
         "identification": 4, "pathway_enrichment": 5}
     statistics = [e for e in CATALOG_ENTRIES if e["module"] == "03_statistics"]
     assert {e["submodule"] for e in statistics} == {

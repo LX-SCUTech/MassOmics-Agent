@@ -4,6 +4,9 @@ description: >
   从 Kenar 2014 论文提取的 OpenMS FeatureFinderMetabo 特征检测参数。当提到
   OpenMS、openms、FeatureFinderMetabo、mass error、mass trace、intensity
   threshold、metabolite quantification 时触发。参数只来自这一篇论文。
+kind: tool_documentation
+tools:
+  - ms_preprocessing_openms
 metadata:
   source_type: tool_reference
   method_relation: direct_method

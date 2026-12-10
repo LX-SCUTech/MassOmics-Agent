@@ -20,16 +20,47 @@ def test_probe_table_returns_shape_missingness_head_and_group_counts(tmp_path):
     assert len(result["head"]) == 3
 
 
+def test_probe_table_rejects_empty_path_instead_of_scanning_cwd():
+    assert probe_table("") == {
+        "status": "missing_input",
+        "reason": "inspect_data requires path, input_dir, or metadata_csv",
+    }
+
+
+def test_probe_table_accepts_input_dir_and_metadata_csv_action_fields(tmp_path):
+    table = tmp_path / "metadata.csv"
+    table.write_text("Sample,Group\nS1,A\nS2,B\n", encoding="utf-8")
+    actions = iter([
+        StepAction(action="inspect_data", parameters={"input_dir": str(table)}),
+        StepAction(action="execute"),
+    ])
+    seen = []
+
+    class SequenceAgent(SingleStepDecisionAgent):
+        def decide(self, context):
+            seen.append(context)
+            return next(actions)
+
+    SequenceAgent(lambda _messages: "{}").run_step(
+        {"step": {"tool_name": "x"}},
+        inspect=probe_table,
+        manual=lambda _tool: [],
+        execute=lambda _tool, _parameters: {"success": True},
+    )
+    assert seen[1]["data_facts"]["status"] == "ok"
+
+
 def test_decision_context_preserves_alternate_and_attempted_tool_routes():
     agent = SingleStepDecisionAgent(lambda _messages: "{}")
 
     context = agent.context({
         "goal": "recover after a runtime failure",
-        "available_tool_candidates": ["ms_preprocessing_openms"],
+        "selected_tool": "ms_preprocessing_xcms",
+        "alternative_tools": ["ms_preprocessing_openms"],
         "attempted_tool_names": ["ms_preprocessing_xcms", "ms_preprocessing_mzmine"],
     })
 
-    assert context["available_tool_candidates"] == ["ms_preprocessing_openms"]
+    assert context["alternative_tools"] == ["ms_preprocessing_openms"]
     assert context["attempted_tool_names"] == ["ms_preprocessing_xcms", "ms_preprocessing_mzmine"]
 
 
@@ -105,3 +136,18 @@ def test_final_plan_persists_framework_owned_success_facts_and_preserves_initial
     assert step["execution"]["output_paths"] == ["results/opls"]
     assert step["route_change"]["tool_name"] == "statistics_supervised_opls_da"
     assert len(updated["steps"][0]["execution_history"]) == 1
+
+
+def test_final_plan_does_not_persist_materialized_measurement_matrix(tmp_path):
+    initial = {"goal": "inspect", "steps": [{"tools": ["statistics_unsupervised_pca"]}]}
+    path = initialize_final_plan(tmp_path, initial)
+
+    record_successful_step(tmp_path, 1, {
+        "tool_name": "statistics_unsupervised_pca",
+        "effective_parameters": {"table": {"columns": ["f1"], "rows": [[10.0], [20.0]]},
+                                 "view": "scaled", "n_components": 1},
+    })
+
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["steps"][0]["execution"]["effective_parameters"] == {
+        "view": "scaled", "n_components": 1}

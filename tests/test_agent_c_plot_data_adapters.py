@@ -320,3 +320,178 @@ def test_semantic_group_color_survives_row_reorder_and_user_palette(tmp_path):
 
     assert _group_color({}, "Group2", 0) == _group_color({}, "Group2", 5)
     assert _group_color({"Group2": "#ABCDEF"}, "Group2", 0) == "#ABCDEF"
+
+
+@pytest.mark.parametrize('evidence', ['receipt', 'manifest', 'plan'])
+def test_current_pca_scores_require_bound_method_identity(tmp_path, evidence):
+    import json
+    from agent_c.results_inventory import inventory_results
+
+    producer = tmp_path / 'steps' / 'step_2' / 'attempt_1' / 'statistics_unsupervised_pca' / '结果'
+    producer.mkdir(parents=True)
+    scores = producer / 'scores.csv'
+    scores.write_text('sample_id,PC1,PC2\nS1,1,2\nS2,-1,-2\n')
+    tool = 'statistics_unsupervised_pca'
+    if evidence == 'receipt':
+        (producer / 'python_callable_result.json').write_text(json.dumps({'tool': tool}))
+    elif evidence == 'manifest':
+        (tmp_path / 'artifact_manifest.json').write_text(json.dumps({'artifacts': [
+            {'tool_name': tool, 'output_dir': str(producer), 'files': [str(scores)]}]}))
+    else:
+        (tmp_path / 'plan_final.json').write_text(json.dumps({'steps': [{'execution': {
+            'status': 'success', 'method_identity': tool, 'output_paths': [str(scores)]}}]}))
+    assert resolve_plot_data_file(producer, 'pca_scores.csv') == scores
+    inventory = inventory_results(tmp_path)
+    assert inventory['standard_files']['embeddings.csv'] == 'scores.csv'
+    pca = [item for item in inventory['plottable'] if item['plot_type'] == 'pca']
+    assert len(pca) == 1
+    assert pca[0]['data_files'] == {'pca_scores.csv': str(scores)}
+
+
+@pytest.mark.parametrize('tool', [None, 'statistics_supervised_pls', 'statistics_supervised_opls'])
+def test_generic_scores_never_infer_pca_from_columns_or_directory(tmp_path, tool):
+    import json
+    from agent_c.results_inventory import inventory_results
+
+    producer = tmp_path / 'statistics_unsupervised_pca' / '结果'
+    producer.mkdir(parents=True)
+    (producer / 'scores.csv').write_text('sample_id,PC1,PC2\nS1,1,2\n')
+    if tool:
+        (producer / 'python_callable_result.json').write_text(json.dumps({'tool': tool}))
+    assert resolve_plot_data_file(producer, 'pca_scores.csv') is None
+    assert not any(item['plot_type'] == 'pca' for item in inventory_results(tmp_path)['plottable'])
+
+
+def test_pca_identity_does_not_leak_to_other_producers(tmp_path):
+    import json
+    from agent_c.results_inventory import inventory_results
+
+    pca, pls = tmp_path / 'pca', tmp_path / 'pls'
+    pca.mkdir()
+    pls.mkdir()
+    for producer in (pca, pls):
+        (producer / 'scores.csv').write_text('sample_id,PC1,PC2\nS1,1,2\n')
+    (tmp_path / 'artifact_manifest.json').write_text(json.dumps({'artifacts': [{
+        'tool_name': 'statistics_unsupervised_pca', 'output_dir': str(pca),
+        'files': [str(pca / 'scores.csv')]}]}))
+    assert resolve_plot_data_file(pls, 'pca_scores.csv') is None
+    assert [item['data_dir'] for item in inventory_results(tmp_path)['plottable']
+            if item['plot_type'] == 'pca'] == [str(pca)]
+
+
+@pytest.mark.parametrize('filename', ['differential_feature_table.csv', 'volcano_results.csv'])
+@pytest.mark.parametrize('fc', [None, float('nan')])
+def test_multi_group_without_real_fc_is_not_plottable_volcano(tmp_path, filename, fc):
+    from agent_c.results_inventory import inventory_results
+
+    data = {'feature_id': ['f1'], 'pvalue': [0.01], 'padj': [0.02], 'n_groups': [5],
+            'fc_definition': ['not_applicable']}
+    if fc is not None:
+        data['log2fc'] = [fc]
+    pd.DataFrame(data).to_csv(tmp_path / filename, index=False)
+    assert not plot_data_files_ready(tmp_path, ('volcano_results.csv',))
+    assert not any(item['plot_type'] == 'volcano' for item in inventory_results(tmp_path)['plottable'])
+
+
+def test_current_pca_scores_render_original_axes_without_statistics_copy(tmp_path):
+    import json
+    from PIL import Image
+    from agent_c.figure_pipeline import render_jobs
+    from agent_c.results_inventory import inventory_results
+
+    producer = tmp_path / 'producer'
+    producer.mkdir()
+    scores = producer / 'scores.csv'
+    original = 'sample_id,PC1,PC2\nS1,1,2\nS2,2,1\nS3,-1,-2\nS4,-2,-1\n'
+    scores.write_text(original)
+    (producer / 'python_callable_result.json').write_text(json.dumps({'tool': 'statistics_unsupervised_pca'}))
+    metadata = tmp_path / 'metadata.csv'
+    metadata.write_text('Sample,Group\nS1,A\nS2,A\nS3,B\nS4,B\n')
+    inventory = inventory_results(tmp_path)
+    assert any(item['plot_type'] == 'pca' for item in inventory['plottable'])
+    job = next(item for item in inventory['plottable'] if item['plot_type'] == 'pca')
+    result = render_jobs([{**job, 'status': 'ready', 'figure_id': 'PCA'}],
+                         output_dir=tmp_path / 'out', metadata_csv=metadata,
+                         use_literature=False, enable_quality_gates=False)[0]
+    assert result['status'] == 'rendered', result.get('missing_reason')
+    with Image.open(result['png']) as image:
+        image.load()
+        assert min(image.size) > 0
+    assert scores.read_text() == original
+    assert not list(tmp_path.rglob('pca_scores.csv'))
+    from agent_c.plotting.semantic_plot_renderer import vega_config_path_for_png
+    from pathlib import Path
+    vega = json.loads(Path(vega_config_path_for_png(result['png'])).read_text())
+    payload = vega['usermeta']['score_render']
+    assert payload['samples'] == ['S1', 'S2', 'S3', 'S4']
+    assert payload['axis_names'] == ['PC1', 'PC2']
+    assert payload['scores'] == [[1, 2], [2, 1], [-1, -2], [-2, -1]]
+
+
+def test_current_pca_spec_uses_producer_ratios_by_component(tmp_path):
+    from agent_c.figure_pipeline import _current_pca_spec
+
+    source = tmp_path / 'scores.csv'
+    source.write_text('sample_id,PC1,PC2\nS1,1,2\nS2,-1,-2\n')
+    metadata = tmp_path / 'metadata.csv'
+    metadata.write_text('Sample,Group\nS1,A\nS2,B\n')
+    variance = tmp_path / 'result_explained_variance.csv'
+    variance.write_text('component,explained_variance,explained_variance_ratio,cumulative_ratio\n'
+                        'PC2,100,0.25,0.85\nPC1,240,0.60,0.60\n')
+    config = {'score_style': 'simca', 'components': [1, 2], 'axes': {}}
+    spec = _current_pca_spec(source, metadata, config)
+    payload = spec['usermeta']['score_render']
+    assert payload['ratios'] == [0.60, 0.25]
+    assert payload['axis_names'] == ['PC1 (60.00%)', 'PC2 (25.00%)']
+    assert config['axes']['x_title'] == 'PC1 (60.00%)'
+    assert config['axes']['y_title'] == 'PC2 (25.00%)'
+    assert spec['usermeta']['explained_variance_source'] == str(variance.resolve())
+    assert payload['scores'] == [[1, 2], [-1, -2]]
+
+
+@pytest.mark.parametrize('contents', [
+    None,
+    'component,explained_variance,cumulative_ratio\nPC1,240,0.6\nPC2,100,0.85\n',
+])
+def test_current_pca_spec_does_not_invent_missing_ratios(tmp_path, contents):
+    from agent_c.figure_pipeline import _current_pca_spec
+
+    source = tmp_path / 'scores.csv'
+    source.write_text('sample_id,PC1,PC2\nS1,1,2\nS2,-1,-2\n')
+    metadata = tmp_path / 'metadata.csv'
+    metadata.write_text('Sample,Group\nS1,A\nS2,B\n')
+    if contents:
+        (tmp_path / 'result_explained_variance.csv').write_text(contents)
+    spec = _current_pca_spec(source, metadata, {'score_style': 'simca'})
+    assert spec['usermeta']['score_render']['ratios'] is None
+    assert spec['usermeta']['score_render']['axis_names'] == ['PC1', 'PC2']
+
+
+def test_simca_crowded_scores_keep_all_labels_and_pass_pdf_collision_qa(tmp_path):
+    import numpy as np
+    import pymupdf
+    from agent_c.plotting.simca_score_plot import render_simca_score_png
+    from agent_c.quality_gates.collision_detection import audit_pdf
+
+    # Synthetic tight clusters exercise the final PDF geometry, without model fitting.
+    centers = [(-8, -24), (-5, -20), (-13, 40), (45, 4), (-20, -5), (0, 0)]
+    groups, samples, rows = [], [], []
+    for index, center in enumerate(centers):
+        group = f'DY-{index + 1}' if index < 5 else 'DY-QC'
+        for replicate in range(3 if index < 5 else 5):
+            groups.append(group)
+            samples.append(f'{group}-{replicate + 1}')
+            rows.append([center[0] + replicate * 0.3, center[1] + replicate * 0.2])
+    scores = np.array(rows)
+    original = scores.copy()
+    output = tmp_path / 'crowded.png'
+    render_simca_score_png(scores=scores, groups=groups, sample_names=samples,
+                           axis_names=['PC1', 'PC2'], plot_config={'show_grid': False},
+                           output_path=output, plot_type='pca', ratios=[0.32, 0.27])
+    assert np.array_equal(scores, original)
+    with pymupdf.open(output.with_suffix('.pdf')) as document:
+        text = ''.join(page.get_text() for page in document)
+    assert all(sample in text for sample in samples), text
+    audit = audit_pdf(output.with_suffix('.pdf'))
+    assert audit['auditable']
+    assert audit['summary']['fail'] == 0, audit['findings']

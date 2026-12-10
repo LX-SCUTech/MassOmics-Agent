@@ -392,6 +392,41 @@
       }
     },
     {
+      "keyword": "pre_statistics_general_pipeline",
+      "module": "02_pre_statistics",
+      "submodule": "general_pipeline",
+      "entry_kind": "module_method",
+      "implementation_status": "implemented",
+      "requires_external_runtime": false,
+      "stage": "statistical_analysis",
+      "aliases": ["general six-step preprocessing"],
+      "support_status": "supported",
+      "mcp_tools": ["pre_statistics_general_pipeline"],
+      "module_methods": {
+        "pre_statistics_general_pipeline": {
+          "callable": "run_general_pipeline",
+          "file": "src/tools/pre_statistics/general_pipeline.py"
+        }
+      },
+      "backend": "Python/step6+feature_matrix_preprocessing (no drift or batch correction)",
+      "limitations": [
+        "不执行漂移校正或批次校正；结果必须保留该方法身份",
+        "output_dir 必须是已分配的运行目录，非空即拒绝"
+      ],
+      "primary_input": {
+        "parameter": "input_dir",
+        "artifact_type": "feature_table_directory",
+        "contract_note": "上游特征表目录/文件（不能是另一次 02 的输出）。"
+      },
+      "additional_inputs": [{"parameter": "metadata_csv", "artifact_type": "sample_metadata_csv"}],
+      "primary_output": {
+        "parameter": "output_dir",
+        "artifact_type": "preprocessed_feature_table_directory",
+        "contract_note": "六步全部 success 才发布消费者视图；否则不发布。"
+      },
+      "required_parameters": ["input_dir", "output_dir", "metadata_csv", "contrast_id"]
+    },
+    {
       "keyword": "pre_statistics_qc_pipeline",
       "module": "02_pre_statistics",
       "submodule": "qc_pipeline",

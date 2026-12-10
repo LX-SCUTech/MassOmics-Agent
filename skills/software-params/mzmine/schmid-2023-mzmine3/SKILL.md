@@ -4,6 +4,9 @@ description: >
   从 Schmid 2023 MZmine 3 论文提取的平台能力说明。当提到 MZmine、mzmine、
   MZmine 3、IMS、LC-IMS-MS、processing wizard、GNPS、FBMN 时触发。
   参数只来自这一篇论文。
+kind: tool_documentation
+tools:
+  - ms_preprocessing_mzmine
 metadata:
   source_type: tool_reference
   method_relation: direct_method

@@ -122,6 +122,14 @@ STEP_METHODS: dict[str, dict[int, str]] = {
         5: "uv",
         6: "pca_distance_outlier_review",
     },
+    "general_v1": {
+        1: "knn_imputation",
+        2: "total_area",
+        3: "none_declared",
+        4: "log2",
+        5: "uv",
+        6: "pca_distance_outlier_review",
+    },
 }
 INPUT_SCALE = "linear"
 SCALING_CHOICES = ("uv", "auto")
@@ -798,6 +806,22 @@ def _step3_qc_rlsc(frame, samples, params, out_dir, step, log):
     return out
 
 
+def _step3_no_correction(frame, samples, params, out_dir, step, log):
+    out = frame.copy()
+    path = _write_matrix(out, out_dir / "feature_table_linear.csv")
+    step["artifact_paths"]["feature_table_linear"] = path
+    step["audit"].update({
+        "correction_applied": False,
+        "drift_correction": "not_performed",
+        "batch_correction": "not_performed",
+        "sample_ids": list(samples),
+        "method_identity": "general_v1",
+    })
+    _mark(step, "success")
+    log.append(f"[step3] no correction declared; samples={len(samples)}")
+    return out
+
+
 # ============================================================ 步骤 3（批内比例）
 def _batch_design_precondition(samples, params):
     """Read the existing batch design prerequisites without a matrix or input mutation."""
@@ -1333,9 +1357,12 @@ def _consumer_views(params, module_dir, *, samples):
     if params["recipe"] == "qc_rlsc_v1":
         linear_quantity = "qc_rlsc_corrected_intensity"
         transform_history = ["total_area", "qc_rlsc", "log2", "uv"]
-    else:
+    elif params["recipe"] == "batch_ratio_v1":
         linear_quantity = "batch_ratio_corrected_relative_area"
         transform_history = ["total_area", "batch_ratio", "log2", "uv"]
+    else:
+        linear_quantity = "total_area_normalized_intensity"
+        transform_history = ["total_area", "log2", params["scaling"]]
     linear_ids = read_table(linear_path)["feature_id"].astype(str).tolist()
     model_ids = read_table(model_path)["feature_id"].astype(str).tolist()
     pre_ids = read_table(pre_path)["feature_id"].astype(str).tolist()
@@ -1351,7 +1378,7 @@ def _consumer_views(params, module_dir, *, samples):
         intensity_scale="linear",
         extra={
             "contrast_id": contrast,
-            "transform_history": transform_history[:2],
+            "transform_history": transform_history[:2] if params["recipe"] != "general_v1" else ["total_area"],
             "step": 3,
             "producer": params["recipe"],
         },
@@ -1415,9 +1442,16 @@ def _publish_success(params, paths, steps, samples, log):
         raise RuntimeError("model view 必须全有限；拒绝发布")
     if not set(model_ids) <= set(linear_ids):
         raise RuntimeError("model view 特征必须是 linear view 的子集")
-    consumer_linear = _write_matrix(linear, module_dir / "feature_table_linear.csv")
-    consumer_model = _write_matrix(model, module_dir / "feature_table_model.csv")
-    consumer_pre = _write_matrix(read_table(pre_internal), module_dir / "feature_table_pre_imputation.csv")
+    # Blank injections remain in internal stage evidence, but are never
+    # published as untransformed numeric columns in consumer matrices.
+    blank_columns = [sample for sample in params["all_samples"]
+                     if params["role_by_col"].get(sample) == "blank"]
+    consumer_linear = _write_matrix(linear.drop(columns=blank_columns, errors="ignore"),
+                                    module_dir / "feature_table_linear.csv")
+    consumer_model = _write_matrix(model.drop(columns=blank_columns, errors="ignore"),
+                                   module_dir / "feature_table_model.csv")
+    consumer_pre = _write_matrix(read_table(pre_internal).drop(columns=blank_columns, errors="ignore"),
+                                 module_dir / "feature_table_pre_imputation.csv")
     views = _consumer_views(params, module_dir, samples=samples)
     write_feature_views(str(module_dir), views)
     copy_acquisition_provenance(str(Path(params["source"]).parent), str(module_dir))
@@ -1586,7 +1620,11 @@ def _run(recipe: str, params: dict[str, Any], prepare) -> dict[str, Any]:
             "reason": first_failure["reason"],
         }
     if status == "success":
-        params["leakage"] = "qc_rlsc_upstream" if recipe == "qc_rlsc_v1" else "batch_ratio_upstream"
+        params["leakage"] = {
+            "qc_rlsc_v1": "qc_rlsc_upstream",
+            "batch_ratio_v1": "batch_ratio_upstream",
+            "general_v1": "no_drift_or_batch_correction",
+        }[recipe]
         result.update(_publish_success(params, paths, steps, params["numeric_samples"], log))
         result["preprocessing_leakage"] = params["leakage"]
         for step in (steps[2], steps[4]):
@@ -1644,8 +1682,10 @@ def _execute_steps(recipe, params, paths, frame, samples, metadata, steps, log, 
     numeric = params["numeric_samples"]
     if recipe == "qc_rlsc_v1":
         step3 = _step3_qc_rlsc(step2, numeric, params, stage_dirs[3], steps[2], log)
-    else:
+    elif recipe == "batch_ratio_v1":
         step3 = _step3_batch_ratio(step2, numeric, params, stage_dirs[3], steps[2], log)
+    else:
+        step3 = _step3_no_correction(step2, numeric, params, stage_dirs[3], steps[2], log)
     if step3 is None:
         _skip_after(steps, 2)
         return

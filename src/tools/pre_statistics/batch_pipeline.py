@@ -147,6 +147,7 @@ def run_batch_pipeline(
 # ============================================================ recipe 前置判定
 def prepare_batch_recipe(params, frame, samples, metadata, role_by_col):
     """推导步骤 1/3 参数；条件不满足时返回步骤 3 的 blocked/not_applicable。"""
+    samples = [sample for sample in samples if role_by_col.get(sample) != "blank"]
     params["fit_samples"] = core._knn_config(params)
     params["effective_parameters"]["step2_sample_ids"] = core._step2_scope(params, role_by_col)
     batch_column = core._resolve_column(metadata, params["batch_column"])

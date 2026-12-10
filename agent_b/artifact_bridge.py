@@ -150,10 +150,30 @@ def prepare_tool_args(
         input_type = out.get("input_type", "feature_table")
         if input_type == "quantitative_matrix" and tool_name != "statistical_analysis_simca":
             raise ValueError(f"unsupported_capability: {tool_name} does not accept quantitative_matrix")
+        view = out.get("view")
+        if view is None:
+            view = "linear" if out.get("linear_view") else "linear"
+        sample_names = None
+        metadata_path = out.get("metadata_csv") or out.get("metadata_path")
+        if metadata_path:
+            from src.metadata_roles import resolve_metadata_roles
+            from src.table_contracts import read_table, sample_name
+
+            metadata = read_table(metadata_path)
+            roles, sample_column, _ = resolve_metadata_roles(
+                metadata, [], role_column=out.get("role_column"))
+            sample_names = [sample_name(value) for value in metadata[sample_column]]
+            if tool_name in {"statistics_univariate_two_group", "statistics_univariate_multi_group"}:
+                if roles is None:
+                    raise ValueError("group statistics requires explicit sample/qc/blank roles")
+                sample_names = [sample for sample in sample_names if roles.get(sample) == "sample"]
+                if len(sample_names) < 2:
+                    raise ValueError("group statistics requires at least two biological samples")
         out["input_dir"] = materialize_stats_dir(
             input_dir, dest / "stats", extra_roots=extras,
             input_type=input_type, matrix_schema=out.get("matrix_schema"),
             metadata_path=out.get("metadata_path") or out.get("metadata_csv"),
+            view=view, sample_names=sample_names,
         )
         if input_type == "quantitative_matrix":
             # The executable now consumes the canonical view, whose mapping is

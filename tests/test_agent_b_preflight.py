@@ -37,6 +37,28 @@ def _stats(number, input_name, output_name="statistics"):
     return step
 
 
+def test_qc_preflight_ignores_blank_injection_at_run_edges(tmp_path):
+    import pandas as pd
+
+    from agent_b.preflight import _load_catalog, _validate_preprocessing_roles
+
+    metadata = tmp_path / "metadata.csv"
+    pd.DataFrame([
+        {"Sample": "BK-1", "SampleType": "blank", "Group": "blank", "InjectionOrder": -5},
+        {"Sample": "Q1", "SampleType": "qc", "Group": "QC", "InjectionOrder": 1},
+        {"Sample": "S1", "SampleType": "sample", "Group": "A", "InjectionOrder": 2},
+        {"Sample": "S2", "SampleType": "sample", "Group": "B", "InjectionOrder": 3},
+        {"Sample": "Q2", "SampleType": "qc", "Group": "QC", "InjectionOrder": 4},
+        {"Sample": "S3", "SampleType": "sample", "Group": "A", "InjectionOrder": 5},
+        {"Sample": "Q3", "SampleType": "qc", "Group": "QC", "InjectionOrder": 6},
+    ]).to_csv(metadata, index=False)
+    step = _step(1, "statistical_analysis", "pre_statistics_qc_pipeline", "features", "processed")
+    step["tool_parameters"] = {"pre_statistics_qc_pipeline": {
+        "metadata_csv": str(metadata), "contrast_id": "A_vs_B"}}
+
+    _validate_preprocessing_roles([step], _load_catalog(), str(metadata))
+
+
 @pytest.mark.parametrize("tool", ["statistics_supervised_pls_da", "statistics_supervised_opls_da"])
 @pytest.mark.parametrize("resource", ["input_dir", "output_dir", "metadata_csv"])
 @pytest.mark.parametrize("outer_declared", [False, True])

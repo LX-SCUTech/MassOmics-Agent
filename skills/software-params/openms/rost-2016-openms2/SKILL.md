@@ -3,6 +3,9 @@ name: rost-2016-openms2
 description: >
   OpenMS: a flexible open-source software platform for mass spectrometry data analysis；DOI10.1038/nmeth.3959。
   已核对2016作者终稿的OpenMS2.0平台架构、workflow版本/参数记录与输入输出边界；SI教程中的数值按literature_example和未暴露/单位缺口逐项记录，不提供整套默认配方。
+kind: tool_documentation
+tools:
+  - ms_preprocessing_openms
 metadata:
   source_type: tool_reference
   method_relation: component_method

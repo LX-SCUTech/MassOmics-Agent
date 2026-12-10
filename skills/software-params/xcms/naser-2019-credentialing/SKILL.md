@@ -2,6 +2,9 @@
 name: naser-2019-credentialing
 description: >
   XCMS 与同位素 Credentialing 协议（2019）；用于来源核对、适用条件和参数决策。
+kind: tool_documentation
+tools:
+  - ms_preprocessing_xcms
 metadata:
   source_type: tool_reference
   method_relation: component_method

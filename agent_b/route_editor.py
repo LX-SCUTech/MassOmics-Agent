@@ -34,7 +34,8 @@ def _change(step: dict[str, Any], action: str, reason: str, **details: Any) -> N
     step.setdefault("route_changes", []).append({"action": action, "reason": reason, **details})
 
 
-def replace_tool(run_dir: str | Path, step_number: int, tool_name: str, *, reason: str) -> dict[str, Any]:
+def replace_tool(run_dir: str | Path, step_number: int, tool_name: str, *, reason: str,
+                 parameters: dict[str, Any] | None = None) -> dict[str, Any]:
     path, plan = _load(run_dir)
     step = _step(plan, step_number)
     tool_name = str(tool_name or "").strip()
@@ -45,7 +46,8 @@ def replace_tool(run_dir: str | Path, step_number: int, tool_name: str, *, reaso
         candidates.append(tool_name)
     step["tool_candidates"] = candidates
     step["selected_tool"] = tool_name
-    _change(step, "switch_tool", reason, tool_name=tool_name)
+    _change(step, "switch_tool", reason, tool_name=tool_name, parameters=dict(parameters or {}))
+    step["parameters"] = dict(parameters or {})
     _atomic_json(path, plan)
     return plan
 
@@ -88,13 +90,13 @@ def reorder_steps(run_dir: str | Path, ordered_step_numbers: list[int], *, reaso
     steps = list(plan.get("steps") or [])
     existing = [item.get("step_number") for item in steps]
     requested = [int(value) for value in ordered_step_numbers]
-    if len(requested) != len(existing) or set(requested) != set(existing):
+    if (not str(reason or "").strip() or len(set(existing)) != len(existing)
+            or len(requested) != len(existing) or len(set(requested)) != len(requested)
+            or set(requested) != set(existing)):
         raise ValueError("reorder must contain every existing step exactly once")
     by_number = {item["step_number"]: item for item in steps}
     plan["steps"] = [by_number[number] for number in requested]
-    plan.setdefault("route_changes", []).append({"action": "reorder_steps", "reason": str(reason or "").strip(), "order": requested})
-    if not str(reason or "").strip():
-        raise ValueError("reorder_steps requires a reason")
+    plan.setdefault("route_changes", []).append({"action": "reorder_steps", "reason": str(reason).strip(), "order": requested})
     _atomic_json(path, plan)
     return plan
 
@@ -117,7 +119,8 @@ def apply_action(run_dir: str | Path, action: dict[str, Any], *, step_number: in
     name = str(action.get("action") or "")
     number = step_number if step_number is not None else action.get("step_number")
     if name == "switch_tool":
-        return replace_tool(run_dir, int(number), action.get("tool_name", ""), reason=action.get("reason", ""))
+        return replace_tool(run_dir, int(number), action.get("tool_name", ""),
+                            reason=action.get("reason", ""), parameters=action.get("parameters"))
     if name == "insert_step":
         return insert_step(run_dir, after_step=action.get("after_step", number), step=action.get("step") or action, reason=action.get("reason", ""))
     if name == "reorder_steps":

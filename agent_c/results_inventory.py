@@ -113,6 +113,11 @@ def inventory_results(
                 f["name"] == a and resolve_plot_data_file((root / f["rel"]).parent, a)
                 for f in files))), None)
         manifest["standard_files"][logical] = hit
+    if not manifest["standard_files"].get("embeddings.csv"):
+        score = next((f for f in files if f["name"] == "scores.csv" and
+                      resolve_plot_data_file((root / f["rel"]).parent, "pca_scores.csv")), None)
+        if score:
+            manifest["standard_files"]["embeddings.csv"] = score["name"]
 
     summary_path = None
     for cand in (root / "result_summary.md", root / "result_summary.txt"):

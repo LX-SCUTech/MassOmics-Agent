@@ -9,6 +9,27 @@ from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+# Only values needed to locate the selected runtime and configured local tools
+# cross the MCP process boundary. In particular, model credentials stay in the
+# planning process and arbitrary caller variables are not inherited.
+TOOL_ENV_ALLOWLIST = (
+    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP",
+    "SYSTEMROOT", "WINDIR", "PATHEXT", "CONDA_PREFIX", "PYTHONPATH",
+    "R_HOME", "R_B_SCRIPT", "R_LIBS_USER", "MOA_R_LIBS", "MOA_RLIB_B",
+    "MOA_RUNTIME_ROOT", "MOA_INPUTSPACE", "MOA_OUTPUTSPACE", "MOA_WORKSPACE",
+    "MOA_RESOURCE_ROOT", "MOA_RAW_INPUT_DIR", "MOA_MSCONVERT_PATH",
+    "MOA_THERMO_RAW_FILE_PARSER_PATH", "MOA_SIRIUS_WORKSPACE",
+    "MOA_CFMID_BACKEND", "MOA_CFMID_BIN", "MOA_CFMID_MODEL_DIR",
+    "DEEPMASS_MODEL_DIR", "DEEPMASS_DATA_DIR", "SIRIUS_BIN", "SIRIUS_EXE",
+    "MZMINE_PATH", "MZMINE_USER_FILE", "MSDIAL_CONSOLE",
+    "CSUMS2_HOME", "CSUMS2_REPO", "ABC_MAX_ID_SPECTRA", "DEEPMASS_IMAGE",
+    "MOA_BLINK_POS_MODEL", "MOA_BLINK_NEG_MODEL",
+    "JAVA_HOME", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "R_LIBS",
+    "MPLCONFIGDIR", "MPLBACKEND", "PYTHONDONTWRITEBYTECODE",
+    "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy",
+)
+
 
 def is_windows() -> bool:
     return sys.platform == "win32"
@@ -32,12 +53,16 @@ def normalize_display_path(path: str | Path) -> str:
 
 
 def mcp_server_env() -> dict[str, str]:
-    """MCP stdio 子进程环境：UTF-8 + 项目根加入 PYTHONPATH。"""
+    """Build the explicitly scoped environment for an MCP tool process."""
     env = {
-        **os.environ,
+        key: os.environ[key]
+        for key in TOOL_ENV_ALLOWLIST
+        if key in os.environ
+    }
+    env.update({
         "PYTHONUNBUFFERED": "1",
         "PYTHONIOENCODING": "utf-8",
-    }
+    })
     old = env.get("PYTHONPATH", "")
     parts = [str(PROJECT_ROOT)]
     if old:

@@ -5,7 +5,7 @@
 | 目录 | 职责 |
 |---|---|
 | `ms_preprocessing/` | 01：XCMS、MZmine、OpenMS 等软件完整流程；`internal_methods/` 保留原子提取、清理和对齐方法，`diagnostics/` 保存诊断。MS-DIAL 支持控制台与结果导入；商业平台仅导入既有结果，不声称运行厂商软件。 |
-| `pre_statistics/` | 02：`qc_pipeline.py`、`batch_pipeline.py` 两个固定六步配方，使用共享预处理组件。 |
+| `pre_statistics/` | 02：QC-RLSC、批次校正和无校正三种固定六步配方，使用共享预处理组件。 |
 | `statistics/` | 03：单变量、无监督、监督、验证、差异筛选、纵向设计和可视化七个子目录。原有综合工作流保存在 `legacy_workflows.py`，R/ropls 与折内验证的权威实现在对应子目录。 |
 | `identification/` | 04：鉴定与谱库方法、网络方法及候选共识。实际算法与独立入口均在本模块内；缺少模型或软件时明确报告条件。 |
 | `pathway_enrichment/` | 05：ORA、GSEA、mummichog、通路拓扑、反应网络；ChemRICH 保留为未注册备份。拓扑与网络需要固定的真实反应模型，集合映射不能替代反应关系。 |

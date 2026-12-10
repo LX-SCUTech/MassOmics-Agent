@@ -199,7 +199,6 @@ def adapt_massomics_plan(
     adapted: list[Stage] = []
     prior_output_tokens: dict[str, str] = {}
     step_output_tokens: dict[int, str] = {}
-    last_sequential_token: str | None = None
 
     def remember_output_aliases(names: list[str], token: str | None) -> None:
         if not token:
@@ -287,10 +286,11 @@ def adapt_massomics_plan(
         if not isinstance(tool_parameters, dict):
             raise ValueError(f"步骤 {step_number} 的 tool_parameters 必须是对象")
 
-        previous_token: str | None = None
         selected_token: str | None = None
 
         def source_for_input(name: str) -> str:
+            if name.startswith(ARTIFACT_URI_PREFIX):
+                return name
             token = prior_output_tokens.get(name)
             if token is None and os.path.isabs(name):
                 token = prior_output_tokens.get(os.path.normpath(name))
@@ -311,7 +311,7 @@ def adapt_massomics_plan(
         if single_tool_stage:
             selected_entry = stage_entries[0]
             stage_entries = [selected_entry]
-            alternate_tools = [entry["mcp_tools"][0] for _, entry in list(zip(tools, entries))[1:]]
+            alternate_tools = [entry for _, entry in list(zip(tools, entries))[1:]]
         else:
             alternate_tools = []
         declared_module = str(raw_step.get("module") or "").strip()
@@ -347,10 +347,18 @@ def adapt_massomics_plan(
                     and "parameters" in registry[mcp_tool].get("params", {})):
                 params["parameters"] = {"metadata_csv": metadata_path, **nested}
 
+            dependencies = raw_step.get("depends_on") or []
+            dependency_tokens = [
+                step_output_tokens[number]
+                for number in dependencies
+                if number in step_output_tokens
+            ]
+            dependency_sources = list(dict.fromkeys(
+                ARTIFACT_URI_PREFIX + token for token in dependency_tokens
+            ))
+
             if params.get(primary_input):
                 source = params[primary_input]
-            elif mode == "sequential" and previous_token:
-                source = ARTIFACT_URI_PREFIX + previous_token
             elif step_index == 0:
                 source = _first_input_source(
                     input_names[0] if input_names else "", data_path=data_path,
@@ -358,17 +366,15 @@ def adapt_massomics_plan(
                 )
             elif input_names:
                 source = source_for_input(input_names[0])
+            elif dependency_sources:
+                source = dependency_sources[0]
             else:
-                dependencies = raw_step.get("depends_on") or []
-                token = next((step_output_tokens[number] for number in dependencies
-                              if number in step_output_tokens), None)
-                if token is None and mode == "sequential":
-                    token = last_sequential_token
-                source = ARTIFACT_URI_PREFIX + token if token else ""
+                source = ""
             input_binding = None
             if primary_input in COLLECTION_INPUTS:
                 input_binding = {"parameter": primary_input, "source": source,
-                                 "requires_rows": "rows" in required}
+                                 "requires_rows": "rows" in required,
+                                 "tool_name": mcp_tool}
             else:
                 params[primary_input] = source
 
@@ -377,6 +383,14 @@ def adapt_massomics_plan(
             if metadata_path and "metadata_csv" in registry[mcp_tool].get("params", {}):
                 params.setdefault("metadata_csv", metadata_path)
             remaining_inputs = [name for name in input_names[1:]]
+            bound_dependency_sources = {
+                source_for_input(name) for name in input_names
+            }
+            remaining_inputs.extend(
+                dependency_source for dependency_source in dependency_sources
+                if dependency_source not in bound_dependency_sources
+                and dependency_source != source
+            )
             for required_name in required:
                 if required_name in {primary_input, "output_dir", "metadata_csv"} or required_name not in file_inputs:
                     continue
@@ -400,12 +414,19 @@ def adapt_massomics_plan(
             for candidate_entry in CATALOG_ENTRIES:
                 if (_entry_module(candidate_entry) == _entry_module(entry)
                         and candidate_entry.get("stage") == entry.get("stage")
+                        and candidate_entry.get("submodule", "") == entry.get("submodule", "")
                         and candidate_entry.get("support_status") == "supported"):
                     candidate_mcp = (candidate_entry.get("mcp_tools") or [""])[0]
                     if candidate_mcp in registry and candidate_mcp not in candidate_tools:
                         candidate_tools.append(candidate_mcp)
-            for candidate_mcp in alternate_tools:
-                if candidate_mcp in registry and candidate_mcp not in candidate_tools:
+            for alternate_entry in alternate_tools:
+                candidate_mcp = (alternate_entry.get("mcp_tools") or [""])[0]
+                if (
+                    _entry_module(alternate_entry) == _entry_module(entry)
+                    and alternate_entry.get("submodule", "") == entry.get("submodule", "")
+                    and candidate_mcp in registry
+                    and candidate_mcp not in candidate_tools
+                ):
                     candidate_tools.append(candidate_mcp)
             publish = [internal_token]
             if mode == "sequential" and tool_index == len(stage_entries) - 1 and trial_config is None:
@@ -435,6 +456,8 @@ def adapt_massomics_plan(
                     "massomics_step_number": step_number,
                     "massomics_stage": stage,
                     "massomics_mode": mode,
+                    "depends_on": list(dependencies),
+                    "dependency_artifacts": dependency_sources,
                     "massomics_tool": keyword,
                     "module": module,
                     "module_method": entry.get("entry_kind") == "module_method",
@@ -458,17 +481,15 @@ def adapt_massomics_plan(
                 }
             if mode == "comparison" and selected == keyword and trial_config is None:
                 selected_token = internal_token
-            previous_token = internal_token if trial_config is None else None
+            step_token = internal_token if trial_config is None else None
 
         remember_output_aliases(
             output_names,
-            selected_token if mode == "comparison" else previous_token,
+            selected_token if mode == "comparison" else step_token,
         )
-        token = selected_token if mode == "comparison" else previous_token
+        token = selected_token if mode == "comparison" else step_token
         if token:
             step_output_tokens[step_number] = token
-            if mode == "sequential":
-                last_sequential_token = token
     return adapted
 
 

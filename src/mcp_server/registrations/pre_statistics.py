@@ -1,7 +1,6 @@
-"""02 pre_statistics 注册：两个固定六步入口。
+"""02 pre_statistics 注册：三个固定六步入口。
 
-真实实现只有 ``src.tools.pre_statistics.qc_pipeline.run_qc_pipeline`` 与
-``batch_pipeline.run_batch_pipeline``；本文件不复制六步流程，也不创建运行目录。
+本文件只注册实现，不复制六步流程，也不创建运行目录。
 
 ``output_dir`` 是 ``src.run_directories`` 已分配的运行目录：生产者对非空目录直接
 ``ValueError``（不复用一次运行），对不存在的嵌套路径交给官方分配器按北京时间时间戳分配。
@@ -19,7 +18,7 @@ from src.mcp_server.registrations._result import tool_payload
 
 
 def register_pre_statistics(mcp) -> list[str]:
-    """把 02 两个入口注册到给定 FastMCP 实例，返回注册的工具名。"""
+    """把 02 固定六步入口注册到给定 FastMCP 实例。"""
 
     @mcp.tool(
         name="pre_statistics_qc_pipeline",
@@ -84,6 +83,49 @@ def register_pre_statistics(mcp) -> list[str]:
             "pre_statistics_qc_pipeline",
             _narrow_pipeline_result(result),
             extra={"recipe_identity": "qc_rlsc_v1", "external_runtime": "python_only"},
+        )
+
+    @mcp.tool(
+        name="pre_statistics_general_pipeline",
+        description="""[Category: statistical_analysis]
+    02 六步通用预处理（recipe=general_v1）：过滤与 KNN 填补 → total_area 归一化 →
+    明确不执行漂移/批次校正 → 唯一一次 log2 → UV/Auto 标度化 → PCA 距离异常复核。
+    不要求 QC、进样序或批次；仍要求 metadata 明确标识 biological/QC/blank 角色。
+    六步全部成功才发布线性表、模型表和视图元数据，并记录未执行两类校正。
+    output_dir 必须是新分配的空运行目录。""",
+    )
+    async def pre_statistics_general_pipeline_tool(
+        input_dir: str,
+        output_dir: str,
+        metadata_csv: str,
+        contrast_id: str,
+        presence_basis: str = "legacy_finite",
+        missing_value_basis: str | None = None,
+        zero_policy: str = "error",
+        scaling: str = "uv",
+        presence_filter: bool = True,
+        min_presence: float = 0.8,
+        presence_scope: str = "all_samples",
+        knn_neighbors: int = 5,
+        missing_value_policy: str = "preserve_zero",
+        exclude_constant_features: bool = False,
+        role_column: str | None = None,
+        pca_n_components: int = 2,
+    ) -> str:
+        from src.tools.pre_statistics.general_pipeline import run_general_pipeline
+
+        result = run_general_pipeline(
+            input_dir, output_dir, metadata_csv=metadata_csv, contrast_id=contrast_id,
+            presence_basis=presence_basis, missing_value_basis=missing_value_basis,
+            zero_policy=zero_policy, scaling=scaling, presence_filter=presence_filter,
+            min_presence=min_presence, presence_scope=presence_scope,
+            knn_neighbors=knn_neighbors, missing_value_policy=missing_value_policy,
+            exclude_constant_features=exclude_constant_features, role_column=role_column,
+            pca_n_components=pca_n_components,
+        )
+        return tool_payload(
+            "pre_statistics_general_pipeline", _narrow_pipeline_result(result),
+            extra={"recipe_identity": "general_v1", "external_runtime": "python_only"},
         )
 
     @mcp.tool(
@@ -153,6 +195,7 @@ def register_pre_statistics(mcp) -> list[str]:
 
     return [
         "pre_statistics_qc_pipeline",
+        "pre_statistics_general_pipeline",
         "pre_statistics_batch_pipeline",
     ]
 
@@ -160,5 +203,5 @@ def register_pre_statistics(mcp) -> list[str]:
 def _narrow_pipeline_result(result: Any) -> Any:
     """原样返回生产者结果；仅在缺少 ``status`` 键时抛错，避免把未知形状当成功。"""
     if not isinstance(result, dict) or "status" not in result:
-        raise TypeError("run_qc_pipeline/run_batch_pipeline must return a dict containing 'status'")
+        raise TypeError("02 pre_statistics pipeline must return a dict containing 'status'")
     return result

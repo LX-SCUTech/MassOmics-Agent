@@ -2,6 +2,9 @@
 name: mclean-2020-autotuner
 description: >
   AutoTuner：数据驱动峰检测参数估计（2020）；用于来源核对、适用条件和参数决策。
+kind: tool_documentation
+tools:
+  - ms_preprocessing_xcms
 metadata:
   source_type: tool_reference
   method_relation: component_method

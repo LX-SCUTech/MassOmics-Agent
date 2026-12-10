@@ -98,3 +98,5 @@ pdf/<software-id>/<doi-slug>__<paper-slug>.pdf
 | e-sgmn | schmid-2021-iimn | IIMN；非 2025 E-SGMN |
 
 论文清单见 `softwares/pdf/INDEX.md`（若存在）。
+
+工具文档型论文卡在顶层 YAML frontmatter 声明 `kind: tool_documentation` 和块列表 `tools:`，列表元素为当前 MCP 工具名。`plan.knowledge_service` 按确切工具名建立 `tool_manuals` 索引，参数和科学证据仍以卡片正文标注的证据等级为准。

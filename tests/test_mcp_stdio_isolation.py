@@ -52,6 +52,23 @@ def test_stdio_launch_uses_current_environment_and_existing_bootstrap(monkeypatc
     assert params['args'][1:] == ['--label', 'verification', '--verbose']
 
 
+def test_mcp_tool_environment_is_allowlisted(monkeypatch):
+    from src.platform_utils import TOOL_ENV_ALLOWLIST, mcp_stdio_parameters
+
+    monkeypatch.setenv('PATH', '/tools/bin')
+    monkeypatch.setenv('R_B_SCRIPT', '/tools/run.R')
+    monkeypatch.setenv('MOA_TEST_UNRELATED_SECRET', 'must-not-cross-process-boundary')
+
+    env = mcp_stdio_parameters()['env']
+
+    assert env['PATH'] == '/tools/bin'
+    assert env['R_B_SCRIPT'] == '/tools/run.R'
+    assert 'MOA_TEST_UNRELATED_SECRET' not in env
+    assert set(env).issubset(set(TOOL_ENV_ALLOWLIST) | {
+        'PYTHONUNBUFFERED', 'PYTHONIOENCODING'
+    })
+
+
 def test_bootstrap_import_logs_stay_off_protocol_stdout(monkeypatch, capsys):
     from src import mcp_stdio_bootstrap
     from types import SimpleNamespace
@@ -70,3 +87,15 @@ def test_bootstrap_import_logs_stay_off_protocol_stdout(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert captured.out == ''
     assert 'dependency import log' in captured.err
+
+
+def test_stdio_redirects_low_level_stdout_to_stderr(monkeypatch, capfd):
+    import os
+    from src.mcp_server import server
+
+    monkeypatch.setattr(server.mcp, "run", lambda *, transport: os.write(1, b"native log\n"))
+    server._run_stdio_server()
+
+    captured = capfd.readouterr()
+    assert captured.out == ""
+    assert captured.err == "native log\n"

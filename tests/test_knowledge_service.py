@@ -1,5 +1,6 @@
 import json
 import hashlib
+from pathlib import Path
 
 import pytest
 
@@ -34,6 +35,28 @@ def test_run_skill_index_separates_workflow_and_exact_tool_manuals(tmp_path):
         (skills / 'official-pca' / 'SKILL.md').read_bytes()).hexdigest()
     assert load_skill_for_tool(run, 'statistics_pls') == []
     assert json.loads((run / 'knowledge_index.json').read_text()) == index
+
+
+def test_repository_preprocessing_manuals_index_by_active_tool_name(tmp_path):
+    skills = Path(__file__).resolve().parents[1] / 'skills' / 'software-params'
+    index = prepare_run_knowledge(tmp_path / 'run', [skills])
+
+    assert index['tool_manuals']['ms_preprocessing_openms'] == [
+        'kenar-2014-featurefindermetabo', 'rost-2016-openms2', 'sturm-2008-openms'
+    ]
+    assert index['tool_manuals']['ms_preprocessing_mzmine'] == [
+        'heuckeroth-2024-reproducible-processing', 'pluskal-2010-mzmine2',
+        'schmid-2023-mzmine3'
+    ]
+    assert index['tool_manuals']['ms_preprocessing_xcms'] == [
+        'mclean-2020-autotuner', 'naser-2019-credentialing', 'tautenhahn-2008-centwave'
+    ]
+    assert index['tool_manuals']['convert_raw_to_mzml_msconvert'] == [
+        'kessner-2008-msconvert'
+    ]
+    assert index['tool_manuals']['convert_raw_to_mzml_ThermoRawFileParser'] == [
+        'hulstaert-2020-thermorawfileparser'
+    ]
 
 
 def test_evidence_ledger_is_append_only_idempotent_and_detects_conflicts(tmp_path):

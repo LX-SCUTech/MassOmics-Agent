@@ -4,6 +4,9 @@ description: >
   从 Kessner 2008 ProteoWizard 论文提取的 msConvert 厂商格式→mzML/mzXML 转换身份。
   当提到 msConvert、msconvert、ProteoWizard conversion、vendor RAW to mzML 时触发。
   参数只来自这一篇论文；缺的标 not_reported，禁止用 MCP 默认值填表。
+kind: tool_documentation
+tools:
+  - convert_raw_to_mzml_msconvert
 metadata:
   source_type: tool_reference
   method_relation: direct_method

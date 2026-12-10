@@ -103,6 +103,19 @@ def _validate_preprocessing_roles(steps, catalog, metadata_path):
                     raise ValueError("batch metadata_role_contract: metadata CSV is required before execution")
                 validate_batch_preprocessing_metadata(read_table(path), parameters)
                 continue
+            if "pre_statistics_general_pipeline" in entry.get("mcp_tools", []):
+                from plan.type_repair import step_params
+                from src.metadata_roles import validate_preprocessing_roles
+                from src.table_contracts import read_table
+
+                parameters = step_params(step, entry)
+                inputs = step.get("input_filename") or []
+                inputs = inputs if isinstance(inputs, list) else [inputs]
+                path = parameters.get("metadata_csv") or (inputs[1] if len(inputs) > 1 else metadata_path)
+                if not path or not Path(path).is_file():
+                    raise ValueError("general preprocessing metadata_role_contract: metadata CSV is required")
+                validate_preprocessing_roles(read_table(path), {**parameters, "neighbor_scope": "sample_only"})
+                continue
             if "pre_statistics_qc_pipeline" in entry.get("mcp_tools", []):
                 from plan.type_repair import step_params
                 from src.metadata_roles import resolve_metadata_roles
@@ -123,7 +136,8 @@ def _validate_preprocessing_roles(steps, catalog, metadata_path):
                 metadata = metadata.copy()
                 metadata[sample_column] = metadata[sample_column].map(sample_name)
                 metadata = metadata.set_index(sample_column)
-                samples = list(metadata.index)
+                samples = [sample for sample in metadata.index if roles.get(sample) != "blank"]
+                metadata = metadata.loc[samples]
                 context = {"batch_column": None, "injection_order_column": None,
                            **copy.deepcopy(parameters), "samples": samples,
                            "role_by_col": roles, "effective_parameters": {}}
@@ -1035,8 +1049,7 @@ def prepare_execution_plan(
     # route may contain several tools, unknown or temporarily unsupported
     # tools, incomplete parameters, and inputs produced by a previous step.
     # B observes the live signature/data at execution time and can retry or
-    # switch tools. Keep the old deterministic diagnostics below for callers
-    # that import the helpers directly, but do not run them on the main path.
+    # switch tools. Helpers remain available for direct compatibility callers.
     changes = list(deferred_preflight_issues)
     for step in steps:
         tools = step.get("tools") or []
@@ -1049,210 +1062,4 @@ def prepare_execution_plan(
     if changes:
         execution["preflight"]["deferred_boundary_checks"] = changes
     _record_execution_transformations(execution, changes)
-    return execution, changes
-
-    # Legacy static validation path retained below for direct helper-level
-    # compatibility while migration callers are updated.
-    from src.tool_capabilities import feature_matrix_chain_issues
-    chain_issues = feature_matrix_chain_issues(steps, data_profile)
-    if chain_issues:
-        raise ValueError("preprocessing data_precondition: " + str(chain_issues))
-    initial_stats = next((step for step in steps if step.get("stage") == "statistical_analysis"), {})
-    stats_tools = initial_stats.get("tools") or []
-    stats_parameters = _statistical_tool_parameters(initial_stats, stats_tools[0]) if stats_tools else {}
-    source_parameters = stats_parameters
-    source_input_type = stats_parameters.get("input_type", "feature_table")
-    first_normalization = next((step for step in steps if step.get("stage") == "matrix_normalization"), None)
-    if first_normalization is not None:
-        normalization_index = steps.index(first_normalization)
-        if not _prior_outputs(steps, normalization_index).intersection(
-                _step_input_candidates(first_normalization, "", set())):
-            tools = first_normalization.get("tools") or []
-            source_parameters = (first_normalization.get("tool_parameters") or {}).get(tools[0], {}) if tools else {}
-            source_input_type = "quantitative_matrix"
-    for step in steps:
-        if step.get("stage") != "matrix_normalization":
-            continue
-        from src.tool_capabilities import matrix_normalization_capability_issues
-        for tool in step.get("tools") or []:
-            if tool == "normalize_quantitative_matrix":
-                issues = matrix_normalization_capability_issues((step.get("tool_parameters") or {}).get(tool))
-                if issues:
-                    raise ValueError("matrix_normalization unsupported_capability: " + str(issues))
-    try:
-        metadata_report = _validate_metadata_coverage(
-            data_path, metadata_path, input_type=source_input_type,
-            matrix_schema=source_parameters.get("matrix_schema"),
-            acquisition_scope=((data_profile or {}).get("stage") in {"raw", "converted"}
-                               or steps[0].get("stage") in {"data_conversion", "feature_detection"}),
-        )
-    except ValueError as exc:
-        raise ValueError(f"{getattr(exc, 'status', 'invalid_input')}: {exc}") from exc
-    original_numbers = {
-        id(step): int(step.get("step_number") or position)
-        for position, step in enumerate(steps, start=1)
-    }
-    changes = list(deferred_preflight_issues)
-    changes.extend(_inject_explicit_xcms_blank_pattern(execution, steps, data_description))
-    changes.extend(
-        _inject_xcms_requirements(
-            execution,
-            steps,
-            data_path=data_path,
-            metadata_path=metadata_path,
-        )
-    )
-    changes.extend(_remove_redundant_xcms_alignment(steps, original_numbers))
-    # Every statistical invocation checks its own materialized input. Never
-    # propagate raw-domain facts through an unmaterialized producer output.
-    from src.table_contracts import matrix_numeric_facts, statistical_primary_input
-    from src.tool_capabilities import (statistical_capability_issues, statistical_metadata_groups,
-                                      analysis_group_count, select_comparison_groups)
-    # Only caller-supplied program facts carry original user constraints. The
-    # enriched display description and model-authored goal are not trusted text.
-    transform_constraints = (data_profile or {}).get("transform_constraints") or {}
-    from src.measurement_provenance import matrix_measurement_state_facts
-    from src.tool_capabilities import preprocessing_state_precondition_issues
-    for step in steps:
-        for tool in step.get("tools") or []:
-            entry = _catalog_index(catalog).get((step.get("stage"), tool)) or {}
-            current_recipe = entry.get("module") == "02_pre_statistics"
-            if current_recipe:
-                from src.tool_capabilities import pre_statistics_recipe_precondition_issues
-                from src.measurement_provenance import bound_preprocessing_state_facts
-                from plan.type_repair import step_params
-
-                parameters = step_params(step, entry)
-                facts = bound_preprocessing_state_facts(
-                    step, {"metadata_csv": metadata_path, **parameters}, data_profile,
-                    prior_outputs=_prior_outputs(steps, steps.index(step)))
-                if facts.get("status") == "unavailable":
-                    # B may receive an execution plan without A's inspection
-                    # profile. Observe only this step's actual input; never
-                    # substitute the run's original source for a future output.
-                    name = statistical_primary_input(step, metadata_path=metadata_path)
-                    table = _resolve_table_from_values([name] if name else [])
-                    if table:
-                        facts = matrix_measurement_state_facts(
-                            table, metadata_path=parameters.get("metadata_csv") or metadata_path,
-                            parameters=parameters)
-                issues = pre_statistics_recipe_precondition_issues(
-                    parameters, state_facts=facts, tool_name=entry["mcp_tools"][0])
-                if issues:
-                    raise ValueError("preprocessing data_precondition: " + str(issues))
-                continue
-            if tool not in {"feature_filtering_and_missing_value_imputation_knn", "preprocess_feature_matrix"}:
-                continue
-            parameters = (step.get("tool_parameters") or {}).get(tool, {})
-            if tool == "preprocess_feature_matrix":
-                from src.tool_capabilities import feature_matrix_preprocessing_issues
-
-                issues = feature_matrix_preprocessing_issues(parameters)
-                if issues:
-                    raise ValueError("preprocessing data_precondition: " + str(issues))
-            name = statistical_primary_input(step, metadata_path=metadata_path)
-            table = _resolve_table_from_values([name] if name else [])
-            if table:
-                facts = matrix_measurement_state_facts(table,
-                    metadata_path=parameters.get("metadata_csv") or metadata_path, parameters=parameters)
-                if tool == "preprocess_feature_matrix":
-                    issues = feature_matrix_preprocessing_issues(parameters, state_facts=facts)
-                else:
-                    issues = preprocessing_state_precondition_issues(parameters, state_facts=facts)
-                if issues:
-                    raise ValueError("preprocessing data_precondition: " + str(issues))
-    for step in steps:
-        if step.get("stage") != "statistical_analysis":
-            continue
-        for tool in step.get("tools") or []:
-            parameters = _supervised_capability_parameters(step, tool)
-            if parameters is None:
-                continue
-            # For domain facts an explicit input is authoritative. An unrelated
-            # missing path must not inherit the original source's numeric values.
-            name = statistical_primary_input(step, metadata_path=metadata_path)
-            candidates = [name] if name else []
-            table = _resolve_table_from_values(candidates)
-            numeric = matrix_numeric_facts(table, input_type=parameters.get("input_type", "feature_table"),
-                matrix_schema=parameters.get("matrix_schema"), metadata_path=metadata_path,
-                comparison_groups=parameters.get("comparison_groups"),
-                pca_sample_scope=parameters.get("pca_sample_scope", "sample")) if table else None
-            biological, observed = statistical_metadata_groups(metadata_path)
-            biological = select_comparison_groups(biological, parameters.get("comparison_groups"))
-            count = analysis_group_count(biological, parameters.get("group_mapping"), observed_groups=observed)
-            issues = statistical_capability_issues(parameters, group_count=count, numeric_facts=numeric,
-                                                   transform_constraints=transform_constraints)
-            if issues:
-                raise ValueError("statistical_analysis " + str(issues))
-    catalog_index = _catalog_index(catalog)
-    # 不再按类型名机械插入 kNN：只在能解析到真实矩阵时判断有限性。
-    # 有限矩阵直接进入统计/校正；缺失或非有限值交回 Agent 决定，绝不静默填 0；
-    # 尚未生成（unknown）的输入把边界检查推迟到执行期。
-    for statistics_index, statistics_step in enumerate(steps):
-        if statistics_step.get("stage") != "statistical_analysis":
-            continue
-        entries = [catalog_index.get(("statistical_analysis", tool), {})
-                   for tool in statistics_step.get("tools") or []]
-        # Current 02 recipes share this stage with their 03 consumers. The
-        # finite-input boundary belongs to every statistical consumer.
-        if entries and all(entry.get("module") == "02_pre_statistics" for entry in entries):
-            continue
-        status, detail = _statistics_input_finiteness(
-            steps[statistics_index], data_path, _prior_outputs(steps, statistics_index)
-        )
-        if status in {"invalid_input", "mapping_required", "unsupported_capability", "dependency_unavailable"}:
-            raise ValueError(f"statistical_analysis {status}: {detail}")
-        statistics_step = steps[statistics_index]
-        from src.tool_capabilities import (statistical_capability_issues, statistical_metadata_groups,
-                                           analysis_group_count, select_comparison_groups)
-        for tool in statistics_step.get("tools") or []:
-            parameters = _supervised_capability_parameters(statistics_step, tool)
-            if parameters is not None:
-                biological_groups, observed_groups = statistical_metadata_groups(metadata_path)
-                biological_groups = select_comparison_groups(biological_groups, parameters.get("comparison_groups"))
-                count = analysis_group_count(biological_groups, parameters.get("group_mapping"), observed_groups=observed_groups)
-                issues = statistical_capability_issues(parameters, group_count=count)
-                if issues:
-                    raise ValueError("statistical_analysis unsupported_capability: " + str(issues))
-        if status in {"missing", "nonfinite"}:
-            kind = "缺失值" if status == "missing" else "非有限值"
-            raise ValueError(
-                f"statistical_analysis 输入矩阵存在{kind}（{detail}）；缺失值处理必须由 Agent "
-                "明确选择（例如显式加入缺失值填补步骤），preflight 不会自动插入 kNN，"
-                "也不会静默填 0。"
-            )
-        if status == "unknown":
-            changes.append({
-                "type": "defer_boundary_check",
-                "stage": "statistical_analysis",
-                "tool": (steps[statistics_index].get("tools") or [""])[0],
-                "check": "statistics_input_finiteness",
-                "reason": "statistics_input_not_materialized_at_preflight",
-                "on_failure": "return_to_agent_no_implicit_zero_fill",
-            })
-
-    changes.extend(_prepare_qc_correction(steps, metadata_path, data_path))
-    if not any(step.get("phase") for step in steps):
-        changes.extend(_inject_differential_extraction(steps))
-    changes.extend(_separate_scientific_quality_checks(steps))
-    deferred_checks = [change for change in changes if change.get("type") == "defer_boundary_check"]
-    if deferred_checks:
-        # Machine-readable hook for the executor: verify finiteness at the boundary and
-        # return to the Agent on failure; never impute/fill 0 implicitly.
-        execution.setdefault("preflight", {})["deferred_boundary_checks"] = deferred_checks
-    if metadata_report.get("status") == "ok":
-        execution.setdefault("preflight", {})["metadata_coverage"] = metadata_report
-
-    _record_execution_transformations(execution, changes)
-    _renumber_steps(execution, original_numbers)
-    execution = compile_registered_plot_specs(execution)
-    # 图与工具一样要做"数据可行性"校验：多组设计没有单一两组比较，画不出火山图。
-    dropped_figures = _prune_inapplicable_visualizations(execution, metadata_path=metadata_path)
-    if dropped_figures:
-        changes.extend(dropped_figures)
-        _record_execution_transformations(execution, dropped_figures)
-    _validate_steps(execution["steps"], catalog)
-    from src.massomics_adapter import adapt_plot_specs
-
-    adapt_plot_specs(execution)
     return execution, changes

@@ -19,16 +19,24 @@ class StepAction(BaseModel):
 
 class SingleStepDecisionAgent(BasePlanningAgent):
     role = "single_step_decision"
-    allowed_fields = frozenset({"goal", "step", "available_tool_candidates", "attempted_tool_names",
+    allowed_fields = frozenset({"goal", "constraints", "step", "alternative_tools", "selected_tool",
+                                "attempted_tool_names",
                                 "data_facts", "tool_contract", "tool_manual", "last_result",
-                                "route_context", "repeated_error_hint", "current_parameters"})
+                                "route_context", "repeated_error_hint", "current_parameters",
+                                "data_probe_path", "executor_owned_parameters"})
     system_prompt = (
         "Decide one action for the current analysis step using supplied data facts and tool contract. "
-        "When switching tools, choose only from available_tool_candidates and never revisit attempted_tool_names. "
+        "When switching tools, choose only from alternative_tools and never revisit attempted_tool_names. "
         "Return one StepAction. Do not alter scientific data. If evidence shows scientific infeasibility, "
         "choose skip_scientific and explain the objective reason. If the current step, tool signature and "
         "inputs are clear and no prior error exists, choose execute immediately; request inspection or a "
         "manual only when an unknown table structure or an observed tool error needs that evidence."
+        " The executor materializes inputs after your decision. Parameters listed in "
+        "executor_owned_parameters (including table, rows, feature_ids, sample_ids, feature_namespace, "
+        "input_dir, metadata_csv and output_dir when applicable) are supplied by the executor: "
+        "never provide or replace them. Execute with only scientific options; use parameters={} "
+        "when current scientific options are already correct. Do not repeatedly inspect the same data. "
+        "inspect_data accepts path/input_dir/metadata_csv; use data_probe_path for the current upstream input."
     )
 
     def decide(self, context: dict[str, Any]) -> StepAction:
@@ -47,7 +55,13 @@ class SingleStepDecisionAgent(BasePlanningAgent):
         for _ in range(max(1, max_actions)):
             action = self.decide(state)
             if action.action == "inspect_data":
-                state["data_facts"] = inspect(str(action.parameters.get("path") or ""))
+                path = next((action.parameters.get(key) for key in
+                             ("path", "input_dir", "metadata_csv") if action.parameters.get(key)), "")
+                if not path:
+                    state["data_facts"] = {"status": "missing_input",
+                        "reason": "inspect_data requires path, input_dir, or metadata_csv"}
+                else:
+                    state["data_facts"] = inspect(str(path))
             elif action.action == "read_tool_manual":
                 step = state.get("step") if isinstance(state.get("step"), dict) else {}
                 tool = action.tool_name or str(step.get("tool_name") or "")

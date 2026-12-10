@@ -407,6 +407,7 @@ NEW_MODULE_TOOLS = {
         "ms_preprocessing_xcms", "ms_preprocessing_mzmine", "ms_preprocessing_openms",
     ],
     "pre_statistics": [
+        "pre_statistics_general_pipeline",
         "pre_statistics_qc_pipeline",
         "pre_statistics_batch_pipeline",
     ],
@@ -497,7 +498,7 @@ def test_single_fastmcp_instance_registers_only_active_catalog_names_once(server
         "convert_raw_to_mzml_msconvert", "convert_raw_to_mzml_ThermoRawFileParser",
     }
     assert set(tools) == expected
-    assert len(tools) == len(expected) == 28
+    assert len(tools) == len(expected) == 29
 
 
 def test_registration_modules_return_exactly_the_expected_names(server_module):
@@ -608,6 +609,7 @@ def test_new_tool_signatures_keep_required_and_defaulted_parameters(server_modul
     assert set(two_group.parameters["required"]) == {
         "table", "feature_ids", "rows", "feature_namespace", "contrast_id",
     }
+    assert two_group.parameters["properties"]["view"]["default"] == "linear"
     assert "view" in tools["statistics_unsupervised_pca"].parameters["required"]
     assert "view" in tools["statistics_unsupervised_hca"].parameters["required"]
     differential = tools["statistics_differential_selection"]

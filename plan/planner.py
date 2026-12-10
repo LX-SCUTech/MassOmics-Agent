@@ -467,9 +467,10 @@ class Planner:
   **方法知识与自主判断**
   - 当前用户要求优先；Skill是有来源的方法参考，不自动锁定工具和整条流程。
   - 明确复现任务时，优先落实已知论文条件；普通任务按数据与目标选取适用部分。
-  - 统计分析前预处理使用已注册的 pre_statistics_qc_pipeline 或 pre_statistics_batch_pipeline，
-    stage均为statistical_analysis。两者固定六步骤：过滤与KNN填补→total_area→校正→log2→UV→PCA复核。
-    qc_rlsc_v1执行QC-RLSC，batch_ratio_v1执行批内中位数比例校正；二者须按真实前提选择一个。
+  - 统计分析前预处理使用已注册的 pre_statistics_qc_pipeline、pre_statistics_batch_pipeline
+    或 pre_statistics_general_pipeline，stage均为statistical_analysis。三者固定六步骤：
+    过滤与KNN填补→total_area→步骤3方法→log2→UV→PCA复核。
+    QC-RLSC和批次校正须满足各自真实前提；缺少适用前提时可选择general_v1，明确不执行两类校正。
     不支持的独立算法或配方须记录偏差或阻塞，不能承诺执行未注册工具。
     对每项已知要求在method_trace.method_requirements绑定实际步骤/参数或明确偏差/unknown；
     parameter_evidence区分原文、用户假设和工具默认。源表有限不证明已预处理；
@@ -1764,9 +1765,9 @@ class Planner:
                                      json.dumps(numerical_contracts, ensure_ascii=False))
         lines.append("差异筛选使用当前目录的statistics_differential_selection及其真实特征表、metadata输入；它产出统计结果，不产出MGF。当前可调用入口以当前目录为准，不能把历史生产者标签当独立工具；谱图消费者连接真实MGF。")
         lines.append(_producer_enum_hint("statistics_differential_selection"))
-        lines.append("当前02预处理只使用下列两种固定六步配方。独立内标比值归一化未在当前目录注册；如用户要求，记录未满足的方法要求与阻塞，不虚构工具。不得把03统计结果声明为归一化矩阵或沿用原始映射。")
+        lines.append("当前02预处理只使用已注册的三种固定六步配方。独立内标比值归一化未在当前目录注册；如用户要求，记录未满足的方法要求与阻塞，不虚构工具。不得把03统计结果声明为归一化矩阵或沿用原始映射。")
         lines.append("stage 必须是上面列出的阶段；每步 tools 只能选择该 stage 后面的 MCP 名称。")
-        lines.append("02统计分析前预处理使用pre_statistics_qc_pipeline或pre_statistics_batch_pipeline，stage=statistical_analysis；固定六步骤及前提见下文。下游消费其视图与sidecar，禁止重复log/scale或旁路原表。")
+        lines.append("02统计分析前预处理使用pre_statistics_qc_pipeline、pre_statistics_batch_pipeline或pre_statistics_general_pipeline，stage=statistical_analysis；固定六步骤及前提见下文。下游消费其视图与sidecar，禁止重复log/scale或旁路原表。")
         lines.append(self._preprocessing_operation_ctx())
         lines.append(
             "tool_parameters 的 key 必须是该步 tools 中的 MCP 名称；"
@@ -2202,13 +2203,14 @@ class Planner:
             "固定流程阶段数量约束：00数据转换、01特征提取、02统计前预处理、03统计分析，每阶段只能选择一个工具/处理方式并执行一次；"
             "仅04结构鉴定和05通路分析允许多个工具对照。合法依赖包括00→01→02→03、01→04、03+04→05；"
             "01→02是特征提取产物进入统计前预处理的正常依赖，不是重复预处理。02由所选单个完整六步配方脚本一次完成，不拆成多个计划步骤。"
-            "当前02已注册两个完整六步脚本（stage=statistical_analysis）："
+            "当前02已注册三个完整六步脚本（stage=statistical_analysis）："
             "pre_statistics_qc_pipeline(recipe=qc_rlsc_v1)与"
-            "pre_statistics_batch_pipeline(recipe=batch_ratio_v1)。"
+            "pre_statistics_batch_pipeline(recipe=batch_ratio_v1)以及"
+            "pre_statistics_general_pipeline(recipe=general_v1，无漂移/批次校正)。"
             "固定步骤为过滤与KNN填补、total_area归一化、校正、log2、UV标度化、PCA异常复核。"
             "QC配方的第三步为QC-RLSC，须至少3个QC、真实唯一有限进样顺序、QC覆盖全部样本首尾且单批次；"
             "batch配方第三步为批内中位数比例校正，按注册参数和实际批次/角色条件选择，不能称为QC-RLSC。"
-            "两个配方均要求真实metadata_csv与contrast_id；input_filename用数组同时列出真实特征表上游和元数据路径，"
+            "三个配方均要求真实metadata_csv与contrast_id；input_filename用数组同时列出真实特征表上游和元数据路径，"
             "统计入口同样声明其全部必需输入；不能只在参数里出现metadata_csv却漏列输入依赖。"
             "KNN是固定填补算法，missing_value_policy仅为"
             "preserve_zero或zero_as_missing，用于确定零值处理，不能写knn。knn_neighbors是正整数，不能写auto。"

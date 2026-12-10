@@ -182,7 +182,7 @@ def _place_labels(ax, points: list[dict[str, Any]], size: float) -> None:
     renderer = fig.canvas.get_renderer()
     candidates = tuple(
         (dx, dy, ha, va)
-        for distance in (8.0, 12.0, 18.0, 26.0)
+        for distance in (8.0, 12.0, 18.0, 26.0, 36.0, 48.0, 64.0, 80.0, 100.0)
         for dx, dy, ha, va in (
             (distance, 0.0, "left", "center"),
             (-distance, 0.0, "right", "center"),
@@ -194,12 +194,33 @@ def _place_labels(ax, points: list[dict[str, Any]], size: float) -> None:
             (-distance, -distance, "right", "top"),
         )
     )
+    # Dense clusters can exhaust the eight radial directions while nearby gaps
+    # remain free. Search those gaps deterministically before declaring failure.
+    candidates += tuple(
+        (dx, dy, "center", "center")
+        for dx, dy in sorted(
+            ((dx, dy) for dx in range(-120, 121, 12) for dy in range(-120, 121, 12)),
+            key=lambda offset: (offset[0] ** 2 + offset[1] ** 2, offset),
+        )
+    )
     marker_boxes = []
+    points_to_pixels = fig.dpi / 72.0
     for point in points:
         px, py = ax.transData.transform((point["x"], point["y"]))
-        radius = point.get("radius_px", 4.0)
+        radius = point.get("radius_px", 4.0) + points_to_pixels
         marker_boxes.append((px - radius, py - radius, px + radius, py + radius))
     placed: list[tuple[float, float, float, float]] = []
+    stroke_boxes = []
+    for patch in ax.patches:
+        if isinstance(patch, Ellipse):
+            # The ellipse is a visible stroke too; labels must not cross its boundary.
+            vertices = patch.get_verts()
+            for first, second in zip(vertices, vertices[1:]):
+                margin = points_to_pixels
+                stroke_boxes.append((min(first[0], second[0]) - margin,
+                                     min(first[1], second[1]) - margin,
+                                     max(first[0], second[0]) + margin,
+                                     max(first[1], second[1]) + margin))
 
     def _overlaps(box, others) -> bool:
         x0, y0, x1, y1 = box
@@ -208,7 +229,7 @@ def _place_labels(ax, points: list[dict[str, Any]], size: float) -> None:
                 return True
         return False
 
-    for idx, point in enumerate(points):
+    for point in points:
         ann = ax.annotate(
             point["text"],
             (point["x"], point["y"]),
@@ -221,24 +242,25 @@ def _place_labels(ax, points: list[dict[str, Any]], size: float) -> None:
             zorder=6,
             annotation_clip=False,
         )
-        others_markers = [box for j, box in enumerate(marker_boxes) if j != idx]
         chosen = None
         for dx, dy, ha, va in candidates:
             ann.set_position((dx, dy))
             ann.set_ha(ha)
             ann.set_va(va)
             ext = ann.get_window_extent(renderer)
-            box = (ext.x0, ext.y0, ext.x1, ext.y1)
-            if not _overlaps(box, placed) and not _overlaps(box, others_markers):
+            # Embedded PDF fonts can have taller text boxes than Agg's ink extent.
+            # Reserve that vertical space before export, as well as a small horizontal gap.
+            pad_x = 1.5 * points_to_pixels
+            pad_y = size * points_to_pixels
+            box = (ext.x0 - pad_x, ext.y0 - pad_y, ext.x1 + pad_x, ext.y1 + pad_y)
+            inside = (box[0] >= ax.bbox.x0 and box[1] >= ax.bbox.y0
+                      and box[2] <= ax.bbox.x1 and box[3] <= ax.bbox.y1)
+            if (inside and not _overlaps(box, placed) and not _overlaps(box, marker_boxes)
+                    and not _overlaps(box, stroke_boxes)):
                 chosen = box
                 break
         if chosen is None:
-            dx, dy, ha, va = candidates[0]
-            ann.set_position((dx, dy))
-            ann.set_ha(ha)
-            ann.set_va(va)
-            ext = ann.get_window_extent(renderer)
-            chosen = (ext.x0, ext.y0, ext.x1, ext.y1)
+            raise ValueError(f"No collision-free score label position for {point['text']}; enlarge figure_size")
         placed.append(chosen)
 
 
@@ -404,7 +426,7 @@ def draw_simca_scores(
     x_title = str(axes_cfg.get("x_title") or "").strip() or component_axis_label(x_index, plot_type)
     y_title = str(axes_cfg.get("y_title") or "").strip() or component_axis_label(y_index, plot_type)
     ax.set_xlabel(x_title, fontproperties=_font(axis_size), labelpad=2)
-    ax.set_ylabel(y_title, fontproperties=_font(axis_size), labelpad=2)
+    ax.set_ylabel(y_title, fontproperties=_font(axis_size), labelpad=12)
     for tick in ax.get_xticklabels() + ax.get_yticklabels():
         tick.set_fontproperties(_font(tick_size))
 
@@ -474,8 +496,8 @@ def render_simca_score_png(
         y_idx = 1 if x_idx != 1 else 0
 
     names = [re.sub(r"\.(mzml|mzxml)$", "", str(s), flags=re.I) for s in sample_names]
-    fig = plt.figure(figsize=SIMCA_FIGSIZE, facecolor="white")
-    ax = fig.add_axes((0.105, 0.175, 0.745, 0.655))
+    fig = plt.figure(figsize=plot_config.get("figure_size") or SIMCA_FIGSIZE, facecolor="white")
+    ax = fig.add_axes((0.14, 0.24, 0.70, 0.59))
     ellipse_on = ellipse_enabled(plot_config)
     info = draw_simca_scores(
         ax,

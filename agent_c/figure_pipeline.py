@@ -15,7 +15,7 @@ from agent_c.plotting.literature_figure_style import (
     build_initial_plot_config,
     style_provenance_line,
 )
-from agent_c.plotting.plot_edit_registry import get_plot_spec
+from agent_c.plotting.plot_edit_registry import get_plot_spec, resolve_plot_data_file
 from agent_c.plotting.semantic_plot_renderer import (
     build_vegalite_spec,
     write_semantic_outputs,
@@ -475,8 +475,8 @@ def extract_figure_facts(plot_type: str, data_dir: str | Path) -> list[str]:
         return facts
     try:
         if plot_type in {"pca", "plsda", "oplsda"}:
-            path = root / spec.data_files[0]
-            if path.is_file():
+            path = resolve_plot_data_file(root, spec.data_files[0])
+            if path is not None:
                 n = len(pd.read_csv(path))
                 facts.append(f"得分数 {n} 行")
         elif plot_type == "volcano":
@@ -697,9 +697,74 @@ def _color_keys_for_job(
 
     upload = Path(metadata_csv) if metadata_csv else data_dir
     try:
+        if plot_type == "pca" and metadata_csv:
+            from agent_c.plotting.plot_renderer import load_scores_and_groups
+
+            source = resolve_plot_data_file(data_dir, "pca_scores.csv")
+            if source is not None and source.name == "scores.csv":
+                _, groups, _, _ = load_scores_and_groups(source, metadata_csv)
+                return list(dict.fromkeys(str(group) for group in groups))
         return _color_keys_for_plot(plot_type, data_dir, upload)
     except Exception:
         return []
+
+
+def _current_pca_spec(source: Path, metadata_csv, config: dict[str, Any]) -> dict[str, Any]:
+    """Adapt current producer scores in memory to the existing shared score renderer."""
+    from agent_c.plotting.plot_renderer import load_scores_and_groups, score_component_indices
+    from agent_c.plotting.plot_theme import resolve_score_style
+
+    scores, groups, samples, axes = load_scores_and_groups(source, metadata_csv, plot_config=config)
+    x, y = score_component_indices(scores, config)
+    style = resolve_score_style(config, plot_type="pca")
+    variance_source = source.parent / "result_explained_variance.csv"
+    ratios = None
+    variance_evidence = {}
+    if variance_source.is_file():
+        import pandas as pd
+
+        variance = pd.read_csv(variance_source)
+        # Only this explicitly fractional producer field is evidence for PC ratios.
+        # Eigenvalues and cumulative ratios cannot supply per-component percentages.
+        if {"component", "explained_variance_ratio"} <= set(variance.columns):
+            if variance["component"].duplicated().any():
+                raise ValueError("PCA explained variance contains duplicate components")
+            values = pd.to_numeric(variance["explained_variance_ratio"], errors="raise")
+            if any(not math.isfinite(value) or not 0 <= value <= 1 for value in values):
+                raise ValueError("PCA explained_variance_ratio must contain finite fractions in [0, 1]")
+            by_component = dict(zip(variance["component"], values))
+            ratios = [by_component.get(axis) for axis in axes]
+            axes = [f"{axis} ({ratio * 100:.2f}%)" if ratio is not None else axis
+                    for axis, ratio in zip(axes, ratios)]
+            axes_config = config.setdefault("axes", {})
+            for key, index in (("x_title", x), ("y_title", y)):
+                if not axes_config.get(key):
+                    axes_config[key] = axes[index]
+            variance_evidence = {
+                "explained_variance_source": str(variance_source.resolve()),
+                "explained_variance_sha256": hashlib.sha256(variance_source.read_bytes()).hexdigest(),
+            }
+    return {
+        "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+        "title": config.get("title", "PCA"),
+        "data": {"values": [{"x": float(row[x]), "y": float(row[y]), "group": str(group), "sample": sample}
+                            for row, group, sample in zip(scores, groups, samples)]},
+        "mark": {"type": "point", "tooltip": True},
+        "encoding": {
+            "x": {"field": "x", "type": "quantitative", "title": axes[x]},
+            "y": {"field": "y", "type": "quantitative", "title": axes[y]},
+            "color": {"field": "group", "type": config.get("color_type", "nominal")},
+        },
+        "usermeta": {
+            "plot_type": "pca", "axis_names": [axes[x], axes[y]], "score_style": style,
+            "score_source": str(source.resolve()),
+            "score_source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            **variance_evidence,
+            "score_render": {"plot_type": "pca", "style": style, "scores": scores.tolist(),
+                             "groups": [str(group) for group in groups], "samples": samples,
+                             "axis_names": axes, "metadata_csv": str(metadata_csv), "ratios": ratios},
+        },
+    }
 
 
 # --------------------------------------------------------------------------- generic heatmap_vip adapter
@@ -1378,11 +1443,11 @@ def render_jobs(
             from agent_c.plotting.plot_renderer import load_scores_and_groups
 
             scores, _, _, axes = load_scores_and_groups(
-                data_dir / spec.data_files[0], metadata_csv)
+                (resolve_plot_data_file(data_dir, spec.data_files[0]) or data_dir / spec.data_files[0]), metadata_csv)
             if scores.shape[1] < 2:
                 import hashlib
 
-                score_source = (data_dir / spec.data_files[0]).resolve()
+                score_source = (resolve_plot_data_file(data_dir, spec.data_files[0]) or data_dir / spec.data_files[0]).resolve()
                 item["status"] = "not_applicable"
                 item["missing_reason"] = (
                     f"真实 {plot_type.upper()} 模型仅有 {scores.shape[1]} 个得分分量，"
@@ -1437,11 +1502,11 @@ def render_jobs(
             from agent_c.plotting.plot_renderer import load_scores_and_groups
 
             scores, _, _, axes = load_scores_and_groups(
-                data_dir / spec.data_files[0], metadata_csv)
+                (resolve_plot_data_file(data_dir, spec.data_files[0]) or data_dir / spec.data_files[0]), metadata_csv)
             if scores.shape[1] == 1 and plot_type == "plsda":
                 import hashlib
 
-                score_source = (data_dir / spec.data_files[0]).resolve()
+                score_source = (resolve_plot_data_file(data_dir, spec.data_files[0]) or data_dir / spec.data_files[0]).resolve()
                 item["semantic_audit"] = {
                     "available_score_axes": axes,
                     "n_score_components": 1,
@@ -1453,7 +1518,7 @@ def render_jobs(
             elif scores.shape[1] < 2:
                 import hashlib
 
-                score_source = (data_dir / spec.data_files[0]).resolve()
+                score_source = (resolve_plot_data_file(data_dir, spec.data_files[0]) or data_dir / spec.data_files[0]).resolve()
                 item["status"] = "not_applicable"
                 item["missing_reason"] = (
                     f"真实 {plot_type.upper()} 模型仅有 {scores.shape[1]} 个得分分量，"
@@ -1638,12 +1703,16 @@ def render_jobs(
                     rendered.append(item)
                     continue
 
-            vega = build_vegalite_spec(
-                plot_type=plot_type,
-                data_dir=data_dir,
-                metadata_csv=metadata_csv,
-                plot_config=config,
-            )
+            score_source = resolve_plot_data_file(data_dir, "pca_scores.csv") if plot_type == "pca" else None
+            if score_source is not None and score_source.name == "scores.csv":
+                vega = _current_pca_spec(score_source, metadata_csv, config)
+            else:
+                vega = build_vegalite_spec(
+                    plot_type=plot_type,
+                    data_dir=data_dir,
+                    metadata_csv=metadata_csv,
+                    plot_config=config,
+                )
             write_semantic_outputs(
                 png_path=png_path,
                 plot_config=config,

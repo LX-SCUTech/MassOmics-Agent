@@ -107,6 +107,76 @@ def test_resume_keeps_requested_plan_when_execution_document_is_missing(tmp_path
     assert resumed is False
 
 
+def test_resume_restores_inserted_route_order_and_scientific_options(tmp_path):
+    final = {"steps": [
+        {"step_number": 2, "selected_tool": "statistics_unsupervised_pca",
+         "execution": {"status": "success", "tool_name": "statistics_unsupervised_pca",
+                       "effective_parameters": {"view": "scaled", "n_components": 2}}},
+        {"step_number": 3, "tool_candidates": ["ms_preprocessing_mzmine"],
+         "parameters": {"input_dir": "/inserted/input", "output_dir": "/inserted/output",
+                        "parameters": {"noise_level": 100}}, "depends_on": [],
+         "execution": {"status": "pending"}},
+        {"step_number": 1, "selected_tool": "ms_preprocessing_mzmine",
+         "execution": {"status": "failed", "tool_name": "ms_preprocessing_mzmine",
+                       "effective_parameters": {"input_dir": "/old/input", "output_dir": "/old/output",
+                                                "parameters": {"noise_level": 42}}}},
+    ]}
+    (tmp_path / "plan_final.json").write_text(json.dumps(final), encoding="utf-8")
+    document = {"goal": "restore", "steps": [
+        {"step_number": 1, "stage": "feature_detection", "tools": ["ms_preprocessing_xcms"]},
+        {"step_number": 2, "stage": "statistical_analysis", "tools": ["statistics_unsupervised_pca"]},
+    ]}
+    restored, completed = run_executor._apply_final_plan_routes(document, tmp_path)
+    assert [item["step_number"] for item in restored["steps"]] == [2, 3, 1]
+    assert restored["steps"][1]["stage"] == "feature_detection"
+    assert restored["steps"][1]["input_filename"] == "/inserted/input"
+    assert restored["steps"][1]["tool_parameters"] == {
+        "ms_preprocessing_mzmine": {"parameters": {"noise_level": 100}}}
+    assert restored["steps"][2]["tool_parameters"] == {
+        "ms_preprocessing_mzmine": {"parameters": {"noise_level": 42}}}
+    assert completed == {2}
+
+
+def test_plan_snapshots_drop_inline_matrix_payloads():
+    document = {
+        "goal": "fit",
+        "steps": [{"tool_parameters": {
+            "statistics_unsupervised_pca": {
+                "table": {"columns": ["f1"], "rows": [[1.0]]},
+                "view": "linear",
+            },
+        }}],
+    }
+
+    saved = run_executor._without_inline_matrices(document)
+
+    assert saved == {"goal": "fit", "steps": [{"tool_parameters": {
+        "statistics_unsupervised_pca": {"view": "linear"}}}]}
+
+
+def test_decision_probe_resolves_selected_published_view_without_materializing_matrix(tmp_path):
+    from types import SimpleNamespace
+
+    from src.artifact_manifest import ARTIFACT_URI_PREFIX
+
+    linear = tmp_path / "feature_table_linear.csv"
+    model = tmp_path / "feature_table_model.csv"
+    linear.write_text("feature_id,S1\nf1,1\n", encoding="utf-8")
+    model.write_text("feature_id,S1\nf1,2\n", encoding="utf-8")
+    record = SimpleNamespace(feature_views=[
+        {"kind": "preprocessing_linear", "path": str(linear)},
+        {"kind": "preprocessing_model", "path": str(model)},
+    ])
+    manifest = SimpleNamespace(_records={"prepared": record})
+
+    assert run_executor._decision_probe_path(
+        ARTIFACT_URI_PREFIX + "prepared", "table", "scaled", manifest
+    ) == str(model)
+    assert run_executor._decision_probe_path(
+        ARTIFACT_URI_PREFIX + "prepared", "table", "linear", manifest
+    ) == str(linear)
+
+
 class TestCliErrors:
     def test_missing_plan_file_returns_2(self):
         rc = run_executor.main(["--plan", "/nonexistent/plan.json", "--data", "/tmp"])

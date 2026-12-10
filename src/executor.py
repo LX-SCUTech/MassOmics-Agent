@@ -65,6 +65,9 @@ _TOOLS_REQUIRING_METADATA = {
     "molecular_networking_fbmn",
     "statistics_supervised_pls_da",
     "statistics_supervised_opls_da",
+    "pre_statistics_qc_pipeline",
+    "pre_statistics_batch_pipeline",
+    "pre_statistics_general_pipeline",
 }
 
 # FR-2.3/3.6 输入路径参数键（与 plan_validation._INPUT_PATH_KEYS 对齐）
@@ -289,28 +292,178 @@ def _clean_failed_output_dir(
     output_dir: Any,
     run_output_dir: str,
     stage_output_dirs: list[dict[str, Any]],
+    *,
+    attempt_number: int = 1,
 ) -> None:
-    """Archive a failed attempt before retrying, preserving diagnostic evidence."""
+    """Move a failed step's output into this run before retrying."""
     if not output_dir or not run_output_dir:
         return
     out_abs = os.path.abspath(str(output_dir))
     run_abs = os.path.abspath(run_output_dir)
-    known = {os.path.abspath(str(s.get("output_dir") or "")) for s in stage_output_dirs}
-    if (
-        out_abs != run_abs
-        and out_abs.startswith(run_abs + os.sep)
-        and out_abs not in known
-        and os.path.isdir(out_abs)
-    ):
-        archive_root = create_run_directory(os.path.dirname(run_abs))
-        archived = os.path.join(archive_root, "_failed_attempts", os.path.basename(run_abs),
-                                os.path.relpath(out_abs, run_abs))
-        os.makedirs(os.path.dirname(archived), exist_ok=True)
-        (archive_root / "failed_attempt.json").write_text(
-            json.dumps({"run_dir": run_abs, "source": out_abs, "destination": archived}, indent=2),
-            encoding="utf-8",
-        )
-        os.rename(out_abs, archived)
+    run_real = Path(run_abs).resolve()
+    known = {str(Path(s["output_dir"]).resolve()) for s in stage_output_dirs if s.get("output_dir")}
+    if (out_abs == run_abs or not Path(out_abs).is_relative_to(Path(run_abs))
+            or not Path(out_abs).resolve().is_relative_to(run_real)
+            or any(parent.is_symlink() for parent in (Path(out_abs), *Path(out_abs).parents)
+                   if parent != Path(run_abs) and parent.is_relative_to(Path(run_abs)))
+            or not os.path.isdir(out_abs)):
+        return
+    if any(out_abs == path or out_abs.startswith(path + os.sep)
+           or path.startswith(out_abs + os.sep) for path in known if path):
+        return
+    if not any(Path(out_abs).iterdir()):
+        return
+    relative = os.path.relpath(out_abs, run_abs)
+    archived = os.path.join(run_abs, "_invalidated", f"retry_{int(attempt_number)}", relative)
+    if (not Path(archived).resolve().is_relative_to(run_real)
+            or any(parent.is_symlink() for parent in (Path(archived), *Path(archived).parents)
+                   if parent != Path(run_abs) and parent.is_relative_to(Path(run_abs)))):
+        raise ValueError(f"failed attempt archive escapes run directory: {archived}")
+    os.makedirs(os.path.dirname(archived), exist_ok=True)
+    if os.path.lexists(archived):
+        raise FileExistsError(f"failed attempt archive already exists: {archived}")
+    os.replace(out_abs, archived)
+    Path(archived, "attempt.json").write_text(json.dumps({
+        "run_dir": run_abs, "source": out_abs, "destination": archived,
+        "attempt": int(attempt_number),
+    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.makedirs(out_abs, exist_ok=False)
+
+
+class _RecoverablePreparationError(ValueError):
+    """B can repair a scientific parameter or view selection before execution."""
+
+
+def _decision_parameter_error(tool_name: str, overrides: dict[str, Any], base: dict[str, Any],
+                              registry: dict[str, Any], *, has_binding: bool) -> str | None:
+    from plan.param_domains import check_value_type
+    from src.module_handoff import MATRIX_DERIVED_PARAMETERS, executor_owned_parameters
+    from src.tool_catalog import CATALOG_ENTRIES
+
+    info = registry.get(tool_name) or {}
+    entry = next((item for item in CATALOG_ENTRIES if tool_name in item.get("mcp_tools", [])), None)
+    if entry is None:
+        protected = {name for name in overrides if name in {"input_dir", "output_dir", "metadata_csv"}
+                     or name.endswith(("_dir", "_csv", "_file", "_path", "_mgf"))}
+    else:
+        protected = executor_owned_parameters(entry, info, base)
+    if has_binding:
+        protected.update(MATRIX_DERIVED_PARAMETERS)
+    for name in protected & overrides.keys():
+        if name not in base or overrides[name] != base[name]:
+            return f"B cannot replace executor-owned parameter {name!r}"
+    nested = overrides.get("parameters")
+    if isinstance(nested, dict):
+        nested_base = base.get("parameters") or {}
+        for name in protected & nested.keys():
+            if name not in nested_base or nested[name] != nested_base[name]:
+                return f"B cannot replace executor-owned parameter parameters.{name}"
+    schema = info.get("params") or {}
+    unknown = sorted(set(overrides) - set(schema) - protected)
+    if unknown:
+        return f"unknown parameters for {tool_name}: {unknown}"
+    for name, value in overrides.items():
+        if name in protected:
+            continue
+        error = check_value_type(schema.get(name), value, param=name)
+        if error:
+            return error
+        definition = schema.get(name) or {}
+        choices = definition.get("enum")
+        if choices and value not in choices:
+            return f"{name} must be one of {choices}; got {value!r}"
+    return None
+
+
+def _prepare_attempt_parameters(st: Stage, tool_name: str, raw_parameters: dict[str, Any],
+                                vs: ValidatedStage, cfg: RunConfig,
+                                registry: dict[str, Any]) -> dict[str, Any]:
+    params = dict(raw_parameters)
+    if vs.output_dir:
+        params["output_dir"] = vs.output_dir
+    binding = st.extra.get("module_input_binding")
+    if cfg.step_decision_callback is not None:
+        violation = _decision_parameter_error(tool_name, params, params, registry,
+                                              has_binding=bool(binding))
+        if violation:
+            raise _RecoverablePreparationError(violation)
+        info = registry.get(tool_name) or {}
+        derived = set()
+        if binding:
+            derived.add(str(binding.get("parameter") or ""))
+            if binding.get("parameter") == "table":
+                from src.module_handoff import MATRIX_DERIVED_PARAMETERS
+
+                derived.update(MATRIX_DERIVED_PARAMETERS)
+            if binding.get("requires_rows"):
+                derived.add("rows")
+        managed = {"output_dir", "metadata_csv", *(entry for entry in derived if entry)}
+        required_missing = [name for name in info.get("required", [])
+                            if name not in params and name not in managed
+                            and "default" not in (info.get("params") or {}).get(name, {})]
+        if required_missing:
+            raise _RecoverablePreparationError(
+                f"missing scientific parameters for {tool_name}: {sorted(required_missing)}")
+        from plan.param_domains import normalize_param
+        for name, value in list(params.items()):
+            if name in managed or name == "parameters":
+                continue
+            try:
+                params[name] = normalize_param(tool_name, name, value)
+            except (ValueError, TypeError) as exc:
+                raise _RecoverablePreparationError(str(exc)) from exc
+    if binding:
+        if cfg.path_remap:
+            binding = _apply_path_remap(dict(binding), cfg.path_remap)
+        if binding.get("parameter") == "table" and not params.get("view") and not params.get("linear_view"):
+            if tool_name in {"statistics_unsupervised_pca", "statistics_unsupervised_hca"}:
+                raise _RecoverablePreparationError("missing scientific parameter view: choose linear or scaled")
+        from src.module_handoff import ViewSelectionError
+
+        try:
+            params = materialize_module_input(
+                dict(binding), params, manifest=cfg.artifact_manifest,
+                metadata_path=cfg.metadata_csv_path,
+            )
+        except ViewSelectionError as exc:
+            raise _RecoverablePreparationError(str(exc)) from exc
+    try:
+        params = _assemble_parameters(tool_name, params, registry, cfg.metadata_csv_path)
+    except (ValueError, TypeError) as exc:
+        raise _RecoverablePreparationError(str(exc)) from exc
+    if cfg.artifact_manifest is not None:
+        params = cfg.artifact_manifest.resolve_parameters(params)
+    schema = (registry.get(tool_name) or {}).get("params") or {}
+    if cfg.step_decision_callback is not None:
+        required = set((registry.get(tool_name) or {}).get("required") or [])
+        missing = sorted(required - set(params))
+        if missing:
+            raise _RecoverablePreparationError(f"missing required parameters for {tool_name}: {missing}")
+        from plan.param_domains import check_value_type
+
+        for name, value in params.items():
+            if name not in schema:
+                raise _RecoverablePreparationError(f"unknown parameter for {tool_name}: {name}")
+            error = check_value_type(schema.get(name), value, param=name)
+            if error:
+                raise _RecoverablePreparationError(error)
+            choices = (schema.get(name) or {}).get("enum")
+            if choices and value not in choices:
+                raise _RecoverablePreparationError(f"{name} must be one of {choices}; got {value!r}")
+    from src.module_handoff import ViewSelectionError
+
+    try:
+        params = prepare_tool_args(tool_name, params, run_output_dir=cfg.run_output_dir)
+    except ViewSelectionError as exc:
+        raise _RecoverablePreparationError(str(exc)) from exc
+    params = prepare_module_outputs(tool_name, params, schema)
+    if bool(st.extra.get("module_method")) and params.get("output_dir"):
+        params["output_dir"] = os.path.abspath(params["output_dir"])
+    if not tool_name.startswith("pre_statistics_"):
+        from src.measurement_provenance import copy_acquisition_provenance
+
+        copy_acquisition_provenance(params.get("input_dir"), params.get("output_dir"))
+    return params
 
 
 # ---------------------------------------------------------------- FR-3.6 输入转换
@@ -406,56 +559,28 @@ async def _execute_stage(
     """组装参数 → MCP 调用 → QC 判定 → 纯程序化修正重试（≤max_retries）。"""
     tool_name = vs.tool_name or ""
     module_method = bool(st.extra.get("module_method")) or tool_name.startswith(("statistics_", "pre_statistics_"))
-    try:
-        # 参数组装内含值域归一化/校验（plan/param_domains）：非法参数值在此抛
-        # ValueError，按阶段失败处理（记 issues 并继续后续阶段），不让整个 run 崩掉。
-        params = _assemble_parameters(tool_name, vs.parameters, reg, cfg.metadata_csv_path)
-        if vs.output_dir:
-            params["output_dir"] = vs.output_dir
-        params = prepare_tool_args(tool_name, params, run_output_dir=cfg.run_output_dir)
-        params = prepare_module_outputs(tool_name, params, (reg.get(tool_name) or {}).get("params", {}))
-        if module_method and params.get("output_dir"):
-            params["output_dir"] = os.path.abspath(params["output_dir"])
-        # 02 owns an empty allocated directory and writes its own provenance.
-        if not tool_name.startswith("pre_statistics_"):
-            from src.measurement_provenance import copy_acquisition_provenance
-            copy_acquisition_provenance(params.get("input_dir"), params.get("output_dir"))
-    except Exception as exc:
-        stats["failed"] = stats.get("failed", 0) + 1
-        failed = StageResult(
-            stage=st.stage,
-            status="failed",
-            tool_name=tool_name,
-            task=st.task,
-            output_dir=vs.output_dir,
-            issues=[f"输入准备失败: {exc}"],
-            structured={
-                "tool": tool_name,
-                "success": False,
-                "files_created": [],
-                "total_files": 0,
-                "total_size_bytes": 0,
-                "csv_summaries": {},
-                "errors": [f"输入准备失败: {exc}"],
-            },
-        )
-        if cfg.successful_call_callback is not None:
-            cfg.successful_call_callback({"step_number": st.extra.get("massomics_step_number"),
-                "status": "failed", "tool_name": tool_name,
-                "error": f"输入准备失败: {exc}", "effective_parameters": dict(st.parameters or {})})
-        return failed
-
     last_qc: dict[str, Any] | None = None
     attempts = 0
     repeated_errors: dict[str, int] = {}
+    tool_invoked = False
+    current_parameters = dict(vs.parameters)
+    params = dict(current_parameters)
+    structured = None
     while attempts < cfg.max_retries:
         attempts += 1
-        if cfg.step_decision_callback is not None and not st.extra.get("_b_route_replay"):
+        if cfg.step_decision_callback is not None and not (
+                attempts == 1 and st.extra.get("_b_route_replay")):
             try:
                 decision = cfg.step_decision_callback({
-                    "stage": st.stage, "tool_name": tool_name, "parameters": dict(params),
+                    "stage": st.stage, "tool_name": tool_name, "parameters": dict(current_parameters),
                     "step_number": st.extra.get("massomics_step_number"),
                     "tool_candidates": list(st.extra.get("tool_candidates") or [tool_name]),
+                    "goal": st.extra.get("plan_goal", ""),
+                    "constraints": list(st.extra.get("plan_constraints") or []),
+                    "description": st.extra.get("step_description", st.task),
+                    "expected_output": st.expected_output,
+                    "data_probe_path": st.extra.get("data_probe_path", ""),
+                    "data_probe_parameter": st.extra.get("data_probe_parameter", ""),
                     "attempted_tool_names": list(st.extra.get("attempted_tool_names") or []),
                     "resume_error": st.extra.get("resume_error", ""),
                     "attempt": attempts, "last_result": last_qc,
@@ -468,31 +593,51 @@ async def _execute_stage(
                     if cfg.successful_call_callback is not None:
                         cfg.successful_call_callback({"step_number": st.extra.get("massomics_step_number"),
                             "status": "scientific_infeasible", "tool_name": tool_name,
-                            "error": reason, "effective_parameters": params})
+                            "error": reason, "effective_parameters": current_parameters})
                     return StageResult(stage=st.stage, status="skipped", tool_name=tool_name,
                         task=st.task, skip_reason=reason)
                 if action in {"insert_step", "reorder_steps"}:
                     return StageResult(stage=st.stage, status="route_changed", tool_name=tool_name,
                         task=st.task, structured={"route_change": decision.get("route_change") or {}})
-                if action == "switch_tool":
-                    return StageResult(stage=st.stage, status="route_changed", tool_name=tool_name,
-                        task=st.task, structured={"route_change": decision.get("route_change") or {
-                            "action": action, "tool_name": decision.get("tool_name"),
-                            "parameters": decision.get("parameters") or {},
-                            "reason": decision.get("reason", "")}})
-                if action not in {"execute", "retry"}:
+                if action not in {"execute", "retry", "switch_tool"}:
                     raise ValueError(f"unsupported B step action at executor boundary: {action}")
                 overrides = decision.get("parameters") or {}
                 if not isinstance(overrides, dict):
                     raise ValueError("B step decision parameters must be an object")
-                params.update(overrides)
                 requested_tool = str(decision.get("tool_name") or tool_name)
-                if requested_tool != tool_name:
-                    tool_name = requested_tool
-                    module_method = bool(st.extra.get("module_method")) or tool_name.startswith(("statistics_", "pre_statistics_"))
-                    params = _assemble_parameters(tool_name, params, reg, cfg.metadata_csv_path)
-                    params = prepare_tool_args(tool_name, params, run_output_dir=cfg.run_output_dir)
-                    params = prepare_module_outputs(tool_name, params, (reg.get(tool_name) or {}).get("params", {}))
+                if action != "switch_tool" and requested_tool != tool_name:
+                    raise ValueError("tool changes must use the switch_tool action")
+                if action == "switch_tool":
+                    candidate_tools = set(map(str, st.extra.get("tool_candidates") or [tool_name]))
+                    if requested_tool not in candidate_tools:
+                        last_qc = {"passed": False, "issues": [f"tool {requested_tool} is not an allowed alternative"]}
+                        continue
+                    target_schema = (reg.get(requested_tool) or {}).get("params", {})
+                    allowed = set(target_schema)
+                    changed = {name for name in overrides if name in current_parameters
+                               and overrides[name] != current_parameters[name]}
+                    if changed & {"input_dir", "metadata_csv", "output_dir"}:
+                        violation = f"B cannot replace executor-owned paths: {sorted(changed)}"
+                    elif set(overrides) - allowed:
+                        violation = f"unknown parameters for {requested_tool}: {sorted(set(overrides) - allowed)}"
+                    else:
+                        violation = _decision_parameter_error(requested_tool, overrides, current_parameters,
+                            reg, has_binding=bool(st.extra.get("module_input_binding")))
+                else:
+                    violation = _decision_parameter_error(tool_name, overrides, current_parameters, reg,
+                        has_binding=bool(st.extra.get("module_input_binding")))
+                if violation:
+                    last_qc = {"passed": False, "issues": [violation]}
+                    continue
+                if action == "switch_tool":
+                    return StageResult(stage=st.stage, status="route_changed", tool_name=tool_name,
+                        task=st.task, structured={"route_change": decision.get("route_change") or {
+                            "action": action, "tool_name": requested_tool,
+                            "parameters": {name: value for name, value in overrides.items()
+                                           if name not in {"input_dir", "metadata_csv", "output_dir"}},
+                            "reason": decision.get("reason", "")},
+                            "attempted_tool_names": [tool_name] if tool_invoked else []})
+                current_parameters.update(overrides)
             except Exception as exc:
                 stats["failed"] = stats.get("failed", 0) + 1
                 failed = StageResult(stage=st.stage, status="failed", tool_name=tool_name,
@@ -501,13 +646,33 @@ async def _execute_stage(
                 if cfg.successful_call_callback is not None:
                     cfg.successful_call_callback({"step_number": st.extra.get("massomics_step_number"),
                         "status": "failed", "tool_name": tool_name,
-                        "error": f"单步决策失败: {exc}", "effective_parameters": params})
+                        "error": f"单步决策失败: {exc}", "effective_parameters": current_parameters})
                 return failed
+        try:
+            params = _prepare_attempt_parameters(st, tool_name, current_parameters, vs, cfg, reg)
+        except (OSError, ValueError, TypeError) as exc:
+            recoverable = isinstance(exc, _RecoverablePreparationError)
+            if recoverable and cfg.step_decision_callback is not None and attempts < cfg.max_retries:
+                last_qc = {"passed": False, "issues": [f"输入准备需要修正: {exc}"]}
+                continue
+            message = f"输入准备失败: {exc}"
+            stats["failed"] = stats.get("failed", 0) + 1
+            failed = StageResult(stage=st.stage, status="failed", tool_name=tool_name,
+                task=st.task, output_dir=vs.output_dir, issues=[message],
+                structured={"tool": tool_name, "success": False, "files_created": [],
+                            "total_files": 0, "total_size_bytes": 0,
+                            "csv_summaries": {}, "errors": [message]})
+            if cfg.successful_call_callback is not None:
+                cfg.successful_call_callback({"step_number": st.extra.get("massomics_step_number"),
+                    "status": "failed", "tool_name": tool_name, "error": message,
+                    "effective_parameters": current_parameters})
+            return failed
         try:
             actual_output = str(params.get("output_dir") or vs.output_dir or "")
             if actual_output and module_method:
                 os.makedirs(actual_output, exist_ok=True)
             before_files = snapshot_output_files(actual_output) if actual_output and module_method else {}
+            tool_invoked = True
             result = await call_tool(tool_name, params)
         except Exception as e:  # MCP 调用层异常（连接/序列化失败等）
             structured = {
@@ -637,13 +802,20 @@ async def _execute_stage(
         # invocation whose outputs need a clean directory.
         if attempts >= cfg.max_retries:
             break
+        if cfg.successful_call_callback is not None:
+            cfg.successful_call_callback({"step_number": st.extra.get("massomics_step_number"),
+                "status": "failed", "tool_name": tool_name, "tool_invoked": tool_invoked,
+                "error": "; ".join(qc.get("issues") or structured.get("errors") or ["工具执行失败"]),
+                "effective_parameters": params})
         fix = apply_retry_fix(qc, params, stage_output_dirs)
         action = fix["action"]
-        if action == "clean_output":
-            _clean_failed_output_dir(
-                params.get("output_dir"), cfg.run_output_dir, stage_output_dirs
-            )
+        if action != "no_fix" or cfg.step_decision_callback is not None:
+            _clean_failed_output_dir(params.get("output_dir"), cfg.run_output_dir,
+                                     stage_output_dirs, attempt_number=attempts)
         params = fix["params"]
+        for name, value in params.items():
+            if name in current_parameters and name not in {"output_dir", "input_dir", "metadata_csv", "table"}:
+                current_parameters[name] = value
         if action == "no_fix":
             if cfg.step_decision_callback is None:
                 break
@@ -666,6 +838,7 @@ async def _execute_stage(
         cfg.successful_call_callback({"step_number": st.extra.get("massomics_step_number"),
             "status": "failed", "tool_name": tool_name,
             "error": "; ".join(failed.issues) or "工具执行失败",
+            "tool_invoked": tool_invoked,
             "effective_parameters": params})
     return failed
 
@@ -750,29 +923,20 @@ async def _execute_with(
         # 回归对比：把计划里的历史运行路径前缀重映射到本次运行目录
         if cfg.path_remap:
             st.parameters = _apply_path_remap(st.parameters, cfg.path_remap)
-        if cfg.artifact_manifest is not None or st.extra.get("module_input_binding"):
+        if cfg.artifact_manifest is not None:
             try:
-                if st.extra.get("module_input_binding"):
-                    binding = dict(st.extra["module_input_binding"])
-                    if cfg.path_remap:
-                        binding = _apply_path_remap(binding, cfg.path_remap)
-                    st.parameters = materialize_module_input(
-                        binding, st.parameters,
-                        manifest=cfg.artifact_manifest, metadata_path=cfg.metadata_csv_path,
-                    )
-                if cfg.artifact_manifest is not None:
-                    st.parameters = cfg.artifact_manifest.resolve_parameters(st.parameters)
+                # Resolve declared path references before legacy filesystem
+                # validation can relocate them to an unrelated recent stage.
+                # Collection matrices remain unmaterialized until B executes.
+                st.parameters = cfg.artifact_manifest.resolve_parameters(st.parameters)
+                binding_source = (st.extra.get("module_input_binding") or {}).get("source", "")
+                if str(binding_source).startswith("artifact://") and cfg.artifact_manifest.identity(binding_source) is None:
+                    raise ValueError(f"逻辑产物尚未生成: {binding_source}")
             except (OSError, ValueError, TypeError) as exc:
-                results.append(StageResult(
-                    stage=st.stage,
-                    status="skipped",
-                    tool_name=st.tool,
-                    task=st.task,
-                    skip_reason=str(exc),
-                ))
+                results.append(StageResult(stage=st.stage, status="skipped", tool_name=st.tool,
+                                           skip_reason=str(exc)))
                 stats["skipped"] += 1
                 continue
-
         # FR-2.x M3 程序化校验
         step_root = cfg.run_output_dir
         if isinstance(trial_meta, dict):
@@ -799,7 +963,12 @@ async def _execute_with(
                                                skip_reason=f"trial_stop: blocked: {exc}"))
                     stats["skipped"] += 1
                     continue
-        if cfg.isolate_steps and not isinstance(trial_meta, dict):
+        if st.extra.get("massomics_step_number") is not None and not isinstance(trial_meta, dict):
+            from src.output_layout import step_output_root
+
+            step_root = step_output_root(cfg.run_output_dir,
+                int(st.extra["massomics_step_number"]), cfg.output_attempt)
+        elif cfg.isolate_steps and not isinstance(trial_meta, dict):
             step_id = re.sub(r"[^A-Za-z0-9_.-]", "_", st.stage)
             step_root = os.path.join(step_root, "steps", step_id, f"attempt_{cfg.output_attempt}")
         vs = validate_stage(
@@ -999,12 +1168,14 @@ async def _execute_with(
                     stats["failed"] = stats.get("failed", 0) + 1
                     stage_result.status = "failed"
                     stage_result.issues.append(f"B 路线变更无法执行: {exc}")
+                    results.append(stage_result)
             elif isinstance(change, dict) and change.get("action") == "switch_tool":
                 replacement = str(change.get("tool_name") or "").strip()
                 if not replacement:
                     stage_result.status = "failed"
                     stage_result.issues.append("B 路线变更缺少替换工具名")
                     stats["failed"] = stats.get("failed", 0) + 1
+                    results.append(stage_result)
                     continue
                 target_info = reg.get(replacement)
                 if target_info is None:
@@ -1023,7 +1194,7 @@ async def _execute_with(
                 stage_name = str(st.extra.get("massomics_stage") or st.stage.split(":", 1)[0])
                 switched_stage = f"{stage_name}:{step_number}:{replacement}" if step_number is not None else st.stage
                 attempted_tools = set(map(str, st.extra.get("attempted_tool_names") or []))
-                attempted_tools.update({str(st.tool or ""), replacement})
+                attempted_tools.update(map(str, (stage_result.structured or {}).get("attempted_tool_names") or []))
                 attempted_tools.discard("")
                 switched = replace(st, stage=switched_stage, tool=replacement,
                                    task=f"Use {replacement} for {stage_name}",
@@ -1036,18 +1207,36 @@ async def _execute_with(
                 plan_stages.insert(stage_index + 1, switched)
                 stats["route_changes"] = stats.get("route_changes", 0) + 1
             elif isinstance(change, dict) and change.get("action") == "reorder_steps":
-                order = [int(item) for item in (change.get("order") or [])]
+                try:
+                    order = [int(item) for item in (change.get("order") or [])]
+                    requested_reason = str(change.get("reason") or "").strip()
+                    if not requested_reason or len(order) != len(set(order)):
+                        raise ValueError("重排步骤必须包含原因且步骤编号不能重复")
+                except (TypeError, ValueError) as exc:
+                    stage_result.status = "failed"
+                    stage_result.issues.append(f"B 路线重排无效: {exc}")
+                    stats["failed"] = stats.get("failed", 0) + 1
+                    results.append(stage_result)
+                    continue
                 pending = [st, *plan_stages[stage_index + 1:]]
-                by_number = {int(item.extra.get("massomics_step_number")): item
-                             for item in pending if item.extra.get("massomics_step_number") is not None}
-                movable = [number for number in order if number in by_number]
-                if movable:
-                    reordered = [replace(by_number[number],
-                                         extra={**by_number[number].extra, "_b_route_replay": True})
-                                 for number in movable]
-                    remainder = [item for item in pending if item not in reordered]
-                    plan_stages[stage_index + 1:] = reordered + remainder
+                indexed = [(index, item) for index, item in enumerate(pending)
+                           if item.extra.get("massomics_step_number") is not None]
+                by_number = {int(item.extra["massomics_step_number"]): (index, item)
+                             for index, item in indexed}
+                if len(by_number) != len(indexed) or not set(by_number).issubset(set(order)):
+                    stage_result.status = "failed"
+                    stage_result.issues.append("B 路线重排必须包含全部待执行步骤且不能重复")
+                    stats["failed"] = stats.get("failed", 0) + 1
+                    results.append(stage_result)
+                    continue
+                ordered_indexes = {index for index, _item in indexed}
+                reordered = [replace(by_number[number][1],
+                                     extra={**by_number[number][1].extra, "_b_route_replay": False})
+                             for number in order if number in by_number]
+                remainder = [item for index, item in enumerate(pending) if index not in ordered_indexes]
+                plan_stages[stage_index + 1:] = reordered + remainder
                 stats["route_changes"] = stats.get("route_changes", 0) + 1
+                results.append(stage_result)
             else:
                 stats["failed"] = stats.get("failed", 0) + 1
                 stage_result.status = "failed"
@@ -1161,16 +1350,9 @@ async def execute_plan(
     from src.tool_registry import assert_runtime_unchanged, assert_session_registry
 
     assert_runtime_unchanged()
-    runtime_keys = (
-        "R_B_SCRIPT", "MOA_R_LIBS", "MOA_RLIB_B", "R_LIBS_USER", "CONDA_PREFIX",
-        "MOA_RUNTIME_ROOT", "MOA_INPUTSPACE", "MOA_OUTPUTSPACE", "MOA_WORKSPACE",
-        "MOA_RESOURCE_ROOT", "MPLCONFIGDIR", "MPLBACKEND", "PYTHONDONTWRITEBYTECODE",
-        "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
-    )
-    params = StdioServerParameters(
-        command=sys.executable, args=["-m", "src.mcp_server.server"],
-        env={key: os.environ[key] for key in runtime_keys if key in os.environ},
-    )
+    from src.platform_utils import mcp_stdio_parameters
+
+    params = StdioServerParameters(**mcp_stdio_parameters(agent_label="execution"))
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()

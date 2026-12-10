@@ -4,6 +4,9 @@ description: >
   从 Pluskal 2010 MZmine 2 论文提取的峰检测与对齐模块参数。当提到 MZmine、
   mzmine、MZmine 2、Join aligner、RANSAC、Local minima、chromatogram
   builder、shoulder peaks 时触发。参数只来自这一篇论文。
+kind: tool_documentation
+tools:
+  - ms_preprocessing_mzmine
 metadata:
   source_type: tool_reference
   method_relation: direct_method

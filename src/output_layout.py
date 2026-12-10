@@ -64,6 +64,15 @@ def canonical_output_dir(run_output_dir: str | os.PathLike[str], folder: str) ->
     return str(Path(run_output_dir) / sanitize_tool_folder(folder) / RESULTS_LEAF)
 
 
+def step_output_root(run_output_dir: str | os.PathLike[str], step_number: int, attempt: int = 1) -> str:
+    """Return a run-local root that isolates one plan step and invocation attempt."""
+    number = int(step_number)
+    attempt_number = int(attempt)
+    if number < 1 or attempt_number < 1:
+        raise ValueError("step_number and attempt must be positive integers")
+    return str(Path(run_output_dir) / "steps" / f"step_{number}" / f"attempt_{attempt_number}")
+
+
 def find_legacy_output_dir(
     run_output_dir: str | os.PathLike[str],
     mcp_tool: str,
