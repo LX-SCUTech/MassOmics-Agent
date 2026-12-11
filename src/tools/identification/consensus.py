@@ -45,6 +45,12 @@ def publish_pathway_candidates(input_dir, output_dir, candidate_csv, *, tool):
     if not source.is_file():
         return
     candidates = normalize_annotations(read_table(source))
+    diagnostic_rows = 0
+    if "CFM_ID_raw" in candidates:
+        diagnostics = candidates.CFM_ID_raw.fillna("").str.match(
+            r"^(?:NO_CANDIDATES|NO_RANKED_OUTPUT|TIMEOUT|ERROR)(?:\b|:)")
+        diagnostic_rows = int(diagnostics.sum())
+        candidates = candidates.loc[~diagnostics].copy()
     views = load_feature_views(input_dir)
     namespaces = {str(v["feature_namespace"]) for v in views if v.get("feature_namespace")}
     if "feature_namespace" in candidates:
@@ -93,7 +99,7 @@ def publish_pathway_candidates(input_dir, output_dir, candidate_csv, *, tool):
     candidates.to_csv(destination, index=False)
     audit = {"candidate_source": str(source.resolve()),
              "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-             "n_candidate_rows": len(candidates), "tool": tool,
+             "n_candidate_rows": len(candidates), "n_diagnostic_rows": diagnostic_rows, "tool": tool,
              "feature_namespace": namespace, "provenance_source": str(input_dir),
              "identity_scope": "putative candidates, no confirmation or automatic name/mass mapping"}
     (Path(output_dir) / "annotation_candidates_audit.json").write_text(

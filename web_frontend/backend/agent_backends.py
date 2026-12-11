@@ -1,21 +1,17 @@
 """Web 编排器 Agent A/B 后端路由配置。
 
 默认策略：
-- Agent A（规划）：MassOmics-Agent cyh（知识库 + PlanDocument）
-- Agent B（执行）：同仓 src/executor，或独立的 origin/B worktree
+- Agent A（规划）：当前仓库的 MassOmics plan 模块
+- Agent B（执行）：当前仓库的 src/executor
 - Agent C（出图/报告）：web_frontend.backend.agent_c
-
-支持两种布局：
-1. 本仓库就是 MassOmics-Agent（cyh：plan/ 与 src/ 与 web_frontend/ 同根）
-2. 网页在上级单仓，A 在 MassOmics-Agent/MassOmics-Agent，B 在 MassOmics-Agent-B
 
 A/B/C 保持三个独立智能体；网页只编排交接。
 
 环境变量：
   WEB_AGENT_A_BACKEND=local|massomics   （默认 massomics）
   WEB_AGENT_B_BACKEND=local|massomics   （默认 massomics）
-  WEB_MASSOMICS_ROOT=<path>             （A：未设则自动探测）
-  WEB_MASSOMICS_B_ROOT=<path>           （B：未设则自动探测）
+  WEB_MASSOMICS_ROOT=<path>             （A：显式启用兼容根目录）
+  WEB_MASSOMICS_B_ROOT=<path>           （B：显式启用兼容根目录）
 """
 from __future__ import annotations
 
@@ -49,7 +45,7 @@ def massomics_root(project_root: Path | None = None) -> Path:
     base = (project_root or ROOT).resolve()
     if _looks_like_massomics_a(base):
         return base
-    return (base / "MassOmics-Agent" / "MassOmics-Agent").resolve()
+    return base
 
 
 def massomics_b_root(project_root: Path | None = None) -> Path:
@@ -57,12 +53,7 @@ def massomics_b_root(project_root: Path | None = None) -> Path:
     if env:
         return Path(env).expanduser().resolve()
     base = (project_root or ROOT).resolve()
-    nested_b = (base / "MassOmics-Agent-B").resolve()
-    if _looks_like_massomics_b(nested_b):
-        return nested_b
-    if _looks_like_massomics_b(base):
-        return base
-    return nested_b
+    return base
 
 
 def agent_a_backend() -> str:
@@ -102,7 +93,7 @@ def backend_status(project_root: Path | None = None) -> dict[str, Any]:
     chroma = mo_root / "data" / "chroma"
     warnings: list[str] = []
     if a == "massomics" and not mo_ok:
-        warnings.append("WEB_AGENT_A_BACKEND=massomics 但 MassOmics plan 模块不可用，将回退 local")
+        warnings.append("WEB_AGENT_A_BACKEND=massomics 但当前代码根目录的 MassOmics plan 模块不可用")
     if b == "massomics" and not b_ok:
         warnings.append(
             "WEB_AGENT_B_BACKEND=massomics 但未找到执行器（src/executor.py）。"
@@ -117,6 +108,11 @@ def backend_status(project_root: Path | None = None) -> dict[str, Any]:
         "agent_b_backend": b,
         "massomics_root": str(mo_root),
         "massomics_b_root": str(b_root),
+        "code_root": str((project_root or ROOT).resolve()),
+        "compatibility_roots_explicit": {
+            "agent_a": bool((os.environ.get("WEB_MASSOMICS_ROOT") or "").strip()),
+            "agent_b": bool((os.environ.get("WEB_MASSOMICS_B_ROOT") or "").strip()),
+        },
         "massomics_available": mo_ok,
         "massomics_b_available": b_ok,
         "massomics_workflows": workflows.is_file(),

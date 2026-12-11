@@ -28,10 +28,12 @@ def initialize_final_plan(run_dir: str | Path, initial_plan: dict[str, Any]) -> 
     root = Path(run_dir)
     root.mkdir(parents=True, exist_ok=True)
     path = root / "plan_final.json"
-    if path.exists():
-        return path
+    existing = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    existing_numbers = {int(step["step_number"]) for step in (existing or {}).get("steps", [])}
     steps = []
     for number, item in enumerate(initial_plan.get("steps") or [], 1):
+        if int(item.get("step_number", number)) in existing_numbers:
+            continue
         steps.append({"step_number": item.get("step_number", number),
                       "purpose": item.get("purpose") or item.get("expected_output") or item.get("description", ""),
                       "reason": item.get("reason", ""),
@@ -41,6 +43,11 @@ def initialize_final_plan(run_dir: str | Path, initial_plan: dict[str, Any]) -> 
                                     "method_identity": "", "effective_parameters": {},
                                     "input_paths": [], "output_paths": [], "metrics": {}},
                       "execution_history": []})
+    if existing is not None:
+        if steps:
+            existing["steps"].extend(steps)
+            _atomic_json(path, existing)
+        return path
     _atomic_json(path, {"version": 1, "goal": initial_plan.get("goal", ""),
                         "constraints": list(initial_plan.get("constraints") or []),
                         "steps": steps})

@@ -69,8 +69,57 @@ def _coalesce_identity(frame):
     return result
 
 
+def _local_structure_identifiers(keys, compound_key_tsv, kegg_cross_tsv):
+    """Resolve explicit headerless HMDB exports without names, mass or SMILES inference."""
+    from collections import defaultdict
+    from src.tools.shared.pathway_resources import mapping_audit
+
+    if compound_key_tsv is None or kegg_cross_tsv is None:
+        raise ValueError("local_compound_key_tsv and local_kegg_cross_tsv are required together")
+    files = {"compound_key": mapping_audit(compound_key_tsv),
+             "kegg_cross": mapping_audit(kegg_cross_tsv)}
+    key_hmdb, hmdb_keys, hmdb_kegg, kegg_hmdb = (defaultdict(set) for _ in range(4))
+    with Path(compound_key_tsv).open(encoding="utf-8") as handle:
+        for line in handle:
+            fields = line.rstrip("\r\n").split("\t")
+            if len(fields) != 3:
+                raise ValueError("local_compound_key_tsv requires headerless HMDB/InChIKey/SMILES rows")
+            hmdb, raw_key, _ = fields
+            key = normalize_inchikey(raw_key)
+            if hmdb.strip() and key:
+                key_hmdb[key].add(hmdb.strip())
+                hmdb_keys[hmdb.strip()].add(key)
+    with Path(kegg_cross_tsv).open(encoding="utf-8") as handle:
+        for line in handle:
+            fields = line.rstrip("\r\n").split("\t")
+            if len(fields) != 2 or not re.fullmatch(r"C\d{5}", fields[0].removeprefix("cpd:")) or not fields[1].strip():
+                raise ValueError("local_kegg_cross_tsv requires headerless KEGG/HMDB rows")
+            kegg, hmdb = fields[0].removeprefix("cpd:"), fields[1].strip()
+            hmdb_kegg[hmdb].add(kegg)
+            kegg_hmdb[kegg].add(hmdb)
+    identifiers, ambiguous = {}, {}
+    for key in sorted(keys):
+        hmdb_ids = key_hmdb[key]
+        kegg_ids = {k for h in hmdb_ids for k in hmdb_kegg[h]}
+        reverse_keys = {s for k in kegg_ids for h in kegg_hmdb[k] for s in hmdb_keys[h]}
+        if not hmdb_ids:
+            continue
+        if len(hmdb_ids) != 1 or any(len(hmdb_keys[h]) != 1 for h in hmdb_ids) or len(kegg_ids) > 1 or len(reverse_keys) > 1:
+            ambiguous[key] = {"hmdb_ids": sorted(hmdb_ids), "kegg_ids": sorted(kegg_ids),
+                              "linked_structure_keys": sorted(reverse_keys | {s for h in hmdb_ids for s in hmdb_keys[h]})}
+            continue
+        identifiers[key] = {"hmdb_id": next(iter(hmdb_ids))}
+        if len(kegg_ids) == 1:
+            identifiers[key]["kegg_id"] = next(iter(kegg_ids))
+    return identifiers, {"status": "explicit_local_exact_key", "files": files,
+                         "n_requested_structures": len(keys), "n_resolved_structures": len(identifiers),
+                         "ambiguous_structures": ambiguous,
+                         "scope": "unique complete InChIKey27 correspondence; no name/mass/SMILES inference"}
+
+
 def prepare_pathway_input(input_dir, annotation_candidates_dir, output_dir, *,
-                          pvalue_cutoff=0.05, background_scope="feature"):
+                          pvalue_cutoff=0.05, background_scope="feature",
+                          local_compound_key_tsv=None, local_kegg_cross_tsv=None):
     """Retain every statistics row/candidate; expose only unambiguous identities.
 
     No candidate is selected by rank or score. Conflicting/incomplete structures
@@ -100,18 +149,32 @@ def prepare_pathway_input(input_dir, annotation_candidates_dir, output_dir, *,
     candidates = candidates.copy()
     candidates["structure_identity_key"] = _coalesce_identity(candidates)
     from src.tools.shared.pathway_resources import exact_structure_identifiers
-    identifiers, mapping_evidence = exact_structure_identifiers(
-        candidates.structure_identity_key.dropna().unique())
+    keys = candidates.structure_identity_key.dropna().unique()
+    explicit_local = local_compound_key_tsv is not None or local_kegg_cross_tsv is not None
+    if explicit_local:
+        identifiers, mapping_evidence = _local_structure_identifiers(
+            keys, local_compound_key_tsv, local_kegg_cross_tsv)
+    else:
+        identifiers, mapping_evidence = exact_structure_identifiers(keys)
     fills = {}
     for name in ("kegg_id", "hmdb_id"):
         # Explicit candidate mapping columns remain authoritative. Resolve only
         # absent fields, preserving conflicting aliases for the normal checks.
         aliases = [c for c in candidates if _column_token(c) in _MAPPING_ALIASES[name]]
-        if aliases:
+        if aliases and not explicit_local:
             continue
         values = candidates.structure_identity_key.map(lambda key: identifiers.get(key, {}).get(name))
-        candidates[name] = values
-        fills[name] = int(values.notna().sum())
+        existing = pd.Series(None, index=candidates.index, dtype=object)
+        for column in aliases:
+            supplied = candidates[column].astype("string").str.strip().replace("", pd.NA)
+            if name == "kegg_id":
+                supplied = supplied.str.removeprefix("cpd:")
+            conflict = supplied.notna() & values.notna() & supplied.ne(values)
+            if explicit_local and conflict.any():
+                raise ValueError(f"conflicting local exact structure {name} mapping in annotation candidate")
+            existing = existing.fillna(supplied)
+        fills[name] = int((existing.isna() & values.notna()).sum())
+        candidates[name] = existing.fillna(values)
     # The existing join checks namespaces and prevents candidate multiplication
     # from changing the feature background. Keep the canonical identity first.
     candidates = candidates[[*_KEYS, "structure_identity_key",
@@ -159,6 +222,9 @@ def prepare_pathway_input(input_dir, annotation_candidates_dir, output_dir, *,
         if len(identities) != 1 or group.structure_identity_key.isna().any():
             excluded += 1
             continue
+        if identities[0] in mapping_evidence.get("ambiguous_structures", {}):
+            excluded += 1
+            continue
         full.at[index, "InChIKey"] = identities[0]
         for name, aliases in _MAPPING_ALIASES.items():
             columns = [c for c in group if _column_token(c) in aliases]
@@ -203,6 +269,7 @@ def prepare_pathway_input(input_dir, annotation_candidates_dir, output_dir, *,
              "n_mapped_compounds": int(mapped.InChIKey.nunique()),
              "n_query_compounds": int(query.InChIKey.nunique()),
              "n_mapped_features": int(len(mapped)),
+             "mapping_status": ("no_mapping" if mapped.empty else "no_query_hits" if query.empty else "mapped"),
              "observed_universe": sorted(mapped.kegg_id.unique().tolist()),
              "query_compounds": sorted(query.kegg_id.unique().tolist()),
              "annotation_scope": "putative candidates; no identity confirmation implied",

@@ -3380,6 +3380,25 @@ class Planner:
             if getattr(self, 'orchestrator', None) is not None:
                 locked = ('goal', 'analysis_context', 'execution_strategy', 'exploration_phase',
                           'replanning_budget', 'group_design_policy', 'plan_version')
+                # CorePlannerAgent may return a deliberately light route. Missing
+                # host-owned fields inherit the immutable original contract.
+                for field in locked:
+                    raw.setdefault(field, getattr(original_plan, field))
+                raw.setdefault('method_trace', {})
+                if isinstance(raw['method_trace'], dict):
+                    raw['method_trace'].setdefault(
+                        'input_provenance', original_plan.method_trace.input_provenance
+                    )
+                    current_decisions = raw['method_trace'].get('tool_decisions') or []
+                    decision_keys = {
+                        (item.get('step_number'), item.get('selected_tool'))
+                        for item in current_decisions if isinstance(item, dict)
+                    }
+                    raw['method_trace']['tool_decisions'] = [
+                        *current_decisions,
+                        *[dict(item) for item in original_plan.method_trace.tool_decisions
+                          if (item.get('step_number'), item.get('selected_tool')) not in decision_keys],
+                    ]
                 changed = [field for field in locked if raw.get(field) != getattr(original_plan, field)]
                 incoming_provenance = (raw.get('method_trace') or {}).get('input_provenance', [])
                 if incoming_provenance not in [original_plan.method_trace.input_provenance,
@@ -3503,7 +3522,7 @@ class Planner:
             for attempt in range(3):
                 role_inputs["validation_errors"] = last_errors
                 patch = core.replan(role_inputs)
-                candidate_raw = patch.model_dump(mode="json")
+                candidate_raw = patch.model_dump(mode="json") if hasattr(patch, "model_dump") else dict(patch)
                 try:
                     revised = _prepare_replan(candidate_raw)
                     break

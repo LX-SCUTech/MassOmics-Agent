@@ -8,6 +8,7 @@ from pathlib import Path
 import os
 from typing import Any
 
+from agent_c.compat.active_artifacts import is_invalidated_artifact
 from agent_c.plotting.session_storage import EDITED_PLOTS_SUBDIR
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
@@ -493,7 +494,7 @@ def resolve_plot_data_file(data_dir: Path, filename: str) -> Path | None:
     root = Path(data_dir)
     for candidate in _NETWORK_DATA_ALIASES.get(filename, (filename,)):
         path = root / candidate
-        if path.is_file():
+        if path.is_file() and not is_invalidated_artifact(path):
             if filename == "pca_scores.csv" and candidate == "scores.csv" and not _current_pca_scores(path):
                 continue
             if filename == "statistical_analysis_simca_permutation.csv":
@@ -576,19 +577,20 @@ def _resolve_edited_plots_match(output_root: Path, basename: str) -> str | None:
     # 1) 版本指针 / 最新 intent|edited
     eff = find_effective_plot_rel(output_root, name)
     effective = eff.get("effective_rel")
-    if effective and (output_root / effective).is_file():
+    if (effective and (output_root / effective).is_file()
+            and not is_invalidated_artifact(output_root / effective)):
         return str(effective)
 
     # 2) edited_plots 精确文件名
     edit_dir = edited_plots_dir(output_root)
     exact = edit_dir / name
-    if exact.is_file():
+    if exact.is_file() and not is_invalidated_artifact(exact):
         return exact.relative_to(output_root).as_posix()
 
     # 3) 全树同名（跳过 merged），优先 edited_plots、较新 mtime
     matches: list[Path] = []
     for png in output_root.rglob(name):
-        if png.suffix.lower() != ".png":
+        if png.suffix.lower() != ".png" or is_invalidated_artifact(png):
             continue
         parts = png.relative_to(output_root).parts
         if parts and parts[0] == MERGED_FIGURES_SUBDIR:
@@ -624,7 +626,8 @@ def resolve_plot_source_rel(
         candidate = (output_root / rel).resolve()
         try:
             candidate.relative_to(output_root.resolve())
-            if candidate.is_file() and candidate.suffix.lower() == ".png":
+            if (candidate.is_file() and candidate.suffix.lower() == ".png"
+                    and not is_invalidated_artifact(candidate)):
                 # 明确路径也升到同底图当前生效版，保证连续改图继承上一版 config
                 from agent_c.plotting.plot_versioning import find_effective_plot_rel
 
@@ -704,6 +707,8 @@ def list_editable_plots(output_root: Path) -> list[dict[str, Any]]:
         return []
     found: list[dict[str, Any]] = []
     for png in sorted(output_root.rglob("*.png")):
+        if is_invalidated_artifact(png):
+            continue
         rel_parts = png.relative_to(output_root).parts
         if rel_parts and rel_parts[0] in {EDITED_PLOTS_SUBDIR, MERGED_FIGURES_SUBDIR}:
             continue

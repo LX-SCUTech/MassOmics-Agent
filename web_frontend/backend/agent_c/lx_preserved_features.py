@@ -10,36 +10,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-DETAILED_PUBLICATION_CAPTIONS = """\
-**Figure 1. LC–MS feature variation.** (A) PCA of biological samples and pooled QC. \
-(B) Ward hierarchical clustering on PC1–PC4 of the biological samples. \
-(C) PLS-DA with the four analysis groups defined in the analysis metadata. \
-Group labels report the sample count and connect to the observed group centroid; \
-centroids are not extra samples. \
-Axes show actual component-wise X variance. The global ellipse is a descriptive Gaussian score contour, \
-not a group-mean confidence interval or a SIMCA Hotelling test. Shaded observed group ranges include a \
-4-point visual margin, which has no probabilistic meaning. \
-(D) Empirical R²Y and Q² permutation distributions and observed model statistics from all fitted components. \
-(E) The 24 highest-VIP candidates of the 95 selected features, clustered within this displayed subset \
-using average linkage and Euclidean distance. Intensities are row Z-scores of log2(x+1); \
-these are relative patterns, not concentrations.
-
-**Figure 2. Candidate heatmap detail.** The 30 highest-VIP candidates are clustered as a displayed subset. \
-The full 95-feature matrix and globally ordered 35/35/25-row pages are supplied separately. \
-Feature IDs refer to this run and resolve to candidate names and evidence in tables/.
-
-**Network figure.** All input nodes and edges remain in the context panel. The focus panel shows an \
-explicitly disclosed induced subgraph selected from annotated/connected features. Numbered structures \
-represent the actual candidate SMILES, not confirmed identities. Network layout distances are not \
-quantitative chemical distances. Category names are heuristic display groupings; unclassified nodes \
-remain Unknown. Focus selection and IDs are exported beside the network figure.
-
-**Public-library supplement.** Matching to two additional public positive-mode libraries was performed \
-on the same 95 candidates using the original thresholds. Fourteen features have candidate annotations; \
-this does not establish fourteen chemically distinct, standard-confirmed metabolites.
-"""
-
-
 def index_run_tables(inv: dict[str, Any], results: Path, metadata_csv: str | Path | None) -> None:
     """把 metadata 同目录里的外部表登记进清单，供缺图说明使用。"""
     from web_frontend.backend.agent_c.figure_gap import index_external_tables
@@ -65,15 +35,6 @@ def reuse_existing_png_on_failure(item: dict[str, Any], png_path: Path, plot_typ
     item["missing_reason"] = f"语义渲染失败，沿用 B 已有 PNG: {exc}"
     item["png"] = str(png_path)
     return True
-
-
-def append_preserved_captions(out: Path) -> None:
-    """部署版图注保留，并补上原先更完整的发表图注。"""
-    path = Path(out) / "figure_captions.md"
-    existing = path.read_text(encoding="utf-8") if path.is_file() else "# Figure captions\n"
-    if "LC–MS feature variation" in existing:
-        return
-    path.write_text(existing.rstrip() + "\n\n" + DETAILED_PUBLICATION_CAPTIONS, encoding="utf-8")
 
 
 def apply_preserved_report(

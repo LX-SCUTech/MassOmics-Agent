@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import json
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -27,6 +28,21 @@ def find_session_plan(output_root: Path, upload_root: Path) -> Path | dict | Non
         if massomics_md:
             return massomics_md[0]
     return None
+
+
+def _active_results_root(output_root: Path) -> Path:
+    """Resolve the most recent B run from its receipt, falling back to session root."""
+    receipt_path = output_root / "agent_b_receipt.json"
+    if not receipt_path.is_file():
+        return output_root
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return output_root
+    run_dir = Path(str(receipt.get("run_dir") or "")) if isinstance(receipt, dict) else Path()
+    if run_dir.is_dir() and (run_dir / "run_summary.json").is_file():
+        return run_dir
+    return output_root
 
 
 def _handoff_message(
@@ -130,10 +146,11 @@ def stream_session_agent_c(
     output_root = session_work_dir(project_root, storage_slug)
     upload_root = session_upload_dir(project_root, storage_slug)
     output_root.mkdir(parents=True, exist_ok=True)
+    results_root = _active_results_root(output_root)
 
     yield {"delta": "🎨 **Agent C**：按方案与已有结果出图/写报告（不执行分析计算）。\n\n"}
 
-    inv = inventory_results(output_root)
+    inv = inventory_results(results_root)
     requested = resolve_all_plot_types(user_message)
     out = output_root / "agent_c_output"
     report_only = bool(
@@ -162,7 +179,7 @@ def stream_session_agent_c(
         )}
         return
 
-    plan_src: Any = find_session_plan(output_root, upload_root)
+    plan_src: Any = find_session_plan(results_root, upload_root)
     figure_mode = "plan"
     if plan_src is None:
         if requested:
@@ -190,7 +207,7 @@ def stream_session_agent_c(
         )}
         return
 
-    meta = inv.get("metadata_csv") or find_metadata_csv(output_root, upload_root / "metadata.csv")
+    meta = inv.get("metadata_csv") or find_metadata_csv(results_root, upload_root / "metadata.csv")
     use_insights = _use_report_insights(user_message, intent)
     from agent_c.figure_vision import vision_enabled
 
@@ -225,7 +242,7 @@ def stream_session_agent_c(
     try:
         manifest = run_agent_c(
             plan=plan_src,
-            results_dir=output_root,
+            results_dir=results_root,
             output_dir=out,
             metadata_csv=meta,
             figure_mode=figure_mode,

@@ -91,7 +91,14 @@ def _record_knowledge_policy(outputspace: Path, policy: str) -> Path:
             raise ValueError("invalid task knowledge policy")
         if recorded.get("analysis_context") == "benchmark_blind" and recorded["knowledge_policy"] != "generic_only":
             recorded.update(knowledge_policy="generic_only", memory_isolated=True)
-            path.write_text(json.dumps(recorded, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                path.write_text(json.dumps(recorded, ensure_ascii=False, indent=2), encoding="utf-8")
+            except OSError as exc:
+                raise RuntimeError(json.dumps({
+                    "code": "knowledge_policy_write_failed", "path": str(path),
+                    "error_type": type(exc).__name__, "message": str(exc),
+                    "knowledge_policy": "generic_only",
+                }, ensure_ascii=False)) from exc
         return path
     try:
         path.write_text(
@@ -105,8 +112,14 @@ def _record_knowledge_policy(outputspace: Path, policy: str) -> Path:
             ),
             encoding="utf-8",
         )
-    except OSError:
-        pass
+    except OSError as exc:
+        raise RuntimeError(json.dumps({
+            "code": "knowledge_policy_write_failed",
+            "path": str(path),
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+            "knowledge_policy": policy,
+        }, ensure_ascii=False)) from exc
     return path
 
 
@@ -156,7 +169,11 @@ async def stream_massomics_b_execution(
 
     policy = web_knowledge_policy()
     staged = _plan_is_staged(plan_path)
-    policy_record = _record_knowledge_policy(outputspace, policy)
+    try:
+        policy_record = _record_knowledge_policy(outputspace, policy)
+    except RuntimeError as exc:
+        yield {"error": str(exc)}
+        return
     if policy_record.is_file():
         policy = json.loads(policy_record.read_text(encoding="utf-8"))["knowledge_policy"]
     a_root = massomics_root(project_root)

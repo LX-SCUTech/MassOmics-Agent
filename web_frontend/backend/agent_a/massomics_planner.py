@@ -226,9 +226,9 @@ def save_knowledge_policy(
 
 def _inspect_data(upload_dir: str, goal: str) -> str:
     try:
-        from plan.inspect_data import build_report, detect, recommend, render
-    except ImportError:
-        return ""
+        from plan.inspect_data import detect, recommend, render
+    except ImportError as exc:
+        raise RuntimeError(f"数据探测模块不可用: {exc}") from exc
     path = Path(upload_dir)
     if not path.is_dir():
         return ""
@@ -236,16 +236,8 @@ def _inspect_data(upload_dir: str, goal: str) -> str:
         files, overall = detect(str(path), recursive=True)
         steps = recommend(overall, goal, files)
         return render(files, overall, steps)
-    except Exception:
-        try:
-            rep = build_report(str(path), goal=goal, recursive=True)
-            overall = rep.get("overall") or {}
-            return (
-                f"[数据探测] 阶段={overall.get('stage')} 平台={overall.get('platform')} "
-                f"文件数={overall.get('n_files')}"
-            )
-        except Exception:
-            return ""
+    except Exception as exc:
+        raise RuntimeError(f"数据探测失败: {exc}") from exc
 
 
 def _metadata_design(upload_dir: str) -> tuple[str, dict]:

@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 
 _PRIVATE_TEXT = re.compile(
-    r"(?:(?<![\w])/[^\s，；。]+|[A-Za-z]:\\\S+|(?:steps|inputspace|outputspace)/\S+|"
+    r"(?:(?<![\w)])/[^\s，；。]+|[A-Za-z]:\\\S+|(?:steps|inputspace|outputspace)/\S+|"
     r"(?:数据路径|metadata\s*CSV\s*路径|参考文献/资料)\s*[:：])",
     re.I,
 )
@@ -280,7 +280,13 @@ def validate_sections(sections, figures: list[dict], source_facts: dict) -> list
         if not isinstance(fids, list) or any(fid not in allowed for fid in fids):
             errors.append(f"results[{i}] unknown figure")
         if not isinstance(erefs, list) or not erefs or any(ref not in refs for ref in erefs):
-            errors.append(f"results[{i}] unknown evidence")
+            errors.append(
+                f"results[{i}] unknown evidence: evidence_refs must be a nonempty list using only "
+                f"these exact IDs: {json.dumps(sorted(refs), ensure_ascii=False)}. "
+                "Every result block, including blocks without figures, requires source evidence. "
+                "Move unsupported scope/method commentary to discussion or remove the block; "
+                "never invent a citation or attach an unrelated source."
+            )
         elif isinstance(fids, list):
             for ref in erefs:
                 if ref.startswith("figure:") and ref.split("/", 1)[0][7:] not in fids:

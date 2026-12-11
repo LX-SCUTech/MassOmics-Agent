@@ -394,8 +394,9 @@ def _xcms_blob(root: Path) -> tuple[str, str]:
         source = source or _rel_to(root, path)
     if not root.is_dir():
         return "", source
+    is_current = _current_file_filter(root)
     for path in root.rglob("processing_audit.json"):
-        if "agent_c_output" in path.parts:
+        if "agent_c_output" in path.parts or not is_current(path):
             continue
         text = str(path)
         if "XCMS" not in text and "centwave" not in text.lower():

@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from agent_c.compat.active_artifacts import is_invalidated_artifact
+
 _SKIP_DIRS = {
     "agent_c_output",
     "edited_plots",
@@ -14,6 +16,7 @@ _SKIP_DIRS = {
     "_handoff_input",
     "__pycache__",
     ".git",
+    "_invalidated",
 }
 
 _PLOT_STEM_ALIASES = {
@@ -57,10 +60,11 @@ def _rel_to_session(root: Path, path: Path) -> str:
 
 def find_agent_c_output_dir(results_dir: Path) -> Path | None:
     direct = results_dir / "agent_c_output"
-    if direct.is_dir() and (direct / "final_report.md").is_file():
+    if (direct.is_dir() and (direct / "final_report.md").is_file()
+            and not is_invalidated_artifact(direct / "final_report.md")):
         return direct
     for hit in results_dir.rglob("final_report.md"):
-        if "agent_c_output" in hit.parts:
+        if "agent_c_output" in hit.parts and not is_invalidated_artifact(hit):
             return hit.parent
     return None
 
@@ -122,7 +126,7 @@ def preferred_png_for_plot_type(
 
     spec = get_plot_spec(plot_type)
     if not spec:
-        if fallback and Path(fallback).is_file():
+        if fallback and Path(fallback).is_file() and not is_invalidated_artifact(fallback):
             return Path(fallback).resolve()
         return None
 
@@ -133,7 +137,7 @@ def preferred_png_for_plot_type(
         root / "edited_plots" / f"{stem}.png",
     ]
     for edited_dir in sorted(root.rglob("edited_plots")):
-        if not edited_dir.is_dir():
+        if not edited_dir.is_dir() or is_invalidated_artifact(edited_dir):
             continue
         candidates.extend(
             [
@@ -159,7 +163,7 @@ def preferred_png_for_plot_type(
         candidates.append(best_other)
 
     for path in candidates:
-        if path.is_file():
+        if path.is_file() and not is_invalidated_artifact(path):
             return path.resolve()
     return None
 

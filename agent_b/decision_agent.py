@@ -9,6 +9,49 @@ from pydantic import BaseModel, Field
 from plan.agents.base import BasePlanningAgent
 
 
+def normalize_decision_parameters(supplied: dict, tool_info: dict,
+                                  contracts: list[dict], current: dict | None = None) -> dict:
+    """Place only declared producer options inside an MCP wrapper argument."""
+    outer = tool_info.get("params") or {}
+    if "parameters" not in outer:
+        result = dict(supplied)
+        if "parameters" in result:
+            nested = result.pop("parameters")
+            if not isinstance(nested, dict):
+                raise ValueError("parameters must be an object")
+            for name, value in nested.items():
+                if name in result and result[name] != value:
+                    raise ValueError(f"conflicting flat/nested producer parameter: {name}")
+                result[name] = value
+        return result
+    selected = [contract for contract in contracts if all(
+        supplied.get(key, (current or {}).get(key)) == value
+        for key, value in (contract.get("when") or {}).items())]
+    if len(selected) != 1:
+        return dict(supplied)
+    contract = selected[0]
+    nested = supplied.get("parameters")
+    if nested is not None and not isinstance(nested, dict):
+        raise ValueError("parameters must be an object")
+    inner = dict(nested or {})
+    allowed = set(contract.get("parameters") or {}) - set(outer)
+    forbidden = set(inner) & set(contract.get("reserved_parameters") or [])
+    if forbidden:
+        raise ValueError(f"producer parameters cannot contain bound resource fields: {sorted(forbidden)}")
+    unknown = set(inner) - allowed
+    if unknown:
+        raise ValueError(f"unknown producer parameters: {sorted(unknown)}")
+    result = dict(supplied)
+    for name in set(result) & allowed:
+        value = result.pop(name)
+        if name in inner and inner[name] != value:
+            raise ValueError(f"conflicting flat/nested producer parameter: {name}")
+        inner[name] = value
+    if inner or "parameters" in result:
+        result["parameters"] = inner
+    return result
+
+
 class StepAction(BaseModel):
     action: Literal["inspect_data", "read_tool_manual", "execute", "retry",
                     "switch_tool", "insert_step", "reorder_steps", "skip_scientific"]
@@ -20,6 +63,7 @@ class StepAction(BaseModel):
 class SingleStepDecisionAgent(BasePlanningAgent):
     role = "single_step_decision"
     allowed_fields = frozenset({"goal", "constraints", "step", "alternative_tools", "selected_tool",
+                                "alternative_tool_parameters",
                                 "attempted_tool_names",
                                 "data_facts", "tool_contract", "tool_manual", "last_result",
                                 "route_context", "repeated_error_hint", "current_parameters",
@@ -36,6 +80,8 @@ class SingleStepDecisionAgent(BasePlanningAgent):
         "input_dir, metadata_csv and output_dir when applicable) are supplied by the executor: "
         "never provide or replace them. Execute with only scientific options; use parameters={} "
         "when current scientific options are already correct. Do not repeatedly inspect the same data. "
+        "Match the MCP outer argument shape exactly: when scientific options belong to an outer "
+        "parameters object, return StepAction.parameters={parameters:{scientific_option:value}}. "
         "inspect_data accepts path/input_dir/metadata_csv; use data_probe_path for the current upstream input."
     )
 

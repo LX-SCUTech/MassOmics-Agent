@@ -1320,7 +1320,11 @@ def _network_view(figure: dict, plot_type: str, root: Path, view_dir: Path, excl
     # An annotated view can name the library step as its primary source.
     # Bind topology to that step only when it actually owns topology data.
     if restrict and _opt(figure, "network_dir") is None:
-        if not any(any(p.rglob(name)) for p in restrict for name in ("fbmn_nodes.csv", "network_nodes.csv")):
+        from agent_c.compat.active_artifacts import current_artifact_filter
+
+        is_current = current_artifact_filter(root)
+        if not any(is_current(hit) for p in restrict for name in ("fbmn_nodes.csv", "network_nodes.csv")
+                   for hit in p.rglob(name)):
             restrict = None
     nodes_path = _find_unique(root, ["fbmn_nodes.csv", "network_nodes.csv"],
                               exclude=exclude, restrict=restrict)

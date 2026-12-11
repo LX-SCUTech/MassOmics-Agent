@@ -553,7 +553,7 @@ class ActAgent:
         # the file must never advertise stale upstream outputs.
         if self._artifact_manifest is not None:
             _write_json(run_dir / "artifact_manifest.json",
-                        self._artifact_manifest.to_dict())
+                        self._artifact_manifest.to_dict(compact=True, root=run_dir))
 
         # Invalidated attempts are history: only current (valid) attempts decide
         # the aggregate status, so a superseded failure does not fail the run and

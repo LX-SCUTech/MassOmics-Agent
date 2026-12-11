@@ -66,5 +66,7 @@ output_files = {
 }
 
 
+# library_paths selects only these local MSP resources; ion_mode filters each
+# spectrum by metadata. offline forces KEGG lookup off and requires explicit paths.
 spectral_annotation = _spectral_annotation_impl
 molecular_networking_gnps = _molecular_networking_gnps_impl

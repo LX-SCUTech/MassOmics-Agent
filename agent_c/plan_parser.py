@@ -85,9 +85,9 @@ def resolve_plot_type(text: str | None) -> str | None:
     raw = (text or "").strip()
     if not raw:
         return None
-    opls = _opls_plot_type(raw)
-    if opls:
-        return opls
+    metrics = _model_metrics_plot_type(raw)
+    if metrics:
+        return metrics
     from src.plot_contract import supervised_method_names, supervised_view_intent
     if (supervised_view_intent({"title": raw}) == "permutation"
             and not supervised_method_names(raw)):
@@ -95,16 +95,9 @@ def resolve_plot_type(text: str | None) -> str | None:
     if (re.search(r"subnetwork|sub-network|子网络", raw, re.I)
             and re.search(r"fella|pathway|通路", raw, re.I)):
         return "fella_subnetwork"
-    metrics = _model_metrics_plot_type(raw)
-    if metrics:
-        return metrics
     opls = _opls_plot_type(raw)
     if opls:
         return opls
-    from agent_c.compat.plot_contract import supervised_method_names, supervised_view_intent
-    if (supervised_view_intent({"title": raw}) == "permutation"
-            and not supervised_method_names(raw)):
-        return None  # Generic permutation is an intent, never implicit PLS.
     key = raw.lower().replace(" ", "_").replace("-", "_")
     spec = get_plot_spec(raw) or get_plot_spec(key)
     if spec:
@@ -136,25 +129,22 @@ def resolve_all_plot_types(text: str | None) -> list[str]:
     if not raw:
         return []
     from src.plot_contract import supervised_method_names
-    from agent_c.compat.plot_contract import supervised_method_names
     found: list[str] = []
     lower = raw.lower()
-    opls = _opls_plot_type(raw)
-    if opls:
-        found.append(opls)
     if (re.search(r"subnetwork|sub-network|子网络", raw, re.I)
             and re.search(r"fella|pathway|通路", raw, re.I)):
         return ["fella_subnetwork"]
     metrics = _model_metrics_plot_type(raw)
     if metrics:
         found.append(metrics)
-    opls = None if metrics else _opls_plot_type(raw)
-    if opls:
-        found.append(opls)
+    else:
+        opls = _opls_plot_type(raw)
+        if opls:
+            found.append(opls)
     for alias, stem in sorted(PLOT_ALIASES.items(), key=lambda x: len(x[0]), reverse=True):
         if alias in {"permutation", "置换检验"} and not supervised_method_names(raw):
             continue
-        if opls and alias in {"permutation", "置换检验"}:
+        if not metrics and _opls_plot_type(raw) and alias in {"permutation", "置换检验"}:
             continue
         if metrics and alias in {"opls-da", "oplsda", "opls da", "pls-da", "plsda",
                                  "模型指标柱图", "模型指标柱状图", "model metrics bar"}:

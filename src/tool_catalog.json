@@ -399,9 +399,13 @@
       "implementation_status": "implemented",
       "requires_external_runtime": false,
       "stage": "statistical_analysis",
-      "aliases": ["general six-step preprocessing"],
+      "aliases": [
+        "general six-step preprocessing"
+      ],
       "support_status": "supported",
-      "mcp_tools": ["pre_statistics_general_pipeline"],
+      "mcp_tools": [
+        "pre_statistics_general_pipeline"
+      ],
       "module_methods": {
         "pre_statistics_general_pipeline": {
           "callable": "run_general_pipeline",
@@ -418,13 +422,23 @@
         "artifact_type": "feature_table_directory",
         "contract_note": "上游特征表目录/文件（不能是另一次 02 的输出）。"
       },
-      "additional_inputs": [{"parameter": "metadata_csv", "artifact_type": "sample_metadata_csv"}],
+      "additional_inputs": [
+        {
+          "parameter": "metadata_csv",
+          "artifact_type": "sample_metadata_csv"
+        }
+      ],
       "primary_output": {
         "parameter": "output_dir",
         "artifact_type": "preprocessed_feature_table_directory",
         "contract_note": "六步全部 success 才发布消费者视图；否则不发布。"
       },
-      "required_parameters": ["input_dir", "output_dir", "metadata_csv", "contrast_id"]
+      "required_parameters": [
+        "input_dir",
+        "output_dir",
+        "metadata_csv",
+        "contrast_id"
+      ]
     },
     {
       "keyword": "pre_statistics_qc_pipeline",
@@ -1164,7 +1178,8 @@
       "limitations": [
         "Implementation presence does not prove runtime, model or database readiness. Explicit operation/backend choices are validated before dispatch.",
         "Network/FBMN/chemical-class propagation are local GNPS-derived methods; no remote platform submission.",
-        "Generic library_match/cosine/jaccard/spectral_entropy/model matchers remain internal Python backups; no public operation can invoke them."
+        "Generic library_match/cosine/jaccard/spectral_entropy/model matchers remain internal Python backups; no public operation can invoke them.",
+        "library_search accepts explicit local MSP library_paths, declared ion_mode and offline=True; offline disables all KEGG lookup and implicit libraries. Query FEATURE_ID/SCANS/TITLE identities are checked against the complete feature table; no positional joins."
       ],
       "primary_input": {
         "parameter": "input_dir",
@@ -1743,8 +1758,8 @@
             },
             "primary_input": {
               "parameter": "input_dir",
-              "artifact_type": "annotated_compound_directory",
-              "contract_note": "必须具有真实 KEGG compound ID 或可映射的精确质量/mz；不能将任意候选 ID 重命名为 KEGG ID。"
+              "artifact_type": "statistical_result_directory",
+              "contract_note": "完整03统计背景；parameters.annotation_candidates_dir显式绑定04候选。仅以完整InChIKey27和显式本地资源唯一映射KEGG；背景为检测且映射到指定物种快照的化合物。"
             },
             "additional_inputs": [],
             "primary_output": {
@@ -1759,7 +1774,9 @@
             ],
             "parameters_required": [],
             "resource_parameters": [
-              "compound_pathway_tsv"
+              "compound_pathway_tsv",
+              "local_compound_key_tsv",
+              "local_kegg_cross_tsv"
             ]
           },
           {

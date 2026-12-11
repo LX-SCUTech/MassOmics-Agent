@@ -1060,11 +1060,12 @@ def report_model_to_pdf(
     *,
     resource_dir: str | Path | None = None,
     results_dir: str | Path | None = None,
+    markdown: str | None = None,
 ) -> Path:
-    """由 report model 渲染 PDF；模型是唯一内容来源，不读取磁盘 sidecar。"""
+    """由报告模型或已定稿的 Markdown 渲染 PDF，不读取磁盘 sidecar。"""
     from agent_c.report_model import render_report_markdown
 
-    markdown = render_report_markdown(model)
+    markdown = markdown if markdown is not None else render_report_markdown(model)
     if pdf_path is None:
         candidate = getattr(model, "pdf_path", None)
         if candidate is None and isinstance(model, dict):

@@ -7,6 +7,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from agent_c.compat.active_artifacts import is_invalidated_artifact
+
 RESULTS_LEAF = "结果"
 
 # 逻辑名 → B 实际文件名（与 contract.STANDARD_RESULT_FILES 对齐，供文档与测试）
@@ -41,7 +43,7 @@ TOOL_TO_PLOTS: dict[str, tuple[str, ...]] = {
 
 
 def is_tool_result_dir(path: Path) -> bool:
-    return path.is_dir() and path.name == RESULTS_LEAF
+    return path.is_dir() and path.name == RESULTS_LEAF and not is_invalidated_artifact(path)
 
 
 def list_tool_result_dirs(results_dir: str | Path) -> list[Path]:
@@ -50,7 +52,7 @@ def list_tool_result_dirs(results_dir: str | Path) -> list[Path]:
         return []
     found: list[Path] = []
     for child in sorted(root.iterdir()):
-        if not child.is_dir():
+        if not child.is_dir() or is_invalidated_artifact(child):
             continue
         leaf = child / RESULTS_LEAF
         if leaf.is_dir():
@@ -64,7 +66,8 @@ def handoff_summary(results_dir: str | Path) -> dict[str, Any]:
     tool_dirs = list_tool_result_dirs(root)
     files: dict[str, str] = {}
     if root.is_dir():
-        names = {p.name: str(p) for p in root.rglob("*") if p.is_file()}
+        names = {p.name: str(p) for p in root.rglob("*")
+                 if p.is_file() and not is_invalidated_artifact(p)}
         for logical, aliases in B_CANONICAL_FILES.items():
             hit = next((a for a in aliases if a in names), None)
             if hit:

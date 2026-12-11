@@ -607,7 +607,6 @@ def _module_selection_errors(plan: dict[str, Any]) -> list[dict[str, Any]]:
     pre_statistics_tools: list[tuple[dict[str, Any], str]] = []
     restricted_module_tools: dict[str, list[tuple[dict[str, Any], str]]] = {
         "00_data_conversion": [],
-        "03_statistics": [],
     }
     submodule_tools: dict[str, list[tuple[dict[str, Any], str, dict[str, Any]]]] = {}
     unprepared_outputs: dict[str, bool] = {}

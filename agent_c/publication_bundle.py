@@ -587,9 +587,6 @@ def build_bundle(results, metadata, output_root):
         "Candidate matches do not establish confirmed structures. No analysis was re-fitted.\n",
         encoding="utf-8",
     )
-    from web_frontend.backend.agent_c.lx_preserved_features import append_preserved_captions
-
-    append_preserved_captions(out)
     (out / "README.md").write_text(
         "# 科研图交付\n\n组合图与独立图见 figures/ 和 agent_c_output/figures/。\n\n"
         f"本次集合={selection}；显示视图特征={len(matrix)}；统计特征={counts['statistical_features']}；"

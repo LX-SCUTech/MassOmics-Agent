@@ -31,7 +31,7 @@ from typing import Any
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
-from src.artifact_manifest import ArtifactManifest  # noqa: E402
+from src.artifact_manifest import ArtifactManifest, compact_manifest_payload  # noqa: E402
 from src.executor import RunConfig, execute_plan  # noqa: E402
 from src.massomics_adapter import adapt_massomics_plan, adapt_plot_specs, is_massomics_plan  # noqa: E402
 from src.plan_parser import parse_plan  # noqa: E402
@@ -174,7 +174,9 @@ def _apply_final_plan_routes(document: dict[str, Any], run_dir: str | Path) -> t
                 if isinstance(scientific.get("parameters"), dict):
                     scientific["parameters"] = {key: value for key, value in scientific["parameters"].items()
                                                 if key not in protected}
-                step["tool_parameters"] = {selected: scientific}
+                tool_parameters = dict(step.get("tool_parameters") or {})
+                tool_parameters[selected] = scientific
+                step["tool_parameters"] = tool_parameters
         failed_attempts = [str(item.get("tool_name") or "") for item in fact.get("execution_history", [])
                            if item.get("status") == "failed" and item.get("tool_invoked", False)]
         attempted = list(dict.fromkeys(failed_attempts))
@@ -217,10 +219,27 @@ def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str
             paths = sorted(set(paths + [str(path) for path in Path(output_dir).rglob("*") if path.is_file()]))
         if not output_dir or not Path(output_dir).is_dir():
             raise ValueError(f"已完成步骤 {number} 的真实输出目录不可读取: {output_dir}")
+        from src.measurement_provenance import load_feature_views
+
+        views = load_feature_views(output_dir)
+        native_receipt = Path(output_dir) / "python_callable_result.json"
+        if native_receipt.is_file():
+            native = json.loads(native_receipt.read_text(encoding="utf-8"))
+            native_result = native.get("result") or {}
+            if isinstance(native_result, dict) and native_result.get("feature_views"):
+                views = native_result["feature_views"]
+        root = Path(output_dir).resolve()
+        published_files = {Path(path).resolve() for path in paths}
+        for view in views:
+            view_path = Path(view.get("path") or "")
+            if not view_path.is_absolute():
+                view_path = root / view_path
+            if not view_path.resolve().is_relative_to(root) or view_path.resolve() not in published_files:
+                raise ValueError(f"已完成步骤 {number} 的视图不属于已发布产物: {view_path}")
         manifest.publish(list(stage.extra.get("publish_artifacts") or []),
             producer_stage=stage.stage, tool_name=str(execution.get("tool_name") or stage.tool),
             output_dir=output_dir,
-            structured={"files_created": paths, "success": True},
+            structured={"files_created": paths, "success": True, "feature_views": views},
             module=str(stage.extra.get("module") or ""),
             submodule=str(stage.extra.get("submodule") or ""))
     return keep
@@ -315,12 +334,18 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
         candidate_names = [str(name) for name in context.get("tool_candidates") or []
                            if str(name) != tool and str(name) not in attempted]
         raw_parameters = dict(context.get("parameters") or {})
+        alternate_parameters = dict(context.get("alternative_tool_parameters") or {})
         for field in ("table", "data", "candidates", "feature_ids", "sample_ids"):
             raw_parameters.pop(field, None)
         from src.module_handoff import executor_owned_parameters
         from src.tool_catalog import CATALOG_ENTRIES
         selected_entry = next((entry for entry in CATALOG_ENTRIES
                                if tool in entry.get("mcp_tools", [])), None)
+        if selected_entry and selected_entry.get("dispatch"):
+            declared = alternate_parameters.get(tool) or {}
+            for selector in selected_entry["dispatch"]["selector_parameters"]:
+                if selector not in raw_parameters and selector in declared:
+                    raw_parameters[selector] = declared[selector]
         managed_parameters = (executor_owned_parameters(selected_entry, info, raw_parameters)
                               if selected_entry else {"output_dir", "metadata_csv"})
         if selected_entry and selected_entry.get("primary_input", {}).get("parameter") == "table":
@@ -336,6 +361,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                      "attempt": context.get("attempt")},
             "selected_tool": tool,
             "alternative_tools": candidate_names,
+            "alternative_tool_parameters": alternate_parameters,
             "attempted_tool_names": sorted(attempted),
             "route_context": {"selected_tool": tool, "alternative_tools": candidate_names,
                               "attempted_tool_names": sorted(attempted)},
@@ -385,7 +411,36 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                 if not isinstance(supplied, dict):
                     state["last_result"] = {"issues": ["parameters 必须是对象"]}
                     continue
-                protected = (executor_owned_parameters(entry, requested_info, raw_parameters)
+                if action.action == "switch_tool":
+                    declared = dict(alternate_parameters.get(requested_tool) or {})
+                    if isinstance(declared.get("parameters"), dict) and isinstance(supplied.get("parameters"), dict):
+                        declared["parameters"] = {**declared["parameters"], **supplied["parameters"]}
+                        supplied = {**declared, **{k: v for k, v in supplied.items() if k != "parameters"}}
+                    else:
+                        supplied = {**declared, **supplied}
+                from agent_b.decision_agent import normalize_decision_parameters
+                from src.tool_catalog import producer_parameter_contracts
+
+                try:
+                    supplied = normalize_decision_parameters(
+                        supplied, requested_info,
+                        producer_parameter_contracts(entry) if entry and "parameters" in requested_info.get("params", {}) else [],
+                        raw_parameters,
+                    )
+                except ValueError as exc:
+                    state["last_result"] = {"issues": [str(exc)]}
+                    continue
+                action.parameters = supplied
+                from src.executor import _decision_parameter_error
+
+                validation_error = _decision_parameter_error(
+                    requested_tool, supplied, raw_parameters, registry,
+                    has_binding=bool(context.get("module_input_binding")))
+                if validation_error:
+                    state["last_result"] = {"issues": [validation_error]}
+                    continue
+                protected = (executor_owned_parameters(entry, requested_info,
+                               {**raw_parameters, **supplied})
                              if entry else {"output_dir", "metadata_csv"})
                 if entry and entry.get("primary_input", {}).get("parameter") == "table":
                     from src.module_handoff import MATRIX_DERIVED_PARAMETERS
@@ -647,7 +702,7 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
          initial_stage_output_dirs=None, allow_input_conversion: bool = True,
          select_phase: bool = False, phase_hints=None, phase_attempt: int = 1) -> int:
     ap = argparse.ArgumentParser(description="MOA 独立执行入口（跳过 plan_phase）")
-    ap.add_argument("--plan", required=True, help="方案文件（.json 或 .md，自动识别）")
+    ap.add_argument("--plan", required=True, help="执行计划 JSON（plan_execution.json）")
     ap.add_argument("--data", required=True, help="输入数据目录（.raw/.mzML）")
     ap.add_argument("--metadata", default="", help="样本 metadata CSV 路径")
     ap.add_argument("--outputspace", default=os.path.join(ROOT, "outputspace"),
@@ -666,6 +721,12 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
     requested_plan = Path(args.plan).expanduser().resolve()
     resume_root = Path(run_output_dir).expanduser().resolve() if run_output_dir else requested_plan.parent
     plan_source, resumed_from_execution_plan = _select_resume_plan(resume_root, requested_plan)
+
+    if plan_source.suffix.lower() != ".json":
+        error = "执行只接受 JSON 计划；Markdown 仅作为只读展示文件"
+        print(f"❌ {error}")
+        _write_receipt(args.receipt, status="invalid_plan", exit_code=2, error=error)
+        return 2
 
     # —— 方案装载（M2：.json 直接装载 / .md 走解析器）——
     if not plan_source.is_file():
@@ -902,7 +963,7 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
                 if issue not in (r.issues or []):
                     print(f"           QC issue: {issue}")
 
-    analysis_failed = any(r.status != "success" for r in res.results)
+    analysis_failed = any(r.status == "failed" for r in res.results)
 
     summary_path = _save_summary(
         run_dir,
@@ -914,8 +975,9 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
     )
     manifest_path = ""
     if res.artifact_manifest is not None:
+        manifest_payload = compact_manifest_payload(res.artifact_manifest, run_dir)
         manifest_path = _save_json(
-            os.path.join(run_dir, "artifact_manifest.json"), res.artifact_manifest
+            os.path.join(run_dir, "artifact_manifest.json"), manifest_payload
         )
         print(f"🧭 产物清单: {manifest_path}")
     print(f"📊 运行总结: {summary_path}")
@@ -924,9 +986,10 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
         runtime_state["stage_output_dirs"] = list(res.stage_output_dirs or [])
         runtime_state["unsupported_run_config"] = unsupported_run_config
     execution_status = "aborted" if res.aborted else ("failed" if analysis_failed else "completed")
-    succeeded = res.stats.get("success", sum(1 for r in res.results if r.status == "success"))
-    failed = res.stats.get("failed", sum(1 for r in res.results if r.status == "failed"))
-    skipped = res.stats.get("skipped", sum(1 for r in res.results if r.status == "skipped"))
+    succeeded = sum(1 for r in res.results if r.status == "success")
+    failed = sum(1 for r in res.results if r.status == "failed")
+    skipped = sum(1 for r in res.results if r.status == "skipped")
+    receipt_stats = {**res.stats, "success": succeeded, "failed": failed, "skipped": skipped}
     print(f"🚀 独立执行完成（run_dir: {run_dir}）")
     print(f"🏁 执行状态: {execution_status}（成功 {succeeded} / 失败 {failed} / 跳过 {skipped}）")
     if res.aborted:
@@ -944,7 +1007,7 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
         summary_path=summary_path,
         artifact_manifest_path=manifest_path,
         plot_specs_count=len(plot_specs),
-        stats=res.stats,
+        stats=receipt_stats,
         phase_id=args.phase,
         phase_attempt=phase_attempt,
         stage_output_dirs=list(res.stage_output_dirs or []),

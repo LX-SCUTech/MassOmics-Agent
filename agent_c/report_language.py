@@ -1,9 +1,79 @@
-"""Resolve report language from original user prose, without network access."""
+"""Resolve report language and translate objectives at the language boundary."""
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
+
+
+def valid_objective_translation(record: Any, original: str, *, language: str) -> bool:
+    """Accept only a source-bound translation in the requested language."""
+    if not isinstance(record, dict):
+        return False
+    text = record.get("text")
+    return (
+        record.get("original") == original
+        and record.get("language") == language
+        and record.get("status") == "translated"
+        and isinstance(text, str)
+        and bool(text.strip())
+        and text.strip() != original.strip()
+        and detect_language(text) == language
+        and set(re.findall(r"\d+(?:\.\d+)?", original)) == set(re.findall(r"\d+(?:\.\d+)?", text))
+    )
+
+
+def translate_report_objective(
+    original: str, *, language: str, enabled: bool,
+    insights: dict | None = None, llm_client: Any | None = None,
+) -> dict:
+    """Reuse an explicit translation or request one; never infer it from results.
+
+    The reader model remains pure. Failure records retain the original and keep
+    its language gate active; translation does not certify scientific findings.
+    """
+    language = normalize_language(language) or "zh"
+    record = {"original": original, "language": language, "text": "", "status": "untranslated"}
+    if not original or detect_language(original) in {None, language}:
+        return {**record, "text": original, "status": "observed"}
+    if not enabled:
+        return record
+    existing = (insights or {}).get("objective_translation")
+    if not (insights or {}).get("error") and valid_objective_translation(existing, original, language=language):
+        return {**existing, "source": "report_insights:objective_translation"}
+    try:
+        if llm_client is None:
+            from agent_c.plotting.web_llm import WebLLMClient
+
+            llm_client = WebLLMClient()
+        raw = llm_client.think_complete([
+            {"role": "system", "content": (
+                "Translate the supplied research objective faithfully into the requested language. "
+                "Preserve every task, qualifier, sample role, identifier and numeric value; "
+                "keep numeric values as digits. Do not add results, claim execution, summarize, "
+                "or replace the objective with a language warning. Return JSON only with fields "
+                "original (exact input), language (requested code), text (complete translation)."
+            )},
+            {"role": "user", "content": json.dumps(
+                {"original": original, "language": language}, ensure_ascii=False,
+            )},
+        ], temperature=0, max_tokens=4096)
+        response = dict(getattr(llm_client, "last_response_metadata", {}) or {})
+        record.update(source="objective_translation_llm", response=response)
+        if response.get("finish_reason") == "length":
+            raise ValueError("objective translation response truncated")
+        candidate = json.loads(str(raw or ""))
+        if not isinstance(candidate, dict):
+            raise ValueError("objective translation must be an object")
+        candidate["status"] = "translated"
+        if not valid_objective_translation(candidate, original, language=language):
+            raise ValueError("objective translation failed source/language/numeric validation")
+        return {**record, "text": candidate["text"].strip(), "status": "translated"}
+    except Exception as exc:
+        from agent_c.compat.llm_errors import safe_llm_error_summary
+
+        return {**record, "status": "failed", "error": safe_llm_error_summary(exc)}
 
 
 def normalize_language(value: str | None) -> str | None:

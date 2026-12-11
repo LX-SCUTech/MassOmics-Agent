@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 from agent_c.report_builder import _analysis_scope_lines, _clean_objective
+from agent_c.report_language import valid_objective_translation
 from agent_c.report_presentation import (
     build_presentation,
     localize_known_text,
@@ -71,6 +72,7 @@ def build_report_model(
     language: str | None = None,
     language_source: str | None = None,
     original_goal: str | None = None,
+    objective_translation: dict | None = None,
     insights: dict | None = None,
     insights_enabled: bool = False,
     warnings: list[str] | None = None,
@@ -89,9 +91,12 @@ def build_report_model(
             else "No objective supplied; research questions cannot be inferred from plot types."
         )
     elif objective_is_foreign(raw_objective, zh=zh):
-        # The original prose cannot be translated here; state a conservative target-language scope.
-        objective = _conservative_objective(zh)
-        objective_status = "conservative_untranslated"
+        if valid_objective_translation(objective_translation, raw_objective, language="zh" if zh else "en"):
+            objective = objective_translation["text"].strip()
+            objective_status = "translated"
+        else:
+            objective = _conservative_objective(zh)
+            objective_status = "conservative_untranslated"
     else:
         objective = raw_objective
     if len(objective) > 400:
@@ -595,6 +600,7 @@ def build_report_model(
         "objective": objective,
         "objective_status": objective_status,
         "original_objective": original_objective,
+        "objective_translation": objective_translation,
         "summary": summary,
         "questions": questions,
         "findings": findings,
@@ -1007,6 +1013,7 @@ def write_reader_outputs(
     language=None,
     language_source=None,
     original_goal=None,
+    objective_translation=None,
     insights=None,
     insights_enabled=False,
     warnings=None,
@@ -1021,6 +1028,7 @@ def write_reader_outputs(
         language=language,
         language_source=language_source,
         original_goal=original_goal,
+        objective_translation=objective_translation,
         insights=insights,
         insights_enabled=insights_enabled,
         warnings=warnings,
@@ -1051,6 +1059,7 @@ def write_reader_outputs(
                 "language_source": model.get("language_source"),
                 "objective_status": model.get("objective_status"),
                 "original_objective": model.get("original_objective"),
+                "objective_translation": model.get("objective_translation"),
                 "presentation_status": model.get("presentation_status"),
                 "presentation": model.get("presentation"),
                 "raw_methods": model.get("methods"),

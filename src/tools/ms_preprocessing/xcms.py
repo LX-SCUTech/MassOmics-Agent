@@ -939,6 +939,7 @@ def data_preprocessing_xcms_impl(
     grouping_scope: str = "pooled",
     group_bin_size: float | None = None,
     group_ppm: float | None = None,
+    _subprocess_run=None,
 ):
     """
     Parameters
@@ -1757,7 +1758,8 @@ cat("Quality summary written:", quality_summary_path, "\\n")
 
     # 运行 R 脚本
     try:
-        result = subprocess.run(
+        run_subprocess = _subprocess_run or subprocess.run
+        result = run_subprocess(
             [_get_rscript(), r_file],
             capture_output=True,
             encoding='utf-8',

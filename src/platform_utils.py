@@ -63,6 +63,9 @@ def mcp_server_env() -> dict[str, str]:
         "PYTHONUNBUFFERED": "1",
         "PYTHONIOENCODING": "utf-8",
     })
+    runtime_bin = str(Path(sys.prefix) / ("Scripts" if is_windows() else "bin"))
+    search_path = [runtime_bin, *env.get("PATH", os.defpath).split(os.pathsep)]
+    env["PATH"] = os.pathsep.join(dict.fromkeys(p for p in search_path if p))
     old = env.get("PYTHONPATH", "")
     parts = [str(PROJECT_ROOT)]
     if old:

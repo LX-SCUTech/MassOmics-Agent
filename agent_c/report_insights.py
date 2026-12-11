@@ -61,6 +61,9 @@ grid2_last_full（3或5图，最后一图跨列）。仅将同一发现的互补
 密集热图、VIP长标签、复杂网络或已有多面板图保持single/full；不以减少页数牺牲可读性。
 不同样本范围、模型或比较不得暗示为同一分析；范围不明确时保留单图。无需组图时明确输出 single 布局，不省略评估结果。
 每个结果块的 evidence_refs 必须使用 source_facts 的键或 figure:<figure_id>/data_narrative，且与该块引用的图一致。
+无图结果块同样必须提供非空 evidence_refs；缺少支持证据的方法说明与范围限制放入方法或讨论，不单列为结果发现。
+联合筛选规则必须完整保留实际的显著性、效应门槛和VIP条件；若use_fc_threshold=True，相关结果与讨论中描述联合选集时明确写出实际abs(log2FC)门槛。缺少该门槛会被拒收。
+置换p值未达到实际显著性阈值时，不能声称模型在置换设计下优于随机标签；分别解释高拟合指标、内部Q2和不显著置换证据，不以拟合指标替代置换检验。
 用（图N）引用本块图，主文图号由程序重排。结果不设“统计结果”小节，不写路径、QA日志、运行计数、提示词。
 以肯定句说明现有结果支持的发现；重要边界集中到讨论，不逐图重复“不能说明/不是……而是……”。保留真实零结果、负效应和无显著差异。
 引言背景逐段使用给定文献的 [source_id] 引用；没有依据不写研究空白。启发式类别明确写“候选/启发式分类”，
@@ -837,6 +840,9 @@ def generate_report_insights(
                      "联合选集明确称联合选集并交代实际阈值；类别用可能/候选类别表达，背景引用给定来源。"
                      "Direct类别证据数与谱库候选数分别描述；结果只陈述有据的发现，边界放讨论。"
                      "必须重写指出的句子，不得原样返回；涉及类别时在类别名称前明确写‘可能归为’，"
+                    "joint_selection_requires_effect_gate表示联合选集描述漏写实际效应门槛；"
+                    "请从原始方法审计提取实际use_fc_threshold及log2fc_threshold，"
+                    "在该结果或讨论段明确补全，禁止降低或删除门槛。"
                      "把结果段中‘需要注意’等解释边界整句移至讨论。Benzenoids 保留英文，不译成苯丙烷类。"
                      "不得补造结论，不要输出JSON以外的文字。"},
                 ]
@@ -1580,6 +1586,87 @@ def _distinct_fact_values(entries: list[dict[str, Any]]) -> list[Any]:
     return distinct
 
 
+def _presence_basis_entries(
+    path: Path, payload: dict[str, Any], results: Path,
+) -> list[tuple[Any, str, str, str | None, str]]:
+    """Keep presence facts in their executed substage/operation, including copies.
+
+    The six-step summary's effective presence setting belongs to filtering;
+    its normalization sidecar can be copied into the summary directory. Use
+    explicit audit/output references to recover those stages. Never use a
+    value or list index as an operation identity: disagreements within the
+    same operation must remain visible.
+    """
+    producer, tool, status = _source_identity(path, payload, results)
+
+    def referenced_identity(value: Any, *, directory: bool = False) -> tuple | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        target = Path(value)
+        if not target.is_absolute():
+            target = results / target
+        try:
+            target.resolve().relative_to(results.resolve())
+        except ValueError:
+            return None
+        if directory:
+            target = target / "method_audit.json"
+        return _source_identity(target.resolve(), {}, results.resolve())
+
+    # preprocess_feature_matrix audits retain their original output directory
+    # when copied to pre_statistics as a recipe sidecar.
+    if payload.get("tool") == "preprocess_feature_matrix":
+        effective = payload.get("effective_parameters") or {}
+        identity = referenced_identity(effective.get("output_dir"), directory=True)
+        if identity:
+            producer, _, status = identity
+
+    contexts: list[tuple[dict, str, str, str]] = []
+    root = dict(payload)
+    filtering_identity = None
+    if payload.get("tool") == "pre_statistics":
+        root.pop("steps", None)
+        for index, step in enumerate(payload.get("steps") or []):
+            if not isinstance(step, dict):
+                continue
+            name = _declared_text(step, ("name", "operation", "step_id"))
+            links = step.get("artifact_paths") or {}
+            identity = (referenced_identity(links.get("audit_path"))
+                        or referenced_identity(links.get("method_audit")))
+            scoped = identity[0] if identity else f"{producer}/operation:{name}" if name else producer
+            scoped_status = identity[2] if identity else status
+            contexts.append((step, f"$.steps[{index}]", scoped, scoped_status))
+            if name == "filter_and_impute":
+                filtering_identity = (scoped, scoped_status)
+    operations = root.pop("operations", [])
+    for index, operation in enumerate(operations):
+        if not isinstance(operation, dict):
+            continue
+        name = _declared_text(operation, ("operation", "name", "step_id", "method"))
+        # A single preprocess operation is the same stage as its method audit.
+        scoped = (producer if name == "preprocess_feature_matrix" and len(operations) == 1
+                  else f"{producer}/operation:{name}" if name else producer)
+        contexts.append((operation, f"$.operations[{index}]", scoped, status))
+    root_producer, root_status = filtering_identity or (producer, status)
+    contexts.insert(0, (root, "$", root_producer, root_status))
+    entries = []
+    aliases = _METHOD_FACT_SPECS["presence_basis"]["aliases"]
+    for context, prefix, scoped, scoped_status in contexts:
+        # Collect every occurrence, so a contradictory nested value cannot be
+        # hidden behind the first effective_parameters match.
+        for key, value, source_path in _iter_nested_items(context):
+            if key.casefold() not in aliases:
+                continue
+            value = _unwrap_fact_value(value)
+            if value is not None and str(value).strip():
+                entries.append((value, prefix + source_path[1:], scoped, tool, scoped_status))
+        for name, value, source_path in _iter_named_fact_records(context):
+            if name.casefold() in aliases and value is not None and str(value).strip():
+                entries.append((value, prefix + source_path[1:] + f"[name={name}]",
+                                scoped, tool, scoped_status))
+    return entries
+
+
 def _group_by_producer(entries: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for entry in entries:
@@ -1645,6 +1732,20 @@ def collect_execution_method_facts(
                                "tool": producer_tool, "producer_status": producer_status})
         tool_facts = actual_per_tool.setdefault(producer, {})
         for name, spec in _METHOD_FACT_SPECS.items():
+            if name == "presence_basis":
+                for value, matched_path, scoped, scoped_tool, scoped_status in _presence_basis_entries(
+                        path, payload, results):
+                    canonical = _canonical_method_value(name, value)
+                    collected[name].append({
+                        "value": canonical, "raw_value": value,
+                        "source": rel, "source_kind": kind, "source_path": matched_path,
+                        "producer": scoped, "producer_tool": scoped_tool,
+                        "producer_status": scoped_status, "unit": spec.get("unit"),
+                        "execution_priority": 0,
+                    })
+                    actual_per_tool.setdefault(scoped, {}).setdefault(name, canonical)
+                    producer_priorities[(scoped, name)] = 0
+                continue
             value, matched_path, priority = _executed_method_fact(payload, name, spec["aliases"])
             if value is None:
                 continue
@@ -2027,12 +2128,16 @@ def _candidate_audit_paths(results_dir: Path) -> list[Path]:
     from agent_c.compat.active_artifacts import current_artifact_filter
     is_current = current_artifact_filter(results)
     excluded = {"agent_c_output", "_canonical_inputs", "_abc_handoff", "_failed_attempts"}
+    candidates = set(results.rglob("*candidate_audit*.csv"))
+    for audit in results.rglob("annotation_candidates_audit.json"):
+        candidates.add(audit.with_name("annotation_candidates.csv"))
     paths: list[Path] = []
-    for path in sorted(results.rglob("*candidate_audit*.csv")):
+    for path in sorted(candidates):
         name = path.name.casefold()
         if "rejection" in name or "unverified" in name:
             continue
-        if not is_current(path) or excluded.intersection(path.relative_to(results).parts):
+        if (not path.is_file() or not is_current(path)
+                or excluded.intersection(path.relative_to(results).parts)):
             continue
         paths.append(path)
     return paths
@@ -2064,6 +2169,18 @@ def _candidate_audit_frames(results_dir: Path) -> list[tuple[Path, Any]]:
             continue
         if identity != "feature_id":
             frame = frame.rename(columns={identity: "feature_id"})
+        diagnostic = pd.Series(False, index=frame.index)
+        status = _first_column(frame, ("identity_status", "candidate_status", "status"))
+        if status:
+            diagnostic |= frame[status].astype(str).str.casefold().isin(
+                {"no_candidates", "diagnostic", "error", "timeout", "no_ranked_output"})
+        raw = _first_column(frame, ("cfm_id_raw",))
+        if raw:
+            diagnostic |= frame[raw].fillna("").astype(str).str.match(
+                r"^(?:NO_CANDIDATES|NO_RANKED_OUTPUT|TIMEOUT|ERROR)(?:\b|:)", case=False)
+        frame = frame.loc[~diagnostic].copy()
+        if frame.empty:
+            continue
         frames.append((path, frame))
     return frames
 
@@ -2110,6 +2227,8 @@ def _derive_candidate_status(row: dict[str, Any]) -> str:
         if status in {"verified", "confirmed"} and row.get("formula") and row.get("adduct"):
             return "verified"
         return "theoretical_consistent"
+    if row.get("identity_status") == "putative_candidate" or row.get("library_source"):
+        return "library_only_unverified"
     if library is not None:
         return "library_only_unverified"
     if status in {"verified", "confirmed"}:
@@ -2135,6 +2254,9 @@ def collect_candidate_quality_facts(results_dir: str | Path) -> dict[str, Any]:
                 "status": _candidate_row_value(series, ("quality_status", "evidence_status",
                                                         "annotation_status", "candidate_status",
                                                         "status")),
+                "identity_status": _candidate_row_value(series, ("identity_status",)),
+                "library_source": _candidate_row_value(series, ("library_source", "annotation_source",
+                                                                 "source_library", "tool")),
                 "mass_status": _candidate_row_value(series, ("mass_status", "mass_quality_status")),
                 "rejected": bool(str(_candidate_row_value(series, ("rejected", "is_rejected")) or "")
                                  .strip().casefold() in {"1", "true", "yes"}),
@@ -2242,7 +2364,8 @@ def collect_scope_coverage(results_dir: str | Path, output_dir: str | Path | Non
     by_kind: dict[str, list[dict[str, Any]]] = {}
     for view in views:
         if isinstance(view, dict):
-            by_kind.setdefault(str(view.get("kind") or "").casefold(), []).append(view)
+            kind = str(view.get("kind") or "").casefold()
+            by_kind.setdefault(kind, []).append(view)
 
     def pick(kind: str) -> dict[str, Any] | None:
         options = by_kind.get(kind) or []
@@ -2729,7 +2852,17 @@ def apply_statistical_selection_fallback(parsed: dict, selections: list[dict], *
                                 and not re.search(r"联合|joint", claim, re.I)):
                             conflicts.append("joint_count_requires_distinct_univariate_context")
                         if rule.get("use_fc_threshold") is True and not re.search(r"FC|effect|效应", claim, re.I):
-                            conflicts.append("joint_selection_requires_effect_gate")
+                            # Counts may follow the explicitly declared common
+                            # rule in a different clause of the same paragraph.
+                            thresholds = {x.get("differential_statistics", {}).get("log2fc_threshold")
+                                          for x in observed
+                                          if x.get("differential_statistics", {}).get("use_fc_threshold") is True}
+                            threshold = rule.get("log2fc_threshold")
+                            common_gate = (len(thresholds) == 1 and threshold is not None
+                                           and re.search(r"FC|log2\s*mean\s*ratio|effect|效应", value, re.I)
+                                           and re.search(r"(?:>=|≥)\s*" + re.escape(str(threshold)) + r"(?![\d.])", value))
+                            if not common_gate:
+                                conflicts.append("joint_selection_requires_effect_gate")
             if conflicts:
                 corrections.append({"path": path, "original": value, "replacement": receipts,
                                     "conflicts": sorted(set(conflicts))})
@@ -2863,7 +2996,7 @@ def _interpretation_boundary_conflicts(text: str) -> list[str]:
         for match in re.finditer(pattern, text):
             clause_start = max(text.rfind(mark, 0, match.start()) for mark in "，,；;。\n") + 1
             qualifier = text[clause_start:match.end()]
-            if not re.search(r"不能|无法|不足以|尚未|未(?:核验|验证|证明)|不(?:宣称|代表|等同|构成)|"
+            if not re.search(r"不能|无法|不足以|尚未|未(?:核验|验证|证明)|不(?:宣称|代表|等同|构成|验证|证实|证明)|"
                              r"并非|没有|假设|可能|或许|推测|有待|尚待|需要[^。；]*验证", qualifier):
                 conflicts.append(reason)
                 break
@@ -3314,25 +3447,39 @@ def _relative_key(path: Path, results_dir: Path) -> str:
 
 def _feature_view_namespace_index(results_dir: Path) -> tuple[dict[str, str], dict[str, set[str]]]:
     """Map view file paths → namespace, and view kind → namespaces (for boundary checks)."""
-    views, _ = _load_feature_views(results_dir)
     path_index: dict[str, str] = {}
     kind_index: dict[str, set[str]] = {}
-    for view in views:
-        if not isinstance(view, dict):
+    root = Path(results_dir)
+    if not root.is_dir():
+        return path_index, kind_index
+    from agent_c.compat.active_artifacts import is_invalidated_artifact
+
+    for sidecar in sorted(root.rglob("feature_views.json")):
+        relative_parts = sidecar.relative_to(root).parts
+        if (is_invalidated_artifact(sidecar)
+                or {"agent_c_output", "_canonical_inputs", "_abc_handoff", "_failed_attempts"}
+                .intersection(relative_parts)):
             continue
-        namespace = _view_namespace(view)
-        kind = str(view.get("kind") or "").casefold()
-        if namespace:
-            kind_index.setdefault(kind, set()).add(namespace)
-        for key in ("path", "feature_ids_path"):
-            raw = view.get(key)
-            if not raw:
+        payload = _read_json_file(sidecar)
+        views = payload.get("feature_views") or payload.get("views") if isinstance(payload, dict) else None
+        if not isinstance(views, list):
+            continue
+        for view in _inherit_view_namespaces(views):
+            if not isinstance(view, dict):
                 continue
-            candidate = Path(str(raw))
-            if not candidate.is_absolute():
-                candidate = Path(results_dir) / candidate
+            namespace = _view_namespace(view)
+            kind = str(view.get("kind") or "").casefold()
             if namespace:
-                path_index[_relative_key(candidate, results_dir)] = namespace
+                kind_index.setdefault(kind, set()).add(namespace)
+            for key in ("path", "feature_ids_path"):
+                raw = view.get(key)
+                if not raw:
+                    continue
+                candidate = Path(str(raw))
+                if not candidate.is_absolute():
+                    candidate = sidecar.parent / candidate
+                if namespace:
+                    path_index[_relative_key(candidate, root)] = namespace
     return path_index, kind_index
 
 
@@ -3347,7 +3494,7 @@ def _annotation_namespace(annotation: Path, results_dir: Path) -> tuple[str | No
     tables = [annotation] + _sibling_candidate_audits(annotation)
     for table in tables:
         try:
-            frame = pd.read_csv(table, dtype=str, keep_default_na=False, nrows=5000)
+            frame = pd.read_csv(table, dtype=str, keep_default_na=False)
         except (OSError, ValueError):
             continue
         if frame.empty:
@@ -3361,6 +3508,14 @@ def _annotation_namespace(annotation: Path, results_dir: Path) -> tuple[str | No
             return next(iter(values)), source
         if len(values) > 1:
             return "MULTI", source
+    audit_json = annotation.with_name("annotation_candidates_audit.json")
+    if audit_json.is_file():
+        audit = _read_json_file(audit_json)
+        namespace = str(audit.get("feature_namespace") or "").strip()
+        if namespace:
+            return namespace, _relative_key(audit_json, results_dir)
+    if not audit_json.is_file() and not _sibling_candidate_audits(annotation):
+        return "MISSING_AUDIT", ""
     return None, ""
 
 
@@ -3494,7 +3649,16 @@ def collect_annotation_intersections(results_dir: Path, output_dir: Path | None 
         ("statistical_analysis_simca_differential.csv", "joint"),
         ("statistical_analysis_mixomics_differential.csv", "joint"),
     ) for p in paths(name)]
-    for annotation in paths("library_match_*_result.csv"):
+    for selection in paths("differential_selection_selected.csv"):
+        audit = selection.with_name("differential_selection_audit.json")
+        audit_facts = _read_json_file(audit) if audit.is_file() else {}
+        rule = str(audit_facts.get("selection_rule") or "").casefold()
+        if rule == "statistics_and_vip":
+            selections.append((selection, "joint"))
+        elif rule == "statistics":
+            selections.append((selection, "statistically significant"))
+    annotations = paths("library_match_*_result.csv") + paths("annotation_candidates.csv")
+    for annotation in dict.fromkeys(annotations):
         try:
             candidates = pd.read_csv(annotation, dtype={"feature_id": str})
             if "feature_id" not in candidates:
@@ -3505,7 +3669,7 @@ def collect_annotation_intersections(results_dir: Path, output_dir: Path | None 
                 selection_ns, selection_ns_source = _selection_namespace(
                     selection, kind, results_dir, view_path_index, view_kind_index)
                 boundary_status = None
-                if annotation_ns == "MULTI" or selection_ns == "MULTI":
+                if annotation_ns in {"MULTI", "MISSING_AUDIT"} or selection_ns == "MULTI":
                     boundary_status = "ambiguous_namespace"
                 elif annotation_ns and selection_ns:
                     if annotation_ns != selection_ns:
@@ -3521,7 +3685,9 @@ def collect_annotation_intersections(results_dir: Path, output_dir: Path | None 
                         "annotation_namespace": annotation_ns,
                         "selection_namespace_source": selection_ns_source,
                         "annotation_namespace_source": annotation_ns_source,
-                        "status": "unavailable", "reason": boundary_status})
+                        "status": "unavailable", "reason": (
+                            "missing_candidate_audit" if annotation_ns == "MISSING_AUDIT"
+                            else boundary_status)})
                     continue
                 legacy = not annotation_ns and not selection_ns
                 if legacy:
@@ -3717,6 +3883,22 @@ def collect_method_assessment(
         for warning in item.get("warnings") or [] if "FR-2.2" in str(warning)
     ]
     statistics = summary.get("statistics") or {}
+    final = read_json(results_dir / "plan_final.json")
+    if isinstance(final, dict) and isinstance(final.get("steps"), list):
+        executions = [step.get("execution") or {} for step in final["steps"] if isinstance(step, dict)]
+        statuses = [item.get("status", "pending") for item in executions]
+        statistics = {
+            "total_stages": len(executions),
+            "successful": statuses.count("success"),
+            "failed": statuses.count("failed"),
+            "skipped": statuses.count("skipped") + statuses.count("scientific_infeasible"),
+            "scientific_infeasible": statuses.count("scientific_infeasible"),
+            "pending": statuses.count("pending"),
+            "tools_used": sorted({str(item["tool_name"]) for item in executions
+                                  if item.get("status") == "success" and item.get("tool_name")}),
+            "source": "plan_final.json",
+            "latest_invocation": dict(statistics),
+        }
     total = statistics.get("total_stages", 0)
     execution = "unknown"
     if total:

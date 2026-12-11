@@ -20,6 +20,7 @@ EXECUTING = "EXECUTING"
 REPORTING = "REPORTING"
 COMPLETED = "COMPLETED"
 FAILED = "FAILED"
+CANCELLING = "CANCELLING"
 
 WorkflowStatus = Literal[
     "WAITING_INPUT",
@@ -29,6 +30,7 @@ WorkflowStatus = Literal[
     "REPORTING",
     "COMPLETED",
     "FAILED",
+    "CANCELLING",
 ]
 
 ChatAction = Literal[
@@ -52,6 +54,7 @@ STATUS_LABELS_ZH = {
     REPORTING: "正在出图/写报告",
     COMPLETED: "已完成",
     FAILED: "执行失败",
+    CANCELLING: "正在取消",
 }
 
 _CONFIRM_RE = re.compile(

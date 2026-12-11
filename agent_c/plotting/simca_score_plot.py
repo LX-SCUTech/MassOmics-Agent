@@ -521,7 +521,9 @@ def render_simca_score_png(
     line1, line2 = simca_title_lines(plot_config, plot_type, legend_title)
     box = ax.get_position()
     center_x = box.x0 + box.width / 2.0
-    fig.text(center_x, 0.905, line1, ha="center", va="bottom", fontproperties=_font(10))
+    # The 4-inch PDF had a 1.64 pt title/subtitle overlap; retain >3 pt clearance.
+    fig.text(center_x, 0.905 + 5.0 / (72.0 * fig.get_figheight()), line1,
+             ha="center", va="bottom", fontproperties=_font(10))
     fig.text(center_x, 0.852, line2, ha="center", va="bottom", fontproperties=_font(9.5))
 
     ratios = list(ratios or [])

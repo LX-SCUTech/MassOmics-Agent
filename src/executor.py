@@ -21,6 +21,7 @@ from __future__ import annotations
 import inspect
 import asyncio
 import json
+import math
 import os
 import re
 import sys
@@ -29,6 +30,30 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+MAX_ROUTE_CHANGES = 20
+DEFAULT_MCP_TOOL_TIMEOUT_SECONDS = 3600
+
+
+def _mcp_tool_timeout_seconds() -> float:
+    raw = os.environ.get("MOA_MCP_TOOL_TIMEOUT_SECONDS", str(DEFAULT_MCP_TOOL_TIMEOUT_SECONDS))
+    try:
+        timeout = float(raw)
+    except (TypeError, ValueError):
+        return float(DEFAULT_MCP_TOOL_TIMEOUT_SECONDS)
+    return timeout if math.isfinite(timeout) and timeout > 0 else float(DEFAULT_MCP_TOOL_TIMEOUT_SECONDS)
+
+
+async def _call_mcp_with_timeout(call, *args):
+    timeout = _mcp_tool_timeout_seconds()
+    try:
+        return await asyncio.wait_for(call(*args), timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(f"MCP call timed out after {timeout:g} seconds") from exc
+
+
+def _route_change_limit_reached(stats: dict[str, Any]) -> bool:
+    return stats.get("route_changes", 0) >= MAX_ROUTE_CHANGES
 
 from agent_b.artifact_bridge import prepare_tool_args
 from plan.param_domains import normalize_param
@@ -314,18 +339,20 @@ def _clean_failed_output_dir(
     if not any(Path(out_abs).iterdir()):
         return
     relative = os.path.relpath(out_abs, run_abs)
-    archived = os.path.join(run_abs, "_invalidated", f"retry_{int(attempt_number)}", relative)
+    archive_number = int(attempt_number)
+    archived = os.path.join(run_abs, "_invalidated", f"retry_{archive_number}", relative)
+    while os.path.lexists(archived):
+        archive_number += 1
+        archived = os.path.join(run_abs, "_invalidated", f"retry_{archive_number}", relative)
     if (not Path(archived).resolve().is_relative_to(run_real)
             or any(parent.is_symlink() for parent in (Path(archived), *Path(archived).parents)
                    if parent != Path(run_abs) and parent.is_relative_to(Path(run_abs)))):
         raise ValueError(f"failed attempt archive escapes run directory: {archived}")
     os.makedirs(os.path.dirname(archived), exist_ok=True)
-    if os.path.lexists(archived):
-        raise FileExistsError(f"failed attempt archive already exists: {archived}")
     os.replace(out_abs, archived)
     Path(archived, "attempt.json").write_text(json.dumps({
         "run_dir": run_abs, "source": out_abs, "destination": archived,
-        "attempt": int(attempt_number),
+        "attempt": int(attempt_number), "archive_number": archive_number,
     }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.makedirs(out_abs, exist_ok=False)
 
@@ -346,7 +373,10 @@ def _decision_parameter_error(tool_name: str, overrides: dict[str, Any], base: d
         protected = {name for name in overrides if name in {"input_dir", "output_dir", "metadata_csv"}
                      or name.endswith(("_dir", "_csv", "_file", "_path", "_mgf"))}
     else:
-        protected = executor_owned_parameters(entry, info, base)
+        try:
+            protected = executor_owned_parameters(entry, info, {**base, **overrides})
+        except ValueError as exc:
+            return str(exc)
     if has_binding:
         protected.update(MATRIX_DERIVED_PARAMETERS)
     for name in protected & overrides.keys():
@@ -558,12 +588,26 @@ async def _execute_stage(
 ) -> StageResult:
     """组装参数 → MCP 调用 → QC 判定 → 纯程序化修正重试（≤max_retries）。"""
     tool_name = vs.tool_name or ""
-    module_method = bool(st.extra.get("module_method")) or tool_name.startswith(("statistics_", "pre_statistics_"))
+    from src.tool_catalog import CATALOG_ENTRIES
+
+    current_entry = next((entry for entry in CATALOG_ENTRIES
+                          if tool_name in entry.get("mcp_tools", [])), None)
+    module_method = bool(st.extra.get("module_method") or
+                         (current_entry and current_entry.get("entry_kind") == "module_method"))
     last_qc: dict[str, Any] | None = None
     attempts = 0
     repeated_errors: dict[str, int] = {}
     tool_invoked = False
     current_parameters = dict(vs.parameters)
+    from src.tool_catalog import CATALOG_ENTRIES
+
+    dispatch_entry = next((entry for entry in CATALOG_ENTRIES
+                           if tool_name in entry.get("mcp_tools", []) and entry.get("dispatch")), None)
+    if dispatch_entry:
+        declared = (st.extra.get("alternative_tool_parameters") or {}).get(tool_name) or {}
+        for selector in dispatch_entry["dispatch"]["selector_parameters"]:
+            if selector not in current_parameters and selector in declared:
+                current_parameters[selector] = declared[selector]
     params = dict(current_parameters)
     structured = None
     while attempts < cfg.max_retries:
@@ -575,6 +619,7 @@ async def _execute_stage(
                     "stage": st.stage, "tool_name": tool_name, "parameters": dict(current_parameters),
                     "step_number": st.extra.get("massomics_step_number"),
                     "tool_candidates": list(st.extra.get("tool_candidates") or [tool_name]),
+                    "alternative_tool_parameters": dict(st.extra.get("alternative_tool_parameters") or {}),
                     "goal": st.extra.get("plan_goal", ""),
                     "constraints": list(st.extra.get("plan_constraints") or []),
                     "description": st.extra.get("step_description", st.task),
@@ -614,6 +659,10 @@ async def _execute_stage(
                         continue
                     target_schema = (reg.get(requested_tool) or {}).get("params", {})
                     allowed = set(target_schema)
+                    declared = dict((st.extra.get("alternative_tool_parameters") or {}).get(requested_tool) or {})
+                    target_base = {key: value for key, value in current_parameters.items()
+                                   if key in allowed and key != "parameters"}
+                    target_base.update(declared)
                     changed = {name for name in overrides if name in current_parameters
                                and overrides[name] != current_parameters[name]}
                     if changed & {"input_dir", "metadata_csv", "output_dir"}:
@@ -621,7 +670,7 @@ async def _execute_stage(
                     elif set(overrides) - allowed:
                         violation = f"unknown parameters for {requested_tool}: {sorted(set(overrides) - allowed)}"
                     else:
-                        violation = _decision_parameter_error(requested_tool, overrides, current_parameters,
+                        violation = _decision_parameter_error(requested_tool, overrides, target_base,
                             reg, has_binding=bool(st.extra.get("module_input_binding")))
                 else:
                     violation = _decision_parameter_error(tool_name, overrides, current_parameters, reg,
@@ -673,7 +722,7 @@ async def _execute_stage(
                 os.makedirs(actual_output, exist_ok=True)
             before_files = snapshot_output_files(actual_output) if actual_output and module_method else {}
             tool_invoked = True
-            result = await call_tool(tool_name, params)
+            result = await _call_mcp_with_timeout(call_tool, tool_name, params)
         except Exception as e:  # MCP 调用层异常（连接/序列化失败等）
             structured = {
                 "tool": tool_name,
@@ -1156,6 +1205,14 @@ async def _execute_with(
         else:
             stage_result = await _execute_stage(st, vs, cfg, reg, call_tool, stage_output_dirs, stats)
         if stage_result.status == "route_changed":
+            if _route_change_limit_reached(stats):
+                stats["failed"] = stats.get("failed", 0) + 1
+                stage_result.status = "failed"
+                stage_result.issues.append(
+                    f"B 路线变更已达到单次运行上限 {MAX_ROUTE_CHANGES}，拒绝继续修改路线"
+                )
+                results.append(stage_result)
+                continue
             change = (stage_result.structured or {}).get("route_change") or {}
             inserted = change.get("inserted_step") if isinstance(change, dict) else None
             if isinstance(inserted, dict):
@@ -1186,7 +1243,8 @@ async def _execute_with(
                     continue
                 allowed = set((target_info.get("params") or {}).keys())
                 clean_parameters = {key: value for key, value in (st.parameters or {}).items()
-                                    if key in allowed}
+                                    if key in allowed and key != "parameters"}
+                clean_parameters.update((st.extra.get("alternative_tool_parameters") or {}).get(replacement) or {})
                 requested_parameters = change.get("parameters") or {}
                 if isinstance(requested_parameters, dict):
                     clean_parameters.update(requested_parameters)
@@ -1196,13 +1254,18 @@ async def _execute_with(
                 attempted_tools = set(map(str, st.extra.get("attempted_tool_names") or []))
                 attempted_tools.update(map(str, (stage_result.structured or {}).get("attempted_tool_names") or []))
                 attempted_tools.discard("")
+                from src.tool_catalog import CATALOG_ENTRIES
+
+                replacement_entry = next((entry for entry in CATALOG_ENTRIES
+                                          if replacement in entry.get("mcp_tools", [])), None)
                 switched = replace(st, stage=switched_stage, tool=replacement,
                                    task=f"Use {replacement} for {stage_name}",
                                    parameters=clean_parameters,
                                    extra={**st.extra, "massomics_tool": replacement,
                                           "attempted_tool_names": sorted(attempted_tools),
                                           "resume_error": str(change.get("reason") or ""),
-                                          "module_method": replacement.startswith(("ms_preprocessing_", "statistics_", "pre_statistics_")),
+                                          "module_method": bool(replacement_entry and
+                                              replacement_entry.get("entry_kind") == "module_method"),
                                           "_b_route_replay": False})
                 plan_stages.insert(stage_index + 1, switched)
                 stats["route_changes"] = stats.get("route_changes", 0) + 1
@@ -1362,6 +1425,6 @@ async def execute_plan(
                 if any(stage.extra.get("trial") and stage.tool == name for stage in plan_stages):
                     from src.trial_process import isolated_tool_call
                     return await isolated_tool_call(name, args)
-                return await session.call_tool(name, args)
+                return await _call_mcp_with_timeout(session.call_tool, name, args)
 
             return await _execute_with(plan_stages, cfg, _call, llm_fallback)

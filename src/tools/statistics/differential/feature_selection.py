@@ -177,7 +177,9 @@ def _vip_evidence(input_dir, vip_input_dir, upstream, *, feature_ids, sample_ids
         method_path = root / "method_audit.json"
         _require(method_path.is_file(), "VIP input requires the actual model method_audit.json")
         method = json.loads(method_path.read_text(encoding="utf-8"))
-        _require(set(method.get("levels_y") or []) == set(levels),
+        declared_groups = [method[key] for key in ("levels_y", "model_group_order", "comparison_groups")
+                           if method.get(key) is not None]
+        _require(bool(declared_groups) and all(set(groups) == set(levels) for groups in declared_groups),
                  "VIP model groups differ from the differential comparison")
         # Use all fitted VIPs; a thresholded subset cannot support a lower downstream cutoff.
         path = root / "statistical_analysis_simca_result.csv"
@@ -352,6 +354,10 @@ def select_differential_features(
         if column in frame.columns:
             table[column] = frame[column].to_numpy()
     table["fc"] = effect
+    if fc_definition == "log2_mean_ratio":
+        # Publish the proven log2 ratio under the visualization contract's name.
+        # Transformed-mean differences and omnibus effects retain their own scale.
+        table["log2fc"] = effect
     table["significant"] = significant
     if vip is not None:
         table["vip"] = vip

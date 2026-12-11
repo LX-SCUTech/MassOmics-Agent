@@ -56,6 +56,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--language", type=normalize_language, default=None)
     parser.add_argument("--use-llm", action="store_true", help="启用 LLM 深度解读")
+    parser.add_argument("--report-only", action="store_true", help="复用已有图件及 QA，重新生成完整正文与 PDF")
     parser.add_argument("--no-literature", action="store_true")
     parser.add_argument("--goal-text", type=str, default="")
     parser.add_argument("--repro-recipe-id", type=str, default="")
@@ -149,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
             figure_mode=args.figure_mode,
             language=args.language,
             use_llm=args.use_llm,
+            report_only=args.report_only,
             goal_text=args.goal_text,
             project_root=root,
             use_literature=not args.no_literature,
@@ -162,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
             figure_mode=args.figure_mode,
             language=args.language,
             use_llm=args.use_llm,
+            report_only=args.report_only,
             goal_text=args.goal_text,
             project_root=root,
             use_literature=not args.no_literature,

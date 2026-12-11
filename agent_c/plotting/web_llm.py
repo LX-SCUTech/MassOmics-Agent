@@ -9,14 +9,16 @@ from typing import Any
 from web_frontend.backend.web_llm import WebLLMClient as DeploymentClient
 
 class WebLLMClient(DeploymentClient):
-    def _invoke_text(self, messages, *, temperature, max_tokens, extra_body=None):
+    def _invoke_text(self, messages, *, temperature, max_tokens, extra_body=None,
+                     response_format=None):
         self.last_response_metadata["token_budget"].update(applied=max_tokens, status="applied")
         if str(self.model).lower().startswith("deepseek"):
             extra_body = dict(extra_body or {})
             extra_body.pop("enable_thinking", None)
             extra_body["thinking"] = {"type": "disabled"}
         text = super()._invoke_text(messages, temperature=temperature,
-                                   max_tokens=max_tokens, extra_body=extra_body)
+                                   max_tokens=max_tokens, extra_body=extra_body,
+                                   response_format=response_format)
         if text:
             self.last_response_metadata["finish_reason"] = self.last_finish_reason
         return text

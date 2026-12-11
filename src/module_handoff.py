@@ -54,6 +54,16 @@ def executor_owned_parameters(entry: dict, tool_info: dict, parameters: dict | N
 
 def _same_or_set(params: dict, key: str, actual: Any) -> None:
     if key in params and params[key] != actual:
+        if key == "sample_ids" and set(params[key] or []) == set(actual or []):
+            params[key] = actual
+            return
+        if key == "sample_ids":
+            declared, bound = set(params[key] or []), set(actual or [])
+            raise ValueError(
+                "声明的 sample_ids 与绑定输入样本集合不一致；"
+                f"声明独有={sorted(declared - bound)}，CSV 独有={sorted(bound - declared)}；"
+                "样本顺序差异会按 metadata 顺序规范化，集合差异不能规范化。"
+            )
         raise ValueError(f"声明的 {key} 与绑定输入不一致")
     params[key] = actual
 
@@ -174,13 +184,32 @@ def materialize_module_input(binding: dict, parameters: dict, *, manifest=None, 
             raise ValueError("矩阵 CSV feature_namespace 不唯一")
         _same_or_set(params, "feature_namespace", namespaces[0])
     if view:
-        for key, actual in (("feature_ids", features), ("sample_ids", samples)):
-            if view.get(key) != actual:
-                raise ValueError(f"生产者视图 {key} 与实际 CSV 不一致")
+        if view.get("feature_ids") != features:
+            raise ValueError("生产者视图 feature_ids 与实际 CSV 不一致")
+        view_samples = list(view.get("sample_ids") or [])
+        if view_samples != samples:
+            roles = {}
+            if metadata_path:
+                from src.metadata_roles import resolve_metadata_roles
+                roles, _sample_column, _role_column = resolve_metadata_roles(read_table(metadata_path), [])
+                roles = roles or {}
+            comparable_view = [sample for sample in view_samples if roles.get(sample) != "blank"]
+            comparable_csv = [sample for sample in samples if roles.get(sample) != "blank"]
+            if set(comparable_view) != set(comparable_csv):
+                view_set, csv_set = set(comparable_view), set(comparable_csv)
+                raise ValueError(
+                    "生产者视图 sample_ids 与实际 CSV 样本集合不一致；"
+                    f"视图独有={sorted(view_set - csv_set)}，CSV 独有={sorted(csv_set - view_set)}；"
+                    f"顺序差异={view_samples != samples}，metadata blank 已排除后比较。"
+                )
         if view.get("feature_namespace"):
             _same_or_set(params, "feature_namespace", view["feature_namespace"])
         if view.get("contrast_id"):
-            _same_or_set(params, "contrast_id", view["contrast_id"])
+            if view.get("kind") in {"preprocessing_linear", "preprocessing_model"}:
+                # Preprocessing lineage does not own the downstream comparison.
+                params.setdefault("contrast_id", view["contrast_id"])
+            else:
+                _same_or_set(params, "contrast_id", view["contrast_id"])
     if not params.get("feature_namespace"):
         raise ValueError("矩阵输入缺少显式 feature_namespace 或可信生产者声明")
     _same_or_set(params, "feature_ids", features)
@@ -202,6 +231,19 @@ def materialize_module_input(binding: dict, parameters: dict, *, manifest=None, 
             selected = [sample for sample in samples if roles.get(sample) == "sample"]
             if not selected:
                 raise ValueError("分组统计在排除 QC/blank 后没有生物样本")
+            if binding.get("tool_name") == "statistics_univariate_two_group":
+                group1, group2 = params.get("group1"), params.get("group2")
+                if (group1 is None) != (group2 is None):
+                    raise ValueError("group1 与 group2 必须同时给出或同时缺省")
+                if group1 is not None:
+                    groups = (str(group1), str(group2))
+                    if groups[0] == groups[1]:
+                        raise ValueError("group1 与 group2 不能相同")
+                    observed = {by_sample[sample] for sample in selected}
+                    missing = [group for group in groups if group not in observed]
+                    if missing:
+                        raise ValueError(f"请求的组 {missing} 不在生物样本分组中")
+                    selected = [sample for sample in selected if by_sample[sample] in groups]
             frame = frame[[*([c for c in frame.columns if c not in samples]), *selected]]
             samples = selected
             params["sample_ids"] = list(samples)

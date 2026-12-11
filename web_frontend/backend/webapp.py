@@ -2183,11 +2183,14 @@ async def cancel_session_agent(session_id: str):
 
 
 def _unlock_status_after_abort(session_id: str) -> str:
-    from web_frontend.backend.workflow import session_has_locked_plan
+    from web_frontend.backend.workflow import CANCELLING, session_has_locked_plan
 
     sess = db_get_session(session_id) or {}
     status = sess.get("workflow_status") or "WAITING_INPUT"
-    if status in {"PLANNING", "EXECUTING", "REPORTING"}:
+    if status in {"PLANNING", "EXECUTING", "REPORTING", CANCELLING}:
+        if has_active_job(session_id):
+            db_set_workflow(session_id, CANCELLING)
+            return CANCELLING
         slug = sess.get("storage_slug") or session_id
         status = "AWAITING_APPROVAL" if (
             sess.get("plan_locked_at") and session_has_locked_plan(PROJECT_ROOT, slug)
@@ -2196,14 +2199,20 @@ def _unlock_status_after_abort(session_id: str) -> str:
     return status
 
 
+async def _finalize_abort_after_job(session_id: str) -> None:
+    while has_active_job(session_id):
+        await asyncio.sleep(0.05)
+    _unlock_status_after_abort(session_id)
+
+
 async def abort_session_workflow(session_id: str) -> dict:
-    """请求取消当前任务，并立刻解锁工作流状态，避免前端一直等到旧计算真正退出。"""
+    """请求取消当前任务；会话保持锁定，直到旧任务完成清理。"""
     had_job = has_active_job(session_id)
     await cancel_job(session_id)
-    # 即便旧任务线程/子进程仍在排空，也先把 PLANNING/EXECUTING/REPORTING 解开，
-    # 否则「终止」按钮会卡在 pending 轮询上。新任务仍受 has_active_job / register_job 约束。
     status = _unlock_status_after_abort(session_id)
     pending = has_active_job(session_id)
+    if status == "CANCELLING" and pending:
+        asyncio.create_task(_finalize_abort_after_job(session_id))
     return {
         "had_job": had_job,
         "pending": pending,
@@ -2295,6 +2304,8 @@ async def _stream_registered_visual(req, request, *, plot_message=None, merge_me
             await stream.aclose()
         finally:
             await clear_job(req.session_id, cancel_event)
+            if is_cancelled(cancel_event):
+                asyncio.create_task(_finalize_abort_after_job(req.session_id))
 
 
 async def _stream_plain_sse_async(req: ChatStreamRequest, text: str):
@@ -2391,9 +2402,9 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
         await cancel_job(req.session_id, cancel_event)
         raise
     finally:
-        if is_cancelled(cancel_event):
-            _unlock_status_after_abort(req.session_id)
         await clear_job(req.session_id, cancel_event)
+        if is_cancelled(cancel_event):
+            asyncio.create_task(_finalize_abort_after_job(req.session_id))
 
 
 async def _stream_agent_c_sse_async(req: ChatStreamRequest, request: Request, *, intent: str, cancel_event):
@@ -2634,7 +2645,7 @@ async def _stream_agent_sse_async(
                 yield _sse_pack({"delta": "\n\n⚠️ **已终止**\n"})
 
         if is_cancelled(cancel_event) or was_cancelled:
-            _unlock_status_after_abort(req.session_id)
+            db_set_workflow(req.session_id, "CANCELLING")
         elif final_error:
             cur = (db_get_session(req.session_id) or {}).get("workflow_status")
             if cur in {"PLANNING", "EXECUTING", "REPORTING"}:

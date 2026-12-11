@@ -204,6 +204,15 @@ _SCALING_TERMS = {
 }
 
 _METHOD_CONCEPTS: dict[str, dict[str, Any]] = {
+    "presence_basis": {
+        "aliases": {"presence_basis", "qc_measurement_basis", "detection_basis"},
+        "label": ("检出依据", "Presence basis"),
+        "meaning": (
+            "按过滤或归一化子阶段记录存在性口径；有限数值和归一化声明均不证明实际检出。",
+            "Presence settings apply to their filtering or normalization stage; finite values and "
+            "normalization declarations do not prove detection.",
+        ),
+    },
     "transform": {
         "aliases": {"transform_method", "transform", "log_transform", "transformation", "data_transform"},
         "label": ("数据变换", "Data transform"),
@@ -398,6 +407,11 @@ def _latin_words(text: str) -> int:
 
 
 _EN_LIMITATIONS = {
+    (
+        "Sample-level label permutations assume exchangeable samples; sample exchangeability has not been verified. "
+        "Repeated measures, pairing or other dependencies require an appropriate exchange design; "
+        "permutation p-values are conditional on this unverified assumption."
+    ): "样本级标签置换依赖样本可交换性假设，该假设尚未验证。重复测量、配对或其他依赖需要匹配的交换设计；置换 p 值仅在这一未验证假设下解释。",
     (
         "Complete selection is split across pages; each page follows the global overview "
         "row order and does not draw a truncated dendrogram."

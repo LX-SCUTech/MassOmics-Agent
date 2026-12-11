@@ -15,6 +15,7 @@ from src.tool_catalog import CATALOG_ENTRIES, get_catalog_entry
 from src.tool_registry import get_tool_registry
 
 _MODES = {"sequential", "comparison"}
+_MODULE_ALTERNATIVE_CAPABILITIES = {"04_identification", "05_pathway_enrichment"}
 _PLOT_REQUIRED_FIELDS = {
     "volcano": {"x", "y"},
     "scatter": {"x", "y"},
@@ -171,6 +172,91 @@ def _resolve_entry(stage: str, keyword: str, step_number: int) -> dict[str, Any]
     return entry
 
 
+def _declared_alternatives(raw_step: dict, entry: dict, *, parameters: dict,
+                           tool_parameters: dict, registry: dict, step_number: int,
+                           source_types: set[str], output_types: dict[str, set[str]],
+                           source_for_input) -> tuple[list[str], dict[str, dict]]:
+    """Resolve only declared alternatives against one effective operation contract."""
+    from src.type_planner import _required_input_endpoints, artifact_compatible, effective_entry
+
+    names = raw_step.get("alternative_tools", [])
+    if not isinstance(names, list) or any(not isinstance(name, str) or not name.strip() for name in names):
+        raise ValueError(f"步骤 {step_number} 的 alternative_tools 必须是非空名称的列表")
+    module = _entry_module(entry)
+    if names and module not in _MODULE_ALTERNATIVE_CAPABILITIES:
+        raise ValueError(f"步骤 {step_number} 的 module {module} 不支持 alternative_tools")
+    primary = entry["primary_input"]
+    declared = raw_step.get("input_artifact_type")
+    if "input_artifact_type" in raw_step:
+        if not isinstance(declared, str) or not declared.strip():
+            raise ValueError(f"步骤 {step_number} 的 input_artifact_type 必须是非空字符串")
+    input_artifacts = raw_step.get("input_artifacts", {})
+    if not isinstance(input_artifacts, dict) or any(
+        not isinstance(role, str) or not isinstance(binding, dict)
+        or not isinstance(binding.get("source"), str) or not binding["source"]
+        or not isinstance(binding.get("artifact_type"), str) or not binding["artifact_type"]
+        for role, binding in input_artifacts.items()
+    ):
+        raise ValueError(f"步骤 {step_number} 的 input_artifacts 必须声明每个角色的 source 和 artifact_type")
+    if declared:
+        if source_types and not any(artifact_compatible(actual, declared) for actual in source_types):
+            raise ValueError(f"步骤 {step_number} 的 input_artifact_type 与上游产物不兼容: {declared}")
+        source_types = {declared}
+    source_types = source_types or {primary["artifact_type"]}
+    if names and not any(artifact_compatible(actual, primary["artifact_type"]) for actual in source_types):
+        raise ValueError(f"步骤 {step_number} 的输入与 {entry['keyword']} 不兼容: {sorted(source_types)}")
+    candidates, configured = [], {}
+    for name in names:
+        matches = [item for item in CATALOG_ENTRIES
+                   if name in {item["keyword"], *item.get("aliases", []), *item.get("mcp_tools", [])}]
+        if len(matches) != 1:
+            raise ValueError(f"步骤 {step_number} 的 alternative_tools 工具无法唯一解析: {name}")
+        alternate = matches[0]
+        keyword = alternate["keyword"]
+        context = f"步骤 {step_number} 的 alternative_tools {keyword}"
+        if _entry_module(alternate) != module:
+            raise ValueError(f"{context} 超出 module {module}")
+        mcp = alternate["mcp_tools"][0]
+        if alternate.get("support_status") != "supported" or mcp not in registry:
+            raise ValueError(f"{context} 当前不可执行或未注册")
+        params = tool_parameters.get(name, tool_parameters.get(keyword, {}))
+        if not isinstance(params, dict):
+            raise ValueError(f"{context} 的参数必须是对象")
+        params = dict(params)
+        unknown = set(params) - set(registry[mcp].get("params", {}))
+        if unknown:
+            raise ValueError(f"{context} 包含未知参数: {sorted(unknown)}")
+        try:
+            alternate = effective_entry(alternate, params)
+        except ValueError as exc:
+            selectors = alternate.get("dispatch", {}).get("selector_parameters", [])
+            raise ValueError(f"{context} dispatch {selectors}: {exc}") from exc
+        controlled = executor_owned_parameters(alternate, registry[mcp], params).intersection(params)
+        if controlled:
+            raise ValueError(f"{context} 不能设置执行器托管参数: {sorted(controlled)}")
+        target = alternate["primary_input"]
+        if not any(artifact_compatible(actual, target["artifact_type"]) for actual in source_types):
+            raise ValueError(f"{context} 输入不兼容: {sorted(source_types)} -> {target['artifact_type']}")
+        for endpoint in _required_input_endpoints(alternate, registry)[1:]:
+            parameter, expected = endpoint["parameter"], endpoint["artifact_type"]
+            binding = input_artifacts.get(parameter, {})
+            actual = binding.get("artifact_type")
+            bound = binding.get("source")
+            if not actual or not artifact_compatible(actual, expected) or not bound:
+                raise ValueError(f"{context} 缺少兼容的必需输入 {parameter}: {expected}")
+            resolved = source_for_input(bound)
+            known = output_types.get(str(resolved).removeprefix(ARTIFACT_URI_PREFIX), set())
+            if known and not any(artifact_compatible(kind, actual) for kind in known):
+                raise ValueError(f"{context} 输入 {parameter} 与上游产物不兼容: {actual}")
+            params[parameter] = resolved
+        if target["parameter"] != primary["parameter"]:
+            params[target["parameter"]] = parameters.get(primary["parameter"], "")
+        if mcp not in candidates and mcp != entry["mcp_tools"][0]:
+            candidates.append(mcp)
+            configured[mcp] = params
+    return candidates, configured
+
+
 def adapt_massomics_plan(
     document: dict[str, Any],
     *,
@@ -199,6 +285,7 @@ def adapt_massomics_plan(
     adapted: list[Stage] = []
     prior_output_tokens: dict[str, str] = {}
     step_output_tokens: dict[int, str] = {}
+    output_types: dict[str, set[str]] = {}
 
     def remember_output_aliases(names: list[str], token: str | None) -> None:
         if not token:
@@ -412,7 +499,8 @@ def adapt_massomics_plan(
             internal_token = f"__step_{step_number}_tool_{tool_index + 1}"
             candidate_tools = [mcp_tool]
             for candidate_entry in CATALOG_ENTRIES:
-                if (_entry_module(candidate_entry) == _entry_module(entry)
+                if (_entry_module(entry) not in _MODULE_ALTERNATIVE_CAPABILITIES
+                        and _entry_module(candidate_entry) == _entry_module(entry)
                         and candidate_entry.get("stage") == entry.get("stage")
                         and candidate_entry.get("submodule", "") == entry.get("submodule", "")
                         and candidate_entry.get("support_status") == "supported"):
@@ -428,6 +516,13 @@ def adapt_massomics_plan(
                     and candidate_mcp not in candidate_tools
                 ):
                     candidate_tools.append(candidate_mcp)
+            declared_candidates, alternative_parameters = _declared_alternatives(
+                raw_step, entry, parameters=params, tool_parameters=tool_parameters,
+                registry=registry, step_number=step_number,
+                source_types=output_types.get(str(source).removeprefix(ARTIFACT_URI_PREFIX), set()),
+                output_types=output_types, source_for_input=source_for_input,
+            )
+            candidate_tools.extend(name for name in declared_candidates if name not in candidate_tools)
             publish = [internal_token]
             if mode == "sequential" and tool_index == len(stage_entries) - 1 and trial_config is None:
                 publish.extend(output_names)
@@ -471,6 +566,20 @@ def adapt_massomics_plan(
             ))
             if input_binding:
                 adapted[-1].extra["module_input_binding"] = input_binding
+            if alternative_parameters:
+                adapted[-1].extra["alternative_tool_parameters"] = alternative_parameters
+                if "input_artifact_type" in raw_step:
+                    adapted[-1].extra["input_artifact_type"] = raw_step["input_artifact_type"]
+                if "input_artifacts" in raw_step:
+                    adapted[-1].extra["input_artifacts"] = {
+                        role: {**binding, "source": source_for_input(binding["source"])}
+                        for role, binding in raw_step["input_artifacts"].items()
+                    }
+            from src.type_planner import output_artifacts
+
+            produced_types = output_artifacts(entry, params)
+            for name in [internal_token, *publish]:
+                output_types[name] = produced_types
             if trial_config is not None:
                 adapted[-1].extra["trial"] = {
                     **trial_config,

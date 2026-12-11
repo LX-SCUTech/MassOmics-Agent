@@ -430,8 +430,8 @@ async def stream_agent_pipeline(
         _, meta_report = ensure_metadata_from_inputs(paths["upload"], paths=paths)
     except FileNotFoundError:
         meta_report = None
-    except Exception:
-        meta_report = None
+    except Exception as exc:
+        raise RuntimeError(f"metadata 解析失败: {exc}") from exc
 
     data_list = build_data_list(paths["upload"], paths, meta_report=meta_report)
     metadata_csv = build_metadata_csv(paths["upload"], report=meta_report)
@@ -561,7 +561,9 @@ async def stream_agent_pipeline(
         yield {
             "delta": (
                 f"🧭 **Agent A 后端**：`{a_backend}` · **Agent B 后端**：`{b_backend}`\n"
-                f"   MassOmics 根目录：`{bs['massomics_root']}`"
+                f"   实际代码根目录：`{bs['code_root']}`\n"
+                f"   Agent A 根目录：`{bs['massomics_root']}`\n"
+                f"   Agent B 根目录：`{bs['massomics_b_root']}`"
                 f"（{'可用' if bs['massomics_available'] else '不可用'}）\n\n"
             )
         }
@@ -601,7 +603,11 @@ async def stream_agent_pipeline(
             except Exception as exc:
                 yield {"delta": f"ℹ️ Skill 匹配跳过（{exc}）。\n\n"}
 
-        if a_backend == "massomics" and massomics_available(Path(project_root)):
+        if a_backend == "massomics" and not massomics_available(Path(project_root)):
+            yield {"error": f"MassOmics A 后端不可用，代码根目录: {bs['massomics_root']}"}
+            return
+
+        if a_backend == "massomics":
             from web_frontend.backend.agent_a.massomics_planner import run_massomics_planning
 
             yield {
@@ -640,12 +646,8 @@ async def stream_agent_pipeline(
                 return
 
             if isinstance(mo_result, Exception):
-                yield {
-                    "delta": (
-                        f"⚠️ MassOmics 规划失败（{mo_result}），"
-                        "回退 Web 本地规划（softwares_database RAG）。\n\n"
-                    )
-                }
+                yield {"error": f"MassOmics A 规划失败: {mo_result}"}
+                return
             else:
                 tasks, plan_doc_massomics, mo_meta = mo_result
                 if tasks:
@@ -661,12 +663,8 @@ async def stream_agent_pipeline(
                         )
                     }
                 else:
-                    yield {
-                        "delta": (
-                            "⚠️ MassOmics 计划未能映射到 Web MCP 工具，"
-                            "回退 Web 本地规划。\n\n"
-                        )
-                    }
+                    yield {"error": "MassOmics A 计划未能映射到 Web MCP 工具"}
+                    return
 
         if used_a == "local":
             yield {"delta": "📚 正在检索文献/方法学知识库…\n"}

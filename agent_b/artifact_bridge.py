@@ -67,12 +67,13 @@ _NETWORK_TOOLS = frozenset(
 _MOLNET_ENHANCER_TOOLS = frozenset({"molecular_networking_molnetenhancer"})
 
 
-def _module_matrix_consumer(tool_name: str) -> bool:
+def _module_matrix_consumer(tool_name: str, *, module: str | None = None) -> bool:
     """Resolve new preprocessing/statistics consumers from their catalog contract."""
     from src.tool_catalog import CATALOG_ENTRIES
 
     return any(
         entry.get("module") in {"02_pre_statistics", "03_statistics"}
+        and (module is None or entry.get("module") == module)
         and entry["primary_input"].get("parameter") == "input_dir"
         and entry["primary_input"].get("artifact_type") == "feature_table_directory"
         and tool_name in entry["mcp_tools"]
@@ -163,6 +164,11 @@ def prepare_tool_args(
             roles, sample_column, _ = resolve_metadata_roles(
                 metadata, [], role_column=out.get("role_column"))
             sample_names = [sample_name(value) for value in metadata[sample_column]]
+            if roles is not None and (
+                tool_name in _STATS_TOOLS
+                or _module_matrix_consumer(tool_name, module="03_statistics")
+            ):
+                sample_names = [sample for sample in sample_names if roles.get(sample) != "blank"]
             if tool_name in {"statistics_univariate_two_group", "statistics_univariate_multi_group"}:
                 if roles is None:
                     raise ValueError("group statistics requires explicit sample/qc/blank roles")

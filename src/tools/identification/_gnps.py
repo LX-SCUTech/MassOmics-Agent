@@ -15,6 +15,7 @@
 #   - max_precursor_shift 控制最大前体质量差；precursor_tol_da保留作兼容字段
 # ruff: noqa: E501  # 内嵌 R 脚本 f-string 长行（legacy 限流，仅豁免行长度）
 
+import json
 import os
 import subprocess
 import tempfile
@@ -45,6 +46,9 @@ def spectral_annotation_impl(
     use_spectraverse: bool = True,
     kegg_lookup: bool = True,
     n_cores: int | None = None,
+    library_paths: list[str] | None = None,
+    ion_mode: str | None = None,
+    offline: bool = False,
 ):
     """
     Parameters
@@ -67,7 +71,41 @@ def spectral_annotation_impl(
         If True, also search the MoNA spectral libraries (much larger coverage).
     use_spectraverse : bool, default=True
         If True, also search the spectraverse spectral library (1.3 GB, broad coverage).
+    library_paths : list[str], optional
+        Authoritative local MSP paths; suppresses all implicit libraries.
+        Input MGF and feature table retain their established filenames, but may
+        contain all features. Every query ID must occur in the canonical table.
+    ion_mode : {"positive", "negative"}, optional
+        Required with explicit libraries. Filter individual library spectra by
+        polarity metadata; unknown polarity is excluded and reported in CSV.
+    offline : bool, default=False
+        Requires explicit local libraries and disables KEGG lookup regardless of
+        the legacy kegg_lookup default. No downloads or online fallback.
+
     """
+
+    # Explicit resources are authoritative; never fall back to implicit libraries.
+    if ion_mode not in (None, "positive", "negative"):
+        raise ValueError("ion_mode must be positive or negative")
+    if not isinstance(offline, bool):
+        raise ValueError("offline must be a boolean")
+    if offline and library_paths is None:
+        raise ValueError("offline requires explicit local library_paths")
+    if library_paths is not None:
+        if not offline:
+            raise ValueError("explicit library_paths require offline=True")
+        if not isinstance(library_paths, list) or not library_paths:
+            raise ValueError("library_paths must be a nonempty list of local MSP paths")
+        if ion_mode is None:
+            raise ValueError("explicit library_paths require ion_mode")
+        for path in library_paths:
+            if not isinstance(path, str) or "://" in path or not path.lower().endswith(".msp"):
+                raise ValueError("library_paths must contain local MSP paths")
+            if not os.path.isfile(path):
+                raise FileNotFoundError(path)
+        library_paths = [os.path.abspath(path) for path in library_paths]
+    if offline:
+        kegg_lookup = False
 
     if n_cores is not None and (isinstance(n_cores, bool) or not isinstance(n_cores, int) or n_cores < 1):
         raise ValueError("n_cores must be a positive integer or None")
@@ -125,7 +163,7 @@ library(MetaboAnnotation)
 library(MsBackendMgf)
 library(MsBackendMsp)
 library(dplyr)
-library(KEGGREST)
+{"library(KEGGREST)" if kegg_lookup else "# KEGGREST disabled: no online lookup"}
 library(readr)
 library(BiocParallel)
 
@@ -151,6 +189,10 @@ use_mona <- {use_mona_str}
 use_spectraverse <- {use_spectraverse_str}
 kegg_lookup <- {"TRUE" if kegg_lookup else "FALSE"}
 clusters_csv <- "{clusters_csv_r}"
+explicit_libraries <- {"TRUE" if library_paths is not None else "FALSE"}
+library_paths <- c({", ".join(json.dumps(path) for path in (library_paths or []))})
+ion_mode <- {json.dumps(ion_mode or "")}
+polarity_audit <- list()
 
 
 # ============================= parallel backend =============================
@@ -184,10 +226,18 @@ if (!file.exists(gnps_neg_path)) {{
 # ============================= read query spectra =============================
 cat("Reading query spectra...\\n")
 
+if (explicit_libraries) {{
+    # The default backend maps SCANS to integer acquisitionNum, losing lexical IDs.
+    mgf_mapping <- spectraVariableMapping(MsBackendMgf())
+    mgf_mapping <- c(SCANS = "SCANS", mgf_mapping[mgf_mapping != "SCANS"])
+    query_spectra <- Spectra(mgf_path, source = MsBackendMgf(), mapping = mgf_mapping)
+}} else {{
 query_spectra <- Spectra(
     mgf_path,
     source = MsBackendMgf()
 )
+}}
+
 
 if (length(query_spectra) == 0) {{
     stop("No spectra found in MGF file")
@@ -195,6 +245,46 @@ if (length(query_spectra) == 0) {{
 
 cat("Query spectra loaded:", length(query_spectra), "\\n")
 
+
+# Preserve canonical feature identifiers before title/display metadata.
+query_meta <- spectraData(query_spectra)
+query_titles <- rep(NA_character_, length(query_spectra))
+for (field in c("FEATURE_ID", "SCANS", "acquisitionNum", "featureID", "feature_id", "TITLE")) {{
+    if (field %in% colnames(query_meta)) {{
+        values <- as.character(query_meta[[field]])
+        take <- (is.na(query_titles) | query_titles == "") & !is.na(values) & values != ""
+        query_titles[take] <- values[take]
+    }}
+}}
+if (anyNA(query_titles) || any(query_titles == "")) stop("Missing query feature identifiers")
+
+# ============================= read feature table =============================
+feat_table <- read.csv(
+    feat_csv,
+    stringsAsFactors = FALSE,
+    colClasses = c(Feature = "character", feature_id = "character", featureID = "character"),
+    check.names = FALSE
+)
+
+if (!"Feature" %in% colnames(feat_table)) {{
+    if ("featureID" %in% colnames(feat_table)) {{
+        feat_table$Feature <- as.character(feat_table$featureID)
+    }} else if ("feature_id" %in% colnames(feat_table)) {{
+        feat_table$Feature <- as.character(feat_table$feature_id)
+    }} else {{
+        stop("Feature or feature_id column not found in feature table")
+    }}
+}}
+
+if (explicit_libraries) {{
+    missing_ids <- setdiff(query_titles, feat_table$Feature)
+    if (length(missing_ids) > 0) {{
+        stop(paste("Query feature identifiers absent from canonical feature table:",
+                   paste(head(missing_ids, 10), collapse=", ")))
+    }}
+    cat("Canonical feature ID intersection:", length(intersect(query_titles, feat_table$Feature)),
+        "of", length(query_titles), "query spectra\\n")
+}}
 
 # ============================= define matching parameters =============================
 match_param <- CompareSpectraParam(
@@ -318,6 +408,29 @@ search_library <- function(lib_path, backend_type, lib_name) {{
         }}
     }}
 
+    original_indices <- seq_along(lib_spectra)
+    if (ion_mode != "") {{
+        meta <- spectraData(lib_spectra)
+        modes <- rep(NA_character_, length(lib_spectra))
+        for (field in colnames(meta)[tolower(colnames(meta)) %in% c("polarity", "ionmode", "ion_mode")]) {{
+            values <- tolower(trimws(as.character(meta[[field]])))
+            normalized <- rep(NA_character_, length(values))
+            normalized[values %in% c("1", "+", "pos", "positive")] <- "positive"
+            normalized[values %in% c("0", "-1", "-", "neg", "negative")] <- "negative"
+            take <- is.na(modes) & !is.na(normalized)
+            modes[take] <- normalized[take]
+        }}
+        keep <- which(!is.na(modes) & modes == ion_mode)
+        polarity_audit[[length(polarity_audit) + 1]] <<- data.frame(
+            library_path = lib_path, positive = sum(modes == "positive", na.rm=TRUE),
+            negative = sum(modes == "negative", na.rm=TRUE), unknown = sum(is.na(modes)),
+            selected = length(keep), requested_mode = ion_mode,
+            missing_polarity_policy = "excluded; polarity unavailable")
+        cat("    Polarity unknown (excluded):", sum(is.na(modes)), "selected:", length(keep), "\\n")
+        original_indices <- original_indices[keep]
+        lib_spectra <- lib_spectra[keep]
+        if (length(lib_spectra) == 0) return(data.frame())
+    }}
     res <- matchSpectra(query_spectra, lib_spectra, match_param, BPPARAM = bp)
     matches <- MetaboAnnotation::matches(res)
 
@@ -336,6 +449,9 @@ search_library <- function(lib_path, backend_type, lib_name) {{
     matches$library_precursor_mz <- meta_info$prec_mz
     matches$formula <- meta_info$formula
     matches$library_source <- lib_name
+    matches$library_path <- lib_path
+    matches$library_spectrum_index <- original_indices[matches$target_idx]
+    matches$target_idx_orig <- matches$library_spectrum_index
 
     return(matches)
 }}
@@ -352,6 +468,15 @@ search_library <- function(lib_path, backend_type, lib_name) {{
 # 2.0156 Da，静默映射到错误的化合物 (run_20260916_161223 同类静默失败模式的警示)。
 all_matches <- list()
 
+if (explicit_libraries) {{
+    for (path in library_paths) {{
+        found <- search_library(path, "msp", basename(path))
+        if (nrow(found) > 0) {{
+            found$ion_mode <- if (ion_mode == "positive") "POS" else "NEG"
+            all_matches[[length(all_matches) + 1]] <- found
+        }}
+    }}
+}} else {{
 # 1. GNPS
 cat("\\n--- Searching GNPS libraries ---\\n")
 if (file.exists(gnps_pos_path)) {{
@@ -408,6 +533,11 @@ if (use_spectraverse) {{
 }}
 
 
+}}
+if (length(polarity_audit) > 0) {{
+    write.csv(bind_rows(polarity_audit), file.path(dirname(out_csv), "library_polarity_audit.csv"), row.names=FALSE)
+}}
+
 # ============================= merge all library results =============================
 cat("\\n--- Merging results from all libraries ---\\n")
 
@@ -425,7 +555,8 @@ if (length(all_matches) == 0) {{
 
     if (nrow(anno_total) > 0) {{
         # Retain all threshold-passing candidates before the legacy top-hit view.
-        anno_total$feature_id <- as.character(spectraData(query_spectra)$TITLE[anno_total$query_idx])
+        anno_total$feature_id <- query_titles[anno_total$query_idx]
+        anno_total$featureID <- anno_total$feature_id
         write.csv(anno_total, file.path(dirname(out_csv), "library_matches_all.csv"), row.names = FALSE)
         # Keep best match per query (highest cosine score)
         anno_total <- anno_total[
@@ -439,22 +570,6 @@ if (length(all_matches) == 0) {{
     }}
 }}
 
-
-# ============================= read feature table =============================
-feat_table <- read.csv(
-    feat_csv,
-    stringsAsFactors = FALSE,
-    colClasses = c(Feature = "character", feature_id = "character"),
-    check.names = FALSE
-)
-
-if (!"Feature" %in% colnames(feat_table)) {{
-    if ("feature_id" %in% colnames(feat_table)) {{
-        feat_table$Feature <- as.character(feat_table$feature_id)
-    }} else {{
-        stop("Feature or feature_id column not found in feature table")
-    }}
-}}
 
 # Initialize annotation fields
 feat_table$compound_name <- NA
@@ -475,7 +590,7 @@ if (nrow(anno_total) > 0) {{
 
     # ---- Build feature_id → compound_id mapping ----
     feature_to_compound <- list()
-    if (clusters_csv != "" && file.exists(clusters_csv)) {{
+    if (!explicit_libraries && clusters_csv != "" && file.exists(clusters_csv)) {{
         clusters_df <- read.csv(clusters_csv, stringsAsFactors = FALSE)
         for (j in seq_len(nrow(clusters_df))) {{
             fid <- as.character(clusters_df$feature_id[j])
@@ -485,12 +600,6 @@ if (nrow(anno_total) > 0) {{
                 feature_to_compound[[fid]] <- cid
             }}
         }}
-    }}
-
-    # ---- Get TITLE (feature ID) for each query spectrum ----
-    query_titles <- spectraData(query_spectra)$TITLE
-    if (is.null(query_titles)) {{
-        query_titles <- as.character(seq_along(query_spectra))
     }}
 
     # ---- Map matches to feat_table rows ----

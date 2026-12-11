@@ -63,6 +63,30 @@ def _literature_summary(figures: list[dict[str, Any]], goal: str) -> dict[str, A
     }
 
 
+def _artifact_manifest_summary(results_dir: Path) -> dict[str, Any]:
+    path = results_dir / "artifact_manifest.json"
+    if not path.is_file():
+        return {"feature_views": [], "method_audit_paths": []}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    views = payload.get("feature_views") or []
+    summaries = []
+    for view in views:
+        if not isinstance(view, dict):
+            continue
+        summaries.append({
+            "view_id": view.get("view_id"), "kind": view.get("kind"),
+            "feature_count": view.get("feature_count", len(view.get("feature_ids") or [])),
+            "sample_count": view.get("sample_count", len(view.get("sample_ids") or [])),
+            "provenance_path": view.get("provenance_path") or view.get("feature_ids_path"),
+        })
+    audit_paths = list(dict.fromkeys(
+        str(record["method_audit_path"])
+        for record in payload.get("artifacts", [])
+        if isinstance(record, dict) and record.get("method_audit_path")
+    ))
+    return {"feature_views": summaries, "method_audit_paths": audit_paths}
+
+
 def _load_final_execution_plan(results_dir: Path) -> dict[str, Any] | None:
     """Build C's plan view from B's durable final facts, when present."""
     path = results_dir / "plan_final.json"
@@ -74,6 +98,14 @@ def _load_final_execution_plan(results_dir: Path) -> dict[str, Any] | None:
         raise ValueError(f"无法读取最终执行计划 {path}: {exc}") from exc
     if not isinstance(payload, dict) or not isinstance(payload.get("steps"), list):
         raise ValueError(f"最终执行计划格式无效: {path}")
+    # Descriptive input scope may live in the executable planning document;
+    # tool identities, parameters and success facts always come from final receipts.
+    context = {}
+    context_path = results_dir / "plan_execution.json"
+    if context_path.is_file():
+        candidate = json.loads(context_path.read_text(encoding="utf-8"))
+        if isinstance(candidate, dict) and candidate.get("goal") == payload.get("goal"):
+            context = candidate
     workflow = []
     for index, step in enumerate(payload["steps"], 1):
         if not isinstance(step, dict):
@@ -97,10 +129,19 @@ def _load_final_execution_plan(results_dir: Path) -> dict[str, Any] | None:
             "metrics": execution.get("metrics") or {},
             "error": str(execution.get("error") or ""),
         })
+    initial_path = results_dir / "plan_initial.json"
+    visualizations: list[dict[str, Any]] = []
+    if initial_path.is_file():
+        initial = json.loads(initial_path.read_text(encoding="utf-8"))
+        if not any(initial.get(key) for key in ("required_visualization", "figures", "visualizations")):
+            initial["required_visualization"] = initial.get("figure_hints") or initial.get("plot_specs") or []
+        visualizations = parse_plan(initial).get("required_visualization") or []
     return {
         "objective": str(payload.get("goal") or ""),
+        "data_understanding": str(payload.get("data_understanding") or context.get("data_understanding") or ""),
+        "constraints": list(payload.get("constraints") or []),
         "workflow": workflow,
-        "required_visualization": [],
+        "required_visualization": visualizations,
         "references": [],
         "reporting_plan": {"language": "zh", "sections": [], "notes": ""},
         "source": {"format": "plan_final", "path": str(path)},
@@ -239,7 +280,8 @@ def run_agent_c(
         parsed = recipe_to_canonical_plan(recipe)
     elif final_plan is not None:
         parsed = final_plan
-        figure_mode = "available"
+        if not parsed.get("required_visualization"):
+            figure_mode = "available"
     elif plan is not None:
         parsed = parse_plan(plan, producer_facts=producer_facts)
     else:
@@ -543,6 +585,13 @@ def run_agent_c(
         json.dumps(method_assessment, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     from agent_c.report_model import write_reader_outputs
+    from agent_c.report_builder import _clean_objective
+    from agent_c.report_language import translate_report_objective
+
+    objective_translation = translate_report_objective(
+        _clean_objective(original_report_goal), language=language,
+        enabled=insights_enabled, insights=insights_payload,
+    )
 
     report_model, markdown, audit_path, model_path = write_reader_outputs(
         plan=parsed,
@@ -550,6 +599,7 @@ def run_agent_c(
         incomplete_figures=incomplete_figures, assessment=method_assessment,
         audit_markdown=markdown, output_dir=out, language=language,
         language_source=language_source, original_goal=original_report_goal,
+        objective_translation=objective_translation,
         insights=insights_payload, insights_enabled=insights_enabled, warnings=warnings,
     )
     report_model["language_source"] = language_source
@@ -578,7 +628,7 @@ def run_agent_c(
     try:
         from agent_c.pdf_export import report_model_to_pdf
         pdf_path = report_model_to_pdf(report_model, report_path.with_suffix(".pdf"),
-                                      resource_dir=out, results_dir=results)
+                                      resource_dir=out, results_dir=results, markdown=markdown)
     except Exception as exc:
         warnings.append(f"PDF 未生成: {exc}")
 
@@ -650,10 +700,21 @@ def run_agent_c(
             status = "partial" if ok else "failed"
 
     manifest = {
-        "method_assessment": method_assessment,
+        "artifact_manifest_summary": _artifact_manifest_summary(results),
+        "method_assessment": {
+            "path": "method_assessment.json",
+            "statistical_selection_count": len(method_assessment.get("statistical_selections") or []),
+            "execution_audit_count": len(method_assessment.get("execution_audits") or []),
+            "producer_count": len(method_assessment.get("producer_execution") or []),
+        },
+        "method_assessment_path": "method_assessment.json",
         "contract_validation": method_assessment.get("contract_validation"),
         "scientific_assessment": method_assessment.get("scientific_assessment"),
-        "execution_method_facts": execution_method_facts,
+        "execution_method_facts": {
+            "step_count": len(execution_method_facts.get("steps") or [])
+            if isinstance(execution_method_facts, dict) else 0,
+            "path": "method_assessment.json",
+        },
         "scope_coverage": scope_coverage,
         "candidate_quality": candidate_quality,
         "contract_version": CONTRACT_VERSION,

@@ -542,6 +542,8 @@ def _parse_mgf(mgf_path: str) -> list[dict[str, Any]]:
             if line.upper() == "BEGIN IONS":
                 cur = {
                     "title": None,
+                    "feature_id": None,
+                    "scans": None,
                     "precursor_mz": None,
                     "charge": None,
                     "energy": None,
@@ -554,6 +556,10 @@ def _parse_mgf(mgf_path: str) -> list[dict[str, Any]]:
             elif cur is not None:
                 if line.upper().startswith("TITLE="):
                     cur["title"] = line.split("=", 1)[1].strip()
+                elif line.upper().startswith("FEATURE_ID="):
+                    cur["feature_id"] = line.split("=", 1)[1].strip()
+                elif line.upper().startswith("SCANS="):
+                    cur["scans"] = line.split("=", 1)[1].strip()
                 elif line.upper().startswith("PEPMASS="):
                     try:
                         cur["precursor_mz"] = float(line.split("=", 1)[1].split()[0])
@@ -1593,6 +1599,26 @@ def cfm_id_annotation_impl(
             "未找到任何候选结构。请提供候选文件（Feature_ID, SMILES）于 "
             "cfmid_candidates.csv，或通过参数 candidate_csv 指定。"
         )
+    identities = []
+    identity_sources = []
+    for spec in spectra:
+        if spec.get("feature_id"):
+            identities.append(spec["feature_id"])
+            identity_sources.append("FEATURE_ID")
+        elif spec.get("scans"):
+            identities.append(spec["scans"])
+            identity_sources.append("SCANS")
+        else:
+            identities.append(spec.get("title"))
+            identity_sources.append("TITLE")
+    if any(not identity for identity in identities):
+        raise ValueError("CFM-ID requires explicit FEATURE_ID, SCANS or TITLE identities")
+    for identity in set(identities):
+        duplicates = [index for index, value in enumerate(identities) if value == identity]
+        if len(duplicates) > 1 and any(identity_sources[index] != "FEATURE_ID" for index in duplicates):
+            raise ValueError(f"CFM-ID has ambiguous repeated scan/title identity: {identity}")
+    if not any(identity in candidates_map for identity in identities):
+        raise ValueError("CFM-ID query feature identities have no intersection with candidate structures")
 
     workdir = os.path.join(output_abs, "cfmid_work")
     os.makedirs(workdir, exist_ok=True)
@@ -1602,11 +1628,11 @@ def cfm_id_annotation_impl(
     print(f"  Models       : {runtime.param_output}")
     print(f"  Ionization   : {ionization}")
     print(f"  Spectra      : {len(spectra)}")
-    print(f"  Features w/ candidates: {len([s for s in spectra if s['title'] in candidates_map])}")
+    print(f"  Features w/ candidates: {sum(identity in candidates_map for identity in identities)}")
 
     result_rows: list[list[str]] = []
     for idx, spec in enumerate(spectra):
-        title = spec["title"] if spec["title"] else f"feature_{idx + 1}"
+        title = identities[idx]
         cands = candidates_map.get(title, [])
         if not cands:
             result_rows.append([title, "", "", "", "", "NO_CANDIDATES"])

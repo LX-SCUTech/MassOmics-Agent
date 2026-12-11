@@ -5,11 +5,17 @@ import json
 from pathlib import Path
 
 
+def is_invalidated_artifact(path: str | Path) -> bool:
+    """Reject archived paths, including aliases pointing into the archive."""
+    candidate = Path(path)
+    return "_invalidated" in candidate.parts or "_invalidated" in candidate.resolve().parts
+
+
 def current_artifact_filter(root: str | Path):
     root = Path(root).resolve()
     manifest = root / "artifact_manifest.json"
     if not (root / "replan_trace.json").is_file() or not manifest.is_file():
-        return lambda path: True
+        return lambda path: not is_invalidated_artifact(path)
     records = json.loads(manifest.read_text(encoding="utf-8")).get("artifacts", [])
     directories = {Path(record["output_dir"]).resolve() for record in records if record.get("output_dir")}
     # D2 companion paths (measurement state / audit / feature ids) belong to the
@@ -26,6 +32,8 @@ def current_artifact_filter(root: str | Path):
                     directories.add(candidate if candidate.is_dir() else candidate.parent)
 
     def current(path):
+        if is_invalidated_artifact(path):
+            return False
         candidate = Path(path).resolve()
         return (candidate.parent == root or candidate in directories
                 or any(directory in candidate.parents for directory in directories))

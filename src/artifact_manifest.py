@@ -49,6 +49,8 @@ def is_valid_mgf(path: str) -> bool:
     )
 
 _PARAMETER_FILE_PREFERENCES: dict[str, tuple[str, ...]] = {
+    "statistics_csv": FULL_STATISTICS_NAMES,
+    "candidate_csv": ("annotation_candidates.csv",),
     "differential_csv": (*DIFFERENTIAL_NAMES, *FULL_STATISTICS_NAMES, "statistical_analysis_dl_result.csv"),
     "input_mgf": ("differential_spectra.mgf", "spectra.mgf", "all_spectra.mgf"),
     "input_feature_table": FEATURE_TABLE_CANDIDATES,
@@ -72,6 +74,55 @@ ARTIFACT_ANNOTATION_FIELDS: tuple[str, ...] = (
     "attempt_id",
     "preprocessing_leakage",
 )
+
+
+def compact_manifest_payload(payload: dict[str, Any], root: str | os.PathLike[str]) -> dict[str, Any]:
+    """Remove repeated identity arrays from the persisted run-level summary."""
+    base = Path(root).resolve()
+    compact = {**payload, "artifacts": [dict(item) for item in payload.get("artifacts", [])]}
+    for item in compact["artifacts"]:
+        output_dir = Path(str(item.get("output_dir") or ""))
+        audit = next((output_dir / name for name in
+                      ("method_audit.json", "preprocessing_method_audit.json")
+                      if (output_dir / name).is_file()), None)
+        if audit:
+            item["method_audit_path"] = os.path.relpath(audit.resolve(), base)
+            item.pop("method_audit", None)
+        if isinstance(item.get("feature_views"), list):
+            summaries = []
+            for raw_view in item["feature_views"]:
+                view = dict(raw_view)
+                view["feature_count"] = len(view.pop("feature_ids", []) or [])
+                view["sample_count"] = len(view.pop("sample_ids", []) or [])
+                view.pop("method_audit", None)
+                for key in ("feature_ids_path", "measurement_state_path", "processing_audit_path"):
+                    raw_path = view.get(key)
+                    if raw_path:
+                        source_path = Path(str(raw_path))
+                        view[key] = os.path.relpath(source_path.resolve(), base)
+                source = Path(str(view.get("path") or "")).parent / "_provenance" / "feature_views.json"
+                if source.is_file():
+                    view["provenance_path"] = os.path.relpath(source.resolve(), base)
+                summaries.append(view)
+            item["feature_views"] = summaries
+    views = []
+    for raw in payload.get("feature_views") or []:
+        view = dict(raw)
+        ids, samples = view.pop("feature_ids", []), view.pop("sample_ids", [])
+        view["feature_count"] = len(ids or [])
+        view["sample_count"] = len(samples or [])
+        for key in ("feature_ids_path", "measurement_state_path", "processing_audit_path"):
+            raw_path = view.get(key)
+            if raw_path:
+                view[key] = os.path.relpath(Path(str(raw_path)).resolve(), base)
+        output_dir = Path(str(view.get("path") or "")).parent
+        provenance = output_dir / "_provenance" / "feature_views.json"
+        if provenance.is_file():
+            view["provenance_path"] = os.path.relpath(provenance.resolve(), base)
+        views.append(view)
+    if "feature_views" in payload:
+        compact["feature_views"] = views
+    return compact
 
 
 @dataclass
@@ -327,7 +378,7 @@ class ArtifactManifest:
 
         return feature_view_counts(self.feature_views())
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, compact: bool = False, root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
         has_views = any(record.feature_views for record in self._records.values())
         has_annotations = any(
             getattr(record, name) for record in self._records.values()
@@ -336,13 +387,15 @@ class ArtifactManifest:
         # v2 carries feature_views; v3 adds the five-module annotations (§5.1).
         # v1/v2 readers keep working: they simply lack scope/annotations.
         schema_version = 3 if has_annotations else (2 if has_views else 1)
+        artifacts = [record.to_dict() for record in self._records.values()]
+        views = self.feature_views() if has_views else []
         payload = {
             "schema_version": schema_version,
-            "artifacts": [record.to_dict() for record in self._records.values()],
+            "artifacts": artifacts,
         }
         if has_views:
-            payload["feature_views"] = self.feature_views()
-        return payload
+            payload["feature_views"] = views
+        return compact_manifest_payload(payload, root) if compact and root else payload
 
     @staticmethod
     def _extract_files(structured: dict[str, Any], output_dir: str) -> list[str]:

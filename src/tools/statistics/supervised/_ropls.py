@@ -1659,6 +1659,19 @@ def _write_method_audit(output_dir: str, ctx: dict[str, Any], state: dict[str, A
                         fold_summary: dict[str, Any] | None = None) -> None:
     selection = ctx.get("component_selection", "fixed")
     selected = ctx.get("selected_components")
+    # Describe the permutations in this audit without changing the model context.
+    permutation_eligibility = ctx.get("subject_permutation_eligibility")
+    permutation_mode = ctx.get("subject_permutation_mode", "sample")
+    if int(ctx["n_permutations"]) == 0:
+        permutation_eligibility = {"status": "not_requested", "mode": "none",
+                                   "reason": "no permutation requested"}
+        permutation_mode = "none"
+    elif not ctx.get("subject_enabled"):
+        permutation_eligibility = {
+            "status": "unknown", "mode": "sample",
+            "reason": "sample-level label permutation requested; sample exchangeability has not been verified",
+        }
+        permutation_mode = "sample"
     audit = {
         "backend": "R/ropls",
         "input_type": ctx.get("input_type", "feature_table"),
@@ -1703,8 +1716,8 @@ def _write_method_audit(output_dir: str, ctx: dict[str, Any], state: dict[str, A
                 bool(ctx.get("subject_permutation_exchangeable"))
                 if ctx.get("subject_enabled") else None
             ),
-            "eligibility": ctx.get("subject_permutation_eligibility"),
-            "exchange_mode": ctx.get("subject_permutation_mode", "sample"),
+            "eligibility": permutation_eligibility,
+            "exchange_mode": permutation_mode,
             "folds": "identical fixed folds reused for every permutation",
             "components_per_permutation": (
                 "component selection repeated on permuted labels; statistic taken at the permutation-chosen capacity"
@@ -1785,6 +1798,12 @@ def _write_method_audit(output_dir: str, ctx: dict[str, Any], state: dict[str, A
         "role_column_present_in_metadata": state["role_present"],
         "global_zero_variance_features_dropped": state["n_dropped_zero_variance"],
     }
+    if int(ctx["n_permutations"]) > 0 and not ctx.get("subject_enabled"):
+        audit["limitations"].append(
+            "Sample-level label permutations assume exchangeable samples; sample exchangeability has not been verified. "
+            "Repeated measures, pairing or other dependencies require an appropriate exchange design; "
+            "permutation p-values are conditional on this unverified assumption."
+        )
     if selection == "cv":
         audit["limitations"].append(
             "component_selection='cv' chooses model capacity on the same internal folds used for "

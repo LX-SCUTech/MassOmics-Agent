@@ -21,7 +21,7 @@ from src.runtime_paths import resolve_runtime_paths
 from src.platform_utils import is_windows
 
 # 从 xcms 模块复用 R 脚本生成逻辑（仅 data_preprocessing 段）
-from src.tools import xcms as xcms_module
+from src.tools.ms_preprocessing import xcms as xcms_module
 
 
 def run_data_preprocessing_xcms(
@@ -43,36 +43,24 @@ def run_data_preprocessing_xcms(
     log_path = Path(output_dir) / "data_preprocessing_xcms.log"
     output_csv = Path(output_dir) / "feature_table.csv"
 
-    # 调用原 impl 的 R 脚本构建：通过读取源码不现实，内联调用原函数并 monkeypatch subprocess
+    # 通过独立执行器记录本次调用的完整输出，不改写进程级 subprocess 函数。
     impl = xcms_module.data_preprocessing_xcms_impl
-    original_run = subprocess.run
 
-    def _patched_run(cmd, **kwargs):
-        kwargs.pop("capture_output", None)
+    def _run_and_log(cmd, **kwargs):
+        result = subprocess.run(cmd, **kwargs)
         with open(log_path, "w", encoding="utf-8") as log_f:
-            return original_run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=log_f,
-                stderr=subprocess.STDOUT,
-                check=False,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                **{k: v for k, v in kwargs.items() if k not in ("stdin", "stdout", "stderr", "check", "text", "encoding", "errors")},
-            )
+            log_f.write(result.stdout or "")
+            log_f.write(result.stderr or "")
+        return result
 
-    subprocess.run = _patched_run
-    try:
-        impl(
-            input_dir=input_dir,
-            output_dir=output_dir,
-            file_pattern=file_pattern,
-            blank_pattern=blank_pattern,
-            n_cores=1 if is_windows() else None,
-        )
-    finally:
-        subprocess.run = original_run
+    impl(
+        input_dir=input_dir,
+        output_dir=output_dir,
+        file_pattern=file_pattern,
+        blank_pattern=blank_pattern,
+        n_cores=1 if is_windows() else None,
+        _subprocess_run=_run_and_log,
+    )
 
     if not output_csv.is_file():
         tail = log_path.read_text(encoding="utf-8", errors="replace")[-8000:] if log_path.is_file() else ""

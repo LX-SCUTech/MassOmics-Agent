@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from agent_c.compat.active_artifacts import is_invalidated_artifact
 from agent_c.compat.run_status import execution_context
 
 from agent_c.b_handoff import RESULTS_LEAF
@@ -25,6 +26,7 @@ _SKIP_DIRS = {
     ".git",
     "phase_attempts",
     "invalidated",
+    "_invalidated",
 }
 
 
@@ -44,17 +46,18 @@ def _dir_sort_key(path: Path) -> tuple[int, int, str]:
 def find_metadata_csv(results_dir: Path, extra: str | Path | None = None) -> Path | None:
     if extra:
         p = Path(extra)
-        if p.is_file():
+        if p.is_file() and not is_invalidated_artifact(p):
             return p
     for name in ("metadata.csv", "sample_metadata.csv"):
         direct = results_dir / name
-        if direct.is_file():
+        if direct.is_file() and not is_invalidated_artifact(direct):
             return direct
         parent = results_dir.parent / name
-        if parent.is_file():
+        if parent.is_file() and not is_invalidated_artifact(parent):
             return parent
     for hit in results_dir.rglob("metadata.csv"):
-        if hit.is_file() and hit.parent.name not in _SKIP_DIRS:
+        if (hit.is_file() and not is_invalidated_artifact(hit)
+                and not any(part in _SKIP_DIRS for part in hit.parts)):
             return hit
     return None
 
@@ -83,6 +86,7 @@ def inventory_results(
     artifact_path = root / "artifact_manifest.json"
     if artifact_path.is_file():
         manifest["artifact_manifest"] = json.loads(artifact_path.read_text(encoding="utf-8"))
+        _hydrate_compact_feature_views(manifest["artifact_manifest"], root)
     files: list[dict[str, Any]] = []
     from src.active_artifacts import current_artifact_filter
     is_current = current_artifact_filter(root)
@@ -169,3 +173,36 @@ def inventory_results(
             "（如 pca_scores.csv / volcano_results.csv / feature_table.csv）"
         )
     return manifest
+
+
+def _hydrate_compact_feature_views(manifest: dict[str, Any], root: Path) -> None:
+    """Expand referenced compact views for existing consumers; keep v1-v3 inline support."""
+    views = manifest.get("feature_views")
+    if not isinstance(views, list):
+        return
+    expanded = []
+    for view in views:
+        if not isinstance(view, dict) or "feature_ids" in view:
+            expanded.append(view)
+            continue
+        raw_path = view.get("provenance_path")
+        source = Path(str(raw_path)) if raw_path else None
+        if source and not source.is_absolute():
+            source = root / source
+        if source and source.is_file():
+            try:
+                payload = json.loads(source.read_text(encoding="utf-8"))
+                candidates = payload.get("views", []) if isinstance(payload, dict) else []
+                match = next((item for item in candidates if item.get("view_id") == view.get("view_id")), None)
+                if isinstance(match, dict):
+                    expanded.append(match)
+                    continue
+            except (OSError, ValueError, AttributeError):
+                pass
+        expanded_view = dict(view)
+        for key in ("feature_ids_path", "measurement_state_path", "processing_audit_path"):
+            value = expanded_view.get(key)
+            if value and not Path(str(value)).is_absolute():
+                expanded_view[key] = str((root / str(value)).resolve())
+        expanded.append(expanded_view)
+    manifest["feature_views"] = expanded

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -313,7 +314,17 @@ def _propagate_provenance(source_dirs: Iterable[str | os.PathLike[str]],
     for path in sorted(source.rglob("*")):
         if path.is_file():
             destination = target / path.relative_to(source)
-            _link_or_copy(path, destination)
+            # These sidecars are rewritten by consumers. A link would let a
+            # downstream write corrupt the producer's authoritative metadata.
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as handle:
+                temporary = Path(handle.name)
+            try:
+                shutil.copy2(path, temporary)
+                os.replace(temporary, destination)
+            finally:
+                if temporary.exists():
+                    temporary.unlink()
             copied.append(str(destination))
     return copied
 

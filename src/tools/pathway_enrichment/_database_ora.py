@@ -369,6 +369,8 @@ def pathway_analysis_kegg_impl(
     mass_ppm: float = 10.0,
     observed_universe: list[str] | None = None,
     annotation_candidates_dir: str | None = None,
+    local_compound_key_tsv: str | None = None,
+    local_kegg_cross_tsv: str | None = None,
 ) -> None:
     """
     KEGG 通路富集分析（ORA，化合物→通路层级）。
@@ -390,15 +392,25 @@ def pathway_analysis_kegg_impl(
       pathway_analysis_kegg_summary.txt 显著通路 top N 摘要
 
     依赖 R 包：clusterProfiler（MOA 基线已装，无需新装）。
+
+    双输入模式以完整 03 背景和全部 04 候选为证据，严格完整 InChIKey27。
+    local_compound_key_tsv（无表头 HMDB/InChIKey/SMILES）和
+    local_kegg_cross_tsv（无表头 KEGG/HMDB）必须一起显式提供；仅补齐唯一映射，
+    已有标识冲突报错。双输入全程离线，名称来自映射同目录 pathway_names.tsv。
     """
     print("\nPerforming KEGG pathway enrichment analysis...")
+
+    if annotation_candidates_dir is None and (local_compound_key_tsv is not None or local_kegg_cross_tsv is not None):
+        raise ValueError("explicit local structure mapping requires annotation_candidates_dir")
 
     # 1. 定位输入表
     if annotation_candidates_dir is not None:
         from src.tools.pathway_enrichment._input_evidence import prepare_pathway_input
 
         prepare_pathway_input(input_dir, annotation_candidates_dir, output_dir,
-                              pvalue_cutoff=pvalue_cutoff, background_scope="mapped_compound")
+                              pvalue_cutoff=pvalue_cutoff, background_scope="mapped_compound",
+                              local_compound_key_tsv=local_compound_key_tsv,
+                              local_kegg_cross_tsv=local_kegg_cross_tsv)
         input_file = os.path.join(output_dir, "pathway_statistics_background.csv")
     else:
         input_file = _find_input_table(input_dir)
@@ -419,12 +431,14 @@ def pathway_analysis_kegg_impl(
         )
 
     # 3. 提取 KEGG compound ID（无 ID 列时按质量映射）
-    compound_ids, _used_mass, source_note = _collect_kegg_ids(df, mass_ppm)
     if annotation_candidates_dir is not None:
         from src.tools.pathway_enrichment._input_evidence import database_compound_sets
 
+        source_note = "offline exact complete InChIKey27 candidates; detected/mapped background"
         compound_ids, observed_universe = database_compound_sets(
             df, "kegg_id", output_dir, observed_universe)
+    else:
+        compound_ids, _used_mass, source_note = _collect_kegg_ids(df, mass_ppm)
 
     os.makedirs(output_dir, exist_ok=True)
     result_out = os.path.join(output_dir, "pathway_analysis_kegg_result.csv")
@@ -439,13 +453,39 @@ def pathway_analysis_kegg_impl(
     if mapping_tsv is None:
         raise FileNotFoundError("未找到 compound_pathway.tsv 映射资源；请提供正式本地映射文件")
 
-    query_ids, background_ids, universe_audit = _prepare_ora_sets(
-        compound_ids, mapping_tsv, observed_universe
-    )
+    try:
+        query_ids, background_ids, universe_audit = _prepare_ora_sets(
+            compound_ids, mapping_tsv, observed_universe
+        )
+    except ValueError as exc:
+        if annotation_candidates_dir is not None:
+            import json
+            from pathlib import Path
+            from src.tools.shared.pathway_resources import mapping_audit
+
+            audit_path = Path(output_dir) / "pathway_input_audit.json"
+            audit = json.loads(audit_path.read_text())
+            audit.update(mapping_status="no_pathway_mapping", mapping_error=str(exc),
+                         observed_universe=[], query_compounds=[], n_mapped_compounds=0,
+                         n_query_compounds=0, n_mapped_features=0, n_unmapped_features=len(df),
+                         pathway_resource=mapping_audit(mapping_tsv), offline=True)
+            audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2))
+        raise
     if annotation_candidates_dir is not None:
         from src.tools.pathway_enrichment._input_evidence import audit_database_pathways
         audit_database_pathways(df, "kegg_id", output_dir, mapping_tsv,
                                 background_ids, min_gs, max_gs)
+        import json
+        from pathlib import Path
+        from src.tools.shared.pathway_resources import mapping_audit
+
+        audit_path = Path(output_dir) / "pathway_input_audit.json"
+        audit = json.loads(audit_path.read_text())
+        audit.update(observed_universe=background_ids, query_compounds=query_ids,
+                     n_mapped_compounds=len(background_ids), n_query_compounds=len(query_ids),
+                     mapping_status="mapped" if query_ids else "no_query_hits",
+                     pathway_resource=mapping_audit(mapping_tsv), offline=True)
+        audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2))
     if not query_ids:
         _write_empty_outcome(
             result_out, summary_out, input_file, source_note,
@@ -455,7 +495,17 @@ def pathway_analysis_kegg_impl(
 
     # 6. best-effort 获取通路名称（失败则 Description=通路 ID）
     term2name_file = ""
-    names = _get_pathway_names()
+    if annotation_candidates_dir is not None:
+        names_path = os.path.join(os.path.dirname(os.path.abspath(mapping_tsv)), "pathway_names.tsv")
+        names = {}
+        if os.path.isfile(names_path):
+            with open(names_path, encoding="utf-8") as handle:
+                for line in handle:
+                    fields = line.rstrip("\r\n").split("\t")
+                    if len(fields) >= 2:
+                        names[fields[0].removeprefix("path:")] = fields[1]
+    else:
+        names = _get_pathway_names()
     if names:
         fd, term2name_file = tempfile.mkstemp(suffix=".tsv")
         with os.fdopen(fd, "w") as fh:

@@ -104,8 +104,9 @@ class LLM_Client:
                 print(content, end="", flush=True)
                 collected_content.append(content)
             print()
-            self.last_response_metadata["status"] = "completed"
-            return "".join(collected_content)
+            content = "".join(collected_content)
+            self.last_response_metadata["status"] = "completed" if content else "empty"
+            return content
 
         except Exception as e:
             self.last_response_metadata.update(status="failed", error=safe_llm_error(e))

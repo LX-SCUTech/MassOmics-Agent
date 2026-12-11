@@ -152,7 +152,7 @@ def _format_tool_result(tool_name, output_dirs, extra_metrics=None):
                             headers = next(reader, [])
                             rows = sum(1 for _ in reader)
                         result["csv_summaries"][relpath] = {
-                            "columns": headers[:30],
+                            "columns": headers,
                             "column_count": len(headers),
                             "row_count": rows,
                         }

@@ -8,7 +8,7 @@ from plan.agents.base import invoke_completion
 from plan.agents.knowledge_agent import KnowledgeAgent
 from plan.agents.core_planner_agent import CorePlannerAgent
 from plan.patch import renumber_initial_plan
-from plan.schema import PlanDocument
+from plan.schema import PlanDocument, classify_group_requirement
 from plan.citations import CitationRegistry, sanitize_audit_messages, sanitize_plan_references
 
 
@@ -121,11 +121,10 @@ class PlanningOrchestrator:
 
     def _repair(self, plan, inputs, *, max_rounds=3, prepare=None, first_errors=None):
         """Ask for a full route rewrite until the lightweight route contract is valid."""
-        from plan.validate_tools import PlanConstraintError
         errors = first_errors or []
         current = plan
-        attempt = 0
-        while True:
+        limit = max(0, int(max_rounds))
+        for attempt in range(limit + 1):
             self.planner._planning_outer_round = attempt
             if not errors:
                 enriched, compiled, errors = self._compile(current, inputs.get('data_profile'))
@@ -133,11 +132,13 @@ class PlanningOrchestrator:
                 if not errors:
                     return PlanDocument.model_validate(compiled)
                 current = PlanDocument.model_validate(enriched)
+            if attempt == limit:
+                break
             raw = self.role_agents['core_planner'].revise({**inputs,
                 'current_plan': current.model_dump(mode='json'), 'validation_errors': errors})
             current = prepare(raw) if prepare else PlanDocument.model_validate(raw)
             errors = []
-            attempt += 1
+        raise RuntimeError(f'Route repair remained invalid after {limit} rounds: {errors}')
 
     def plan_inputs(self, plan):
         """Assemble a fresh role context without draft history or reference passages."""
@@ -271,12 +272,17 @@ class PlanningOrchestrator:
         plan.method_trace.applied_skill = knowledge.primary_skill
         plan.method_trace.applied_skills = skills
         route_errors = self._route_errors(plan.model_dump(mode='json'))
-        while route_errors:
+        limit = max(0, int(max_rounds))
+        for attempt in range(limit):
+            if not route_errors:
+                break
             raw = self.role_agents['core_planner'].revise({**inputs,
                 'current_plan': plan.model_dump(mode='json'), 'validation_errors': route_errors})
             plan = self._as_plan_document(raw, goal=goal, analysis_context=p.analysis_context,
                 provenance=p._provenance, group_design_policy=plan.group_design_policy)
             route_errors = self._route_errors(plan.model_dump(mode='json'))
+        if route_errors:
+            raise RuntimeError(f'Initial route remained invalid after {limit} repair rounds: {route_errors}')
         self.citations()
         return plan, []
 

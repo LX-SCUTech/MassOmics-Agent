@@ -94,6 +94,9 @@ async def identification_gnps_tool(
     network_nodes_csv: str | None = None,
     annotation_csv: str | None = None,
     parameters: dict[str, Any] | None = None,
+    library_paths: list[str] | None = None,
+    ion_mode: Literal["positive", "negative"] | None = None,
+    offline: bool | None = None,
 ) -> str:
     """GNPS-owned script; operations report their actual local R/Python backend."""
     resolve_run_dir(output_dir)
@@ -112,6 +115,11 @@ async def identification_gnps_tool(
         raise ValueError(f"operation {operation}: missing inputs={missing}; inapplicable inputs={unexpected}")
     fixed = {key: provided[key] for key in accepted}
     fixed["output_dir"] = output_dir
+    options = {"library_paths": library_paths, "ion_mode": ion_mode, "offline": offline}
+    options = {key: value for key, value in options.items() if value is not None}
+    if options and operation != "library_search":
+        raise ValueError("library_paths, ion_mode and offline apply only to library_search")
+    fixed.update(options)
     return _dispatch("identification_gnps", fixed, parameters,
                      {"operation": operation, "remote_GNPS": False})
 

@@ -41,7 +41,7 @@ def _b_root() -> Path:
     env = (os.environ.get("MASSOMICS_B_ROOT") or os.environ.get("WEB_MASSOMICS_B_ROOT") or "").strip()
     if env:
         return Path(env).expanduser().resolve()
-    raise SystemExit("MASSOMICS_B_ROOT 未设置：请由网页编排器注入 MassOmics-Agent-B 路径")
+    return Path(__file__).resolve().parents[3]
 
 
 def _bind_b_src(b_root: Path) -> None:
@@ -73,6 +73,27 @@ def _stub_optional_b_rag() -> None:
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _json_receipt_value(value: Any) -> Any:
+    """Keep JSON data while excluding process-local objects from receipts."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {
+            str(key): safe_value
+            for key, item in value.items()
+            if key != "artifact_manifest_object"
+            and (safe_value := _json_receipt_value(item)) is not _OMIT
+        }
+    if isinstance(value, (list, tuple)):
+        return [safe for item in value if (safe := _json_receipt_value(item)) is not _OMIT]
+    return _OMIT
+
+
+_OMIT = object()
 
 
 def _receipt_status(run: Any) -> str:
@@ -125,6 +146,12 @@ def staged_receipt(
         "outputspace": str(outputspace),
         "run_dir": run_dir,
         "b_root": str(b_root),
+        "code_root": str(b_root),
+        "plan_initial_path": str(Path(run_dir) / "plan_initial.json"),
+        "plan_execution_path": str(Path(run_dir) / "plan_execution.json"),
+        "plan_final_path": str(Path(run_dir) / "plan_final.json"),
+        "run_summary_path": str(Path(run_dir) / "run_summary.json"),
+        "execution_receipt_path": str(Path(run_dir) / "execution_receipt.json"),
         "n_stages": len(phases),
         "stats": {},
         "aborted": False,
@@ -200,6 +227,52 @@ def _execute_staged_plan(
     return 0 if payload["status"] == "success" else 1
 
 
+def _execute_one_shot_plan(*, document: dict[str, Any], plan_path: Path,
+                           data_path: Path, metadata: str, outputspace: Path,
+                           receipt_path: Path, code_root: Path) -> int:
+    """Use the repository CLI execution core for every non-staged Web plan."""
+    from src.run_directories import create_run_directory
+
+    run_dir = create_run_directory(outputspace)
+    initial_plan_path = run_dir / "plan_initial.json"
+    execution_plan_path = run_dir / "plan_execution.json"
+    _write_json(initial_plan_path, document)
+    _write_json(execution_plan_path, document)
+    try:
+        from run_executor import run_execution
+
+        outcome = run_execution(
+            plan_path=str(plan_path), data_path=str(data_path),
+            metadata_path=metadata, outputspace=str(outputspace),
+            goal=str(document.get("goal") or "Execute the confirmed analysis plan"),
+            run_output_dir=str(run_dir),
+        )
+    except Exception as exc:  # noqa: BLE001 - persist the shared runner failure
+        outcome = {"status": "failed", "error": str(exc), "exit_code": 2,
+                   "run_dir": str(run_dir)}
+    actual_run_dir = Path(str(outcome.get("run_dir") or run_dir))
+    actual_run_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "agent": "B", "backend": "massomics",
+        "status": {"completed": "success", "partial": "partial"}.get(
+            str(outcome.get("status") or ""), "failed"),
+        "had_tool_failure": outcome.get("status") not in {"completed", "success"},
+        "plan_path": str(plan_path), "results_dir": str(actual_run_dir),
+        "run_dir": str(actual_run_dir), "code_root": str(code_root),
+        "execution_receipt_path": outcome.get("receipt_path"),
+        "plan_initial_path": str(actual_run_dir / "plan_initial.json"),
+        "plan_execution_path": str(actual_run_dir / "plan_execution.json"),
+        "plan_final_path": str(actual_run_dir / "plan_final.json"),
+        "run_summary_path": str(actual_run_dir / "run_summary.json"),
+        "knowledge_policy": knowledge_policy(), "error": outcome.get("error"),
+        "execution": _json_receipt_value(outcome),
+        "finished_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    _write_json(receipt_path, _json_receipt_value(payload))
+    print(f"[Agent B] 共享 run_executor 回执: status={payload['status']} → {receipt_path}", flush=True)
+    return 0 if payload["status"] == "success" else 1
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Agent B：执行已确认的 MassOmics PlanDocument")
     parser.add_argument("--plan", required=True, help="A 产出的 plan_*.json")
@@ -255,6 +328,13 @@ def main(argv: list[str] | None = None) -> int:
                 metadata=metadata, outputspace=outputspace,
                 receipt_path=receipt_path, b_root=b_root,
             )
+        return _execute_one_shot_plan(
+            document=document, plan_path=plan_path, data_path=data_path,
+            metadata=metadata, outputspace=outputspace,
+            receipt_path=receipt_path, code_root=b_root,
+        )
+
+        # Retained legacy implementation for historical source compatibility.
         catalog = load_tool_catalog(b_root / "src" / "tool_catalog.json")
         normalized, warnings = normalize_plan_for_b(document, catalog)
         _write_json(adapted_path, normalized)
@@ -387,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
         "adapted_plan_path": str(adapted_path),
         "results_dir": str(outputspace),
         "b_root": str(b_root),
+        "code_root": str(b_root),
         "n_stages": len(results),
         "stats": getattr(run, "stats", None) or {},
         "aborted": bool(getattr(run, "aborted", False)),
