@@ -577,6 +577,73 @@ def _stage_from_route_edit(raw_step: dict[str, Any], template: Stage) -> Stage:
 # ---------------------------------------------------------------- 单阶段执行
 
 
+async def _execute_supervised_invocations(st, vs, cfg, reg, call_tool, stage_output_dirs, stats, parameters):
+    from copy import deepcopy
+    from dataclasses import replace
+    from agent_b.invocations import biological_groups, execution_signature, planned_invocations, reusable_invocation, upstream_identities
+
+    metadata = parameters.get("metadata_csv") or (parameters.get("parameters") or {}).get("metadata_csv") or cfg.metadata_csv_path
+    groups = biological_groups(metadata)
+    number = st.extra.get("massomics_step_number", 0)
+    rows = planned_invocations(number, st.extra.get("step_tools") or [vs.tool_name], groups,
+                               st.extra.get("supervised_scope"))
+    expected = [row["invocation_key"] for row in rows]
+    if cfg.successful_call_callback is not None:
+        cfg.successful_call_callback({"step_number": number, "expected_invocations": expected})
+    selected_rows = [row for row in rows if row["tool_name"] == vs.tool_name]
+    receipts = st.extra.get("resume_invocations") or {}
+    outputs = []
+    for row in selected_rows:
+        child_parameters = deepcopy(parameters)
+        child_parameters["contrast_id"] = row["contrast_id"]
+        if vs.tool_name == "statistics_supervised_opls_da":
+            inner = child_parameters.setdefault("parameters", {}) if "parameters" in reg[vs.tool_name].get("params", {}) else child_parameters
+            inner["comparison_groups"] = row["groups"]
+        child_root = Path(vs.output_dir or parameters["output_dir"]) / row["contrast_id"]
+        child_parameters["output_dir"] = str(child_root)
+        signature = execution_signature(vs.tool_name, row["groups"], child_parameters,
+                                        upstream_identities(parameters, cfg.artifact_manifest))
+        aliases = [f"{name}__{row['contrast_id']}" for name in st.extra.get("publish_artifacts", [])]
+        previous = receipts.get(row["invocation_key"], {})
+        if reusable_invocation(previous, signature):
+            directory = previous["output_dir"]
+            structured = previous.get("structured") or {"files_created": previous["output_paths"]}
+            if cfg.artifact_manifest is not None:
+                cfg.artifact_manifest.publish(aliases, producer_stage=st.stage, tool_name=vs.tool_name,
+                    output_dir=directory, structured=structured, contrast_id=row["contrast_id"], module="03_statistics")
+            outcome = StageResult(stage=st.stage, status="success", tool_name=vs.tool_name,
+                                  output_dir=directory, structured=structured)
+        else:
+            child = deepcopy(st)
+            child.extra.update(supervised_invocation=True, publish_artifacts=aliases)
+            child.parameters = child_parameters
+            child_vs = replace(vs, parameters=child_parameters, output_dir=str(child_root))
+
+            def record(facts, invocation=row, invocation_signature=signature):
+                if cfg.successful_call_callback is not None:
+                    cfg.successful_call_callback({**facts, **invocation, "step_number": number,
+                        "status": facts.get("status", "success"), "execution_signature": invocation_signature,
+                        "model_identity": facts.get("method_identity") or invocation["tool_name"],
+                        "output_dir": (facts.get("effective_parameters") or {}).get("output_dir", str(child_root)),
+                        "expected_invocations": expected})
+
+            child_cfg = replace(cfg, step_decision_callback=None, successful_call_callback=record)
+            outcome = await _execute_stage(child, child_vs, child_cfg, reg, call_tool, stage_output_dirs, stats)
+        if outcome.status != "success":
+            return outcome
+        if cfg.artifact_manifest is not None:
+            cfg.artifact_manifest.register_step_model(number, {**row, "output_dir": outcome.output_dir,
+                "logical_name": aliases[0] if aliases else "", "view_kind": "statistics_input"},
+                aliases=st.extra.get("step_model_aliases", st.extra.get("publish_artifacts", [])))
+        outputs.append(outcome)
+    if not outputs:
+        return StageResult(stage=st.stage, status="skipped", tool_name=vs.tool_name, skip_reason="supervised scope excludes tool")
+    return StageResult(stage=st.stage, status="success", tool_name=vs.tool_name,
+        output_dir=outputs[-1].output_dir, structured={"success": True,
+        "invocations": [outcome.to_dict() for outcome in outputs],
+        "files_created": [path for outcome in outputs for path in (outcome.structured or {}).get("files_created", [])]})
+
+
 async def _execute_stage(
     st: Stage,
     vs: ValidatedStage,
@@ -716,6 +783,9 @@ async def _execute_stage(
                     "status": "failed", "tool_name": tool_name, "error": message,
                     "effective_parameters": current_parameters})
             return failed
+        if (tool_name in {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}
+                and not st.extra.get("supervised_invocation")):
+            return await _execute_supervised_invocations(st, vs, cfg, reg, call_tool, stage_output_dirs, stats, params)
         try:
             actual_output = str(params.get("output_dir") or vs.output_dir or "")
             if actual_output and module_method:
@@ -826,6 +896,7 @@ async def _execute_stage(
                     "input_paths": input_paths,
                     "output_paths": list(dict.fromkeys(output_paths)),
                     "metrics": dict(structured.get("metrics") or qc.get("metrics") or {}),
+                    "structured": structured,
                 })
             stats["success"] = stats.get("success", 0) + 1
             return StageResult(

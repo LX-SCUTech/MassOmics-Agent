@@ -16,6 +16,20 @@ from src.tool_registry import get_tool_registry
 
 _MODES = {"sequential", "comparison"}
 _MODULE_ALTERNATIVE_CAPABILITIES = {"04_identification", "05_pathway_enrichment"}
+
+
+def select_artifact_source(endpoint, sources, output_types, *, required=True):
+    from src.type_planner import artifact_compatible
+
+    expected = [endpoint["artifact_type"], *endpoint.get("alternative_artifact_types", [])]
+    candidates = sorted(set(source for source in sources if any(
+        artifact_compatible(actual, wanted) for actual in output_types.get(str(source).removeprefix("artifact://"), set())
+        for wanted in expected)))
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates and not required:
+        return None
+    raise ValueError(f"Input {endpoint['parameter']} requires one unambiguous source; candidates={candidates}")
 _PLOT_REQUIRED_FIELDS = {
     "volcano": {"x", "y"},
     "scatter": {"x", "y"},
@@ -270,14 +284,20 @@ def adapt_massomics_plan(
     # An explicitly supplied empty registry is a deliberate capability boundary in tests
     # and callers; do not silently replace it with the live MCP registry.
     registry = get_tool_registry() if registry is None else registry
-    from plan.tool_decisions import decision_errors
-    from plan.validate_tools import _module_rules_enabled, _module_selection_errors
+    from plan.route_validation import validate_route
 
-    errors = decision_errors(document, registry)
-    if _module_rules_enabled(document):
-        errors.extend(_module_selection_errors(document))
+    from copy import deepcopy
+    canonical_route = deepcopy(document)
+    for step in canonical_route.get("steps", []):
+        stage = str(step.get("stage") or "")
+        step.setdefault("description", step.get("purpose") or stage)
+        entries = [_resolve_entry(stage, name, step.get("step_number")) for name in step.get("tools", [])]
+        step["tools"] = [entry["mcp_tools"][0] for entry in entries]
+        if step.get("selected_output_tool"):
+            step["selected_output_tool"] = _resolve_entry(stage, step["selected_output_tool"], step["step_number"])["mcp_tools"][0]
+    errors = validate_route(canonical_route).errors
     if errors:
-        raise ValueError("; ".join(error["note"] for error in errors))
+        raise ValueError("; ".join(f"{error['type']}: {error['note']}" for error in errors))
     steps = document["steps"]
     if not steps:
         raise ValueError("MassOmics 计划为空：没有可执行步骤")
@@ -454,7 +474,7 @@ def adapt_massomics_plan(
             elif input_names:
                 source = source_for_input(input_names[0])
             elif dependency_sources:
-                source = dependency_sources[0]
+                source = select_artifact_source(entry["primary_input"], dependency_sources, output_types)
             else:
                 source = ""
             input_binding = None
@@ -483,13 +503,17 @@ def adapt_massomics_plan(
                     continue
                 if required_name in params:
                     continue
-                if remaining_inputs:
+                if remaining_inputs and input_names:
                     params[required_name] = source_for_input(remaining_inputs.pop(0))
 
             for endpoint in entry.get("additional_inputs", []):
                 name = endpoint["parameter"]
-                if remaining_inputs and name not in params:
-                    params[name] = source_for_input(remaining_inputs.pop(0))
+                if name not in params and name != "metadata_csv":
+                    candidates = [source_for_input(value) for value in remaining_inputs]
+                    selected_source = (candidates[0] if input_names and candidates else
+                        select_artifact_source(endpoint, candidates, output_types, required=name in required))
+                    if selected_source:
+                        params[name] = selected_source
             deferred = {primary_input} if input_binding else set()
             if primary_input == "table":
                 deferred.update(MATRIX_DERIVED_PARAMETERS)
@@ -554,6 +578,10 @@ def adapt_massomics_plan(
                     "depends_on": list(dependencies),
                     "dependency_artifacts": dependency_sources,
                     "massomics_tool": keyword,
+                    "step_tools": [item[1]["mcp_tools"][0] for item in stage_entries],
+                    "step_model_aliases": [*output_names, *[f"__step_{step_number}_tool_{index + 1}"
+                        for index in range(len(stage_entries))]],
+                    "supervised_scope": raw_step.get("supervised_scope"),
                     "module": module,
                     "module_method": entry.get("entry_kind") == "module_method",
                     "submodule": str(entry.get("submodule") or ""),

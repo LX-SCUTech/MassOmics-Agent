@@ -8,7 +8,7 @@ from plan.agents.base import invoke_completion
 from plan.agents.knowledge_agent import KnowledgeAgent
 from plan.agents.core_planner_agent import CorePlannerAgent
 from plan.patch import renumber_initial_plan
-from plan.schema import PlanDocument, classify_group_requirement
+from plan.schema import PlanDocument
 from plan.citations import CitationRegistry, sanitize_audit_messages, sanitize_plan_references
 
 
@@ -74,50 +74,8 @@ class PlanningOrchestrator:
 
     @staticmethod
     def _route_errors(payload):
-        """Keep Agent A checks to route integrity, known tools, and an acyclic dependency graph."""
-        errors = []
-        steps = payload.get('steps') if isinstance(payload, dict) else None
-        if not isinstance(steps, list) or not steps:
-            return [{'type': 'route', 'status': 'error', 'note': 'plan must contain at least one step'}]
-        try:
-            from plan.validate_tools import _catalog
-            catalog = _catalog()
-            known = {str(name) for row in catalog.get('tools', [])
-                     for name in [row.get('keyword'), *(row.get('mcp_tools') or []), *(row.get('aliases') or [])]
-                     if name}
-        except Exception:
-            known = set()
-        numbers = {row.get('step_number') for row in steps if isinstance(row, dict)}
-        graph = {}
-        for index, step in enumerate(steps, 1):
-            number = step.get('step_number', index)
-            tools = step.get('tools') or []
-            if not str(step.get('description') or step.get('expected_output') or '').strip():
-                errors.append({'type': 'route', 'status': 'error', 'step': number,
-                               'note': 'step needs an analysis purpose'})
-            for tool in tools:
-                if known and str(tool) not in known:
-                    errors.append({'type': 'unknown_tool', 'status': 'error', 'step': number,
-                                   'tool': str(tool), 'note': 'tool is absent from the current tool catalog'})
-            dependencies = step.get('depends_on') or []
-            if len(set(dependencies)) != len(dependencies) or any(dep not in numbers or dep == number for dep in dependencies):
-                errors.append({'type': 'dependency', 'status': 'error', 'step': number,
-                               'note': 'dependencies must reference distinct other existing steps'})
-            graph[number] = dependencies
-        visiting, visited = set(), set()
-        def visit(number):
-            if number in visiting:
-                return True
-            if number in visited:
-                return False
-            visiting.add(number)
-            cyclic = any(visit(dep) for dep in graph.get(number, []))
-            visiting.remove(number)
-            visited.add(number)
-            return cyclic
-        if any(visit(number) for number in graph):
-            errors.append({'type': 'dependency_cycle', 'status': 'error', 'note': 'step dependencies contain a cycle'})
-        return errors
+        from plan.route_validation import validate_route
+        return validate_route(payload).errors
 
     def _repair(self, plan, inputs, *, max_rounds=3, prepare=None, first_errors=None):
         """Ask for a full route rewrite until the lightweight route contract is valid."""
@@ -150,7 +108,7 @@ class PlanningOrchestrator:
             'source_boundaries': p._provenance_snapshot(plan),
             'reference_libraries': p._reference_library_ctx(),
             'knowledge_brief': brief.model_dump(mode='json') if brief is not None else {},
-            'tool_catalog': p._tool_catalog_ctx()}
+            'tool_catalog': p._lightweight_tool_catalog_ctx()}
 
     def revise_plan(self, plan, *, feedback='', failures=None, origin='user'):
         """Rewrite the complete lightweight route and publish it after route checks."""
@@ -161,7 +119,7 @@ class PlanningOrchestrator:
             p._append_provenance(provenance, p._provenance_record(
                 'user_feedback' if origin == 'user' else 'program_validation', feedback,
                 'user' if origin == 'user' else 'program_validation',
-                classify_group_requirement(feedback) if origin == 'user' else ''))
+                ''))
 
         errors = list(failures or [])
         if feedback:
@@ -171,6 +129,8 @@ class PlanningOrchestrator:
         final = self._as_plan_document(raw, goal=plan.goal,
             analysis_context=plan.analysis_context, provenance=provenance,
             group_design_policy=plan.group_design_policy)
+        final.method_trace = plan.method_trace.model_copy(deep=True)
+        final.method_trace.input_provenance = provenance
         errors = self._route_errors(final.model_dump(mode='json'))
         if errors:
             raise ValueError(f'Lightweight route rewrite is invalid: {errors}')
@@ -219,8 +179,6 @@ class PlanningOrchestrator:
         p = self.planner
         p.analysis_context = resolve_analysis_context(getattr(p, '_context_override', None),
             user_text=f'{goal}\n{data_desc if user_description is None else user_description}')
-        if p.analysis_context == 'benchmark_blind' and references:
-            raise RuntimeError('benchmark_blind rejects supplied references')
         p._data_profile = {**(data_profile or {}), 'transform_constraints': explicit_transform_constraints(
             data_desc if user_description is None else user_description, goal)}
         p._source_bindings = type_repair.bind_profile_source(data_path, _profile_artifacts(p._data_profile),
@@ -263,7 +221,7 @@ class PlanningOrchestrator:
         inputs = {'goal': goal, 'user_constraints': user_description or data_desc, 'data_path': data_path, 'data_desc': data_desc,
             'data_profile': p._data_profile, 'data_inspect': data_inspect, 'analysis_context': p.analysis_context,
             'source_boundaries': p._provenance, 'reference_libraries': p._reference_library_ctx(),
-            'knowledge_brief': knowledge.model_dump(mode='json'), 'tool_catalog': p._tool_catalog_ctx()}
+            'knowledge_brief': knowledge.model_dump(mode='json'), 'tool_catalog': p._lightweight_tool_catalog_ctx()}
         raw = self.role_agents['core_planner'].generate(inputs)
         plan = self._as_plan_document(raw, goal=goal, analysis_context=p.analysis_context,
             provenance=p._provenance,
@@ -271,6 +229,7 @@ class PlanningOrchestrator:
                 row.get('group_requirement') == 'merge' for row in p._provenance) else 'preserve_input')
         plan.method_trace.applied_skill = knowledge.primary_skill
         plan.method_trace.applied_skills = skills
+        plan.method_trace.planning_warnings = list(getattr(self.role_agents['knowledge'], 'planning_warnings', []))
         route_errors = self._route_errors(plan.model_dump(mode='json'))
         limit = max(0, int(max_rounds))
         for attempt in range(limit):
@@ -278,13 +237,46 @@ class PlanningOrchestrator:
                 break
             raw = self.role_agents['core_planner'].revise({**inputs,
                 'current_plan': plan.model_dump(mode='json'), 'validation_errors': route_errors})
+            trace = plan.method_trace.model_copy(deep=True)
             plan = self._as_plan_document(raw, goal=goal, analysis_context=p.analysis_context,
                 provenance=p._provenance, group_design_policy=plan.group_design_policy)
+            plan.method_trace = trace
             route_errors = self._route_errors(plan.model_dump(mode='json'))
         if route_errors:
             raise RuntimeError(f'Initial route remained invalid after {limit} repair rounds: {route_errors}')
+        from plan.route_validation import validate_route
+        plan.method_trace.planning_warnings.extend(validate_route(plan.model_dump(mode='json'),
+                                                                  data_profile=p._data_profile).warnings)
         self.citations()
         return plan, []
 
     def run_replan(self, original_plan, scientific_diagnostic, **kwargs):
-        return self.planner._replan_from_diagnostics(original_plan, scientific_diagnostic, **kwargs)
+        original = original_plan if isinstance(original_plan, PlanDocument) else PlanDocument.model_validate(original_plan)
+        completed = kwargs.get('completed_steps', kwargs.get('executed', [])) or []
+        completed = [step for item in completed for step in item.get('steps', [item])]
+        inputs = self.plan_inputs(original)
+        raw = self.role_agents['core_planner'].replan({**inputs,
+            'current_plan': original.model_dump(mode='json'), 'completed_steps': completed,
+            'scientific_diagnostic': scientific_diagnostic})
+        candidate = dict(raw)
+        for field in ('execution_strategy', 'exploration_phase', 'replanning_budget', 'group_design_policy'):
+            candidate.setdefault(field, getattr(original, field))
+        candidate.setdefault('method_trace', original.method_trace.model_dump(mode='json'))
+        candidate = PlanDocument.model_validate(candidate).model_dump(mode='json')
+        previous = {step.step_number: step.model_dump(mode='json') for step in original.steps}
+        completed_numbers = {step.get('step_number') for step in completed}
+        identity_fields = ('description', 'tools', 'depends_on', 'phase', 'mode',
+                           'selected_output_tool', 'supervised_scope')
+        for position, step in enumerate(candidate['steps']):
+            number = step['step_number']
+            before = previous.get(number)
+            if number in completed_numbers and before and all(
+                    step.get(field) == before.get(field) for field in identity_fields):
+                candidate['steps'][position] = deepcopy(before)
+        from plan.validate_tools import validate_route
+        result = validate_route(candidate, original_plan=original.model_dump(mode='json'), completed_steps=completed,
+                                data_profile=kwargs.get('data_profile'))
+        if result.errors:
+            raise ValueError(f'Invalid replanning route: {result.errors}')
+        candidate['plan_version'] = original.plan_version + 1
+        return PlanDocument.model_validate(candidate)

@@ -154,9 +154,17 @@ def append_evidence(run_dir: str | Path, record: dict[str, Any]) -> None:
     if not chunk_id:
         raise ValueError("evidence record requires chunk_id")
     encoded = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    import fcntl
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
     with ledger.open("a+", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        else:
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
         try:
             handle.seek(0)
             for line in handle:
@@ -179,7 +187,11 @@ def append_evidence(run_dir: str | Path, record: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            else:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def read_evidence(run_dir: str | Path) -> list[dict[str, Any]]:

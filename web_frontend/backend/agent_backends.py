@@ -21,8 +21,8 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 
-_VALID_A = frozenset({"local", "massomics"})
-_VALID_B = frozenset({"local", "massomics"})
+_VALID_A = frozenset({"massomics"})
+_VALID_B = frozenset({"massomics"})
 
 
 def _looks_like_massomics_a(root: Path) -> bool:

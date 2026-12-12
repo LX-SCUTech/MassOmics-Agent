@@ -50,8 +50,7 @@ def retrieve_literature(query: str, *, purpose: str = "figure", top_k: int = 3,
         from agent_c.compat.knowledge import read_run_knowledge_context
 
         context = knowledge_context or read_run_knowledge_context(results_dir)
-        policy = ("generic_only" if context.get("analysis_context") == "benchmark_blind"
-                  else context.get("knowledge_policy", "generic_only"))
+        policy = context.get("knowledge_policy", "generic_only")
         path = context["curated_chroma_path"]
         if not path.strip():
             payload.update(status="disabled", reason="not_configured", mode="disabled")

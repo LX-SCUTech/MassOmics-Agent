@@ -709,16 +709,6 @@ class ActAgent:
             data_description=self.data_description,
             data_profile=self.data_profile,
         )
-        if execution.get("tool_selection_version"):
-            from plan.tool_decisions import mark_changed_decisions, decision_errors
-            mark_changed_decisions(payload, execution)
-            if decision_errors(execution):
-                if self.planner is None:
-                    raise ValueError("Preflight changed tool parameters; A decision review is required")
-                reviewed = self.planner.review_tool_decisions(PlanDocument(**execution))
-                execution = json.loads(reviewed.to_json())
-                plan.steps = reviewed.steps
-                plan.method_trace = reviewed.method_trace
         execution_path = run_dir / f"execution_plan_full_v{version}.json"
         _write_json(execution_path, execution)
         _write_json(run_dir / f"plan_transformations_v{version}.json", transformations or [])
@@ -807,22 +797,9 @@ class ActAgent:
                 if os.path.exists(value):
                     return aliases.get(os.path.realpath(value), value)
             return value
-        from plan.tool_decisions import step_fingerprint
-        before = {step.step_number: step_fingerprint(step.model_dump()) for step in revised.steps}
         for step in revised.steps:
             step.input_filename = restore(step.input_filename)
             step.output_filename = restore(step.output_filename)
-            after = step_fingerprint(step.model_dump())
-            for decision in revised.method_trace.tool_decisions:
-                if (decision.get("step_number") == step.step_number
-                        and decision.get("step_fingerprint") == before[step.step_number]
-                        and after != before[step.step_number]):
-                    decision.setdefault("binding_transformations", []).append({
-                        "kind": "manifest_physical_to_logical_alias", "aliases": aliases,
-                        "previous_fingerprint": before[step.step_number]})
-                    decision["step_fingerprint"] = after
-                    if decision.get("reviewed_step_fingerprint") == before[step.step_number]:
-                        decision["reviewed_step_fingerprint"] = after
         for plot in revised.plot_specs:
             plot.source_artifact = restore(plot.source_artifact)
 

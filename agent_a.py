@@ -30,7 +30,10 @@ def _lightweight_plan_payload(plan):
         purpose = step.expected_output or description
         reason = description[len(purpose):].lstrip(" —") if description.startswith(purpose) else ""
         steps.append(LightweightPlanStep(purpose=purpose, reason=reason,
-            tool_candidates=list(step.tools), depends_on=list(step.depends_on)))
+            step_number=step.step_number, phase=step.phase,
+            tool_candidates=list(step.tools), depends_on=list(step.depends_on),
+            mode=step.mode, selected_output_tool=step.selected_output_tool,
+            supervised_scope=step.supervised_scope))
     return LightweightPlan(goal=plan.goal, constraints=list(plan.constraints), steps=steps,
         figure_hints=list(plan.figure_hints))
 
@@ -178,9 +181,6 @@ def main():
     from plan.schema import resolve_analysis_context
     analysis_context = resolve_analysis_context(
         os.environ.get("MOA_ANALYSIS_CONTEXT"), user_text=f"{goal}\n{user_data_desc}")
-    if analysis_context == "benchmark_blind" and refs:
-        print("盲测任务参考字段须留空；日常论文分析请使用expert语境。")
-        return 2
     knowledge_resources = cfg.knowledge_context(analysis_context=analysis_context)
     run_dir = create_run_directory(cfg.MOA_OUTPUTSPACE)
     from plan.knowledge_service import prepare_run_knowledge
@@ -257,6 +257,12 @@ def main():
     except (RuntimeError, ValidationError, APIError) as exc:
         _report_planning_failure("计划复审", exc, planner, phase="review")
         return 2
+    try:
+        initial_plan = _lightweight_plan_payload(final)
+        initial_payload = initial_plan.model_dump(mode="json")
+    except (RuntimeError, ValueError, APIError) as exc:
+        _report_planning_failure("计划定稿", exc, planner, phase="finalization")
+        return 2
     # 记录会话(短期+长期偏好)
     mem.record_session(
         goal=goal,
@@ -273,11 +279,10 @@ def main():
     with open(run_dir / "reference_processing_audit.json", "w", encoding="utf-8") as reference_file:
         json.dump(getattr(planner, "_reference_audit", []), reference_file, ensure_ascii=False, indent=2)
     path = str(run_dir / "plan_initial.json")
-    initial_plan = _lightweight_plan_payload(final)
     with open(path, "w", encoding="utf-8") as plan_file:
-        json.dump(initial_plan.model_dump(mode="json"), plan_file, ensure_ascii=False, indent=2)
+        json.dump(initial_payload, plan_file, ensure_ascii=False, indent=2)
     from agent_b.plan_facts import initialize_final_plan
-    initialize_final_plan(run_dir, initial_plan.model_dump(mode="json"))
+    initialize_final_plan(run_dir, initial_payload)
     with open(run_dir / "plan_initial.md", "w", encoding="utf-8") as plan_file:
         plan_file.write(f"# {initial_plan.goal}\n\n")
         if initial_plan.constraints:

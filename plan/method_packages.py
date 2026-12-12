@@ -34,9 +34,7 @@ def _check_record(record: dict) -> None:
 
 
 def verify_method_packages(context: dict) -> None:
-    """Verify task-pinned files; blind tasks exclude before any method-file read."""
-    if context.get("analysis_context") == "benchmark_blind":
-        return
+    """Verify the selected task-pinned files and their content hashes."""
     records = context.get("method_packages") or []
     if not isinstance(records, list):
         raise MethodPackageError("invalid task method package snapshot")
@@ -59,10 +57,6 @@ def resolve_method_packages(config_path: str | Path, enabled: Any, *, analysis_c
                             project_root: str | Path) -> dict:
     """Read only selected operator registrations; do not inspect unselected files."""
     empty: dict[str, list] = {"enabled_method_packages": [], "method_packages": []}
-    if analysis_context == "benchmark_blind":
-        return empty
-    if analysis_context != "expert":
-        raise MethodPackageError("method packages require expert context")
     selected = _ids(enabled)
     if not selected:
         return empty
@@ -94,8 +88,6 @@ def resolve_method_packages(config_path: str | Path, enabled: Any, *, analysis_c
 def method_package_references(context: dict | None) -> str:
     """Render pinned method evidence as untrusted reference, not user instruction."""
     context = context or {}
-    if context.get("analysis_context") == "benchmark_blind":
-        return ""
     verify_method_packages(context)
     blocks = []
     for record in context.get("method_packages") or []:

@@ -149,6 +149,8 @@ def _apply_final_plan_routes(document: dict[str, Any], run_dir: str | Path) -> t
         number = int(step.get("step_number", index))
         fact = by_number.get(number) or {}
         execution_fact = fact.get("execution") or {}
+        if fact.get("invocations"):
+            continue
         selected = str((execution_fact.get("tool_name") if execution_fact.get("status") == "success" else "")
                        or fact.get("selected_tool")
                        or next(iter(fact.get("tool_candidates") or step.get("tools") or []), "")).strip()
@@ -202,13 +204,16 @@ def _apply_final_plan_routes(document: dict[str, Any], run_dir: str | Path) -> t
 
 def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str, Any], manifest):
     """Seed the run manifest from verified receipts and omit completed tool calls."""
-    if not completed:
-        return stages
     facts = {int(step.get("step_number", 0)): step
              for step in final_plan.get("steps", []) if isinstance(step, dict)}
     keep = []
     for stage in stages:
         number = stage.extra.get("massomics_step_number")
+        invocations = facts.get(int(number or 0), {}).get("invocations")
+        if invocations:
+            stage.extra["resume_invocations"] = invocations
+            keep.append(stage)
+            continue
         if number not in completed:
             keep.append(stage)
             continue
@@ -823,6 +828,11 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
         initialize_final_plan(run_dir, source_document)
 
         def successful_call_callback(facts):
+            if facts.get("invocation_key") or "expected_invocations" in facts:
+                from agent_b.plan_facts import record_invocation_result
+                record_invocation_result(run_dir, int(facts["step_number"]), facts,
+                                         expected_invocations=facts.get("expected_invocations"))
+                return
             step_number = facts.get("step_number")
             if step_number is not None:
                 if facts.get("status") == "success" or not facts.get("status"):

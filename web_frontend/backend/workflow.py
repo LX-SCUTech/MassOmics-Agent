@@ -135,11 +135,15 @@ def session_has_result_figures(project_root: Path, storage_slug: str) -> bool:
 
 def session_has_locked_plan(project_root: Path, storage_slug: str) -> bool:
     """是否已有可执行的锁定计划（analysis_plan.json executable_tasks）。"""
-    from web_frontend.backend.agent_a.plan_document import load_executable_tasks
+    from web_frontend.backend.plan_lock import validate_plan_lock
     from web_frontend.backend.session_storage import session_work_dir
 
     output_root = session_work_dir(project_root, storage_slug)
-    return bool(load_executable_tasks(output_root))
+    try:
+        validate_plan_lock(output_root)
+        return True
+    except ValueError:
+        return False
 
 
 def maybe_advance_workflow_for_outputs(

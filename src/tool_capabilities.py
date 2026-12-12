@@ -272,6 +272,9 @@ def capability_contract(mcp_tool: str, parameters: dict | None = None) -> dict:
     from src.tool_catalog import CATALOG_ENTRIES, resolve_dispatch_route
 
     entry = next((entry for entry in CATALOG_ENTRIES if mcp_tool in entry["mcp_tools"]), None)
+    if mcp_tool in {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}:
+        return {**deepcopy(_SIMCA), "model_type": "plsda" if mcp_tool.endswith("pls_da") and not mcp_tool.endswith("opls_da") else "oplsda",
+                "model_scope": "all_groups" if mcp_tool == "statistics_supervised_pls_da" else "two_groups"}
     if entry and entry.get("dispatch"):
         route = resolve_dispatch_route(entry, parameters, strict=False)
         if route is None:

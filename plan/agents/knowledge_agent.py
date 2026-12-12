@@ -143,7 +143,7 @@ class KnowledgeAgent(BasePlanningAgent):
         if self.ledger.run_dir:
             from plan.knowledge_service import append_skill_evidence
             index_path = self.ledger.run_dir / 'knowledge_index.json'
-            index = json.loads(index_path.read_text(encoding='utf-8'))
+            index = json.loads(index_path.read_text(encoding='utf-8')) if index_path.exists() else {}
             row = next((item for item in index.get('skills', []) if item.get('name') == name), {})
             append_skill_evidence(self.ledger.run_dir, row, text, purpose='workflow_reference')
         self.verified_skills[name] = text
@@ -161,14 +161,7 @@ class KnowledgeAgent(BasePlanningAgent):
 
     def run(self, inputs, *, direct=False):
         inputs = dict(inputs)
-        if inputs.get('analysis_context') == 'benchmark_blind' and inputs.get('references'):
-            raise RuntimeError('benchmark_blind rejects supplied reference material')
-        from plan.skill_loader import workflow_reference_skills
-        skill_root = getattr(getattr(self.kb, '_redis', None), 'root', None)
-        inputs['skill_candidates'] = (workflow_reference_skills(
-            skill_root, knowledge_policy=self.kb.knowledge_policy(),
-            source_review_manifest=getattr(self.kb, 'source_review_manifest', None))
-            if skill_root else list(self.kb.available_skills()))
+        inputs['skill_candidates'] = list(self.kb.available_skills())
         response = self.ledger.retrieve(RetrievalRequest(purpose='workflow', query=inputs.get('goal', ''),
                                                         knowledge_policy=self.kb.knowledge_policy()))
         inputs['retrieval_results'] = [{'chunk_id': row.chunk_id, 'citation': citation(row), 'text': row.text}
@@ -179,6 +172,10 @@ class KnowledgeAgent(BasePlanningAgent):
                        + '\nIf dedicated reference figure extraction has not run yet, '
                          'reference_figure_requirements may be [].')
         admitted = set(inputs['skill_candidates'])
+        self.planning_warnings = []
+        if not admitted and not inputs['retrieval_results'] and not inputs.get('references'):
+            self.planning_warnings.append({'type': 'knowledge_degraded', 'note': 'No admitted knowledge sources available'})
+            return KnowledgeBrief()
 
         def validate_action(action):
             name = action.get('action', 'finalize' if direct else '')

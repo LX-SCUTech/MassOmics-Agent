@@ -56,8 +56,6 @@ def resolve_mode(results_dir: str | Path, mode: str | None = None) -> str:
         policy = json.loads((Path(results_dir) / "knowledge_policy.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         policy = {}
-    if isinstance(policy, dict) and policy.get("analysis_context") == "benchmark_blind":
-        return "generic_only"
     return chosen
 
 

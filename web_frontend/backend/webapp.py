@@ -1764,8 +1764,8 @@ def _analysis_metadata_state(session_id: str, user_message: str) -> dict | None:
 def _check_plan_metadata(session_id: str, state: dict | None) -> None:
     from web_frontend.backend.agent_backends import agent_b_backend
     if agent_b_backend() == "massomics":
-        from web_frontend.backend.legacy_plan_bridge import resolve_reviewed_plan
-        resolve_reviewed_plan(_session_metadata_paths(session_id)["outputspace"])
+        from web_frontend.backend.plan_lock import validate_plan_lock
+        validate_plan_lock(_session_metadata_paths(session_id)["outputspace"], require_confirmed=False)
     if state is None:
         return
     path = Path(_session_metadata_paths(session_id)["outputspace"]) / "analysis_plan.json"
@@ -2368,6 +2368,8 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
                              "workflow_status": "WAITING_INPUT"})
             return
         if action == "plan":
+            from web_frontend.backend.plan_lock import revoke_plan_confirmation
+            revoke_plan_confirmation(_session_metadata_paths(req.session_id)["outputspace"])
             db_set_workflow(req.session_id, PLANNING, bump_plan=True)
             yield _sse_pack({"workflow_status": PLANNING})
             async for pack in _stream_agent_sse_async(
@@ -2376,6 +2378,10 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
             ):
                 yield pack
         elif action == "execute":
+            from web_frontend.backend.plan_lock import confirm_plan, validate_plan_lock
+            output_root = _session_metadata_paths(req.session_id)["outputspace"]
+            confirm_plan(output_root)
+            validate_plan_lock(output_root)
             db_set_workflow(req.session_id, EXECUTING, lock_plan=True)
             yield _sse_pack({"workflow_status": EXECUTING})
             async for pack in _stream_agent_sse_async(
@@ -2584,8 +2590,8 @@ async def _stream_agent_sse_async(
             if event.get("plan_ready"):
                 from web_frontend.backend.agent_backends import agent_b_backend
                 if agent_b_backend() == "massomics":
-                    from web_frontend.backend.legacy_plan_bridge import resolve_reviewed_plan
-                    resolve_reviewed_plan(_session_metadata_paths(req.session_id)["outputspace"])
+                    from web_frontend.backend.plan_lock import validate_plan_lock
+                    validate_plan_lock(_session_metadata_paths(req.session_id)["outputspace"], require_confirmed=False)
                 if input_signature:
                     plan_path = Path(_session_metadata_paths(req.session_id)["outputspace"]) / "analysis_plan.json"
                     document = json.loads(plan_path.read_text(encoding="utf-8"))

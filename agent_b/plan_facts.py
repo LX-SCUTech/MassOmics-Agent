@@ -20,8 +20,39 @@ def _public_parameters(parameters: dict[str, Any] | None) -> dict[str, Any]:
 
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with temporary.open("w", encoding="utf-8") as handle:
+        handle.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(temporary, path)
+
+
+def record_invocation_result(run_dir, step_number, facts, *, expected_invocations=None):
+    path = Path(run_dir) / "plan_final.json"
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    step = next(item for item in plan["steps"] if item["step_number"] == step_number)
+    if expected_invocations is not None:
+        step["expected_invocations"] = list(dict.fromkeys(expected_invocations))
+    if facts.get("invocation_key"):
+        receipt = dict(facts)
+        receipt["effective_parameters"] = _public_parameters(facts.get("effective_parameters"))
+        step.setdefault("invocations", {})[facts["invocation_key"]] = receipt
+    invocations = step.get("invocations", {})
+    expected = step.get("expected_invocations", [])
+    statuses = [invocations.get(key, {}).get("status") for key in expected]
+    status = "success" if expected and all(status == "success" for status in statuses) else "in_progress"
+    if any(status in {"failed", "scientific_infeasible"} for status in statuses):
+        status = "partial_failed"
+    step.setdefault("execution", {})["status"] = status
+    step["execution"]["output_paths"] = list(dict.fromkeys(
+        str(path) for key in expected for path in invocations.get(key, {}).get("output_paths", [])))
+    step["execution"]["invocations"] = [invocations[key] for key in expected if key in invocations]
+    _atomic_json(path, plan)
+    return plan
+
+
+def finalize_step_status(run_dir, step_number):
+    return record_invocation_result(run_dir, step_number, {})
 
 
 def initialize_final_plan(run_dir: str | Path, initial_plan: dict[str, Any]) -> Path:
@@ -32,9 +63,10 @@ def initialize_final_plan(run_dir: str | Path, initial_plan: dict[str, Any]) -> 
     existing_numbers = {int(step["step_number"]) for step in (existing or {}).get("steps", [])}
     steps = []
     for number, item in enumerate(initial_plan.get("steps") or [], 1):
-        if int(item.get("step_number", number)) in existing_numbers:
+        step_number = item.get("step_number") or number
+        if int(step_number) in existing_numbers:
             continue
-        steps.append({"step_number": item.get("step_number", number),
+        steps.append({"step_number": step_number,
                       "purpose": item.get("purpose") or item.get("expected_output") or item.get("description", ""),
                       "reason": item.get("reason", ""),
                       "tool_candidates": list(item.get("tool_candidates") or item.get("tools") or []),

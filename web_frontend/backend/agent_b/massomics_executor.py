@@ -21,7 +21,6 @@ from web_frontend.backend.agent_backends import (
     massomics_b_root,
     massomics_root,
 )
-from web_frontend.backend.agent_b.plan_locate import find_massomics_plan_json
 from web_frontend.backend.agent_jobs import (
     is_cancelled,
     kill_process_group,
@@ -89,16 +88,6 @@ def _record_knowledge_policy(outputspace: Path, policy: str) -> Path:
             raise ValueError("unreadable task knowledge policy") from exc
         if not isinstance(recorded, dict) or recorded.get("knowledge_policy") not in {"generic_only", "legacy"}:
             raise ValueError("invalid task knowledge policy")
-        if recorded.get("analysis_context") == "benchmark_blind" and recorded["knowledge_policy"] != "generic_only":
-            recorded.update(knowledge_policy="generic_only", memory_isolated=True)
-            try:
-                path.write_text(json.dumps(recorded, ensure_ascii=False, indent=2), encoding="utf-8")
-            except OSError as exc:
-                raise RuntimeError(json.dumps({
-                    "code": "knowledge_policy_write_failed", "path": str(path),
-                    "error_type": type(exc).__name__, "message": str(exc),
-                    "knowledge_policy": "generic_only",
-                }, ensure_ascii=False)) from exc
         return path
     try:
         path.write_text(
@@ -148,17 +137,13 @@ async def stream_massomics_b_execution(
     outputspace = Path(paths["outputspace"])
     upload = Path(paths.get("upload") or paths.get("inputspace") or "")
     resolved_plan = Path(plan_path).expanduser().resolve() if plan_path else None
-    if resolved_plan is not None and not resolved_plan.is_file():
-        yield {"error": f"指定的计划不存在: {resolved_plan}"}
-        return
-    plan_path = resolved_plan or find_massomics_plan_json(outputspace, upload)
-    if plan_path is None:
-        yield {
-            "error": (
-                "未找到 Agent A 产出的 MassOmics 计划（plan_*.json）。"
-                "请先完成规划并确认计划后再执行。"
-            )
-        }
+    from web_frontend.backend.plan_lock import validate_plan_lock
+    try:
+        plan_path, _confirmed_document = validate_plan_lock(outputspace)
+        if resolved_plan is not None and resolved_plan != plan_path:
+            raise ValueError("执行路径与用户确认的计划不一致，请重新确认")
+    except ValueError as error:
+        yield {"error": str(error)}
         return
 
     receipt_path = outputspace / "agent_b_receipt.json"

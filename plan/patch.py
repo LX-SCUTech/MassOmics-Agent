@@ -37,7 +37,7 @@ class PatchApplyError(ValueError):
         super().__init__((f"operation {operation_index}: " if operation_index is not None else "") + message)
 
 
-_STEP_FIELDS = {"description", "stage", "phase", "input_filename", "output_filename", "tools",
+_STEP_FIELDS = {"description", "stage", "module", "depends_on", "supervised_scope", "phase", "input_filename", "output_filename", "tools",
                 "expected_output", "mode", "selected_output_tool", "trial", "quality_check",
                 "applicability", "assumptions"}
 _PLAN_FIELDS = {"risks", "assumptions", "references", "method_trace.method_requirements",
@@ -221,6 +221,15 @@ def apply_plan_patch(current_plan, patch, *, completed_keys=(), replanning=False
             if names(step.get("input_filename")) & removed_outputs:
                 raise ValueError(f"patch leaves downstream input dangling at step {step['step_number']}")
         if candidate.get("execution_strategy") == "staged_autonomous_replanning" and not replanning:
+            closed_phases = set()
+            previous_phase = None
+            for step in candidate.get("steps", []):
+                phase = step.get("phase", "")
+                if phase != previous_phase:
+                    if phase in closed_phases:
+                        raise ValueError("patch must retain contiguous execution phases")
+                    closed_phases.add(previous_phase)
+                    previous_phase = phase
             first_phase = next((step.get("phase") for step in candidate.get("steps", [])), "")
             if first_phase and candidate.get("exploration_phase") != first_phase:
                 old_phase = candidate.get("exploration_phase")
@@ -283,6 +292,8 @@ def renumber_steps(plan, *, completed_keys=(), preserve_completed=False):
             next_number += 1
         step["step_number"] = new
         mapping[old] = new
+    for step in steps:
+        step["depends_on"] = [mapping[number] for number in step.get("depends_on", [])]
     for field in ("tool_decisions", "method_requirements"):
         for decision in (doc.get("method_trace") or {}).get(field) or []:
             if decision.get("step_number") in mapping:

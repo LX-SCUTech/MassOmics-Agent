@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 from web_frontend.backend.agent_backends import massomics_available, massomics_root
-from web_frontend.backend.agent_a.massomics_tool_map import plan_document_to_tasks
 
 DEFAULT_KNOWLEDGE_POLICY = "generic_only"
 KNOWLEDGE_POLICY_ENV = "MOA_KNOWLEDGE_POLICY"
@@ -81,8 +80,8 @@ def coerce_plan_document(raw: dict[str, Any]) -> dict[str, Any]:
                 **step,
                 "step_number": int(step.get("step_number") or index + 1),
                 "description": _join_str(step.get("description") or step.get("task")),
-                "input_filename": _join_str(step.get("input_filename")),
-                "output_filename": _join_str(step.get("output_filename")),
+                "input_filename": step.get("input_filename") or "",
+                "output_filename": step.get("output_filename") or "",
                 "expected_output": _join_str(step.get("expected_output")),
                 "tools": [str(item).strip() for item in tools if str(item).strip()],
             }
@@ -107,8 +106,6 @@ def _load_knowledge_base(root: Path, *, knowledge_policy: str | None = None,
     policy = (web_knowledge_policy() if knowledge_policy is None
               else normalize_knowledge_policy(knowledge_policy))
     context = dict(knowledge_context) if knowledge_context is not None else cfg.knowledge_context(policy, analysis_context=analysis_context)
-    if analysis_context == "benchmark_blind":
-        context.update(analysis_context=analysis_context, knowledge_policy="generic_only")
     policy = context["knowledge_policy"]
     kb_json = Path(cfg.KB_PATH)
     if not kb_json.is_file():
@@ -298,7 +295,7 @@ def run_massomics_planning(
     from plan.schema import resolve_analysis_context
     analysis_context = resolve_analysis_context(
         os.environ.get("MOA_ANALYSIS_CONTEXT"), user_text=f"{goal}\n{user_message}")
-    knowledge_policy = "generic_only" if analysis_context == "benchmark_blind" else web_knowledge_policy()
+    knowledge_policy = web_knowledge_policy()
     kb = _load_knowledge_base(root, knowledge_policy=knowledge_policy, analysis_context=analysis_context)
     memory = _load_memory(knowledge_policy)
     upload = paths.get("upload") or paths.get("inputspace") or "."
@@ -339,13 +336,12 @@ def run_massomics_planning(
             data_inspect=inspect_txt, data_profile=data_profile,
             user_description=user_text,
         )
-        doc = planner.reground(doc, goal_text, description, data_profile)
         plan_dict = json.loads(doc.to_json())
     except (RuntimeError, ValueError) as exc:
         raise MassOmicsPlannerError(f"MassOmics 规划或契约校验失败: {exc}") from exc
 
-    registered = set(registered_tools)
-    tasks = plan_document_to_tasks(plan_dict, paths=paths, registered=registered)
+    tasks = [str(step.get("description") or step.get("purpose") or "Analysis step")
+             for step in plan_dict.get("steps", [])]
 
     knowledge_audit = _knowledge_audit_snapshot(kb)
     kb.knowledge_context = {**dict(getattr(kb, "knowledge_context", {}) or {}), **knowledge_audit}
@@ -386,10 +382,7 @@ def build_massomics_planner(
     _ensure_massomics_path(root)
     from plan.schema import resolve_analysis_context
     analysis_context = resolve_analysis_context(analysis_context or os.environ.get("MOA_ANALYSIS_CONTEXT"))
-    if knowledge_context is not None and knowledge_context.get("analysis_context") == "benchmark_blind":
-        analysis_context = "benchmark_blind"
-    policy = ("generic_only" if analysis_context == "benchmark_blind" else
-              knowledge_context["knowledge_policy"] if knowledge_context is not None else web_knowledge_policy())
+    policy = knowledge_context["knowledge_policy"] if knowledge_context is not None else web_knowledge_policy()
     kb = _load_knowledge_base(root, knowledge_policy=policy, analysis_context=analysis_context,
                               knowledge_context=knowledge_context)
     memory = _load_memory(policy)
@@ -438,9 +431,6 @@ def run_staged_massomics_plan(
     if not (record_root / "knowledge_policy.json").is_file():
         record_root = Path(plan_path).parent
     task_context = cfg.read_run_knowledge_context(record_root)
-    if plan.analysis_context == "benchmark_blind" or task_context.get("analysis_context") == "benchmark_blind":
-        plan.analysis_context = "benchmark_blind"
-        task_context.update(analysis_context="benchmark_blind", knowledge_policy="generic_only")
     planner, _kb, memory, policy, _root = build_massomics_planner(
         llm_client=llm_client, temperature=temperature, project_root=project_root,
         analysis_context=plan.analysis_context, knowledge_context=task_context,
@@ -532,7 +522,7 @@ def save_massomics_plan_files(
 ) -> tuple[Path, Path]:
     """写入 plan_<timestamp>.json/.md 到 outputspace，并记录知识策略供 C 读取。"""
     output_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     json_path = output_dir / f"plan_{ts}.json"
     md_path = output_dir / f"plan_{ts}.md"
 
@@ -542,6 +532,8 @@ def save_massomics_plan_files(
     doc = PlanDocument(**plan_doc)
     json_path.write_text(doc.to_json(), encoding="utf-8")
     md_path.write_text(doc.to_markdown(), encoding="utf-8")
+    from web_frontend.backend.plan_lock import register_plan_candidate
+    register_plan_candidate(output_dir, json_path)
     save_knowledge_policy(output_dir, knowledge_policy=knowledge_policy,
                           memory_isolated=memory_isolated,
                           knowledge_context=knowledge_context,
@@ -562,7 +554,9 @@ def write_web_analysis_plan_from_massomics(
     from web_frontend.backend.agent_a.plan_document import write_analysis_plan
 
     objective = str(plan_doc.get("goal") or "").strip()
-    return write_analysis_plan(
+    lock_path = output_dir / "analysis_plan.json"
+    lock = json.loads(lock_path.read_text(encoding="utf-8")) if lock_path.exists() else {}
+    result = write_analysis_plan(
         output_dir,
         objective=objective,
         data_understanding=data_understanding,
@@ -570,6 +564,11 @@ def write_web_analysis_plan_from_massomics(
         user_message=user_message or objective,
         project_root=project_root,
     )
+    for field in ("locked_plan_file", "locked_plan_version", "plan_sha256", "confirmed"):
+        if field in lock:
+            result[field] = lock[field]
+    lock_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
 
 
 __all__ = [

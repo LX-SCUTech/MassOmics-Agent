@@ -1029,6 +1029,9 @@ def prepare_execution_plan(
         raise ValueError("plan has no executable steps")
 
     catalog = _load_catalog(catalog_path)
+    from plan.type_repair import enable_required_conditional_outputs
+
+    conditional_changes = enable_required_conditional_outputs(steps)
     _validate_steps(steps, catalog)
     # Metadata role contracts are useful diagnostics, but missing or evolving
     # columns must be observable by B at the actual tool boundary so it can
@@ -1050,7 +1053,7 @@ def prepare_execution_plan(
     # tools, incomplete parameters, and inputs produced by a previous step.
     # B observes the live signature/data at execution time and can retry or
     # switch tools. Helpers remain available for direct compatibility callers.
-    changes = list(deferred_preflight_issues)
+    changes = [*deferred_preflight_issues, *conditional_changes]
     for step in steps:
         tools = step.get("tools") or []
         if not isinstance(tools, list):

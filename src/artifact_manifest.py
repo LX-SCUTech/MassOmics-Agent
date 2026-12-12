@@ -166,6 +166,22 @@ class ArtifactManifest:
 
     def __init__(self) -> None:
         self._records: dict[str, ArtifactRecord] = {}
+        self._step_models: dict[int, list[dict[str, Any]]] = {}
+        self._model_aliases: dict[str, int] = {}
+
+    def register_step_model(self, number, model, *, aliases=()):
+        models = self._step_models.setdefault(number, [])
+        if not any(item["invocation_key"] == model["invocation_key"] for item in models):
+            models.append(dict(model))
+        for alias in aliases:
+            self._model_aliases[alias] = number
+
+    def select_step_model(self, number, *, contrast_id, groups):
+        matches = [model for model in self._step_models.get(number, [])
+                   if model["contrast_id"] == contrast_id and model["groups"] == list(groups)]
+        if len(matches) != 1:
+            raise ValueError("VIP evidence requires exactly one matching supervised model")
+        return matches[0]["output_dir"]
 
     def publish(
         self,
@@ -299,6 +315,12 @@ class ArtifactManifest:
     def resolve_parameters(self, parameters: dict[str, Any]) -> dict[str, Any]:
         def resolve_value(value, parameter):
             if isinstance(value, str) and value.startswith(ARTIFACT_URI_PREFIX):
+                logical = value[len(ARTIFACT_URI_PREFIX):]
+                if parameter == "vip_input_dir" and logical in self._model_aliases:
+                    inner = parameters.get("parameters") or parameters
+                    return self.select_step_model(self._model_aliases[logical],
+                        contrast_id=parameters.get("contrast_id", inner.get("contrast_id", "")),
+                        groups=inner.get("comparison_groups", []))
                 return self.resolve(value, parameter)
             if isinstance(value, dict):
                 return {key: resolve_value(item, key) for key, item in value.items()}
@@ -341,7 +363,7 @@ class ArtifactManifest:
         record = self._records.get(logical) if logical else None
         if record is None:
             for candidate in self._records.values():
-                if value == candidate.logical_name or value in candidate.files:
+                if value in {candidate.logical_name, candidate.output_dir} or value in candidate.files:
                     record = candidate
                     break
         if record is None:
@@ -395,6 +417,8 @@ class ArtifactManifest:
         }
         if has_views:
             payload["feature_views"] = views
+        if self._step_models:
+            payload["step_models"] = {str(number): models for number, models in self._step_models.items()}
         return compact_manifest_payload(payload, root) if compact and root else payload
 
     @staticmethod

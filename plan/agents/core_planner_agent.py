@@ -58,9 +58,20 @@ class CorePlannerAgent(BasePlanningAgent):
         for number, step in enumerate(route.steps, 1):
             tools = list(dict.fromkeys(str(name).strip() for name in step.tool_candidates if str(name).strip()))
             from plan.skill_loader import tool_stage
-            steps.append({'step_number': number,
+            from src.tool_catalog import CATALOG_ENTRIES
+            resolved = []
+            for tool in tools:
+                entry = next((entry for entry in CATALOG_ENTRIES
+                              if tool in [entry["keyword"], *entry.get("aliases", []), *entry.get("mcp_tools", [])]), None)
+                resolved.append(entry["mcp_tools"][0] if entry else tool)
+            tools = resolved
+            entry = next((entry for entry in CATALOG_ENTRIES if tools and tools[0] in entry.get("mcp_tools", [])), {})
+            steps.append({'step_number': step.step_number or number, 'phase': step.phase,
                 'description': step.purpose + (f" — {step.reason}" if step.reason else ''),
                 'stage': tool_stage(tools[0]) if tools else '',
+                'module': entry.get('module', ''),
+                'mode': step.mode, 'selected_output_tool': step.selected_output_tool,
+                'supervised_scope': step.supervised_scope.model_dump() if step.supervised_scope else None,
                 'expected_output': step.purpose, 'tools': tools, 'depends_on': step.depends_on})
         return {'goal': route.goal, 'constraints': route.constraints, 'steps': steps,
                 'figure_hints': [item.model_dump(mode='json') for item in route.figure_hints]}

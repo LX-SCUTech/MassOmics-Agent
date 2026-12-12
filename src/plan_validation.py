@@ -20,7 +20,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from src.pipeline_template import validate_params_against_template
 from src.output_layout import canonical_output_dir, tool_folder_name
 from src.plan_parser import Stage
 from src.quality_engine import _relocate
@@ -147,33 +146,13 @@ def validate_stage(
             warnings=[f"FR-2.1: 工具 '{tool_name}' 不在注册表", *warnings],
         )
 
-    # Reviewed plans own their scientific parameters. Template ranges are
-    # recommendations, not the executable MCP contract, and must not rewrite
-    # a choice already approved by A. Legacy unreviewed stages retain FR-2.2.
-    reviewed = stage.extra.get("tool_selection_version") == 1
-    if reviewed:
-        from plan.param_domains import check_value_type
+    from plan.param_domains import check_value_type
 
-        for pname, value in corrected.items():
-            schema = (reg[tool_name].get("params") or {}).get(pname)
-            error = check_value_type(schema, value, param=pname)
-            if error:
-                raise ValueError(f"Reviewed tool parameter {tool_name}.{pname}: {error}")
-
-    # — FR-2.2 模板建议（已审阅参数仅提示；旧阶段保留兼容回退） —
-    validation = validate_params_against_template(stage.stage, tool_name, corrected)
-    for v in validation.get("violations", []):
-        pname, suggested = v.get("param"), v.get("suggested")
-        if reviewed:
-            warnings.append(
-                f"FR-2.2: 已审阅参数 {pname}={corrected.get(pname)} 超出模板建议 "
-                f"({v.get('constraint')})；保留已审阅值，实际合法性以MCP/后端契约为准"
-            )
-            continue
-        if pname in corrected and suggested is not None:
-            old = corrected[pname]
-            corrected[pname] = suggested
-            warnings.append(f"FR-2.2: 参数 {pname}={old} 越界 → 回退模板建议值 {suggested}")
+    for parameter, value in corrected.items():
+        schema = (reg[tool_name].get("params") or {}).get(parameter)
+        error = check_value_type(schema, value, param=parameter)
+        if error:
+            raise ValueError(f"Tool parameter {tool_name}.{parameter}: {error}")
 
     # — FR-2.3 依赖文件存在性（缺失按跨阶段锚定重定位，仍缺 → 跳过） —
     for key in _INPUT_PATH_KEYS:

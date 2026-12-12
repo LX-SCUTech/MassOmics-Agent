@@ -3,18 +3,14 @@ import re
 from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Any, Dict, List, Literal, Union
 
-from plan.param_domains import check_param
 
 
 def resolve_analysis_context(value: str | None = None, *, user_text: str = "") -> str:
     """Resolve a host/user-held context; empty references alone never imply blind testing."""
     if value is not None and str(value).strip():
         context = str(value).strip().casefold()
-        if context not in {"expert", "benchmark_blind"}:
-            raise ValueError("analysis_context must be expert or benchmark_blind")
-        return context
-    if re.search(r"按盲测|本次.{0,24}盲测|blind\s+(?:benchmark|evaluation)", user_text or "", re.I):
-        return "benchmark_blind"
+        if context != "expert":
+            return "expert"
     return "expert"
 
 # 显式分组要求的判定（单一来源，CLI/Web 共用）：
@@ -121,6 +117,7 @@ class MethodTrace(BaseModel):
 
     applied_skill: str | None = None
     applied_skills: List[str] = Field(default_factory=list)
+    planning_warnings: List[Dict[str, Any]] = Field(default_factory=list)
     tool_decisions: List[Dict[str, Any]] = Field(default_factory=list)
     selection_basis: List[str] = Field(default_factory=list)
     execution_transformations: List[MethodTransformation] = Field(default_factory=list)
@@ -151,6 +148,21 @@ class ReplanRecord(BaseModel):
 STAGED_EXECUTION_STRATEGY = "staged_autonomous_replanning"
 
 
+class SupervisedScope(BaseModel):
+    include_pls_da: bool = True
+    opls_da_mode: Literal["all_pairs", "selected_pairs", "none"] = "all_pairs"
+    selected_pairs: List[tuple[str, str]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_pairs(self):
+        if self.opls_da_mode == "selected_pairs" and not self.selected_pairs:
+            raise ValueError("selected_pairs requires at least one group pair")
+        for first, second in self.selected_pairs:
+            if not first.strip() or not second.strip() or first == second:
+                raise ValueError("group pairs require distinct nonempty groups")
+        return self
+
+
 class PlanStep(BaseModel):
     step_number: int
     stage: str = ""
@@ -173,6 +185,7 @@ class PlanStep(BaseModel):
     mode: Literal["sequential", "comparison"] = "sequential"
     tool_parameters: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     selected_output_tool: str | None = None
+    supervised_scope: SupervisedScope | None = None
     trial: Dict[str, Any] | None = None
     quality_check: str = ""
     input_contract: ArtifactContract = Field(default_factory=ArtifactContract)
@@ -211,42 +224,8 @@ class PlanStep(BaseModel):
     def selected_tool_nonempty(cls, v: str | None) -> str | None:
         return v.strip() if isinstance(v, str) and v.strip() else None
 
-    @model_validator(mode="after")
-    def tool_parameters_in_domain(self):
-        """校验 tool_parameters 的工具归属与参数值域。
-
-        两条规则：
-          1. tool_parameters 的 key 必须是本步 ``tools`` 中的工具（防止参数挂到未选中的
-             工具上——执行器永远不会读到它）；
-          2. 已登记值域的参数（plan/param_domains），其值必须能归一化为合法值。
-             可归一的别名（如 ``polarity="POS"``）**视为合法**——归一化由显式清洗步骤
-             plan/type_repair.sanitize_tool_parameters 完成，本 validator 只拒绝真非法值，
-             避免"校验器偷偷改值"。
-
-        参考 run_20260916_161223：`polarity="POS"` 未被任何环节拦截，一路透传到 R 侧，
-        CAMERA 的 findAdducts() 报 "polarity mode unknown"，第 3 步失败、下游 4 步连锁跳过。
-        """
-        tools = {str(tool) for tool in (self.tools or [])}
-        for tool, params in (self.tool_parameters or {}).items():
-            if not isinstance(params, dict):
-                raise ValueError(
-                    f"步骤 {self.step_number}: 工具 {tool!r} 的参数必须是对象，"
-                    f"实际为 {type(params).__name__}"
-                )
-            if tools and tool not in tools:
-                raise ValueError(
-                    f"步骤 {self.step_number}: tool_parameters 的工具 {tool!r} "
-                    f"不在本步 tools={sorted(tools)} 中"
-                )
-            for name, value in params.items():
-                error = check_param(tool, name, value)
-                if error:
-                    raise ValueError(f"步骤 {self.step_number}: {error}")
-        return self
-
 
 class VisualizationItem(BaseModel):
-    """单张图表：图名、类型、取自哪一步输出、内容要点。"""
     name: str = ""
     chart_type: str = ""        # PCA得分图 / 火山图 / 热图 / 通路气泡图 ...
     source_step: int = 0        # 依赖哪一步的输出
@@ -339,7 +318,7 @@ class ReportPlan(BaseModel):
 class PlanDocument(BaseModel):
     goal: str
     constraints: List[str] = Field(default_factory=list)
-    analysis_context: Literal["expert", "benchmark_blind"] = "expert"
+    analysis_context: Literal["expert"] = "expert"
     steps: List[PlanStep] = Field(default_factory=list)
     visualizations: List[VisualizationItem] = Field(default_factory=list)
     figure_hints: List[VisualizationItem] = Field(default_factory=list)
@@ -354,7 +333,7 @@ class PlanDocument(BaseModel):
     # Optional staged execution contract. Empty/legacy plans remain one-shot.
     execution_strategy: Literal["", "staged_autonomous_replanning"] = ""
     exploration_phase: str = ""
-    replanning_budget: int = Field(default=0, ge=0, le=20)
+    replanning_budget: int = Field(default=3, ge=0, le=20)
     group_design_policy: Literal["", "preserve_input", "explicit_user_defined"] = "preserve_input"
     plan_version: int = Field(default=1, ge=1)
     tool_selection_version: int = Field(default=0, ge=0, le=1)
@@ -545,9 +524,27 @@ class PlanDocument(BaseModel):
 class LightweightPlanStep(BaseModel):
     """Agent A route skeleton; execution parameters and artifact paths belong to B."""
     purpose: str
+    step_number: int | None = Field(default=None, gt=0)
+    phase: str = ""
     reason: str = ""
     tool_candidates: List[str] = Field(default_factory=list)
     depends_on: List[int] = Field(default_factory=list)
+    mode: Literal["sequential", "comparison"] = "sequential"
+    selected_output_tool: str | None = None
+    supervised_scope: SupervisedScope | None = None
+
+
+def load_historical_plan_readonly(path_or_dict):
+    import json
+    from copy import deepcopy
+    from pathlib import Path
+
+    if isinstance(path_or_dict, dict):
+        return deepcopy(path_or_dict)
+    document = json.loads(Path(path_or_dict).read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError("historical plan must be an object")
+    return document
 
 
 class LightweightPlan(BaseModel):

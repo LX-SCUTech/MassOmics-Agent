@@ -93,8 +93,6 @@ def knowledge_context(policy: str | None = None, *, analysis_context: str = "exp
 
     policy = normalize_knowledge_policy(
         policy or os.environ.get("MOA_KNOWLEDGE_POLICY") or "generic_only")
-    if analysis_context == "benchmark_blind":
-        policy = "generic_only"
     from plan.method_packages import resolve_method_packages
     enabled = (os.environ.get("MOA_ENABLED_METHOD_PACKAGES", "")
                if enabled_method_packages is None else enabled_method_packages)
@@ -135,11 +133,10 @@ def read_run_knowledge_context(results_dir: str | Path | None = None) -> dict:
                   "index_fingerprint", "review_fingerprint"):
         if field in payload:
             context[field] = payload[field]
-    if context["analysis_context"] != "benchmark_blind":
-        context["enabled_method_packages"] = payload.get("enabled_method_packages") or []
-        context["method_packages"] = payload.get("method_packages") or []
-        from plan.method_packages import verify_method_packages
-        verify_method_packages(context)
+    context["enabled_method_packages"] = payload.get("enabled_method_packages") or []
+    context["method_packages"] = payload.get("method_packages") or []
+    from plan.method_packages import verify_method_packages
+    verify_method_packages(context)
     context["context_status"] = "recorded"
     if payload.get("index_fingerprint") and payload["index_fingerprint"] != _knowledge_file_hash(
             str(Path(context["curated_chroma_path"]) / "index_manifest.json")):
