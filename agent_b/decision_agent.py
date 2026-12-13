@@ -67,7 +67,7 @@ class SingleStepDecisionAgent(BasePlanningAgent):
                                 "attempted_tool_names",
                                 "data_facts", "tool_contract", "tool_manual", "last_result",
                                 "route_context", "repeated_error_hint", "current_parameters",
-                                "data_probe_path", "executor_owned_parameters"})
+                                "data_probe_path", "dependency_sources", "executor_owned_parameters"})
     system_prompt = (
         "Decide one action for the current analysis step using supplied data facts and tool contract. "
         "When switching tools, choose only from alternative_tools and never revisit attempted_tool_names. "
@@ -83,6 +83,8 @@ class SingleStepDecisionAgent(BasePlanningAgent):
         "Match the MCP outer argument shape exactly: when scientific options belong to an outer "
         "parameters object, return StepAction.parameters={parameters:{scientific_option:value}}. "
         "Use the selected producer contract to explicitly decide its required scientific options if absent. "
+        "When dispatch is declared, choose one complete when combination as outer parameters; "
+        "use dependency_sources to pick a compatible route. The executor binds its declared inputs. "
         "inspect_data accepts path/input_dir/metadata_csv; use data_probe_path for the current upstream input."
     )
 

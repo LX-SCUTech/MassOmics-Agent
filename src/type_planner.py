@@ -135,6 +135,8 @@ def _required_input_endpoints(entry: dict[str, Any], registry: dict[str, Any],
     schemas = [registry.get(name) for name in tools]
     for endpoint in entry.get("additional_inputs", []):
         parameter = endpoint["parameter"]
+        if parameter.startswith("parameters.") and parameter not in entry.get("required_parameters", []):
+            continue
         optional = parameter not in entry.get("required_parameters", []) and bool(schemas) and all(
             schema is not None and parameter in schema.get("params", {})
             and isinstance(schema.get("required"), list) and parameter not in schema["required"]

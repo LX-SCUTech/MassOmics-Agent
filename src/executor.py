@@ -365,7 +365,7 @@ def _decision_parameter_error(tool_name: str, overrides: dict[str, Any], base: d
                               registry: dict[str, Any], *, has_binding: bool) -> str | None:
     from plan.param_domains import check_value_type
     from src.module_handoff import MATRIX_DERIVED_PARAMETERS, executor_owned_parameters
-    from src.tool_catalog import CATALOG_ENTRIES, required_producer_parameter_error
+    from src.tool_catalog import CATALOG_ENTRIES, dispatch_selection_error, required_producer_parameter_error
 
     info = registry.get(tool_name) or {}
     entry = next((item for item in CATALOG_ENTRIES if tool_name in item.get("mcp_tools", [])), None)
@@ -373,6 +373,9 @@ def _decision_parameter_error(tool_name: str, overrides: dict[str, Any], base: d
         protected = {name for name in overrides if name in {"input_dir", "output_dir", "metadata_csv"}
                      or name.endswith(("_dir", "_csv", "_file", "_path", "_mgf"))}
     else:
+        route_error = dispatch_selection_error(entry, {**base, **overrides})
+        if route_error:
+            return route_error
         try:
             protected = executor_owned_parameters(entry, info, {**base, **overrides})
         except ValueError as exc:
@@ -411,9 +414,28 @@ def _prepare_attempt_parameters(st: Stage, tool_name: str, raw_parameters: dict[
                                 vs: ValidatedStage, cfg: RunConfig,
                                 registry: dict[str, Any]) -> dict[str, Any]:
     params = dict(raw_parameters)
+    for path, value in st.extra.get("required_output_options", {}).items():
+        outer, separator, field = path.partition(".")
+        if separator:
+            params[outer] = {**(params.get(outer) or {}), field: value}
+        else:
+            params[outer] = value
     if vs.output_dir:
         params["output_dir"] = vs.output_dir
     binding = st.extra.get("module_input_binding")
+    if st.extra.get("pending_dispatch"):
+        from src.module_handoff import bind_dispatch_inputs
+        from src.tool_catalog import CATALOG_ENTRIES, dispatch_selection_error
+
+        entry = next(item for item in CATALOG_ENTRIES if tool_name in item["mcp_tools"])
+        if error := dispatch_selection_error(entry, params):
+            raise _RecoverablePreparationError(error)
+        try:
+            params = bind_dispatch_inputs(entry, params, st.extra.get("dependency_sources", []),
+                                          cfg.artifact_manifest, cfg.metadata_csv_path,
+                                          (registry.get(tool_name) or {}).get("params", {}))
+        except (ValueError, TypeError) as exc:
+            raise _RecoverablePreparationError(str(exc)) from exc
     if cfg.step_decision_callback is not None:
         violation = _decision_parameter_error(tool_name, params, params, registry,
                                               has_binding=bool(binding))
@@ -695,6 +717,7 @@ async def _execute_stage(
                     "expected_output": st.expected_output,
                     "data_probe_path": st.extra.get("data_probe_path", ""),
                     "data_probe_parameter": st.extra.get("data_probe_parameter", ""),
+                    "dependency_sources": list(st.extra.get("dependency_sources") or []),
                     "attempted_tool_names": list(st.extra.get("attempted_tool_names") or []),
                     "resume_error": st.extra.get("resume_error", ""),
                     "attempt": attempts, "last_result": last_qc,
@@ -836,6 +859,7 @@ async def _execute_stage(
                         tool_name=tool_name,
                         output_dir=actual_out or str(vs.output_dir or ""),
                         structured=structured,
+                        parameters=params,
                         # Five-module annotations come from the plan step (adapter
                         # ``Stage.extra``); undeclared steps stay "" (legacy).
                         module=str(st.extra.get("module") or ""),
@@ -1335,6 +1359,8 @@ async def _execute_with(
                                    task=f"Use {replacement} for {stage_name}",
                                    parameters=clean_parameters,
                                    extra={**st.extra, "massomics_tool": replacement,
+                                          "pending_dispatch": bool((replacement_entry or {}).get(
+                                              "dispatch", {}).get("selector_parameters")),
                                           "attempted_tool_names": sorted(attempted_tools),
                                           "resume_error": str(change.get("reason") or ""),
                                           "module_method": bool(replacement_entry and

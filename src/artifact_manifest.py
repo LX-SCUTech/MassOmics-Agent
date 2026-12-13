@@ -141,6 +141,7 @@ class ArtifactRecord:
     contrast_id: str = ""                  # distinguishes multiple comparisons
     attempt_id: str = ""                   # execution attempt; reruns do not overwrite
     preprocessing_leakage: str = ""        # passed through from 02/03
+    artifact_types: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -152,6 +153,8 @@ class ArtifactRecord:
         }
         if self.feature_views:
             payload["feature_views"] = [dict(view) for view in self.feature_views]
+        if self.artifact_types:
+            payload["artifact_types"] = list(self.artifact_types)
         if self.primary_artifact:
             payload["primary_artifact"] = self.primary_artifact
         # Readers use the fields when present and ignore them when absent.
@@ -196,12 +199,20 @@ class ArtifactManifest:
         contrast_id: str = "",
         attempt_id: str = "",
         preprocessing_leakage: str = "",
+        parameters: dict[str, Any] | None = None,
     ) -> None:
         files = self._extract_files(structured, output_dir)
         feature_views = self._extract_feature_views(structured, output_dir)
         declared_primary = (structured.get("primary_artifact")
                             or (structured.get("metrics") or {}).get("primary_artifact"))
         primary = ""
+        from src.tool_catalog import CATALOG_ENTRIES
+        from src.type_planner import output_artifacts
+
+        entry = next((item for item in CATALOG_ENTRIES if tool_name in item["mcp_tools"]), None)
+        artifact_types = output_artifacts(entry, parameters) if entry else set()
+        if "mgf_file" in artifact_types and not any(is_valid_mgf(path) for path in files if path.lower().endswith(".mgf")):
+            artifact_types.remove("mgf_file")
         if declared_primary:
             primary = os.path.abspath(os.path.join(output_dir, str(declared_primary)))
             if primary not in files or not os.path.isfile(primary):
@@ -222,6 +233,7 @@ class ArtifactManifest:
                 contrast_id=str(contrast_id or ""),
                 attempt_id=str(attempt_id or ""),
                 preprocessing_leakage=str(preprocessing_leakage or ""),
+                artifact_types=sorted(artifact_types),
             )
 
     def resolve(self, value: str, parameter: str) -> str:
@@ -373,6 +385,7 @@ class ArtifactManifest:
             "producer_stage": record.producer_stage,
             "tool_name": record.tool_name,
             "output_dir": record.output_dir,
+            "artifact_types": list(record.artifact_types),
             "files": [_file_identity(path) for path in record.files],
         }
 

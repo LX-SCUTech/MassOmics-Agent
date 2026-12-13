@@ -31,8 +31,11 @@ _OUTPUT_PARAMETERS = {
 
 def file_input_parameters(entry: dict, tool_info: dict, parameters: dict | None = None) -> set[str]:
     """Catalog file endpoints plus required path fields; scientific values remain caller-owned."""
+    from src.tool_catalog import resolve_dispatch_route
     from src.type_planner import effective_entry
 
+    if entry.get("dispatch") and resolve_dispatch_route(entry, parameters, strict=False) is None:
+        return set().union(*(file_input_parameters(route, tool_info) for route in entry["dispatch"]["routes"]))
     entry = effective_entry(entry, parameters)
     names = {item["parameter"] for item in entry.get("additional_inputs", [])
              if any(marker in item.get("artifact_type", "")
@@ -45,11 +48,59 @@ def file_input_parameters(entry: dict, tool_info: dict, parameters: dict | None 
 
 def executor_owned_parameters(entry: dict, tool_info: dict, parameters: dict | None = None) -> set[str]:
     """Use one binding policy in semantic compilation, validation and execution adaptation."""
+    from src.tool_catalog import resolve_dispatch_route
     from src.type_planner import effective_entry
 
+    if entry.get("dispatch") and resolve_dispatch_route(entry, parameters, strict=False) is None:
+        return set().union(*(executor_owned_parameters(route, tool_info) for route in entry["dispatch"]["routes"]))
     entry = effective_entry(entry, parameters)
     primary = entry["primary_input"]["parameter"]
     return {"output_dir", "metadata_csv", primary} | file_input_parameters(entry, tool_info, parameters)
+
+
+def bind_dispatch_inputs(entry, params, sources, manifest, metadata_path, schema):
+    from src.massomics_adapter import select_artifact_source
+    from src.type_planner import effective_entry
+
+    selected = effective_entry(entry, params)
+    primary = selected["primary_input"]
+    endpoints = [primary, *selected.get("additional_inputs", [])]
+    output_types = {}
+    for source in sources:
+        record = manifest.identity(source) if manifest and source.startswith(ARTIFACT_URI_PREFIX) else None
+        if record is not None:
+            output_types[source.removeprefix(ARTIFACT_URI_PREFIX)] = set(record.get("artifact_types", []))
+        elif source.startswith(ARTIFACT_URI_PREFIX):
+            raise ValueError(f"逻辑产物尚未生成: {source}")
+    bound = dict(params)
+    remaining = set(sources)
+    for endpoint in endpoints:
+        name = endpoint["parameter"]
+        if name == "metadata_csv":
+            continue
+        required = endpoint is primary or name in selected["required_parameters"]
+        if endpoint is primary and len(sources) == 1 and not sources[0].startswith(ARTIFACT_URI_PREFIX):
+            source = sources[0]
+        else:
+            source = select_artifact_source(endpoint, sources, output_types, required=required)
+        if not source:
+            continue
+        remaining.discard(source)
+        if name.startswith("parameters."):
+            key = name.split(".", 1)[1]
+            nested = dict(bound.get("parameters") or {})
+            if key in nested and nested[key] != source:
+                raise ValueError(f"Cannot override bound input {name}")
+            bound["parameters"] = {**nested, key: source}
+        else:
+            bound[name] = source
+    if remaining:
+        raise ValueError(f"Unbound dispatch inputs: {sorted(remaining)}")
+    if metadata_path and "metadata_csv" in schema:
+        bound["metadata_csv"] = metadata_path
+    if metadata_path and "metadata_csv" in selected.get("resource_parameters", []):
+        bound["parameters"] = {**(bound.get("parameters") or {}), "metadata_csv": metadata_path}
+    return bound
 
 
 def _same_or_set(params: dict, key: str, actual: Any) -> None:

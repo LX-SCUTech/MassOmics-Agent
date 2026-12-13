@@ -187,6 +187,14 @@ def resolve_dispatch_route(entry: dict[str, Any], parameters: dict[str, Any] | N
     return None
 
 
+def dispatch_selection_error(entry, parameters):
+    if (entry.get("dispatch", {}).get("selector_parameters")
+            and resolve_dispatch_route(entry, parameters, strict=False) is None):
+        choices = [route["when"] for route in entry["dispatch"]["routes"]]
+        return f"{entry['keyword']}: explicit supported dispatch selection required; choose one of {choices}"
+    return None
+
+
 @lru_cache(maxsize=None)
 def _producer_signature(module: str, function: str, *, resolve_types: bool = False) -> inspect.Signature:
     # Importing the producer resolves thin aliases; it never runs the analysis.
@@ -237,7 +245,8 @@ def producer_parameter_contracts(entry: dict[str, Any]) -> list[dict[str, Any]]:
         signature, parameters = _producer_parameters(implementation)
         endpoints = [route.get("primary_input", {}), route.get("primary_output", {}),
                      *(route.get("additional_inputs") or [])]
-        reserved = {endpoint.get("parameter") for endpoint in endpoints}
+        reserved = {endpoint["parameter"].removeprefix("parameters.") for endpoint in endpoints
+                    if endpoint.get("parameter")}
         reserved.update(route.get("required_parameters") or [])
         reserved.discard(None)
         fields = {}

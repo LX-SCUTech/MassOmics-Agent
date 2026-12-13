@@ -1234,6 +1234,7 @@
             "primary_input": {
               "parameter": "input_dir",
               "artifact_type": "differential_feature_directory",
+              "alternative_artifact_types": ["mgf_file"],
               "contract_note": "目录内必须同时有 differential_spectra.mgf 和差异特征表 differential_feature_table.csv。"
             },
             "additional_inputs": [],
@@ -1731,7 +1732,9 @@
               ],
               "contract_note": "正式双输入：input_dir为03全量统计，parameters.annotation_candidates_dir为04候选；保留03联合筛选，使用检测到且明确映射的化合物背景。候选需完整结构与真实kegg_id；旧单输入背景仍沿用通路库口径。"
             },
-            "additional_inputs": [],
+            "additional_inputs": [
+              {"parameter": "parameters.annotation_candidates_dir", "artifact_type": "annotated_compound_directory"}
+            ],
             "primary_output": {
               "parameter": "output_dir",
               "artifact_type": "enrichment_result_directory"
@@ -1761,7 +1764,9 @@
               "artifact_type": "statistical_result_directory",
               "contract_note": "完整03统计背景；parameters.annotation_candidates_dir显式绑定04候选。仅以完整InChIKey27和显式本地资源唯一映射KEGG；背景为检测且映射到指定物种快照的化合物。"
             },
-            "additional_inputs": [],
+            "additional_inputs": [
+              {"parameter": "parameters.annotation_candidates_dir", "artifact_type": "annotated_compound_directory"}
+            ],
             "primary_output": {
               "parameter": "output_dir",
               "artifact_type": "pathway_result_directory"

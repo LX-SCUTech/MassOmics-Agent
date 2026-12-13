@@ -11,7 +11,7 @@ from src.plan_parser import Stage
 from src.module_handoff import (
     COLLECTION_INPUTS, MATRIX_DERIVED_PARAMETERS, executor_owned_parameters, file_input_parameters,
 )
-from src.tool_catalog import CATALOG_ENTRIES, get_catalog_entry
+from src.tool_catalog import CATALOG_ENTRIES, dispatch_selection_error, get_catalog_entry
 from src.tool_registry import get_tool_registry
 
 _MODES = {"sequential", "comparison"}
@@ -240,6 +240,13 @@ def _declared_alternatives(raw_step: dict, entry: dict, *, parameters: dict,
         unknown = set(params) - set(registry[mcp].get("params", {}))
         if unknown:
             raise ValueError(f"{context} 包含未知参数: {sorted(unknown)}")
+        if dispatch_selection_error(alternate, params):
+            if executor_owned_parameters(alternate, registry[mcp], params).intersection(params):
+                raise ValueError(f"{context} 不能设置执行器托管参数")
+            if mcp not in candidates and mcp != entry["mcp_tools"][0]:
+                candidates.append(mcp)
+                configured[mcp] = params
+            continue
         try:
             alternate = effective_entry(alternate, params)
         except ValueError as exc:
@@ -434,7 +441,9 @@ def adapt_massomics_plan(
             params = dict(configured)
             from src.type_planner import effective_entry
 
-            entry = effective_entry(entry, params)
+            pending = bool(dispatch_selection_error(entry, params))
+            if not pending:
+                entry = effective_entry(entry, params)
             primary_input = entry["primary_input"]["parameter"]
             required = list(dict.fromkeys([*registry[mcp_tool].get("required", []),
                                            *entry.get("required_parameters", [])]))
@@ -464,7 +473,12 @@ def adapt_massomics_plan(
                 ARTIFACT_URI_PREFIX + token for token in dependency_tokens
             ))
 
-            if params.get(primary_input):
+            sources = list(dict.fromkeys([*(source_for_input(name) for name in input_names), *dependency_sources]))
+            if pending:
+                if not sources and step_index == 0:
+                    sources = [data_path]
+                source = ""
+            elif params.get(primary_input):
                 source = params[primary_input]
             elif step_index == 0:
                 source = _first_input_source(
@@ -478,7 +492,9 @@ def adapt_massomics_plan(
             else:
                 source = ""
             input_binding = None
-            if primary_input in COLLECTION_INPUTS:
+            if pending:
+                required = []
+            elif primary_input in COLLECTION_INPUTS:
                 input_binding = {"parameter": primary_input, "source": source,
                                  "requires_rows": "rows" in required,
                                  "tool_name": mcp_tool}
@@ -506,8 +522,13 @@ def adapt_massomics_plan(
                 if remaining_inputs and input_names:
                     params[required_name] = source_for_input(remaining_inputs.pop(0))
 
-            for endpoint in entry.get("additional_inputs", []):
+            for endpoint in ([] if pending else entry.get("additional_inputs", [])):
                 name = endpoint["parameter"]
+                if name.startswith("parameters."):
+                    selected_source = select_artifact_source(endpoint, sources, output_types, required=False)
+                    if selected_source:
+                        params.setdefault("parameters", {}).setdefault(name.split(".", 1)[1], selected_source)
+                    continue
                 if name not in params and name != "metadata_csv":
                     candidates = [source_for_input(value) for value in remaining_inputs]
                     selected_source = (candidates[0] if input_names and candidates else
@@ -577,6 +598,9 @@ def adapt_massomics_plan(
                     "massomics_mode": mode,
                     "depends_on": list(dependencies),
                     "dependency_artifacts": dependency_sources,
+                    "dependency_sources": sources,
+                    "pending_dispatch": pending,
+                    "step_description": raw_step.get("description") or raw_step.get("purpose") or "",
                     "massomics_tool": keyword,
                     "step_tools": [item[1]["mcp_tools"][0] for item in stage_entries],
                     "step_model_aliases": [*output_names, *[f"__step_{step_number}_tool_{index + 1}"
@@ -606,6 +630,25 @@ def adapt_massomics_plan(
             from src.type_planner import output_artifacts
 
             produced_types = output_artifacts(entry, params)
+            if pending:
+                from src.type_planner import artifact_compatible
+
+                routes = entry["dispatch"]["routes"]
+                produced_types = {route["primary_output"]["artifact_type"] for route in routes}
+                primary_inputs = {kind for route in routes
+                                  for kind in [route["primary_input"]["artifact_type"],
+                                               *route["primary_input"].get("alternative_artifact_types", [])]}
+                for upstream in adapted[:-1]:
+                    aliases = upstream.extra.get("publish_artifacts", [])
+                    if not any(ARTIFACT_URI_PREFIX + alias in sources for alias in aliases):
+                        continue
+                    producer = next(item for item in CATALOG_ENTRIES if upstream.tool in item["mcp_tools"])
+                    for condition in producer.get("conditional_outputs", []):
+                        if not any(artifact_compatible(condition["artifact_type"], kind) for kind in primary_inputs):
+                            continue
+                        upstream.extra.setdefault("required_output_options", {}).update(condition["when"])
+                        for alias in aliases:
+                            output_types[alias].add(condition["artifact_type"])
             for name in [internal_token, *publish]:
                 output_types[name] = produced_types
             if trial_config is not None:

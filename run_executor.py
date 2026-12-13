@@ -246,7 +246,8 @@ def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str
             output_dir=output_dir,
             structured={"files_created": paths, "success": True, "feature_views": views},
             module=str(stage.extra.get("module") or ""),
-            submodule=str(stage.extra.get("submodule") or ""))
+            submodule=str(stage.extra.get("submodule") or ""),
+            parameters=execution.get("effective_parameters") or {})
     return keep
 
 
@@ -351,7 +352,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
         for field in ("table", "data", "candidates", "feature_ids", "sample_ids"):
             raw_parameters.pop(field, None)
         from src.module_handoff import executor_owned_parameters
-        from src.tool_catalog import CATALOG_ENTRIES, producer_parameter_contracts
+        from src.tool_catalog import CATALOG_ENTRIES, dispatch_selection_error, producer_parameter_contracts
         selected_entry = next((entry for entry in CATALOG_ENTRIES
                                if tool in entry.get("mcp_tools", [])), None)
         if selected_entry and selected_entry.get("dispatch"):
@@ -365,6 +366,13 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
             from src.module_handoff import MATRIX_DERIVED_PARAMETERS
 
             managed_parameters.update(MATRIX_DERIVED_PARAMETERS)
+        dependencies = {}
+        for source in context.get("dependency_sources") or []:
+            record = artifact_manifest.identity(source) if artifact_manifest is not None else None
+            dependencies[source] = ({"artifact_types": record.get("artifact_types", []),
+                                     "files": [Path(item["path"]).name for item in record["files"][:20]]}
+                                    if record else {})
+        dispatch = (selected_entry or {}).get("dispatch") or {}
         state = {"goal": str(context.get("goal") or goal or "Execute the current analysis step"),
             "executor_owned_parameters": sorted(managed_parameters),
             "constraints": list(context.get("constraints") or constraints or []),
@@ -381,10 +389,15 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
             "current_parameters": raw_parameters,
             "data_probe_path": context.get("data_probe_path", ""),
             "data_probe_parameter": context.get("data_probe_parameter", ""),
+            "dependency_sources": dependencies,
             "data_facts": {}, "tool_contract": {"name": tool,
                 "description": info.get("description", ""), "parameters": info.get("params", {}),
                 "producer_parameter_contracts": producer_parameter_contracts(selected_entry)
                     if selected_entry and "parameters" in (info.get("params") or {}) else [],
+                "dispatch": {"selector_parameters": dispatch["selector_parameters"], "routes": [
+                    {key: route[key] for key in ("when", "primary_input", "additional_inputs",
+                                                 "required_parameters", "parameters_required")}
+                    for route in dispatch["routes"]]} if dispatch.get("selector_parameters") else {},
                 "defaults": info.get("defaults", {})}, "tool_manual": [],
                     "last_result": context.get("last_result") or (
                         {"issues": [context.get("resume_error")]}
@@ -456,6 +469,9 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                         supplied = {**declared, **{k: v for k, v in supplied.items() if k != "parameters"}}
                     else:
                         supplied = {**declared, **supplied}
+                if entry and (route_error := dispatch_selection_error(entry, {**raw_parameters, **supplied})):
+                    state["last_result"] = {"issues": [route_error]}
+                    continue
                 from agent_b.decision_agent import normalize_decision_parameters
 
                 try:
@@ -803,6 +819,8 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
                                              (source_step or {}).get("purpose") or stage.task or ""),
                     "data_probe_path": str((stage.extra.get("module_input_binding") or {}).get("source") or
                                             stage.parameters.get("input_dir") or
+                                            (next(iter(stage.extra.get("dependency_sources") or []), "")
+                                             if stage.extra.get("pending_dispatch") else "") or
                                             stage.parameters.get("metadata_csv") or args.metadata or ""),
                     "data_probe_parameter": str((stage.extra.get("module_input_binding") or {}).get("parameter") or
                                                  "input_dir"),
