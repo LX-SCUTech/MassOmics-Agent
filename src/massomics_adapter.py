@@ -22,6 +22,11 @@ def select_artifact_source(endpoint, sources, output_types, *, required=True):
     from src.type_planner import artifact_compatible
 
     expected = [endpoint["artifact_type"], *endpoint.get("alternative_artifact_types", [])]
+    if len(expected) > 1 and any(
+        expected[0] in output_types.get(str(source).removeprefix("artifact://"), set())
+        for source in sources
+    ):
+        expected = expected[:1]
     candidates = sorted(set(source for source in sources if any(
         artifact_compatible(actual, wanted) for actual in output_types.get(str(source).removeprefix("artifact://"), set())
         for wanted in expected)))
@@ -485,6 +490,8 @@ def adapt_massomics_plan(
                     input_names[0] if input_names else "", data_path=data_path,
                     primary_parameter=primary_input,
                 )
+            elif any(item["parameter"].startswith("parameters.") for item in entry.get("additional_inputs", [])) and dependency_sources:
+                source = select_artifact_source(entry["primary_input"], sources, output_types)
             elif input_names:
                 source = source_for_input(input_names[0])
             elif dependency_sources:
@@ -525,7 +532,8 @@ def adapt_massomics_plan(
             for endpoint in ([] if pending else entry.get("additional_inputs", [])):
                 name = endpoint["parameter"]
                 if name.startswith("parameters."):
-                    selected_source = select_artifact_source(endpoint, sources, output_types, required=False)
+                    selected_source = select_artifact_source(
+                        endpoint, [item for item in sources if item != source], output_types, required=False)
                     if selected_source:
                         params.setdefault("parameters", {}).setdefault(name.split(".", 1)[1], selected_source)
                     continue

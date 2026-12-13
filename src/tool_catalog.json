@@ -1309,7 +1309,7 @@
               "operation"
             ],
             "parameters_required": [],
-            "resource_parameters": []
+            "resource_parameters": ["metadata_csv"]
           },
           {
             "when": {
@@ -1797,10 +1797,13 @@
             },
             "primary_input": {
               "parameter": "input_dir",
-              "artifact_type": "annotated_compound_directory",
+              "artifact_type": "statistical_result_directory",
+              "alternative_artifact_types": ["annotated_compound_directory"],
               "contract_note": "必须具有真实 HMDB ID，或可通过现有官方数据映射的 smiles/kegg_id；鉴定产物类型本身不保证映射成功。"
             },
-            "additional_inputs": [],
+            "additional_inputs": [
+              {"parameter": "parameters.annotation_candidates_dir", "artifact_type": "annotated_compound_directory"}
+            ],
             "primary_output": {
               "parameter": "output_dir",
               "artifact_type": "pathway_result_directory"
@@ -1829,10 +1832,13 @@
             },
             "primary_input": {
               "parameter": "input_dir",
-              "artifact_type": "annotated_compound_directory",
+              "artifact_type": "statistical_result_directory",
+              "alternative_artifact_types": ["annotated_compound_directory"],
               "contract_note": "必须具有真实 BioCyc/MetaCyc compound ID（biocyc_id/metacyc_id 等）；其他数据库 ID 不能直接替代。"
             },
-            "additional_inputs": [],
+            "additional_inputs": [
+              {"parameter": "parameters.annotation_candidates_dir", "artifact_type": "annotated_compound_directory"}
+            ],
             "primary_output": {
               "parameter": "output_dir",
               "artifact_type": "pathway_result_directory"
@@ -1861,10 +1867,13 @@
             },
             "primary_input": {
               "parameter": "input_dir",
-              "artifact_type": "annotated_compound_directory",
+              "artifact_type": "statistical_result_directory",
+              "alternative_artifact_types": ["annotated_compound_directory"],
               "contract_note": "必须具有真实 ChEBI ID（chebi_id 等同义字段）；纯名称、SMILES 或其他数据库 ID 不能直接替代。"
             },
-            "additional_inputs": [],
+            "additional_inputs": [
+              {"parameter": "parameters.annotation_candidates_dir", "artifact_type": "annotated_compound_directory"}
+            ],
             "primary_output": {
               "parameter": "output_dir",
               "artifact_type": "pathway_result_directory"

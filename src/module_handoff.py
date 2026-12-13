@@ -82,7 +82,8 @@ def bind_dispatch_inputs(entry, params, sources, manifest, metadata_path, schema
         if endpoint is primary and len(sources) == 1 and not sources[0].startswith(ARTIFACT_URI_PREFIX):
             source = sources[0]
         else:
-            source = select_artifact_source(endpoint, sources, output_types, required=required)
+            candidates = remaining if name.startswith("parameters.") else sources
+            source = select_artifact_source(endpoint, candidates, output_types, required=required)
         if not source:
             continue
         remaining.discard(source)
@@ -453,9 +454,9 @@ def normalize_callable_result(payload: dict, *, output_dir: str, before: dict[st
         size = path.stat().st_size
         files.append({"path": str(path), "directory": str(root), "relative_path": str(path.relative_to(root)),
                       "size_bytes": size, "sha256": after[filename]})
-        if (payload.get("tool") == "pathway_enrichment_mummichog"
-                and path.parent == root and path.name == "enrichment_analysis_mummichog_summary.txt"
-                and size > 0):
+        if (path.parent == root and size > 0 and (payload.get("tool"), path.name) in {
+                ("pathway_enrichment_mummichog", "enrichment_analysis_mummichog_summary.txt"),
+                ("pathway_enrichment_gsea", "enrichment_analysis_gsea_summary.txt")}):
             with path.open(encoding="utf-8", errors="replace") as handle:
                 summary_contents[path.name] = handle.read(3000)
         if path.suffix.lower() == ".csv":

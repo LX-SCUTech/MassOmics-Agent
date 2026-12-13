@@ -21,6 +21,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -53,10 +54,15 @@ _DEFAULT_MIN_ROWS = 1
 _MIXOMICS_TOOL = "statistical_analysis_mixomics"
 _MUMMICHOG_TOOL = "enrichment_analysis_mummichog"
 _PUBLIC_MUMMICHOG_TOOL = "pathway_enrichment_mummichog"
+_GSEA_TOOL = "pathway_enrichment_gsea"
+_GSEA_TABLE = "enrichment_analysis_gsea_result.csv"
+_GSEA_SUMMARY = "enrichment_analysis_gsea_summary.txt"
 _ORA_TOOL = "pathway_enrichment_ora"
 _ORA_DATABASE_COLUMNS = {"kegg": "kegg_id", "hmdb": "hmdb_id", "biocyc": "biocyc_id", "reactome": "chebi_id"}
 _DIFFERENTIAL_TOOL = "statistics_differential_selection"
 _DIFFERENTIAL_SELECTED = "differential_selection_selected.csv"
+_DIRECTIONS = {"differential_selection_up.csv": "up", "differential_selection_down.csv": "down"}
+_DIFFERENTIAL_SUBSETS = {_DIFFERENTIAL_SELECTED, *_DIRECTIONS}
 _DIFFERENTIAL_STATISTICS = "differential_selection_statistics.csv"
 _DIFFERENTIAL_AUDIT = "differential_selection_audit.json"
 _DIFFERENTIAL_COLUMNS = frozenset({
@@ -225,7 +231,7 @@ def _published_differential_file(structured_result: dict, name: str) -> Path | N
     return _published_method_file(structured_result, name, audit["output_dir"])
 
 
-def _differential_selection_evidence(structured_result: dict) -> tuple[Path, int] | None:
+def _differential_selection_evidence(structured_result: dict, target: str = _DIFFERENTIAL_SELECTED) -> tuple[Path, int] | None:
     """Verify the actual selected subset against its full background and audit."""
     if structured_result.get("tool") != _DIFFERENTIAL_TOOL:
         return None
@@ -305,8 +311,99 @@ def _differential_selection_evidence(structured_result: dict) -> tuple[Path, int
         expected = background.loc[flags["selected"]].set_index("feature_id").sort_index()
         actual = selected.set_index("feature_id").sort_index()
         pd.testing.assert_frame_equal(actual, expected, check_dtype=False, check_exact=True)
+        if target in _DIRECTIONS:
+            direction = _DIRECTIONS[target]
+            path = _published_differential_file(structured_result, target)
+            if not path or Path(audit["outputs"][direction]).resolve() != path:
+                return None
+            subset = read_table(path)
+            summary = structured_result["csv_summaries"][target]
+            if (summary.get("columns") != list(selected.columns) or summary.get("row_count") != len(subset)
+                    or _peek_csv_columns(str(path)) != list(selected.columns)):
+                return None
+            effects = pd.to_numeric(selected["fc"], errors="raise")
+            if audit["fc_definition"] == "not_applicable" and effects.notna().any():
+                return None
+            matching = selected.loc[effects.gt(0) if direction == "up" else effects.lt(0)]
+            pd.testing.assert_frame_equal(subset.reset_index(drop=True), matching.reset_index(drop=True),
+                                          check_dtype=False, check_exact=True)
+            return path, len(subset)
         return selected_path, len(selected)
     except (OSError, TypeError, ValueError, KeyError, AssertionError, UnicodeError, csv.Error):
+        return None
+
+
+def _gsea_zero_evidence(result: dict) -> Path | None:
+    """Verify a completed zero-row GSEA run and return its published pathway list."""
+    if result.get("tool") != _GSEA_TOOL or result.get("success") is not True or result.get("errors"):
+        return None
+    try:
+        payload = result["result"]
+        root = payload["output_dir"]
+        table = _published_method_file(result, _GSEA_TABLE, root)
+        summary = _published_method_file(result, _GSEA_SUMMARY, root)
+        ranks = _published_method_file(result, "gsea_ranks.tsv", root)
+        pathways = _published_method_file(result, "gsea_pathways.tsv", root)
+        if not all((table, summary, ranks, pathways)):
+            return None
+        columns = ["pathway", "size", "ES", "NES", "pvalue", "padj"]
+        info = result["csv_summaries"][_GSEA_TABLE]
+        if info.get("columns") != columns or info.get("row_count") != 0:
+            return None
+        with table.open(encoding="utf-8-sig", newline="") as handle:
+            reader = csv.reader(handle, strict=True)
+            if next(reader, None) != columns or next(reader, None) is not None:
+                return None
+        text = summary.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        if (result["summary_contents"].get(_GSEA_SUMMARY) != text[:3000]
+                or len(lines) not in (4, 5) or lines[0] != "tool: enrichment_analysis_gsea"
+                or lines[2] != "result_rows: 0" or not lines[3].startswith("note: ")
+                or re.findall(r"status:\s*(\w+)", text) != ["no_hit"]
+                or re.search(r"(?i)\b(error|failed|failure|exception|interrupted|aborted|traceback)\b|失败|报错|中断", text)):
+            return None
+        if len(lines) == 5 and (not lines[4].startswith("resource: ")
+                                or not isinstance(json.loads(lines[4][10:]), dict)):
+            return None
+        version = re.fullmatch(r"implementation: R fgsea ([\d.]+) \(fgseaMultilevel\)", lines[1])
+        if version:
+            backend = _published_method_file(result, "gsea_backend_version.txt", root)
+            if not backend or backend.read_text().strip() != version[1]:
+                return None
+        elif lines[1] != "implementation: Python algorithm-equivalent GSEA (weighted ES + permutation)":
+            return None
+        seen = set()
+        previous = math.inf
+        with ranks.open(encoding="utf-8", newline="") as handle:
+            reader = csv.reader(handle, delimiter="\t", strict=True)
+            if next(reader, None) != ["feature", "log2fc"]:
+                return None
+            for feature, raw in reader:
+                score = float(raw)
+                if not feature.strip() or feature in seen or not math.isfinite(score) or score > previous:
+                    return None
+                seen.add(feature)
+                previous = score
+        if not seen:
+            return None
+        with pathways.open(encoding="utf-8", newline="") as handle:
+            for pathway, members in csv.reader(handle, delimiter="\t", strict=True):
+                if not pathway.strip() or not all(member.strip() for member in members.split("|")):
+                    return None
+        audit_name = "pathway_input_audit.json"
+        if ((payload.get("forwarded_parameters") or {}).get("annotation_candidates_dir")
+                or (Path(root) / audit_name).exists()):
+            audit_path = _published_method_file(result, audit_name, root)
+            if not audit_path:
+                return None
+            audit = json.loads(audit_path.read_text(encoding="utf-8"))
+            if (not isinstance(audit, dict) or audit.get("status") != "success"
+                    or audit.get("background_scope") != "feature" or audit.get("mapping_error")
+                    or audit.get("errors") or audit.get("error")
+                    or audit != (payload.get("summaries") or {}).get(audit_name)):
+                return None
+        return pathways
+    except (OSError, KeyError, TypeError, AttributeError, ValueError, csv.Error):
         return None
 
 
@@ -467,7 +564,8 @@ def _ora_zero_evidence(result: dict, rel: str, info: dict, params: dict) -> dict
 
 def _is_known_role(structured_result: dict, rel: str) -> bool:
     return ((structured_result.get("tool") == _DIFFERENTIAL_TOOL
-             and os.path.basename(str(rel)) == _DIFFERENTIAL_SELECTED)
+             and os.path.basename(str(rel)) in _DIFFERENTIAL_SUBSETS)
+            or (structured_result.get("tool") == _GSEA_TOOL and rel == _GSEA_TABLE)
             or _is_ora_result(structured_result, rel)
             or _is_selected_statistics(structured_result, rel)
             or _is_mummichog_result(structured_result, rel)
@@ -521,21 +619,25 @@ def _mummichog_zero_evidence(structured_result: dict) -> bool:
 
 
 def _default_empty_allowed(structured_result: dict, rel: str, info: dict, *,
-                           ora_zero: dict | None = None) -> tuple[bool, str | None]:
+                           ora_zero: dict | None = None, gsea_zero: Path | None = None) -> tuple[bool, str | None]:
     """合法零命中判定：只有已知生产工具角色且证据完整时才允许 0 行。
 
     返回 (是否允许为空, 不允许时的原因)。默认对其他目标保持 ≥1 行。
     """
     columns = info.get("columns") or []
+    if structured_result.get("tool") == _GSEA_TOOL and rel == _GSEA_TABLE:
+        if gsea_zero is not None:
+            return True, None
+        return False, "GSEA 缺少一致的真实结果、排序、通路集与 no_hit 完成摘要"
     if _is_ora_result(structured_result, rel):
         if info.get("row_count") == 0 and ora_zero:
             return True, None
         return False, "ORA 空表缺少一致的实际结果、输入审计或完成摘要"
     if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
-            and os.path.basename(str(rel)) == _DIFFERENTIAL_SELECTED):
-        evidence = _differential_selection_evidence(structured_result)
+            and os.path.basename(str(rel)) in _DIFFERENTIAL_SUBSETS):
+        evidence = _differential_selection_evidence(structured_result, os.path.basename(rel))
         if evidence is None or evidence[1] != 0:
-            return False, "差异筛选缺少一致的真实主表、完整背景与零入选审计"
+            return False, "差异筛选缺少一致的真实主表、完整背景与子集审计"
         return True, None
     if _is_selected_statistics(structured_result, rel):
         if not _has_valid_full_statistics(structured_result):
@@ -571,7 +673,7 @@ def _default_empty_allowed(structured_result: dict, rel: str, info: dict, *,
 
 def _decide_min_rows(
     thresholds: dict[str, Any], structured_result: dict, rel: str, info: dict, *,
-    ora_zero: dict | None = None,
+    ora_zero: dict | None = None, gsea_zero: Path | None = None,
 ) -> tuple[int, str, str | None]:
     """决定 R4 的行数下限。
 
@@ -597,7 +699,8 @@ def _decide_min_rows(
 
     # bound 为 0 或 None：可能出现合法空表，但已知生产工具角色必须先满足证据。
     if _is_known_role(structured_result, rel):
-        empty_ok, blocked_reason = _default_empty_allowed(structured_result, rel, info, ora_zero=ora_zero)
+        empty_ok, blocked_reason = _default_empty_allowed(
+            structured_result, rel, info, ora_zero=ora_zero, gsea_zero=gsea_zero)
         if not empty_ok:
             return _DEFAULT_MIN_ROWS, "保守默认 (≥1 行)", blocked_reason
         source = ("quality_check 文本（允许为空）" if (bound == 0 or allow_empty)
@@ -800,6 +903,7 @@ _QC_TARGET_ALIASES: dict[tuple[str, str], str] = {
     # D2 item 5 / F9：mummichog 已知旧称 → 真实富集结果名。仅对该生产工具生效。
     (_MUMMICHOG_TOOL, "pathway_enrichment.csv"): MUMMICHOG_RESULT_NAME,
     (_PUBLIC_MUMMICHOG_TOOL, "pathway_enrichment.csv"): MUMMICHOG_RESULT_NAME,
+    (_GSEA_TOOL, "pathway_enrichment.csv"): _GSEA_TABLE,
 }
 
 
@@ -875,6 +979,8 @@ def _pick_target_csv(structured_result: dict, target_name: str | None, *,
     """
     summaries = structured_result.get("csv_summaries") or {}
     tool_name = producer_tool or str(structured_result.get("tool") or "")
+    if not target_name and tool_name == _GSEA_TOOL:
+        return _GSEA_TABLE, summaries.get(_GSEA_TABLE)
     if not target_name and tool_name == _ORA_TOOL:
         results = [name for name in summaries if _is_ora_result(structured_result, name)]
         if len(results) != 1:
@@ -1117,7 +1223,8 @@ def run_quality_checks(
 
     # — R3 非零大小 —
     r3 = True
-    expected_empty = None
+    gsea_zero = _gsea_zero_evidence(structured_result) if r1 and r2 else None
+    expected_empty = gsea_zero
     evidence = _public_mummichog_zero_evidence(structured_result)
     if evidence is not None:
         diagnostic, text = evidence
@@ -1158,6 +1265,12 @@ def run_quality_checks(
         else:
             row_count = int(info.get("row_count", 0))
             ora_zero = None
+            if structured_result.get("tool") == _GSEA_TOOL and rel == _GSEA_TABLE:
+                table = _locate_real_file(structured_result, rel)
+                if (not table or _count_csv_rows(table) != row_count or
+                        (row_count == 0 and not (gsea_zero and r3))):
+                    r4 = False
+                    issues.append("R4: GSEA 真实结果与执行证据不一致")
             if _is_ora_result(structured_result, rel):
                 actual = _locate_real_file(structured_result, rel)
                 if not actual or _count_csv_rows(actual) != row_count:
@@ -1166,7 +1279,11 @@ def run_quality_checks(
                 if r1 and r2 and r3 and r4 and row_count == 0:
                     ora_zero = _ora_zero_evidence(structured_result, rel, info, params or {})
             if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
-                    and os.path.basename(rel) in {_DIFFERENTIAL_SELECTED, _DIFFERENTIAL_STATISTICS}):
+                    and os.path.basename(rel) in {*_DIFFERENTIAL_SUBSETS, _DIFFERENTIAL_STATISTICS}):
+                if os.path.basename(rel) in _DIRECTIONS and (
+                        not r1 or _differential_selection_evidence(structured_result, os.path.basename(rel)) is None):
+                    r4 = False
+                    issues.append("R4: 上下调子集与实际入选表、方向或审计不一致")
                 actual_table = _published_differential_file(structured_result, os.path.basename(rel))
                 if actual_table is not None:
                     row_count = _count_csv_rows(str(actual_table))
@@ -1188,13 +1305,16 @@ def run_quality_checks(
             metrics["target_csv"] = rel
             metrics["target_csv_rows"] = row_count
             min_rows, threshold_source, blocked_reason = _decide_min_rows(
-                thresholds, structured_result, rel, info, ora_zero=ora_zero
+                thresholds, structured_result, rel, info, ora_zero=ora_zero, gsea_zero=gsea_zero
             )
             if row_count < min_rows:
                 r4 = False
                 detail = f"（{blocked_reason}）" if blocked_reason and row_count == 0 else ""
                 issues.append(f"R4: {rel} 行数 {row_count} < 阈值 {min_rows}{detail}")
             metrics["min_rows"] = min_rows
+            if r4 and gsea_zero and rel == _GSEA_TABLE:
+                metrics["valid_zero_hits"] = True
+                metrics["gsea_zero_evidence"] = {"status": "no_hit", "pathways": str(gsea_zero)}
             if r4 and ora_zero:
                 metrics["valid_zero_hits"] = True
                 metrics["ora_zero_evidence"] = ora_zero
@@ -1244,7 +1364,7 @@ def run_quality_checks(
                     published = _published_mummichog_file(structured_result, MUMMICHOG_RESULT_NAME)
                     filepath = str(published) if published is not None else None
                 if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
-                        and os.path.basename(rel) in {_DIFFERENTIAL_SELECTED, _DIFFERENTIAL_STATISTICS}):
+                        and os.path.basename(rel) in {*_DIFFERENTIAL_SUBSETS, _DIFFERENTIAL_STATISTICS}):
                     published = _published_differential_file(structured_result, os.path.basename(rel))
                     filepath = str(published) if published is not None else None
                 if filepath and os.path.isfile(filepath):

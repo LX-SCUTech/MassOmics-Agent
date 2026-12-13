@@ -23,6 +23,7 @@ from typing import Annotated, Any
 
 from pydantic import Field
 from src.tools.statistics.differential.feature_selection import FC_DEFINITIONS
+from src.tools.statistics.unsupervised.hca import LINKAGE_METHODS
 
 from src.mcp_server.registrations._result import (
     dataframe_from_table,
@@ -249,7 +250,7 @@ def register_statistics(mcp) -> list[str]:
         sample_ids: list[str] | None = None,
         scale: Annotated[str, Field(json_schema_extra={"enum": ["uv", "none"]})] = "none",
         contrast_id: str = "",
-        method: str = "ward",
+        method: Annotated[str, Field(json_schema_extra={"enum": list(LINKAGE_METHODS)})] = "ward",
         metric: str = "euclidean",
         observations: Annotated[str, Field(json_schema_extra={"enum": ["samples", "features"]})] = "samples",
         n_clusters: int | None = None,
