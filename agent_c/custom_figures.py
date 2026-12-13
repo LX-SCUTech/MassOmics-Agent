@@ -330,6 +330,7 @@ def plan_and_render_custom_figures(
             literature = {"status": "unavailable", "sources": [], "text": "", "error": type(exc).__name__}
     prompt = {
         "objective": str(plan.get("objective") or goal_text),
+        "user_figure_intent": plan.get("user_figure_intent") or [],
         "completed_figures": [{"figure_id": item.get("figure_id"), "plot_type": item.get("plot_type"),
                                "title": item.get("title"), "status": item.get("status")}
                               for item in existing_figures],

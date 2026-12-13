@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import os
 import re
 from dataclasses import dataclass, field
@@ -164,6 +165,30 @@ class ArtifactRecord:
         return payload
 
 
+def _feature_ids(path):
+    with open(path, encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
+            raise ValueError("特征表缺少唯一表头")
+        ids = set()
+        for row in reader:
+            key = (row.get("feature_id") or "").strip()
+            if not key or key in ids or None in row or None in row.values():
+                raise ValueError("特征表身份重复、缺失或行宽不一致")
+            ids.add(key)
+    if not ids:
+        raise ValueError("特征表为空")
+    return ids
+
+
+def _feature_file(files):
+    tables = [path for path in files if Path(path).name in FEATURE_TABLE_CANDIDATES
+              and Path(path).is_file() and csv_has_mz_rt(path)]
+    if len(tables) != 1:
+        raise ValueError(f"需要唯一的真实特征表，找到 {len(tables)} 个")
+    return tables[0]
+
+
 class ArtifactManifest:
     """Map planner-facing logical names to executor-owned physical outputs."""
 
@@ -213,6 +238,13 @@ class ArtifactManifest:
         artifact_types = output_artifacts(entry, parameters) if entry else set()
         if "mgf_file" in artifact_types and not any(is_valid_mgf(path) for path in files if path.lower().endswith(".mgf")):
             artifact_types.remove("mgf_file")
+        if "feature_table_directory" in artifact_types:
+            try:
+                _feature_ids(_feature_file(files))
+            except (ValueError, OSError, csv.Error):
+                pass  # This optional role requires an independently usable table.
+            else:
+                artifact_types.add("feature_table_csv")
         if declared_primary:
             primary = os.path.abspath(os.path.join(output_dir, str(declared_primary)))
             if primary not in files or not os.path.isfile(primary):
@@ -236,6 +268,36 @@ class ArtifactManifest:
                 artifact_types=sorted(artifact_types),
             )
 
+    def verify_feature_pair(self, spectra, table):
+        first, second = (self._records.get(source.removeprefix(ARTIFACT_URI_PREFIX))
+                         for source in (spectra, table))
+        if not first or not second or (first.producer_stage, first.output_dir, first.tool_name) != (
+                second.producer_stage, second.output_dir, second.tool_name):
+            raise ValueError("MGF 与特征表必须来自同一生产者")
+        ids = _feature_ids(self.resolve(table, "input_feature_table"))
+        path = self.resolve(spectra, "input_mgf")
+        with open(path, encoding="utf-8-sig") as stream:
+            count = 0
+            active = False
+            title = None
+            for line in stream:
+                line = line.strip()
+                if line == "BEGIN IONS":
+                    if active:
+                        raise ValueError("MGF 谱图块未结束")
+                    active, title = True, None
+                elif active and line.startswith("TITLE="):
+                    if title is not None:
+                        raise ValueError("MGF 谱图身份重复")
+                    title = line.partition("=")[2].strip()
+                elif line == "END IONS":
+                    if not active or title not in ids:
+                        raise ValueError(f"MGF 特征身份与特征表不一致 {title!r}")
+                    count += 1
+                    active = False
+            if active or not count:
+                raise ValueError("MGF 未包含完整谱图")
+
     def resolve(self, value: str, parameter: str) -> str:
         if not value.startswith(ARTIFACT_URI_PREFIX):
             return value
@@ -248,6 +310,8 @@ class ArtifactManifest:
                 raise ValueError(f"逻辑产物 {logical_name} 的输出不是目录: {record.output_dir}")
             return record.output_dir
 
+        if parameter == "input_feature_table" and "feature_table_csv" in record.artifact_types:
+            return _feature_file(record.files)
         if record.primary_artifact and parameter in {"input_feature_table", "feature_table"}:
             if not os.path.isfile(record.primary_artifact):
                 raise ValueError(f"声明的 primary_artifact 已不可读: {record.primary_artifact}")

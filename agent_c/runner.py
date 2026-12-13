@@ -103,7 +103,7 @@ def _load_final_execution_plan(results_dir: Path) -> dict[str, Any] | None:
     # tool identities, parameters and success facts always come from final receipts.
     context = {}
     context_path = results_dir / "plan_execution.json"
-    if context_path.is_file():
+    if "user_figure_intent" not in payload and context_path.is_file():
         candidate = json.loads(context_path.read_text(encoding="utf-8"))
         if isinstance(candidate, dict) and candidate.get("goal") == payload.get("goal"):
             context = candidate
@@ -128,16 +128,23 @@ def _load_final_execution_plan(results_dir: Path) -> dict[str, Any] | None:
             "input_paths": execution.get("input_paths") or [],
             "output_paths": execution.get("output_paths") or [],
             "metrics": execution.get("metrics") or {},
+            "expected_invocations": step.get("expected_invocations") or [],
+            "invocations": (list(step["invocations"].values()) if isinstance(step.get("invocations"), dict)
+                            else execution.get("invocations") or []),
             "error": str(execution.get("error") or ""),
         })
-    initial_path = results_dir / "plan_initial.json"
-    visualizations: list[dict[str, Any]] = []
-    if initial_path.is_file():
-        initial = json.loads(initial_path.read_text(encoding="utf-8"))
-        if not any(initial.get(key) for key in ("required_visualization", "figures", "visualizations")):
-            initial["required_visualization"] = initial.get("figure_hints") or initial.get("plot_specs") or []
-        visualizations = parse_plan(initial).get("required_visualization") or []
+    visualizations = parse_plan({
+        "goal": payload.get("goal", ""),
+        "required_visualization": payload.get("figure_hints") or [],
+    }).get("required_visualization") or []
+    from agent_c.report_manuscript import sanitize_user_text
+
     return {
+        "figure_hints": payload.get("figure_hints") or [],
+        "user_figure_intent": [
+            {"source": record["source"], "text": sanitize_user_text(record["text"])}
+            for record in payload.get("user_figure_intent") or []
+        ],
         "objective": str(payload.get("goal") or ""),
         "data_understanding": str(payload.get("data_understanding") or context.get("data_understanding") or ""),
         "constraints": list(payload.get("constraints") or []),
@@ -158,9 +165,15 @@ def _restrict_inventory_to_successful_outputs(inventory: dict[str, Any], plan: d
         return
     roots: list[Path] = []
     for item in workflow:
-        if item.get("execution_status") != "success":
+        invocations = item.get("invocations") or []
+        if invocations:
+            outputs = [path for call in invocations if call.get("status") == "success"
+                       for path in call.get("output_paths") or []]
+        elif item.get("execution_status") == "success":
+            outputs = item.get("output_paths") or []
+        else:
             continue
-        for raw in item.get("output_paths") or []:
+        for raw in outputs:
             path = Path(str(raw))
             if path.is_file():
                 roots.append(path.resolve().parent)
@@ -293,13 +306,17 @@ def run_agent_c(
     from agent_c.publication_defaults import publication_plan
 
     parsed = publication_plan(expand_supervised_figures(parsed, producer_facts))
-    from agent_c.report_manuscript import research_context
+    from agent_c.report_manuscript import research_context, sanitize_user_text
 
     original_report_goal = (parsed.get("objective", "") if final_plan is not None
                             else original_goal or goal_text or parsed.get("objective", ""))
     _record_supplied_references(knowledge_dir, original_report_goal, enabled=use_literature)
-    task_context = research_context(original_report_goal)
-    parsed["original_objective"] = original_report_goal
+    initial_user_text = "\n".join(
+        record["text"] for record in parsed.get("user_figure_intent", [])
+        if record["source"] == "initial_prompt"
+    )
+    task_context = research_context(initial_user_text or original_report_goal)
+    parsed["original_objective"] = initial_user_text or sanitize_user_text(original_report_goal)
     parsed["objective"] = task_context["objective"]
     if task_context["description"]:
         parsed["data_understanding"] = task_context["description"]
@@ -595,7 +612,7 @@ def run_agent_c(
     from agent_c.report_language import translate_report_objective
 
     objective_translation = translate_report_objective(
-        _clean_objective(original_report_goal), language=language,
+        _clean_objective(parsed["original_objective"]), language=language,
         enabled=insights_enabled, insights=insights_payload,
     )
 
@@ -604,12 +621,14 @@ def run_agent_c(
         inventory=inv, figures=report_figures,
         incomplete_figures=incomplete_figures, assessment=method_assessment,
         audit_markdown=markdown, output_dir=out, language=language,
-        language_source=language_source, original_goal=original_report_goal,
+        language_source=language_source, original_goal=parsed["original_objective"],
         objective_translation=objective_translation,
         insights=insights_payload, insights_enabled=insights_enabled, warnings=warnings,
     )
     report_model["language_source"] = language_source
-    report_model["original_user_goal"] = original_goal if original_goal is not None else goal_text
+    report_model["original_user_goal"] = initial_user_text or sanitize_user_text(
+        original_goal if original_goal is not None else goal_text
+    )
     model_path.write_text(json.dumps(report_model, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
         from web_frontend.backend.agent_c.lx_preserved_features import apply_preserved_report

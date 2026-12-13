@@ -1,7 +1,7 @@
 """Lightweight route planning; execution detail and reporting belong downstream."""
 import json
 from plan.agents.base import BasePlanningAgent
-from plan.schema import LightweightPlan
+from plan.schema import LightweightRoute
 
 class CorePlannerAgent(BasePlanningAgent):
     role = 'core_planner'
@@ -34,7 +34,7 @@ class CorePlannerAgent(BasePlanningAgent):
                                 and row.get('evidence_sufficiency') in (None, 'unresolved')
                                 for row in decisions)):
                     trace.pop('tool_decisions', None)
-            for key in ('visualizations', 'figure_hints', 'figure_requirements', 'plot_specs', 'interpretations', 'report', 'references'):
+            for key in ('visualizations', 'figure_requirements', 'plot_specs', 'interpretations', 'report', 'references'):
                 result['current_plan'].pop(key, None)
         return result
 
@@ -46,15 +46,15 @@ class CorePlannerAgent(BasePlanningAgent):
 
     def _rewrite(self, inputs):
         raw = self.ask(inputs, instruction=(
-            'LightweightPlan JSON schema:\n' + json.dumps(LightweightPlan.model_json_schema(), ensure_ascii=False)
+            'LightweightPlan JSON schema:\n' + json.dumps(LightweightRoute.model_json_schema(), ensure_ascii=False)
             + '\nRewrite the route directly. Validation feedback describes issues to resolve; return the entire route.'),
-            validator=LightweightPlan.model_validate)
+            validator=LightweightRoute.model_validate)
         return self._route_payload(raw.model_dump(mode='json'))
 
     @staticmethod
     def _route_payload(raw):
         raw = raw.model_dump(mode='json') if hasattr(raw, 'model_dump') else raw
-        route = LightweightPlan.model_validate(raw)
+        route = LightweightRoute.model_validate(raw)
         steps = []
         for number, step in enumerate(route.steps, 1):
             tools = list(dict.fromkeys(str(name).strip() for name in step.tool_candidates if str(name).strip()))

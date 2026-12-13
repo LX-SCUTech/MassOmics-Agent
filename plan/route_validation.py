@@ -94,7 +94,9 @@ def validate_route(plan, *, data_profile=None, original_plan=None, completed_ste
             reject("dependency", number)
             continue
         if len(set(dependencies)) != len(dependencies):
-            reject("dependency", number, "duplicate dependency")
+            result.warnings.append({"type": "duplicate_dependency", "step": number})
+            dependencies = list(dict.fromkeys(dependencies))
+            step["depends_on"] = dependencies
         combined = set(dependencies) | {output_owner[name] for name in names(step.get("input_filename")) if name in output_owner}
         for dependency in combined:
             if dependency not in positions:

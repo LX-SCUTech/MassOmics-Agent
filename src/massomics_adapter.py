@@ -310,7 +310,9 @@ def adapt_massomics_plan(
     errors = validate_route(canonical_route).errors
     if errors:
         raise ValueError("; ".join(f"{error['type']}: {error['note']}" for error in errors))
-    steps = document["steps"]
+    steps = deepcopy(document["steps"])
+    for step in steps:
+        step["depends_on"] = list(dict.fromkeys(step.get("depends_on") or []))
     if not steps:
         raise ValueError("MassOmics 计划为空：没有可执行步骤")
 
@@ -394,7 +396,13 @@ def adapt_massomics_plan(
                 "peak_shape", "qc_repeatability", "blank_contamination",
                 "missing_rate", "rt_alignment", "ms2_pairing",
             ])
-        if mode == "comparison" and step_index < len(steps) - 1 and selected is None and trial_config is None:
+        if mode == "comparison" and selected is None and trial_config is None and any(
+            step_number in later.get("depends_on", [])
+            or set(_names(later.get("input_filename"), "input_filename", later["step_number"]))
+            & set(_names(raw_step.get("output_filename"), "output_filename", step_number)
+                  or [f"step_{step_number}_output"])
+            for later in steps[step_index + 1:]
+        ):
             raise ValueError(f"步骤 {step_number} 的 comparison 有下游步骤，必须指定 selected_output_tool")
 
         input_names = _names(raw_step.get("input_filename"), "input_filename", step_number)
@@ -479,6 +487,24 @@ def adapt_massomics_plan(
             ))
 
             sources = list(dict.fromkeys([*(source_for_input(name) for name in input_names), *dependency_sources]))
+            routes = entry["dispatch"]["routes"] if pending else [entry]
+            requirements = [endpoint for route in routes
+                            for endpoint in [route["primary_input"], *route.get("additional_inputs", [])]
+                            if endpoint is route["primary_input"] or endpoint["parameter"] in route.get("required_parameters", [])]
+            from src.type_planner import artifact_compatible
+
+            for upstream in adapted:
+                aliases = upstream.extra["publish_artifacts"]
+                if not any(ARTIFACT_URI_PREFIX + alias in sources for alias in aliases):
+                    continue
+                producer = next(item for item in CATALOG_ENTRIES if upstream.tool in item["mcp_tools"])
+                for condition in producer.get("conditional_outputs", []):
+                    if any(artifact_compatible(condition["artifact_type"], kind)
+                           for endpoint in requirements
+                           for kind in [endpoint["artifact_type"], *endpoint.get("alternative_artifact_types", [])]):
+                        upstream.extra.setdefault("required_output_options", {}).update(condition["when"])
+                        for alias in aliases:
+                            output_types[alias].add(condition["artifact_type"])
             if pending:
                 if not sources and step_index == 0:
                     sources = [data_path]
@@ -606,6 +632,7 @@ def adapt_massomics_plan(
                     "massomics_mode": mode,
                     "depends_on": list(dependencies),
                     "dependency_artifacts": dependency_sources,
+                "explicit_sources": [source_for_input(name) for name in input_names],
                     "dependency_sources": sources,
                     "pending_dispatch": pending,
                     "step_description": raw_step.get("description") or raw_step.get("purpose") or "",
@@ -639,24 +666,7 @@ def adapt_massomics_plan(
 
             produced_types = output_artifacts(entry, params)
             if pending:
-                from src.type_planner import artifact_compatible
-
-                routes = entry["dispatch"]["routes"]
                 produced_types = {route["primary_output"]["artifact_type"] for route in routes}
-                primary_inputs = {kind for route in routes
-                                  for kind in [route["primary_input"]["artifact_type"],
-                                               *route["primary_input"].get("alternative_artifact_types", [])]}
-                for upstream in adapted[:-1]:
-                    aliases = upstream.extra.get("publish_artifacts", [])
-                    if not any(ARTIFACT_URI_PREFIX + alias in sources for alias in aliases):
-                        continue
-                    producer = next(item for item in CATALOG_ENTRIES if upstream.tool in item["mcp_tools"])
-                    for condition in producer.get("conditional_outputs", []):
-                        if not any(artifact_compatible(condition["artifact_type"], kind) for kind in primary_inputs):
-                            continue
-                        upstream.extra.setdefault("required_output_options", {}).update(condition["when"])
-                        for alias in aliases:
-                            output_types[alias].add(condition["artifact_type"])
             for name in [internal_token, *publish]:
                 output_types[name] = produced_types
             if trial_config is not None:

@@ -280,6 +280,7 @@ def run_massomics_planning(
     temperature: float = 0.0,
     project_root: Path | None = None,
     skill_context: str | None = None,
+    prior_plan: dict[str, Any] | None = None,
 ) -> tuple[list[str], dict[str, Any], dict[str, Any]]:
     """执行 MassOmics 风格规划。
 
@@ -322,6 +323,8 @@ def run_massomics_planning(
     data_profile = {**(data_profile or {}),
                     "biological_groups": list(metadata_design.get("biological_groups", {})),
                     "control_groups": metadata_design.get("control_groups", [])}
+    from plan.schema import UserFigureIntentSource
+
     # 原始用户消息单独传递，与 data_list/metadata 事实分开，来源边界由共享 Planner 构建。
     user_text = (user_message or goal_text or "").strip()
     description = "[数据文件事实，非用户要求]\n" + data_list + "\n[metadata事实，非用户要求]\n" + meta_txt
@@ -336,6 +339,15 @@ def run_massomics_planning(
             data_inspect=inspect_txt, data_profile=data_profile,
             user_description=user_text,
         )
+        doc.user_figure_intent = [
+            UserFigureIntentSource.model_validate(record)
+            for record in (prior_plan or {}).get("user_figure_intent", [])
+        ]
+        if user_message:
+            source = "plan_review" if prior_plan is not None else "initial_prompt"
+            doc.user_figure_intent.append(UserFigureIntentSource(source=source, text=user_message))
+        if prior_plan is not None:
+            doc.plan_version = int(prior_plan.get("plan_version", 1)) + 1
         plan_dict = json.loads(doc.to_json())
     except (RuntimeError, ValueError) as exc:
         raise MassOmicsPlannerError(f"MassOmics 规划或契约校验失败: {exc}") from exc
@@ -563,6 +575,9 @@ def write_web_analysis_plan_from_massomics(
         tasks=tasks,
         user_message=user_message or objective,
         project_root=project_root,
+        plan_version=plan_doc.get("plan_version", 1),
+        user_figure_intent=plan_doc.get("user_figure_intent", []),
+        figure_hints=plan_doc.get("figure_hints", []),
     )
     for field in ("locked_plan_file", "locked_plan_version", "plan_sha256", "confirmed"):
         if field in lock:

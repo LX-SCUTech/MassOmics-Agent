@@ -29,6 +29,8 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+from agent_b.decision_agent import merge_parameters
 from typing import Any
 
 MAX_ROUTE_CHANGES = 20
@@ -149,6 +151,7 @@ class StageResult:
     warnings: list[str] = field(default_factory=list)
     issues: list[str] = field(default_factory=list)
     skip_reason: str | None = None
+    skip_kind: str | None = None
     qc: dict[str, Any] | None = None
     metrics: dict[str, Any] = field(default_factory=dict)
     # 工具原始结构化结果（供 M7 落盘 / 报告层消费）
@@ -161,6 +164,7 @@ class StageResult:
             ("task", self.task),
             ("output_dir", self.output_dir),
             ("skip_reason", self.skip_reason),
+            ("skip_kind", self.skip_kind),
         ):
             if val:
                 out[key] = val
@@ -192,6 +196,21 @@ class RunResult:
     llm_fallback_records: list[dict[str, Any]] = field(default_factory=list)
     artifact_manifest: dict[str, Any] | None = None
     trials: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+def execution_status(run):
+    if getattr(run, "aborted", False):
+        return "aborted"
+    results = [r for r in getattr(run, "results", []) if r.status != "route_changed"]
+    if any(r.status == "failed" for r in results):
+        return "failed"
+    success = any(r.status == "success" for r in results)
+    if any(r.status == "skipped" and getattr(r, "skip_kind", None) not in {"scientific_infeasible", "optional_skipped"}
+           for r in results):
+        return "partial" if success else "failed"
+    if not success and (not results or any(r.skip_kind != "scientific_infeasible" for r in results)):
+        return "failed"
+    return "completed"
 
 
 # ---------------------------------------------------------------- 参数组装
@@ -425,6 +444,16 @@ def _prepare_attempt_parameters(st: Stage, tool_name: str, raw_parameters: dict[
                                 vs: ValidatedStage, cfg: RunConfig,
                                 registry: dict[str, Any]) -> dict[str, Any]:
     params = dict(raw_parameters)
+    for name in ("metadata_csv", "output_dir"):
+        for container in (None, "parameters"):
+            bound = vs.parameters if not container else vs.parameters.get(container) or {}
+            if bound.get(name):
+                current = params if not container else dict(params.get(container) or {})
+                if name in current and current[name] != bound[name]:
+                    raise _RecoverablePreparationError(f"不能覆盖托管参数 {name}")
+                current[name] = bound[name]
+                if container:
+                    params[container] = current
     for path, value in st.extra.get("required_output_options", {}).items():
         outer, separator, field = path.partition(".")
         if separator:
@@ -444,7 +473,9 @@ def _prepare_attempt_parameters(st: Stage, tool_name: str, raw_parameters: dict[
         try:
             params = bind_dispatch_inputs(entry, params, st.extra.get("dependency_sources", []),
                                           cfg.artifact_manifest, cfg.metadata_csv_path,
-                                          (registry.get(tool_name) or {}).get("params", {}))
+                                          (registry.get(tool_name) or {}).get("params", {}),
+                                          order_only=set(st.extra.get("dependency_artifacts", []))
+                                          - set(st.extra.get("explicit_sources", [])), warnings=vs.warnings)
         except (ValueError, TypeError) as exc:
             raise _RecoverablePreparationError(str(exc)) from exc
     if cfg.step_decision_callback is not None:
@@ -483,14 +514,14 @@ def _prepare_attempt_parameters(st: Stage, tool_name: str, raw_parameters: dict[
         if binding.get("parameter") == "table" and not params.get("view") and not params.get("linear_view"):
             if tool_name in {"statistics_unsupervised_pca", "statistics_unsupervised_hca"}:
                 raise _RecoverablePreparationError("missing scientific parameter view: choose linear or scaled")
-        from src.module_handoff import ViewSelectionError
+        from src.module_handoff import GroupSelectionError, ViewSelectionError
 
         try:
             params = materialize_module_input(
                 dict(binding), params, manifest=cfg.artifact_manifest,
                 metadata_path=cfg.metadata_csv_path,
             )
-        except ViewSelectionError as exc:
+        except (ViewSelectionError, GroupSelectionError) as exc:
             raise _RecoverablePreparationError(str(exc)) from exc
     try:
         params = _assemble_parameters(tool_name, params, registry, cfg.metadata_csv_path)
@@ -612,6 +643,14 @@ def _stage_from_route_edit(raw_step: dict[str, Any], template: Stage) -> Stage:
 # ---------------------------------------------------------------- 单阶段执行
 
 
+def _check_model_audit(directory, contrast_id):
+    from src.tools.statistics.supervised._adapter import ANSWER_FILE
+
+    audit = json.loads((Path(directory) / ANSWER_FILE).read_text(encoding="utf-8"))
+    if not isinstance(audit, dict) or audit.get("status") != "ok" or audit.get("contrast_id") != contrast_id:
+        raise ValueError(f"监督模型审计与预期 contrast_id 不一致 {contrast_id}")
+
+
 async def _execute_supervised_invocations(st, vs, cfg, reg, call_tool, stage_output_dirs, stats, parameters):
     from copy import deepcopy
     from dataclasses import replace
@@ -630,9 +669,10 @@ async def _execute_supervised_invocations(st, vs, cfg, reg, call_tool, stage_out
     outputs = []
     for row in selected_rows:
         child_parameters = deepcopy(parameters)
-        child_parameters["contrast_id"] = row["contrast_id"]
-        if vs.tool_name == "statistics_supervised_opls_da":
-            inner = child_parameters.setdefault("parameters", {}) if "parameters" in reg[vs.tool_name].get("params", {}) else child_parameters
+        inner = dict(child_parameters.get("parameters") or {})
+        child_parameters["parameters"] = inner
+        inner["contrast_id"] = row["contrast_id"]
+        if row["pairwise"]:
             inner["comparison_groups"] = row["groups"]
         child_root = Path(vs.output_dir or parameters["output_dir"]) / row["contrast_id"]
         child_parameters["output_dir"] = str(child_root)
@@ -642,6 +682,10 @@ async def _execute_supervised_invocations(st, vs, cfg, reg, call_tool, stage_out
         previous = receipts.get(row["invocation_key"], {})
         if reusable_invocation(previous, signature):
             directory = previous["output_dir"]
+            try:
+                _check_model_audit(directory, row["contrast_id"])
+            except (ValueError, OSError) as exc:
+                return StageResult(st.stage, "failed", tool_name=vs.tool_name, issues=[str(exc)])
             structured = previous.get("structured") or {"files_created": previous["output_paths"]}
             if cfg.artifact_manifest is not None:
                 cfg.artifact_manifest.publish(aliases, producer_stage=st.stage, tool_name=vs.tool_name,
@@ -650,7 +694,7 @@ async def _execute_supervised_invocations(st, vs, cfg, reg, call_tool, stage_out
                                   output_dir=directory, structured=structured)
         else:
             child = deepcopy(st)
-            child.extra.update(supervised_invocation=True, publish_artifacts=aliases)
+            child.extra.update(supervised_invocation=row["contrast_id"], publish_artifacts=aliases)
             child.parameters = child_parameters
             child_vs = replace(vs, parameters=child_parameters, output_dir=str(child_root))
 
@@ -672,7 +716,7 @@ async def _execute_supervised_invocations(st, vs, cfg, reg, call_tool, stage_out
                 aliases=st.extra.get("step_model_aliases", st.extra.get("publish_artifacts", [])))
         outputs.append(outcome)
     if not outputs:
-        return StageResult(stage=st.stage, status="skipped", tool_name=vs.tool_name, skip_reason="supervised scope excludes tool")
+        return StageResult(stage=st.stage, status="skipped", tool_name=vs.tool_name, skip_kind="scientific_infeasible", skip_reason="supervised scope excludes tool")
     return StageResult(stage=st.stage, status="success", tool_name=vs.tool_name,
         output_dir=outputs[-1].output_dir, structured={"success": True,
         "invocations": [outcome.to_dict() for outcome in outputs],
@@ -720,6 +764,8 @@ async def _execute_stage(
                 decision = cfg.step_decision_callback({
                     "stage": st.stage, "tool_name": tool_name, "parameters": dict(current_parameters),
                     "step_number": st.extra.get("massomics_step_number"),
+                    "supervised_scope": st.extra.get("supervised_scope"),
+                    "module_input_binding": st.extra.get("module_input_binding"),
                     "tool_candidates": list(st.extra.get("tool_candidates") or [tool_name]),
                     "alternative_tool_parameters": dict(st.extra.get("alternative_tool_parameters") or {}),
                     "goal": st.extra.get("plan_goal", ""),
@@ -743,7 +789,7 @@ async def _execute_stage(
                             "status": "scientific_infeasible", "tool_name": tool_name,
                             "error": reason, "effective_parameters": current_parameters})
                     return StageResult(stage=st.stage, status="skipped", tool_name=tool_name,
-                        task=st.task, skip_reason=reason)
+                        task=st.task, skip_reason=reason, skip_kind="scientific_infeasible")
                 if action in {"insert_step", "reorder_steps"}:
                     return StageResult(stage=st.stage, status="route_changed", tool_name=tool_name,
                         task=st.task, structured={"route_change": decision.get("route_change") or {}})
@@ -789,7 +835,9 @@ async def _execute_stage(
                                            if name not in {"input_dir", "metadata_csv", "output_dir"}},
                             "reason": decision.get("reason", "")},
                             "attempted_tool_names": [tool_name] if tool_invoked else []})
-                current_parameters.update(overrides)
+                if decision.get("supervised_scope") is not None:
+                    st.extra["supervised_scope"] = decision["supervised_scope"]
+                current_parameters = merge_parameters(current_parameters, overrides)
             except Exception as exc:
                 stats["failed"] = stats.get("failed", 0) + 1
                 failed = StageResult(stage=st.stage, status="failed", tool_name=tool_name,
@@ -821,7 +869,12 @@ async def _execute_stage(
             return failed
         if (tool_name in {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}
                 and not st.extra.get("supervised_invocation")):
-            return await _execute_supervised_invocations(st, vs, cfg, reg, call_tool, stage_output_dirs, stats, params)
+            from src.module_handoff import GroupSelectionError
+            try:
+                return await _execute_supervised_invocations(st, vs, cfg, reg, call_tool, stage_output_dirs, stats, params)
+            except GroupSelectionError as exc:
+                last_qc = {"passed": False, "issues": [str(exc)]}
+                continue
         try:
             actual_output = str(params.get("output_dir") or vs.output_dir or "")
             if actual_output and module_method:
@@ -847,6 +900,13 @@ async def _execute_stage(
             structured, mcp_is_error = _parse_tool_result(result, tool_name)
             try:
                 structured = normalize_callable_result(structured, output_dir=actual_output, before=before_files)
+                if st.extra.get("supervised_invocation") and structured.get("success") and not mcp_is_error:
+                    _check_model_audit(actual_output, st.extra["supervised_invocation"])
+                if st.extra.get("required_output_options") and structured.get("success"):
+                    from src.artifact_manifest import ArtifactManifest, is_valid_mgf
+                    published = ArtifactManifest._extract_files(structured, actual_output)
+                    if not any(path.lower().endswith(".mgf") and is_valid_mgf(path) for path in published):
+                        raise ValueError("下游需要 MGF，生产者未发布合法谱图，请检查输入和导出参数或说明科学限制")
             except (OSError, ValueError, TypeError) as exc:
                 structured = {**structured, "success": False, "errors": [f"模块结果衔接失败: {exc}"],
                               "files_created": [], "total_files": 0, "csv_summaries": {}}
@@ -875,7 +935,7 @@ async def _execute_stage(
                         # ``Stage.extra``); undeclared steps stay "" (legacy).
                         module=str(st.extra.get("module") or ""),
                         submodule=str(st.extra.get("submodule") or ""),
-                        contrast_id=str(structured.get("contrast_id") or params.get("contrast_id") or ""),
+                        contrast_id=str(st.extra.get("supervised_invocation") or structured.get("contrast_id") or params.get("contrast_id") or ""),
                         preprocessing_leakage=str(structured.get("preprocessing_leakage") or ""),
                     )
                 except ValueError as exc:
@@ -1073,7 +1133,8 @@ async def _execute_with(
         # FR-3.5 计划标记跳过
         reason = _skip_reason(st)
         if reason:
-            results.append(StageResult(stage=st.stage, status="skipped", skip_reason=reason))
+            results.append(StageResult(stage=st.stage, status="skipped", skip_reason=reason,
+                                       skip_kind="optional_skipped" if st.task.strip() else "input_missing"))
             stats["skipped"] += 1
             continue
 
@@ -1091,7 +1152,7 @@ async def _execute_with(
                     raise ValueError(f"逻辑产物尚未生成: {binding_source}")
             except (OSError, ValueError, TypeError) as exc:
                 results.append(StageResult(stage=st.stage, status="skipped", tool_name=st.tool,
-                                           skip_reason=str(exc)))
+                                           skip_reason=str(exc), skip_kind="dependency_blocked"))
                 stats["skipped"] += 1
                 continue
         # FR-2.x M3 程序化校验
@@ -1191,7 +1252,7 @@ async def _execute_with(
                 StageResult(
                     stage=st.stage,
                     status="skipped",
-                    skip_reason=vs.skip_reason,
+                    skip_reason=vs.skip_reason, skip_kind="input_missing",
                     warnings=vs.warnings,
                 )
             )
@@ -1355,7 +1416,7 @@ async def _execute_with(
                 clean_parameters.update((st.extra.get("alternative_tool_parameters") or {}).get(replacement) or {})
                 requested_parameters = change.get("parameters") or {}
                 if isinstance(requested_parameters, dict):
-                    clean_parameters.update(requested_parameters)
+                    clean_parameters = merge_parameters(clean_parameters, requested_parameters)
                 step_number = st.extra.get("massomics_step_number")
                 stage_name = str(st.extra.get("massomics_stage") or st.stage.split(":", 1)[0])
                 switched_stage = f"{stage_name}:{step_number}:{replacement}" if step_number is not None else st.stage
@@ -1366,10 +1427,16 @@ async def _execute_with(
 
                 replacement_entry = next((entry for entry in CATALOG_ENTRIES
                                           if replacement in entry.get("mcp_tools", [])), None)
+                step_tools = list(dict.fromkeys(
+                    replacement if name == st.tool else name for name in st.extra.get("step_tools") or [st.tool]))
+                extra = {**st.extra, "step_tools": step_tools}
+                if extra.get("module_input_binding"):
+                    extra["module_input_binding"] = {**extra["module_input_binding"], "tool_name": replacement,
+                                                     "requires_rows": "rows" in target_info.get("required", [])}
                 switched = replace(st, stage=switched_stage, tool=replacement,
                                    task=f"Use {replacement} for {stage_name}",
                                    parameters=clean_parameters,
-                                   extra={**st.extra, "massomics_tool": replacement,
+                                   extra={**extra, "massomics_tool": replacement,
                                           "pending_dispatch": bool((replacement_entry or {}).get(
                                               "dispatch", {}).get("selector_parameters")),
                                           "attempted_tool_names": sorted(attempted_tools),
@@ -1472,7 +1539,10 @@ async def _execute_with(
     aborted = stats["success"] == 0 and stats["failed"] > 0
     abort_reason = "所有执行阶段均失败，管线中止（FR-7.2）" if aborted else None
 
-    return RunResult(
+    for result in results:
+        if result.status == "skipped" and not result.skip_kind:
+            result.skip_kind = "dependency_blocked"
+    run = RunResult(
         results=results,
         stage_output_dirs=stage_output_dirs,
         stats=stats,
@@ -1482,6 +1552,8 @@ async def _execute_with(
         artifact_manifest=cfg.artifact_manifest.to_dict() if cfg.artifact_manifest else None,
         trials=trial_results,
     )
+    run.stats["execution_status"] = execution_status(run)
+    return run
 
 
 async def execute_plan(

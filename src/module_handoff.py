@@ -58,7 +58,8 @@ def executor_owned_parameters(entry: dict, tool_info: dict, parameters: dict | N
     return {"output_dir", "metadata_csv", primary} | file_input_parameters(entry, tool_info, parameters)
 
 
-def bind_dispatch_inputs(entry, params, sources, manifest, metadata_path, schema):
+def bind_dispatch_inputs(entry, params, sources, manifest, metadata_path, schema, *,
+                         order_only=(), warnings=None):
     from src.massomics_adapter import select_artifact_source
     from src.type_planner import effective_entry
 
@@ -95,8 +96,15 @@ def bind_dispatch_inputs(entry, params, sources, manifest, metadata_path, schema
             bound["parameters"] = {**nested, key: source}
         else:
             bound[name] = source
-    if remaining:
-        raise ValueError(f"Unbound dispatch inputs: {sorted(remaining)}")
+    unused = remaining.intersection(order_only)
+    if unused and warnings is not None:
+        warnings.append(f"当前路由未消费顺序依赖 {sorted(unused)}")
+    if remaining - unused:
+        raise ValueError(f"Unbound dispatch inputs: {sorted(remaining - unused)}")
+    if bound.get("input_mgf") and bound.get("input_feature_table") and manifest is not None:
+        from src.artifact_manifest import ArtifactManifest
+        if isinstance(manifest, ArtifactManifest):
+            manifest.verify_feature_pair(bound["input_mgf"], bound["input_feature_table"])
     if metadata_path and "metadata_csv" in schema:
         bound["metadata_csv"] = metadata_path
     if metadata_path and "metadata_csv" in selected.get("resource_parameters", []):
@@ -172,6 +180,10 @@ def _bound_source(source: str, manifest) -> tuple[Path, list[dict]]:
     path = Path(source)
     from src.measurement_provenance import load_feature_views
     return path, load_feature_views(str(path if path.is_dir() else path.parent))
+
+
+class GroupSelectionError(ValueError):
+    """A model-selected comparison does not match the observed groups."""
 
 
 class ViewSelectionError(ValueError):
@@ -284,17 +296,17 @@ def materialize_module_input(binding: dict, parameters: dict, *, manifest=None, 
             if not selected:
                 raise ValueError("分组统计在排除 QC/blank 后没有生物样本")
             if binding.get("tool_name") == "statistics_univariate_two_group":
+                observed = sorted({by_sample[sample] for sample in selected})
                 group1, group2 = params.get("group1"), params.get("group2")
                 if (group1 is None) != (group2 is None):
-                    raise ValueError("group1 与 group2 必须同时给出或同时缺省")
+                    raise GroupSelectionError(f"group1 与 group2 必须同时给出或同时缺省，可选组 {observed}")
                 if group1 is not None:
                     groups = (str(group1), str(group2))
                     if groups[0] == groups[1]:
-                        raise ValueError("group1 与 group2 不能相同")
-                    observed = {by_sample[sample] for sample in selected}
+                        raise GroupSelectionError(f"group1 与 group2 不能相同，可选组 {observed}")
                     missing = [group for group in groups if group not in observed]
                     if missing:
-                        raise ValueError(f"请求的组 {missing} 不在生物样本分组中")
+                        raise GroupSelectionError(f"请求的组 {missing} 不在生物样本分组中，可选组 {observed}")
                     selected = [sample for sample in selected if by_sample[sample] in groups]
             frame = frame[[*([c for c in frame.columns if c not in samples]), *selected]]
             samples = selected

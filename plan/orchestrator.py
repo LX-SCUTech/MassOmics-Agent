@@ -8,7 +8,7 @@ from plan.agents.base import invoke_completion
 from plan.agents.knowledge_agent import KnowledgeAgent
 from plan.agents.core_planner_agent import CorePlannerAgent
 from plan.patch import renumber_initial_plan
-from plan.schema import PlanDocument
+from plan.schema import PlanDocument, UserFigureIntentSource
 from plan.citations import CitationRegistry, sanitize_audit_messages, sanitize_plan_references
 
 
@@ -77,26 +77,25 @@ class PlanningOrchestrator:
         from plan.route_validation import validate_route
         return validate_route(payload).errors
 
-    def _repair(self, plan, inputs, *, max_rounds=3, prepare=None, first_errors=None):
-        """Ask for a full route rewrite until the lightweight route contract is valid."""
-        errors = first_errors or []
-        current = plan
+    def _repair(self, plan, inputs, *, max_rounds, prepare, original=None, completed=None):
+        """Only publish validated routes, preserving host state on every retry."""
+        from plan.route_validation import validate_route
+
         limit = max(0, int(max_rounds))
         for attempt in range(limit + 1):
-            self.planner._planning_outer_round = attempt
-            if not errors:
-                enriched, compiled, errors = self._compile(current, inputs.get('data_profile'))
-                errors = list(errors)
-                if not errors:
-                    return PlanDocument.model_validate(compiled)
-                current = PlanDocument.model_validate(enriched)
+            payload = plan.model_dump(mode="json")
+            result = validate_route(payload, data_profile=inputs.get("data_profile"),
+                                    original_plan=original, completed_steps=completed)
+            if not result.errors:
+                plan.steps = PlanDocument.model_validate(payload).steps
+                plan.method_trace.planning_warnings.extend(result.warnings)
+                return plan
             if attempt == limit:
-                break
-            raw = self.role_agents['core_planner'].revise({**inputs,
-                'current_plan': current.model_dump(mode='json'), 'validation_errors': errors})
-            current = prepare(raw) if prepare else PlanDocument.model_validate(raw)
-            errors = []
-        raise RuntimeError(f'Route repair remained invalid after {limit} rounds: {errors}')
+                raise RuntimeError(f"Route repair exhausted after {limit} repair rounds; "
+                                   f"candidate not applied: {result.errors}")
+            raw = self.role_agents["core_planner"].revise({
+                **inputs, "current_plan": payload, "validation_errors": result.errors})
+            plan = prepare(raw)
 
     def plan_inputs(self, plan):
         """Assemble a fresh role context without draft history or reference passages."""
@@ -110,7 +109,7 @@ class PlanningOrchestrator:
             'knowledge_brief': brief.model_dump(mode='json') if brief is not None else {},
             'tool_catalog': p._lightweight_tool_catalog_ctx()}
 
-    def revise_plan(self, plan, *, feedback='', failures=None, origin='user'):
+    def revise_plan(self, plan, *, feedback='', failures=None, origin='user', max_rounds=3):
         """Rewrite the complete lightweight route and publish it after route checks."""
         p = self.planner
         inputs = self.plan_inputs(plan)
@@ -126,14 +125,19 @@ class PlanningOrchestrator:
             errors.append({'type': origin, 'note': feedback})
         raw = self.role_agents['core_planner'].revise({**inputs,
             'current_plan': plan.model_dump(mode='json'), 'validation_errors': errors})
-        final = self._as_plan_document(raw, goal=plan.goal,
-            analysis_context=plan.analysis_context, provenance=provenance,
-            group_design_policy=plan.group_design_policy)
-        final.method_trace = plan.method_trace.model_copy(deep=True)
-        final.method_trace.input_provenance = provenance
-        errors = self._route_errors(final.model_dump(mode='json'))
-        if errors:
-            raise ValueError(f'Lightweight route rewrite is invalid: {errors}')
+        def prepare(candidate):
+            final = self._as_plan_document(candidate, goal=plan.goal,
+                analysis_context=plan.analysis_context, provenance=provenance,
+                group_design_policy=plan.group_design_policy)
+            final.method_trace = plan.method_trace.model_copy(deep=True)
+            final.method_trace.input_provenance = provenance
+            final.user_figure_intent = deepcopy(plan.user_figure_intent)
+            if origin == 'user' and feedback:
+                final.user_figure_intent.append(UserFigureIntentSource(source='plan_review', text=feedback))
+            return final
+
+        final = self._repair(prepare(raw), {**inputs, "user_feedback": feedback},
+                             max_rounds=max_rounds, prepare=prepare)
         p._provenance = provenance
         p._figure_requirements = []
         return final
@@ -230,23 +234,13 @@ class PlanningOrchestrator:
         plan.method_trace.applied_skill = knowledge.primary_skill
         plan.method_trace.applied_skills = skills
         plan.method_trace.planning_warnings = list(getattr(self.role_agents['knowledge'], 'planning_warnings', []))
-        route_errors = self._route_errors(plan.model_dump(mode='json'))
-        limit = max(0, int(max_rounds))
-        for attempt in range(limit):
-            if not route_errors:
-                break
-            raw = self.role_agents['core_planner'].revise({**inputs,
-                'current_plan': plan.model_dump(mode='json'), 'validation_errors': route_errors})
-            trace = plan.method_trace.model_copy(deep=True)
-            plan = self._as_plan_document(raw, goal=goal, analysis_context=p.analysis_context,
+        def prepare(candidate):
+            revised = self._as_plan_document(candidate, goal=goal, analysis_context=p.analysis_context,
                 provenance=p._provenance, group_design_policy=plan.group_design_policy)
-            plan.method_trace = trace
-            route_errors = self._route_errors(plan.model_dump(mode='json'))
-        if route_errors:
-            raise RuntimeError(f'Initial route remained invalid after {limit} repair rounds: {route_errors}')
-        from plan.route_validation import validate_route
-        plan.method_trace.planning_warnings.extend(validate_route(plan.model_dump(mode='json'),
-                                                                  data_profile=p._data_profile).warnings)
+            revised.method_trace = plan.method_trace.model_copy(deep=True)
+            return revised
+
+        plan = self._repair(plan, inputs, max_rounds=max_rounds, prepare=prepare)
         self.citations()
         return plan, []
 
@@ -258,25 +252,30 @@ class PlanningOrchestrator:
         raw = self.role_agents['core_planner'].replan({**inputs,
             'current_plan': original.model_dump(mode='json'), 'completed_steps': completed,
             'scientific_diagnostic': scientific_diagnostic})
-        candidate = dict(raw)
-        for field in ('execution_strategy', 'exploration_phase', 'replanning_budget', 'group_design_policy'):
-            candidate.setdefault(field, getattr(original, field))
-        candidate.setdefault('method_trace', original.method_trace.model_dump(mode='json'))
-        candidate = PlanDocument.model_validate(candidate).model_dump(mode='json')
-        previous = {step.step_number: step.model_dump(mode='json') for step in original.steps}
-        completed_numbers = {step.get('step_number') for step in completed}
-        identity_fields = ('description', 'tools', 'depends_on', 'phase', 'mode',
-                           'selected_output_tool', 'supervised_scope')
-        for position, step in enumerate(candidate['steps']):
-            number = step['step_number']
-            before = previous.get(number)
-            if number in completed_numbers and before and all(
-                    step.get(field) == before.get(field) for field in identity_fields):
-                candidate['steps'][position] = deepcopy(before)
-        from plan.validate_tools import validate_route
-        result = validate_route(candidate, original_plan=original.model_dump(mode='json'), completed_steps=completed,
-                                data_profile=kwargs.get('data_profile'))
-        if result.errors:
-            raise ValueError(f'Invalid replanning route: {result.errors}')
-        candidate['plan_version'] = original.plan_version + 1
-        return PlanDocument.model_validate(candidate)
+        def prepare(raw):
+            candidate = dict(raw)
+            for field in ('execution_strategy', 'exploration_phase', 'replanning_budget', 'group_design_policy'):
+                candidate.setdefault(field, getattr(original, field))
+            candidate.setdefault('method_trace', original.method_trace.model_dump(mode='json'))
+            candidate['user_figure_intent'] = [
+                record.model_dump(mode='json') for record in original.user_figure_intent
+            ]
+            candidate = PlanDocument.model_validate(candidate).model_dump(mode='json')
+            previous = {step.step_number: step.model_dump(mode='json') for step in original.steps}
+            completed_numbers = {step.get('step_number') for step in completed}
+            identity_fields = ('description', 'tools', 'depends_on', 'phase', 'mode',
+                               'selected_output_tool', 'supervised_scope')
+            for position, step in enumerate(candidate['steps']):
+                number = step['step_number']
+                before = previous.get(number)
+                if number in completed_numbers and before and all(
+                        step.get(field) == before.get(field) for field in identity_fields):
+                    candidate['steps'][position] = deepcopy(before)
+            return PlanDocument.model_validate(candidate)
+
+        revised = self._repair(prepare(raw), {**inputs, "completed_steps": completed,
+                               "scientific_diagnostic": scientific_diagnostic},
+                               max_rounds=kwargs.get("max_rounds", 3), prepare=prepare,
+                               original=original.model_dump(mode="json"), completed=completed)
+        revised.plan_version = original.plan_version + 1
+        return revised

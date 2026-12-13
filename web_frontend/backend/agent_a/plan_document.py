@@ -194,6 +194,8 @@ def write_analysis_plan(
     plan_version: int = 1,
     user_message: str = "",
     project_root: Any = None,
+    user_figure_intent: list[dict[str, Any]] | None = None,
+    figure_hints: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     b_tasks = executable_tasks_for_b(tasks)
@@ -215,6 +217,14 @@ def write_analysis_plan(
         figures=figures,
     )
     md += "\n\n" + blueprint_summary_markdown(blueprint_meta, figures) + "\n"
+    if user_figure_intent:
+        md += "\n## 用户原始要求与审阅意见\n\n"
+        for record in user_figure_intent:
+            label = "初始输入" if record["source"] == "initial_prompt" else "计划审阅"
+            md += f"**{label}**\n\n{record['text']}\n\n"
+    if figure_hints:
+        md += "\n## Agent A 图件建议\n\n"
+        md += "\n".join(f"- {hint.get('name', '')}: {hint.get('description', '')}" for hint in figure_hints)
     payload: dict[str, Any] = {
         "objective": objective,
         "data_understanding": data_understanding,
@@ -240,6 +250,8 @@ def write_analysis_plan(
             for i, t in enumerate(b_tasks, start=1)
         ),
         "required_visualization": figures,
+        "user_figure_intent": user_figure_intent or [],
+        "figure_hints": figure_hints or [],
         "interpretation_guideline": _render_interpretation(figures),
         "reporting_plan": {
             "language": "zh",

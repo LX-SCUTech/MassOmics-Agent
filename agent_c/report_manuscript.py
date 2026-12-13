@@ -24,6 +24,17 @@ _OPERATIONS = re.compile(
 )
 
 
+def sanitize_user_text(text: str) -> str:
+    """Replace path tokens while keeping surrounding research and figure requests."""
+    quoted_path = r"""(["'])(?:/|[A-Za-z]:[\\/]|(?:steps|inputspace|outputspace)/)[^"'\n]+\1"""
+    redacted = re.sub(quoted_path, "[path]", text)
+    return re.sub(
+        r"(?<![A-Za-z0-9_/:])(?:/(?!/)|[A-Za-z]:[\\/]|(?:steps|inputspace|outputspace)/)"
+        r"""[^\s"'，；。！？、,;()（）<>]+""",
+        "[path]", redacted, flags=re.I,
+    )
+
+
 def research_context(text: str) -> dict:
     """Extract labelled science fields without discarding unlabelled prose."""
     objective, description, references = [], [], []
@@ -49,22 +60,25 @@ def research_context(text: str) -> dict:
                 if re.search(r"描述|description", label, re.I)
                 else "objective"
             )
-        elif re.match(
-            r"^(?:数据路径|metadata\b.*路径|data\s*(?:path|directory)|metadata\s*(?:path|csv)|"
-            r"路径|\[已上传附件\])\s*[:：]?",
-            line,
-            re.I,
-        ):
-            mode = "ignore"
-            continue
+        else:
+            field = re.match(
+                r"^(?:数据路径|metadata\b[^：:]*路径|data\s*(?:path|directory)|metadata\s*(?:path|csv)|"
+                r"路径|\[已上传附件\])\s*[:：]?\s*",
+                line, re.I,
+            )
+            if field:
+                line = sanitize_user_text(line[field.end():])
+                line = line.removeprefix("[path]").lstrip(" ,;，；。")
+                if not line:
+                    continue
         if _OPERATIONS.match(line):
             continue
         if mode == "references":
             references.append(line)
         elif mode == "description":
-            description.append(line)
-        elif mode == "objective" and not _PRIVATE_TEXT.search(line):
-            objective.append(line)
+            description.append(sanitize_user_text(line))
+        elif mode == "objective":
+            objective.append(sanitize_user_text(line))
     return {
         "objective": "\n".join(objective),
         "description": "\n".join(description),

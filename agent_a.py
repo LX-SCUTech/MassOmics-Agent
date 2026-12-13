@@ -14,7 +14,7 @@ from plan.manifest import save_plan
 from plan.memory import Memory
 from plan.planner import Planner
 from plan.reviewer import review_loop
-from plan.schema import LightweightPlan, LightweightPlanStep
+from plan.schema import LightweightPlan, LightweightPlanStep, UserFigureIntentSource
 from src.run_directories import create_run_directory
 
 
@@ -35,7 +35,7 @@ def _lightweight_plan_payload(plan):
             mode=step.mode, selected_output_tool=step.selected_output_tool,
             supervised_scope=step.supervised_scope))
     return LightweightPlan(goal=plan.goal, constraints=list(plan.constraints), steps=steps,
-        figure_hints=list(plan.figure_hints))
+        user_figure_intent=list(plan.user_figure_intent), figure_hints=list(plan.figure_hints))
 
 
 def _resolve_metadata_path(raw: str) -> str:
@@ -253,6 +253,10 @@ def main():
     if n_failed:
         print(f"  [D] 计划校验: 仍有 {n_failed} 个不可执行问题。")
     try:
+        draft.user_figure_intent = [
+            UserFigureIntentSource(source="initial_prompt", text=text)
+            for text in (goal, user_data_desc) if text
+        ]
         final, feedbacks = review_loop(planner, draft)
     except (RuntimeError, ValidationError, APIError) as exc:
         _report_planning_failure("计划复审", exc, planner, phase="review")
@@ -297,6 +301,11 @@ def main():
             if step.depends_on:
                 plan_file.write(f"；依赖步骤：{', '.join(map(str, step.depends_on))}")
             plan_file.write("\n")
+        if initial_plan.user_figure_intent:
+            plan_file.write("\n## 用户原始要求与审阅意见\n\n")
+            for record in initial_plan.user_figure_intent:
+                label = "初始输入" if record.source == "initial_prompt" else "计划审阅"
+                plan_file.write(f"**{label}**\n\n{record.text}\n\n")
         if initial_plan.figure_hints:
             plan_file.write("\n## 图表方向（供参考）\n\n")
             plan_file.write("\n".join(

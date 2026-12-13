@@ -315,11 +315,19 @@ class ReportPlan(BaseModel):
     decision_to_report: str = ""   # 从哪些结果引出哪些结论
 
 
+class UserFigureIntentSource(BaseModel):
+    """Verbatim user input for resolving figure intent in chronological order."""
+
+    source: Literal["initial_prompt", "plan_review"]
+    text: str
+
+
 class PlanDocument(BaseModel):
     goal: str
     constraints: List[str] = Field(default_factory=list)
     analysis_context: Literal["expert"] = "expert"
     steps: List[PlanStep] = Field(default_factory=list)
+    user_figure_intent: List[UserFigureIntentSource] = Field(default_factory=list)
     visualizations: List[VisualizationItem] = Field(default_factory=list)
     figure_hints: List[VisualizationItem] = Field(default_factory=list)
     figure_requirements: List[FigureRequirement] = Field(default_factory=list)
@@ -368,6 +376,15 @@ class PlanDocument(BaseModel):
               f"# 代谢组学分析计划",
               "", f"## 分析目标", "", self.goal, ""]
 
+        if self.user_figure_intent:
+            md += ["## 用户原始要求与审阅意见", ""]
+            for record in self.user_figure_intent:
+                label = "初始输入" if record.source == "initial_prompt" else "计划审阅"
+                md += [f"**{label}**", "", record.text, ""]
+        if self.figure_hints:
+            md += ["## Agent A 图件建议", ""]
+            md.extend(f"- {hint.name}: {hint.description}" for hint in self.figure_hints)
+            md.append("")
         md += ["## 分析工作流", ""]
         for s in self.steps:
             md.append(f"### Step {s.step_number}: {s.description}")
@@ -547,7 +564,7 @@ def load_historical_plan_readonly(path_or_dict):
     return document
 
 
-class LightweightPlan(BaseModel):
+class LightweightRoute(BaseModel):
     goal: str
     constraints: List[str] = Field(default_factory=list)
     steps: List[LightweightPlanStep] = Field(min_length=1)
@@ -559,3 +576,9 @@ class LightweightPlan(BaseModel):
         if not v.strip():
             raise ValueError("goal 不能为空")
         return v.strip()
+
+
+class LightweightPlan(LightweightRoute):
+    """Only the host can attach the original user messages to the route."""
+
+    user_figure_intent: List[UserFigureIntentSource] = Field(default_factory=list)

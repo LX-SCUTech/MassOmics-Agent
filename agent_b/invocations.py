@@ -25,8 +25,11 @@ def planned_invocations(step_number, tools, groups, scope=None):
     rows = []
     ordered = list(dict.fromkeys(groups))
     pairs = selected.selected_pairs if selected.opls_da_mode == "selected_pairs" else list(combinations(ordered, 2))
+    pairs = list(dict.fromkeys(pairs))
     if any(first not in ordered or second not in ordered for first, second in pairs):
-        raise ValueError("selected supervision groups are absent from biological metadata")
+        from src.module_handoff import GroupSelectionError
+        raise GroupSelectionError(f"selected supervision groups are absent from biological metadata; "
+                                  f"可选组 {ordered}，请用 supervised_scope.selected_pairs 修正")
     for tool in tools:
         if tool == "statistics_supervised_pls_da":
             cohorts = [ordered] if selected.include_pls_da else []
@@ -36,7 +39,7 @@ def planned_invocations(step_number, tools, groups, scope=None):
             continue
         for cohort in cohorts:
             identity = contrast_identity(cohort)
-            rows.append({"tool_name": tool, "groups": list(cohort), "contrast_id": identity,
+            rows.append({"pairwise": cohorts is pairs, "tool_name": tool, "groups": list(cohort), "contrast_id": identity,
                          "invocation_key": invocation_key(step_number, tool, identity)})
     return rows
 

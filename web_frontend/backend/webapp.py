@@ -820,8 +820,11 @@ def _session_plot_goal(session_id: str) -> str:
 def agent_c_run(req: AgentCRunRequest):
     from web_frontend.backend.agent_c import run_agent_c
 
-    plan = None if req.repro_recipe_id else _agent_c_plan_source(req)
     results_dir = _agent_c_safe_path(req.results_dir, required=True)
+    plan = None
+    if not req.repro_recipe_id:
+        final = results_dir / "plan_final.json"
+        plan = final if final.is_file() else _agent_c_plan_source(req)
     output_dir = _agent_c_safe_path(req.output_dir, required=False)
     metadata = _agent_c_safe_path(req.metadata_csv, required=False)
     try:
@@ -901,8 +904,13 @@ def agent_c_run_session(session_id: str, req: AgentCSessionRunRequest):
     slug = resolve_storage_slug(session_id)
     output_root = session_work_dir(PROJECT_ROOT, slug)
     upload_root = storage_upload_dir(PROJECT_ROOT, slug)
-    results_dir = _agent_c_safe_path(req.results_dir, required=False) or output_root
-    if req.plan_path:
+    from web_frontend.backend.agent_c.session_chat import _active_results_root
+
+    results_dir = _agent_c_safe_path(req.results_dir, required=False) or _active_results_root(output_root)
+    final_plan = Path(results_dir) / "plan_final.json"
+    if final_plan.is_file():
+        plan = final_plan
+    elif req.plan_path:
         plan = _agent_c_safe_path(req.plan_path, required=True)
     else:
         plan = None
@@ -2368,6 +2376,8 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
                              "workflow_status": "WAITING_INPUT"})
             return
         if action == "plan":
+            from web_frontend.backend.workflow import AWAITING_APPROVAL
+            is_plan_review = (db_get_session(req.session_id) or {}).get("workflow_status") == AWAITING_APPROVAL
             from web_frontend.backend.plan_lock import revoke_plan_confirmation
             revoke_plan_confirmation(_session_metadata_paths(req.session_id)["outputspace"])
             db_set_workflow(req.session_id, PLANNING, bump_plan=True)
@@ -2375,6 +2385,7 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
             async for pack in _stream_agent_sse_async(
                 req, request, mode="plan", cancel_event=cancel_event,
                 input_signature=metadata_state["signature"] if metadata_state else None,
+                is_plan_review=is_plan_review,
             ):
                 yield pack
         elif action == "execute":
@@ -2525,6 +2536,7 @@ async def _stream_agent_sse_async(
     chain_agent_c: bool = False,
     cancel_event,
     input_signature: str | None = None,
+    is_plan_review: bool = False,
 ):
     """Agent A 规划或 Agent B 执行。chain_agent_c 时 B 成功后自动调用独立的 Agent C。"""
     from web_frontend.backend.agent_c.session_chat import stream_session_agent_c
@@ -2565,6 +2577,7 @@ async def _stream_agent_sse_async(
             is_disconnected=_client_gone,
             recent_messages=recent_messages,
             mode=mode,
+            is_plan_review=is_plan_review,
         ):
             if is_cancelled(cancel_event):
                 was_cancelled = True

@@ -32,7 +32,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
 from src.artifact_manifest import ArtifactManifest, compact_manifest_payload  # noqa: E402
-from src.executor import RunConfig, execute_plan  # noqa: E402
+from src.executor import RunConfig, execute_plan, execution_status as classify_execution  # noqa: E402
 from src.massomics_adapter import adapt_massomics_plan, adapt_plot_specs, is_massomics_plan  # noqa: E402
 from src.plan_parser import parse_plan  # noqa: E402
 from src.plot_contract import compile_registered_plot_specs  # noqa: E402
@@ -404,9 +404,21 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                         if context.get("resume_error") else None),
             "repeated_error_hint": context.get("repeated_error_hint", "")}
         probes = {}
-        repeated_probes = set()
         confirmed_selectors = {}
+        contract = state["tool_contract"]
+        contract["required"] = list(info.get("required", []))
+        state["step"]["supervised_scope"] = context.get("supervised_scope")
         for _ in range(20):
+            options = state["current_parameters"]
+            contract["missing_required_parameters"] = [
+                key for key in contract["required"]
+                if key not in managed_parameters and options.get(key) is None]
+            for producer in contract["producer_parameter_contracts"]:
+                producer["applicable"] = all(options.get(k) == v for k, v in producer["when"].items())
+                producer["missing_required_parameters"] = [
+                    f"parameters.{key}" for key, field in producer["parameters"].items()
+                    if field["required"] and key not in info.get("params", {})
+                    and key not in managed_parameters and (options.get("parameters") or {}).get(key) is None]
             action = agent.decide(state)
             with Path(run_dir, "b_model_actions.jsonl").open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps({"step_number": context.get("step_number"),
@@ -414,6 +426,9 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                     "last_result": state.get("last_result"),
                     "data_facts_status": state.get("data_facts", {}).get("status")},
                     ensure_ascii=False, default=str) + "\n")
+            if action.action in {"switch_tool", "skip_scientific", "insert_step", "reorder_steps"} and not action.reason.strip():
+                state["last_result"] = {"issues": [f"{action.action} requires a nonempty reason，请说明依据"]}
+                continue
             if action.action == "inspect_data":
                 requested_path = next((action.parameters.get(key) for key in
                     ("path", "input_dir", "metadata_csv") if action.parameters.get(key)), None)
@@ -430,11 +445,8 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                 if probe_key in probes:
                     facts = probes[probe_key]
                     hint = (f"禁止重复探测 {probe_key!r}（上次状态：{facts['status']}）。"
-                            "请依据现有事实和工具契约选择 execute，或说明科学上不可行并选择 skip_scientific；"
+                            "请依据现有事实和工具契约选择 execute、switch_tool，或说明科学上不可行并选择 skip_scientific；"
                             "仅在需要新证据时探测不同文件。")
-                    if probe_key in repeated_probes:
-                        raise RuntimeError(hint)
-                    repeated_probes.add(probe_key)
                     state["last_result"] = {"issues": [hint]}
                     state["repeated_error_hint"] = hint
                 else:
@@ -459,7 +471,22 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                 from src.tool_catalog import CATALOG_ENTRIES
                 entry = next((item for item in CATALOG_ENTRIES
                               if requested_tool in item.get("mcp_tools", [])), None)
-                supplied = action.parameters or {}
+                supplied = dict(action.parameters or {})
+                scope = supplied.pop("supervised_scope", None)
+                if scope is not None:
+                    from plan.schema import SupervisedScope
+                    if not entry or entry.get("submodule") != "supervised" or not context.get("supervised_scope"):
+                        state["last_result"] = {"issues": ["没有可修正的监督范围"]}
+                        continue
+                    try:
+                        original = SupervisedScope.model_validate(context["supervised_scope"])
+                        scope = original.model_dump() | {"selected_pairs": scope["selected_pairs"]}
+                        if original.opls_da_mode != "selected_pairs":
+                            raise ValueError("只允许修正已选组对")
+                        scope = SupervisedScope.model_validate(scope).model_dump(mode="json")
+                    except (KeyError, TypeError, ValueError) as exc:
+                        state["last_result"] = {"issues": [str(exc)]}
+                        continue
                 if not isinstance(supplied, dict):
                     state["last_result"] = {"issues": ["parameters 必须是对象"]}
                     continue
@@ -555,7 +582,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                                              "tool_name": requested_tool,
                                              "parameters": action.parameters,
                                              "reason": action.reason}}
-                return {"action": action.action, "tool_name": tool,
+                return {"action": action.action, "tool_name": tool, "supervised_scope": scope,
                         "parameters": action.parameters, "reason": action.reason}
             if action.action == "skip_scientific":
                 apply_action(run_dir, {"action": action.action,
@@ -576,7 +603,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                 return {"action": action.action, "reason": action.reason,
                         "route_change": route_change}
             raise ValueError("route changes require the B plan editor")
-        raise RuntimeError("B decision action budget exhausted")
+        raise RuntimeError(f"B decision action budget exhausted: {state.get('last_result')}")
 
     return decide
 
@@ -721,6 +748,7 @@ def _save_summary(
             "status": r.status,
             "output_dir": r.output_dir,
             "skip_reason": r.skip_reason,
+            "skip_kind": r.skip_kind,
             "issues": r.issues,
             "warnings": r.warnings,
             # D4：QC 诊断字段完整传递（issues/metrics 不再被裁剪），供 build_run_summary
@@ -759,6 +787,8 @@ def _save_summary(
                         if backend != decision.get("backend"):
                             decision["status"] = "stale"
                             decision["stale_reason"] = "Actual execution backend differs from planned backend"
+    summary["skip_reasons"] = [{"stage": r.stage, "kind": r.skip_kind or "dependency_blocked",
+                                "reason": r.skip_reason} for r in res.results if r.status == "skipped"]
     summary["trials"] = res.trials
     if phase_id:
         summary["phase_id"] = phase_id
@@ -1041,7 +1071,6 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
                 if issue not in (r.issues or []):
                     print(f"           QC issue: {issue}")
 
-    analysis_failed = any(r.status == "failed" for r in res.results)
 
     summary_path = _save_summary(
         run_dir,
@@ -1063,7 +1092,7 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
         runtime_state["artifact_manifest"] = manifest
         runtime_state["stage_output_dirs"] = list(res.stage_output_dirs or [])
         runtime_state["unsupported_run_config"] = unsupported_run_config
-    execution_status = "aborted" if res.aborted else ("failed" if analysis_failed else "completed")
+    execution_status = classify_execution(res)
     succeeded = sum(1 for r in res.results if r.status == "success")
     failed = sum(1 for r in res.results if r.status == "failed")
     skipped = sum(1 for r in res.results if r.status == "skipped")

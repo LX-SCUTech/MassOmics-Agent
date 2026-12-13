@@ -218,6 +218,11 @@ def adjudicate_router_suggestion(
         return rule_action, None
 
     text = intent_text(user_message)
+    if workflow_status == AWAITING_APPROVAL and rule_action == "plan":
+        from web_frontend.backend.workflow import _CONFIRM_RE, _FIGURE_REVIEW_RE
+
+        if _FIGURE_REVIEW_RE.search(_CONFIRM_RE.sub("", text)):
+            return rule_action, None
 
     # 安全网：规则层已明确的硬闸门，LLM 不可覆盖
     if rule_action in {

@@ -75,12 +75,18 @@ def initialize_final_plan(run_dir: str | Path, initial_plan: dict[str, Any]) -> 
                                     "method_identity": "", "effective_parameters": {},
                                     "input_paths": [], "output_paths": [], "metrics": {}},
                       "execution_history": []})
+    # User intent belongs to the confirmed source plan. Keep this copy
+    # independent of route adaptation and subsequent execution receipts.
+    metadata = {key: initial_plan[key] for key in ("user_figure_intent", "figure_hints")
+                if key in initial_plan}
     if existing is not None:
-        if steps:
+        missing = {key: value for key, value in metadata.items() if key not in existing}
+        if steps or missing:
             existing["steps"].extend(steps)
+            existing.update(missing)
             _atomic_json(path, existing)
         return path
-    _atomic_json(path, {"version": 1, "goal": initial_plan.get("goal", ""),
+    _atomic_json(path, {"version": 1, **metadata, "goal": initial_plan.get("goal", ""),
                         "constraints": list(initial_plan.get("constraints") or []),
                         "steps": steps})
     return path

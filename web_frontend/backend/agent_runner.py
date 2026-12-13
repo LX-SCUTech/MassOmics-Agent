@@ -331,6 +331,7 @@ async def stream_agent_pipeline(
     cancel_event: Optional[asyncio.Event] = None,
     is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
     recent_messages: Optional[list[dict]] = None, mode: str = "full",
+    is_plan_review: bool = False,
 ) -> AsyncIterator[dict]:
     from web_frontend.backend.agent_a.massomics_planner import (
         run_massomics_planning, save_massomics_plan_files, write_web_analysis_plan_from_massomics,
@@ -360,6 +361,9 @@ async def stream_agent_pipeline(
 
     revoke_plan_confirmation(paths["outputspace"])
     try:
+        prior_plan = None
+        if is_plan_review:
+            _, prior_plan = validate_plan_lock(paths["outputspace"], require_confirmed=False)
         from web_frontend.backend.session_metadata import ensure_metadata_from_inputs
         try:
             _, metadata = ensure_metadata_from_inputs(paths["upload"], paths=paths)
@@ -374,7 +378,8 @@ async def stream_agent_pipeline(
         cancelled, result = await run_bound_executor(
             lambda: run_massomics_planning(user_message=user_message, goal=goal,
                 data_list=str(data_list), paths=paths, registered_tools=[tool.name for tool in tools],
-                llm_client=llm, temperature=temperature, project_root=Path(project_root)),
+                llm_client=llm, temperature=temperature, project_root=Path(project_root),
+                prior_plan=prior_plan),
             session_id=session_id, cancel_event=cancel_event, should_stop=should_stop)
         if cancelled or await should_stop():
             yield {"cancelled": True}

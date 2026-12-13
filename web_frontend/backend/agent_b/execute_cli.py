@@ -97,14 +97,9 @@ _OMIT = object()
 
 
 def _receipt_status(run: Any) -> str:
-    if getattr(run, "aborted", False):
-        return "aborted"
-    results = list(getattr(run, "results", None) or [])
-    if any(getattr(r, "status", "") == "failed" for r in results):
-        return "failed"
-    if not results:
-        return "failed"
-    return "success"
+    from src.executor import execution_status
+    status = execution_status(run)
+    return "success" if status == "completed" else status
 
 
 def is_staged_plan(document: Any) -> bool:

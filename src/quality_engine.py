@@ -1499,10 +1499,7 @@ def _relocate(stage_output_dirs: list[dict[str, Any]], key: str, val: str) -> st
     """在已成功阶段输出目录中按 basename 探测输入文件/目录。"""
     base = os.path.basename(val.rstrip("/"))
     if key == "input_dir":
-        for s in reversed(stage_output_dirs):
-            d = s.get("output_dir")
-            if d and os.path.isdir(d):
-                return d
+        # A nearby output directory does not prove dataset or polarity identity.
         return None
     for s in stage_output_dirs:
         d = s.get("output_dir")

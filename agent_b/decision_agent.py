@@ -9,6 +9,16 @@ from pydantic import BaseModel, Field
 from plan.agents.base import BasePlanningAgent
 
 
+def merge_parameters(base, updates):
+    """Merge scientific options without discarding already bound producer inputs."""
+    result = {**base, **updates}
+    if isinstance(base.get("parameters"), dict) and "parameters" in updates:
+        if not isinstance(updates["parameters"], dict):
+            raise ValueError("parameters must be an object")
+        result["parameters"] = {**base["parameters"], **updates["parameters"]}
+    return result
+
+
 def normalize_decision_parameters(supplied: dict, tool_info: dict,
                                   contracts: list[dict], current: dict | None = None, *,
                                   executor_owned_parameters=()) -> dict:

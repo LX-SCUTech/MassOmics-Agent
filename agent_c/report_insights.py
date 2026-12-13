@@ -100,12 +100,13 @@ def collect_report_context(
     knowledge_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """汇总供 LLM 使用的结构化上下文（不含臆造统计）。"""
-    from agent_c.report_manuscript import local_reference_evidence, research_context
+    from agent_c.report_manuscript import local_reference_evidence, research_context, sanitize_user_text
 
     task = research_context(str(plan.get("original_objective") or plan.get("objective") or goal_text))
     ctx: dict[str, Any] = {
         "objective": task["objective"],
-        "goal_text": (goal_text or "").strip()[:800],
+        "goal_text": sanitize_user_text(goal_text or "").strip()[:800],
+        "user_figure_intent": plan.get("user_figure_intent") or [],
         "data_understanding": (task["description"] or plan.get("data_understanding") or "").strip()[:1200],
         "workflow_steps": [],
         "expected_results": (plan.get("expected_results") or "").strip()[:800],
@@ -653,6 +654,8 @@ def _build_user_prompt(ctx: dict[str, Any], *, zh: bool = True) -> str:
         + "\n\n"
         "【分析目标】\n"
         f"{ctx.get('objective') or ctx.get('goal_text') or '（未提供）'}\n\n"
+        "【用户原始要求与审阅意见】\n"
+        f"{json.dumps(ctx.get('user_figure_intent') or [], ensure_ascii=False)}\n\n"
         "【数据理解】\n"
         f"{ctx.get('data_understanding') or '（未提供）'}\n\n"
         "【工作流步骤】\n"

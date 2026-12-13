@@ -87,6 +87,13 @@ _REVISION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FIGURE_REVIEW_RE = re.compile(
+    r"(?:加(?:上|一张|个)?|补(?:充|一张)?|改(?:成|为)|更换|去掉|取消|保留|想看|要看|画|绘制|输出|展示)"
+    r"[^。！？\n]{0,60}(?:图|plot|heatmap|chart)|"
+    r"(?:add|replace|remove|include|keep|draw|plot)\b[^.!?\n]{0,80}(?:plot|heatmap|chart|figure)",
+    re.IGNORECASE,
+)
+
 _REPLAN_EXPLICIT_RE = re.compile(
     r"(?:重新(?:制定|生成|规划)|重新规划|(?:再|重)写(?:一份|个)?计划)",
     re.IGNORECASE,
@@ -174,6 +181,8 @@ def route_chat_action(
     visual = looks_like_c_visual_request(user_message)
 
     if st == AWAITING_APPROVAL:
+        if _FIGURE_REVIEW_RE.search(_CONFIRM_RE.sub("", text)):
+            return "plan"
         if is_plan_confirmation(user_message):
             return "execute"
         if _START_WITHOUT_CONFIRM_RE.search(text):

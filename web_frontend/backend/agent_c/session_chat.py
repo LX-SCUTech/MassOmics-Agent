@@ -15,6 +15,9 @@ from web_frontend.backend.session_storage import session_upload_dir, session_wor
 
 
 def find_session_plan(output_root: Path, upload_root: Path) -> Path | dict | None:
+    final_plan = output_root / "plan_final.json"
+    if final_plan.is_file():
+        return final_plan
     for folder in (output_root, upload_root):
         for name in ("analysis_plan.json", "analysis_plan.md"):
             cand = folder / name
@@ -39,8 +42,10 @@ def _active_results_root(output_root: Path) -> Path:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return output_root
-    run_dir = Path(str(receipt.get("run_dir") or "")) if isinstance(receipt, dict) else Path()
-    if run_dir.is_dir() and (run_dir / "run_summary.json").is_file():
+    if not isinstance(receipt, dict) or not receipt.get("run_dir"):
+        return output_root
+    run_dir = Path(receipt["run_dir"])
+    if run_dir.is_dir() and ((run_dir / "plan_final.json").is_file() or (run_dir / "run_summary.json").is_file()):
         return run_dir
     return output_root
 
