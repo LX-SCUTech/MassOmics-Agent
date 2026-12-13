@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -19,12 +20,17 @@ def _public_parameters(parameters: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        handle.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     prefix=f".{path.name}.", delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def record_invocation_result(run_dir, step_number, facts, *, expected_invocations=None):
@@ -108,8 +114,14 @@ def record_successful_step(run_dir: str | Path, step_number: int,
                "metrics": dict(facts.get("metrics") or {})}
     if not receipt["tool_name"]:
         raise ValueError("successful execution facts require the actual tool name")
-    step["execution"] = {"status": "success", **receipt}
-    step["selected_tool"] = receipt["tool_name"]
+    for key in ("execution_signature", "feature_views", "primary_artifact", "output_dir", "contrast_id", "preprocessing_leakage"):
+        if key in facts:
+            receipt[key] = facts[key]
+    success = {"status": "success", **receipt}
+    step.setdefault("tool_receipts", {})[receipt["tool_name"]] = success
+    if not step.get("invocations"):
+        step["execution"] = success
+        step["selected_tool"] = receipt["tool_name"]
     step.setdefault("execution_history", []).append(receipt)
     if receipt["tool_name"] not in step["tool_candidates"]:
         step["route_change"] = {"tool_name": receipt["tool_name"],
@@ -134,7 +146,10 @@ def record_step_failure(run_dir: str | Path, step_number: int, *, error: str,
                "tool_name": str(tool_name or ""), "error": message,
                "effective_parameters": _public_parameters(parameters)}
     receipt["tool_invoked"] = bool(tool_invoked)
-    step["execution"] = {**receipt}
+    if tool_name:
+        step.setdefault("tool_receipts", {})[tool_name] = receipt
+    if not step.get("invocations"):
+        step["execution"] = {**receipt}
     step.setdefault("execution_history", []).append(receipt)
     _atomic_json(path, plan)
     return plan

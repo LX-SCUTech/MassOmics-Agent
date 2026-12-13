@@ -336,15 +336,6 @@ _KNOWN_LIMITATIONS = {
         "preprocessing, model and library limits instead of tuning thresholds to "
         "reach a hit count."
     ),
-    (
-        "置换显著及较高R²/Q²不能证明不存在过拟合或外部预测可靠；"
-        "若实际存在上游全样本QC校正，应核对其是否纳入训练折，独立样本验证仍必要。"
-    ): (
-        "Significant permutation results and higher R²/Q² do not prove the absence "
-        "of overfitting or reliable external prediction; if an upstream full-sample "
-        "QC correction was applied, check whether it was refitted inside the "
-        "training folds, and independent-sample validation is still required."
-    ),
     "实际方法阈值以执行审计为准；未获执行证据的计划值不视为已应用。": (
         "Actual method thresholds follow the execution audit; planned values without"
         " execution evidence are not treated as applied."

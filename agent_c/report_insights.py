@@ -276,7 +276,6 @@ def _scan_quantitative_hints(results_dir: Path) -> list[str]:
         ("fbmn_nodes.csv", lambda df: _network_nodes_hint(df)),
         ("fbmn_edges.csv", lambda df: f"FBMN网络边 {len(df)} 条"),
         ("mass2motifs.csv", lambda df: f"Mass2Motif {len(df)} 条"),
-        ("enhanced_nodes.csv", lambda df: f"注释节点 {len(df)} 个"),
     ]
     from src.active_artifacts import current_artifact_filter
     is_current = current_artifact_filter(results_dir)
@@ -4049,7 +4048,6 @@ def collect_method_assessment(
             "工具/图表完成率仅证明执行或出图，不证明论文方法已落实或结果等价。",
             "计划参数不等于软件有效参数；需结合执行审计、模型验证与资源可得性判断。",
             "零差异可以是合法科学结果；应诊断分组、预处理、模型与谱库限制，不按命中数量调阈值。",
-            "置换显著及较高R²/Q²不能证明不存在过拟合或外部预测可靠；若实际存在上游全样本QC校正，应核对其是否纳入训练折，独立样本验证仍必要。",
             "实际方法阈值以执行审计为准；未获执行证据的计划值不视为已应用。",
         ],
         "read_errors": errors,

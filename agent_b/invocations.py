@@ -67,10 +67,35 @@ def biological_groups(metadata_path):
     return list(dict.fromkeys(biological))
 
 
+def stage_signature(stage, effective, manifest):
+    """Bind the approved route, actual options and current input identities."""
+    from agent_b.plan_facts import _public_parameters
+
+    planned = stage.extra.get("_logical_parameters", stage.parameters)
+    inputs = dict(planned)
+    binding = stage.extra.get("module_input_binding") or {}
+    if binding.get("source"):
+        inputs["binding_source"] = binding["source"]
+    inputs.update({f"source_{i}": source for i, source in
+                   enumerate(stage.extra.get("dependency_sources", []))})
+    for key, value in effective.items():
+        if key != "output_dir" and key.endswith(("_csv", "_dir", "_path", "_file")):
+            inputs.setdefault(key, value)
+    payload = {"plan": _public_parameters(planned), "required_outputs": stage.extra.get("required_output_options"), "effective": _public_parameters(effective),
+               "binding": stage.extra.get("module_input_binding"),
+               "dependencies": stage.extra.get("depends_on"), "sources": stage.extra.get("dependency_sources")}
+    return execution_signature(stage.tool, [], payload, upstream_identities(inputs, manifest))
+
+
 def upstream_identities(parameters, manifest=None):
     identities = []
     for name, value in sorted(parameters.items()):
-        if name in {"output_dir", "contrast_id"} or not isinstance(value, str):
+        if isinstance(value, dict):
+            identities.extend(upstream_identities(value, manifest))
+            continue
+        if name in {"output_dir", "contrast_id"} or not isinstance(value, str) or not value or not (
+                name.endswith(("_dir", "_file", "_csv", "_path", "_mgf", "_source"))
+                or name.startswith("source_") or value.startswith(("artifact://", "/", "./", "../"))):
             continue
         identity = manifest.identity(value) if manifest is not None else None
         if identity is not None:

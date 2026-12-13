@@ -910,29 +910,8 @@ def agent_c_run_session(session_id: str, req: AgentCSessionRunRequest):
     final_plan = Path(results_dir) / "plan_final.json"
     if final_plan.is_file():
         plan = final_plan
-    elif req.plan_path:
-        plan = _agent_c_safe_path(req.plan_path, required=True)
     else:
-        plan = None
-        for name in ("analysis_plan.json", "analysis_plan.md"):
-            for folder in (output_root, upload_root, results_dir):
-                cand = Path(folder) / name
-                if cand.is_file():
-                    plan = cand
-                    break
-            if plan:
-                break
-        if plan is None:
-            for folder in (output_root, upload_root, results_dir):
-                found = sorted(Path(folder).glob("plan_*.json"), reverse=True)
-                if found:
-                    plan = found[0]
-                    break
-        if plan is None:
-            raise HTTPException(
-                status_code=400,
-                detail="session 中未找到 analysis_plan.md / analysis_plan.json，请传入 plan_path",
-            )
+        raise HTTPException(status_code=400, detail="缺少新版 B 的 plan_final.json")
     metadata = None
     try:
         metadata = resolve_metadata_csv(upload_root)

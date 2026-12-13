@@ -1325,12 +1325,8 @@ def _load_metadata(metadata_csv):
         if req not in col_map:
             raise ValueError(f"metadata 必须含 {req} 列，实际列: {list(meta.columns)}")
     meta = meta.rename(columns={col_map["sample"]: "Sample", col_map["group"]: "Group"})
-    role_col = next((col_map[c] for c in ("sampletype", "sample_type", "role", "type") if c in col_map), None)
-    if role_col is not None:
-        controls = meta[role_col].astype(str).str.strip().str.lower().isin(
-            {"qc", "quality control", "pool", "blank", "solvent"}
-        )
-        meta = meta.loc[~controls].copy()
+    from src.metadata_roles import statistical_roles
+    meta = meta.loc[[role == "sample" for role in statistical_roles(meta, "Sample", "Group")]]
     meta = meta[["Sample", "Group"]].dropna()
     meta = meta.loc[~meta.Group.astype(str).str.strip().str.casefold().isin({"bk", "qc"})].copy()
     return meta
@@ -1371,13 +1367,12 @@ def _load_metadata_roles(metadata_csv):
         "Sample": meta[col_map["sample"]].map(sample_name),
         "Group": meta[col_map["group"]].astype(str),
     })
-    from src.tool_capabilities import statistical_role
-    raw_roles = meta[role_col] if role_col is not None else ["sample"] * len(out)
-    out["Role"] = [statistical_role(value, group) for value, group in zip(raw_roles, out["Group"])]
+    from src.metadata_roles import statistical_roles
+    out["Role"] = statistical_roles(meta, col_map["sample"], col_map["group"])
     out = out.dropna(subset=["Sample", "Group"])
     if out["Sample"].duplicated().any():
         raise ValueError("metadata 包含重复样本名")
-    return out, role_col is not None
+    return out, role_col is not None or "is_qc" in col_map
 
 
 def _parse_group_mapping(group_mapping, groups) -> dict:

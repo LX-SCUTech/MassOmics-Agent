@@ -53,7 +53,7 @@ def replace_tool(run_dir: str | Path, step_number: int, tool_name: str, *, reaso
 
 
 def insert_step(run_dir: str | Path, *, after_step: int | None = None,
-                step: dict[str, Any], reason: str) -> dict[str, Any]:
+                step: dict[str, Any], reason: str, validate=None) -> dict[str, Any]:
     path, plan = _load(run_dir)
     steps = list(plan.get("steps") or [])
     if not isinstance(step, dict):
@@ -65,11 +65,15 @@ def insert_step(run_dir: str | Path, *, after_step: int | None = None,
         "reason": str(step.get("reason") or ""),
         "tool_candidates": list(step.get("tool_candidates") or step.get("tools") or []),
         "parameters": dict(step.get("parameters") or {}),
-        "depends_on": list(step.get("depends_on") or ([] if after_step is None else [after_step])),
+        "depends_on": list(step.get("depends_on", [] if after_step is None else [after_step])),
         "execution": {"status": "pending", "tool_name": "", "method_identity": "",
                        "effective_parameters": {}, "input_paths": [], "output_paths": [], "metrics": {}},
         "execution_history": [],
     }
+    route_fields = {key: step[key] for key in ("stage", "mode", "input_filename", "output_filename",
+                    "tool_parameters", "selected_output_tool", "supervised_scope", "phase") if key in step}
+    if route_fields:
+        new_step["route_fields"] = route_fields
     if not new_step["tool_candidates"]:
         raise ValueError("inserted step requires at least one tool candidate")
     index = len(steps)
@@ -81,11 +85,13 @@ def insert_step(run_dir: str | Path, *, after_step: int | None = None,
     steps.insert(index, new_step)
     plan["steps"] = steps
     _change(new_step, "insert_step", reason, after_step=after_step)
+    if validate is not None:
+        validate(plan)
     _atomic_json(path, plan)
     return plan
 
 
-def reorder_steps(run_dir: str | Path, ordered_step_numbers: list[int], *, reason: str) -> dict[str, Any]:
+def reorder_steps(run_dir: str | Path, ordered_step_numbers: list[int], *, reason: str, validate=None) -> dict[str, Any]:
     path, plan = _load(run_dir)
     steps = list(plan.get("steps") or [])
     existing = [item.get("step_number") for item in steps]
@@ -97,6 +103,8 @@ def reorder_steps(run_dir: str | Path, ordered_step_numbers: list[int], *, reaso
     by_number = {item["step_number"]: item for item in steps}
     plan["steps"] = [by_number[number] for number in requested]
     plan.setdefault("route_changes", []).append({"action": "reorder_steps", "reason": str(reason).strip(), "order": requested})
+    if validate is not None:
+        validate(plan)
     _atomic_json(path, plan)
     return plan
 
@@ -106,6 +114,9 @@ def mark_skipped(run_dir: str | Path, step_number: int, *, reason: str,
     path, plan = _load(run_dir)
     step = _step(plan, step_number)
     _change(step, "skip_scientific" if scientific else "skip", reason)
+    if step.get("invocations"):
+        _atomic_json(path, plan)
+        return plan
     step["execution"] = {"status": "skipped", "tool_name": "", "method_identity": "",
                           "effective_parameters": {}, "input_paths": [], "output_paths": [],
                           "metrics": {}, "skip_reason": str(reason).strip(),
@@ -114,7 +125,7 @@ def mark_skipped(run_dir: str | Path, step_number: int, *, reason: str,
     return plan
 
 
-def apply_action(run_dir: str | Path, action: dict[str, Any], *, step_number: int | None = None) -> dict[str, Any]:
+def apply_action(run_dir: str | Path, action: dict[str, Any], *, step_number: int | None = None, validate=None) -> dict[str, Any]:
     """Apply a serialized :class:`StepAction` route edit."""
     name = str(action.get("action") or "")
     number = step_number if step_number is not None else action.get("step_number")
@@ -122,9 +133,9 @@ def apply_action(run_dir: str | Path, action: dict[str, Any], *, step_number: in
         return replace_tool(run_dir, int(number), action.get("tool_name", ""),
                             reason=action.get("reason", ""), parameters=action.get("parameters"))
     if name == "insert_step":
-        return insert_step(run_dir, after_step=action.get("after_step", number), step=action.get("step") or action, reason=action.get("reason", ""))
+        return insert_step(run_dir, after_step=action.get("after_step", number), step=action.get("step") or action, reason=action.get("reason", ""), validate=validate)
     if name == "reorder_steps":
-        return reorder_steps(run_dir, list(action.get("order") or action.get("ordered_step_numbers") or []), reason=action.get("reason", ""))
+        return reorder_steps(run_dir, list(action.get("order") or action.get("ordered_step_numbers") or []), reason=action.get("reason", ""), validate=validate)
     if name == "skip_scientific":
         return mark_skipped(run_dir, int(number), reason=action.get("reason", ""), scientific=True)
     raise ValueError(f"unsupported route action: {name}")

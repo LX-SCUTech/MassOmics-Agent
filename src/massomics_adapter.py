@@ -22,6 +22,16 @@ def select_artifact_source(endpoint, sources, output_types, *, required=True):
     from src.type_planner import artifact_compatible
 
     expected = [endpoint["artifact_type"], *endpoint.get("alternative_artifact_types", [])]
+    excluded = endpoint.get("prefer_other_than")
+    if excluded:
+        preferred = [source for source in sources
+                     if not any(artifact_compatible(kind, excluded)
+                                for kind in output_types.get(str(source).removeprefix("artifact://"), set()))
+                     and any(artifact_compatible(kind, wanted)
+                             for kind in output_types.get(str(source).removeprefix("artifact://"), set())
+                             for wanted in expected)]
+        if preferred:
+            sources = preferred
     if len(expected) > 1 and any(
         expected[0] in output_types.get(str(source).removeprefix("artifact://"), set())
         for source in sources
@@ -464,7 +474,9 @@ def adapt_massomics_plan(
             nested = params.get("parameters") or {}
             if not isinstance(nested, dict):
                 raise ValueError(f"步骤 {step_number} 的生产者 parameters 必须是对象")
-            controlled = sorted(executor_owned_parameters(entry, registry[mcp_tool], params).intersection(params))
+            owned = executor_owned_parameters(entry, registry[mcp_tool], params)
+            controlled = sorted(owned.intersection(params) | {f"parameters.{key}" for key in nested
+                                                               if f"parameters.{key}" in owned})
             if controlled:
                 raise ValueError(
                     f"步骤 {step_number} 工具 {keyword} 不能设置执行器托管参数: {controlled}"
@@ -517,7 +529,10 @@ def adapt_massomics_plan(
                     primary_parameter=primary_input,
                 )
             elif any(item["parameter"].startswith("parameters.") for item in entry.get("additional_inputs", [])) and dependency_sources:
-                source = select_artifact_source(entry["primary_input"], sources, output_types)
+                secondary = next(item for item in entry["additional_inputs"]
+                                 if item["parameter"].startswith("parameters."))
+                source = select_artifact_source({**entry["primary_input"],
+                    "prefer_other_than": secondary["artifact_type"]}, sources, output_types)
             elif input_names:
                 source = source_for_input(input_names[0])
             elif dependency_sources:
@@ -555,8 +570,15 @@ def adapt_massomics_plan(
                 if remaining_inputs and input_names:
                     params[required_name] = source_for_input(remaining_inputs.pop(0))
 
+            conditional_inputs = {}
             for endpoint in ([] if pending else entry.get("additional_inputs", [])):
                 name = endpoint["parameter"]
+                if endpoint.get("when"):
+                    candidate = select_artifact_source(endpoint, [item for item in sources if item != source],
+                                                       output_types, required=False)
+                    if candidate:
+                        conditional_inputs[name] = {"source": candidate, "when": endpoint["when"]}
+                    continue
                 if name.startswith("parameters."):
                     selected_source = select_artifact_source(
                         endpoint, [item for item in sources if item != source], output_types, required=False)
@@ -634,6 +656,7 @@ def adapt_massomics_plan(
                     "dependency_artifacts": dependency_sources,
                 "explicit_sources": [source_for_input(name) for name in input_names],
                     "dependency_sources": sources,
+                    "conditional_inputs": conditional_inputs,
                     "pending_dispatch": pending,
                     "step_description": raw_step.get("description") or raw_step.get("purpose") or "",
                     "massomics_tool": keyword,

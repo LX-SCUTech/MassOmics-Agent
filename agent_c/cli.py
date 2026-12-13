@@ -29,14 +29,8 @@ def resolve_path(raw: str | Path, *, project_root: Path) -> Path:
 
 
 def find_plan_file(results_dir: Path, plan_hint: str | None, project_root: Path) -> Path | None:
-    if plan_hint:
-        return resolve_path(plan_hint, project_root=project_root)
-    for name in ("plan_final.json", "analysis_plan.json", "analysis_plan.md"):
-        cand = results_dir / name
-        if cand.is_file():
-            return cand
-    plans = sorted(results_dir.glob("plan_*.json")) + sorted(results_dir.glob("plan_*.md"))
-    return plans[-1] if plans else None
+    final = results_dir / "plan_final.json"
+    return final if final.is_file() else None
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -90,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     results_dir = resolve_path(args.results_dir, project_root=root)
     plan_path = find_plan_file(results_dir, args.plan or None, root)
     if not args.repro_recipe_id and plan_path is None:
-        build_arg_parser().error("未找到方案：请传 --plan 或把 plan_*.json 放在 results-dir")
+        build_arg_parser().error("缺少新版 B 的 plan_final.json")
 
     meta_path: Path | None = None
     if args.metadata_csv:
@@ -115,13 +109,8 @@ def main(argv: list[str] | None = None) -> int:
     inv = inventory_results(results_dir, metadata_csv=str(meta_path) if meta_path else None)
 
     if args.parse_plan_only:
-        if args.repro_recipe_id:
-            from agent_c.paper_reproduction import load_repro_recipe, recipe_to_canonical_plan
-
-            parsed = recipe_to_canonical_plan(load_repro_recipe(args.repro_recipe_id))
-        else:
-            from agent_c.figure_pipeline import supervised_producer_facts
-            parsed = parse_plan(plan_path, producer_facts=supervised_producer_facts(inv))
+        from agent_c.runner import _load_final_execution_plan
+        parsed = _load_final_execution_plan(results_dir)
         print(json.dumps(parsed, ensure_ascii=False, indent=2))
         return 0
 

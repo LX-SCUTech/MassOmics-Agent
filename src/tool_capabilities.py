@@ -261,10 +261,9 @@ def statistical_metadata_groups(metadata_path: str) -> tuple[list[str], list[str
     columns = {str(column).strip().lower(): column for column in metadata.columns}
     if "sample" not in columns or "group" not in columns:
         raise ValueError("metadata 必须含 sample/group 列")
-    role_column = next((columns[key] for key in ("sampletype", "sample_type", "role", "type", "class") if key in columns), None)
+    from src.metadata_roles import statistical_roles
     groups = metadata[columns["group"]].astype(str).tolist()
-    raw_roles = metadata[role_column] if role_column else ["sample"] * len(groups)
-    roles = [statistical_role(value, group) for value, group in zip(raw_roles, groups)]
+    roles = statistical_roles(metadata, columns["sample"], columns["group"])
     return [group for group, role in zip(groups, roles) if role == "sample"], groups
 
 

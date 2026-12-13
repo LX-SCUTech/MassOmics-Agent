@@ -116,12 +116,13 @@ def _select_resume_plan(run_dir: str | Path, requested_plan: str | Path) -> tupl
     return requested, False
 
 
-def _apply_final_plan_routes(document: dict[str, Any], run_dir: str | Path) -> tuple[dict[str, Any], set[int]]:
+def _apply_final_plan_routes(document: dict[str, Any], run_dir: str | Path, *, final=None) -> tuple[dict[str, Any], set[int]]:
     """Overlay B's durable route choices and return successfully completed steps."""
     final_path = Path(run_dir) / "plan_final.json"
-    if not final_path.is_file():
-        return document, set()
-    final = json.loads(final_path.read_text(encoding="utf-8"))
+    if final is None:
+        if not final_path.is_file():
+            return document, set()
+        final = json.loads(final_path.read_text(encoding="utf-8"))
     by_number = {int(step.get("step_number", 0)): step for step in final.get("steps", [])}
     original_steps = {int(step.get("step_number", index)): step
                       for index, step in enumerate(document.get("steps", []), 1)}
@@ -139,6 +140,7 @@ def _apply_final_plan_routes(document: dict[str, Any], run_dir: str | Path) -> t
                     "tools": list(fact.get("tool_candidates") or []), "mode": "sequential",
                     "depends_on": list(fact.get("depends_on") or []),
                     "tool_parameters": {}}
+            step.update(fact.get("route_fields") or {})
             if candidate and fact.get("parameters"):
                 step["tool_parameters"] = {candidate: dict(fact["parameters"])}
         restored.append(step)
@@ -149,12 +151,30 @@ def _apply_final_plan_routes(document: dict[str, Any], run_dir: str | Path) -> t
         number = int(step.get("step_number", index))
         fact = by_number.get(number) or {}
         execution_fact = fact.get("execution") or {}
-        if fact.get("invocations"):
+        if step.get("mode") == "comparison" or fact.get("tool_receipts"):
+            if any(row.get("status") == "success" for row in fact.get("tool_receipts", {}).values()):
+                completed.add(number)
+            if step.get("mode") == "comparison" or not any(
+                    change.get("action") == "switch_tool" for change in fact.get("route_changes", [])):
+                continue
+        if fact.get("invocations") or fact.get("expected_invocations"):
+            if fact.get("selected_tool") and len(step.get("tools", [])) == 1:
+                step["tools"] = [fact["selected_tool"]]
+            continue
+        if not fact.get("selected_tool") and not execution_fact.get("tool_name") and len(step.get("tools", [])) > 1:
             continue
         selected = str((execution_fact.get("tool_name") if execution_fact.get("status") == "success" else "")
                        or fact.get("selected_tool")
                        or next(iter(fact.get("tool_candidates") or step.get("tools") or []), "")).strip()
         if selected:
+            switch = next((change for change in reversed(fact.get("route_changes", []))
+                           if change.get("action") == "switch_tool" and change.get("tool_name") == selected), None)
+            if switch and fact.get("tool_receipts"):
+                from agent_b.decision_agent import merge_parameters
+                configured = dict(step.get("tool_parameters") or {})
+                configured[selected] = merge_parameters(configured.get(selected, {}), switch.get("parameters") or {})
+                step.update(selected_tool=selected, tools=[selected], tool_parameters=configured)
+                continue
             step["selected_tool"] = selected
             step["tools"] = [selected]
             step["mode"] = "sequential"
@@ -206,33 +226,34 @@ def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str
     """Seed the run manifest from verified receipts and omit completed tool calls."""
     facts = {int(step.get("step_number", 0)): step
              for step in final_plan.get("steps", []) if isinstance(step, dict)}
-    keep = []
+    from agent_b.invocations import stage_signature
+
+    keep, dirty, invalid_sources = [], set(), set()
     for stage in stages:
         number = stage.extra.get("massomics_step_number")
-        invocations = facts.get(int(number or 0), {}).get("invocations")
-        if invocations:
+        fact = facts.get(number, {})
+        affected = (dirty.intersection(stage.extra.get("depends_on", []))
+                    or invalid_sources.intersection(stage.extra.get("dependency_sources", [])))
+        invocations = fact.get("invocations")
+        execution = fact.get("tool_receipts", {}).get(stage.tool, fact.get("execution") or {})
+        effective = execution.get("effective_parameters") or {}
+        output_dir = execution.get("output_dir") or effective.get("output_dir")
+        paths = [str(path) for path in execution.get("output_paths", [])
+                 if output_dir and Path(path).resolve() != Path(output_dir).resolve()]
+        if invocations and not affected:
             stage.extra["resume_invocations"] = invocations
+        reusable = (not affected and not invocations and number in completed
+                    and execution.get("status") == "success" and execution.get("tool_name") == stage.tool
+                    and output_dir and Path(output_dir).is_dir() and paths
+                    and all(Path(path).is_file() and Path(path).resolve().is_relative_to(Path(output_dir).resolve())
+                            for path in paths)
+                    and execution.get("execution_signature") == stage_signature(stage, effective, manifest))
+        if not reusable:
+            dirty.add(number)
+            invalid_sources.update("artifact://" + alias for alias in stage.extra.get("publish_artifacts", []))
             keep.append(stage)
             continue
-        if number not in completed:
-            keep.append(stage)
-            continue
-        execution = (facts.get(int(number), {}).get("execution") or {})
-        output_dir = str((execution.get("effective_parameters") or {}).get("output_dir") or "")
-        paths = [str(path) for path in execution.get("output_paths", []) if Path(str(path)).is_file()]
-        if output_dir and Path(output_dir).is_dir():
-            paths = sorted(set(paths + [str(path) for path in Path(output_dir).rglob("*") if path.is_file()]))
-        if not output_dir or not Path(output_dir).is_dir():
-            raise ValueError(f"已完成步骤 {number} 的真实输出目录不可读取: {output_dir}")
-        from src.measurement_provenance import load_feature_views
-
-        views = load_feature_views(output_dir)
-        native_receipt = Path(output_dir) / "python_callable_result.json"
-        if native_receipt.is_file():
-            native = json.loads(native_receipt.read_text(encoding="utf-8"))
-            native_result = native.get("result") or {}
-            if isinstance(native_result, dict) and native_result.get("feature_views"):
-                views = native_result["feature_views"]
+        views = execution.get("feature_views") or []
         root = Path(output_dir).resolve()
         published_files = {Path(path).resolve() for path in paths}
         for view in views:
@@ -244,7 +265,10 @@ def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str
         manifest.publish(list(stage.extra.get("publish_artifacts") or []),
             producer_stage=stage.stage, tool_name=str(execution.get("tool_name") or stage.tool),
             output_dir=output_dir,
-            structured={"files_created": paths, "success": True, "feature_views": views},
+            structured={"files_created": paths, "success": True, "feature_views": views,
+                        "primary_artifact": execution.get("primary_artifact")},
+            contrast_id=execution.get("contrast_id", ""),
+            preprocessing_leakage=execution.get("preprocessing_leakage", ""),
             module=str(stage.extra.get("module") or ""),
             submodule=str(stage.extra.get("submodule") or ""),
             parameters=execution.get("effective_parameters") or {})
@@ -314,7 +338,7 @@ def _decision_probe_path(path: str, parameter: str, view: str, artifact_manifest
 
 def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                                   goal: str = "", constraints: list[str] | None = None,
-                                  artifact_manifest=None):
+                                  artifact_manifest=None, adapt_route=None):
     if not enabled:
         return None
     import config as cfg
@@ -372,6 +396,10 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
             dependencies[source] = ({"artifact_types": record.get("artifact_types", []),
                                      "files": [Path(item["path"]).name for item in record["files"][:20]]}
                                     if record else {})
+            if artifact_manifest is not None and hasattr(artifact_manifest, "model_choices"):
+                choices = artifact_manifest.model_choices(source)
+                if choices:
+                    dependencies[source]["supervised_models"] = choices
         dispatch = (selected_entry or {}).get("dispatch") or {}
         state = {"goal": str(context.get("goal") or goal or "Execute the current analysis step"),
             "executor_owned_parameters": sorted(managed_parameters),
@@ -403,6 +431,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                         {"issues": [context.get("resume_error")]}
                         if context.get("resume_error") else None),
             "repeated_error_hint": context.get("repeated_error_hint", "")}
+        state["step"]["pending_steps"] = context.get("pending_steps") or []
         probes = {}
         confirmed_selectors = {}
         contract = state["tool_contract"]
@@ -590,16 +619,47 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                                        "reason": action.reason})
                 return {"action": action.action, "reason": action.reason}
             if action.action in {"insert_step", "reorder_steps"}:
-                edit = {"action": action.action,
-                        "step_number": context.get("step_number"),
-                        "reason": action.reason, **action.parameters}
-                plan = apply_action(run_dir, edit)
-                route_change = {**edit}
-                if action.action == "insert_step":
-                    route_change["inserted_step"] = max(
-                        plan["steps"], key=lambda item: int(item.get("step_number", 0)))
-                elif action.action == "reorder_steps":
-                    route_change["order"] = action.parameters.get("order") or action.parameters.get("ordered_step_numbers")
+                edit = {**action.parameters, "action": action.action,
+                        "step_number": context.get("step_number"), "reason": action.reason}
+                if adapt_route is None or context.get("route_change_limit_reached"):
+                    state["last_result"] = {"issues": ["当前无法编辑路线，请执行、切换工具或科学跳过。"]}
+                    continue
+                route_change = {"action": action.action, "reason": action.reason}
+                try:
+                    pending = set(context.get("pending_steps") or [])
+                    if not pending:
+                        raise ValueError("没有可编辑的待执行步骤")
+                    current = json.loads(Path(run_dir, "plan_final.json").read_text(encoding="utf-8"))
+                    old_order = [row["step_number"] for row in current["steps"]]
+                    if action.action == "reorder_steps":
+                        order = list(map(int, edit.get("order") or edit.get("ordered_step_numbers") or []))
+                        edit["order"] = order
+                        if len(order) == len(pending) and set(order) == pending:
+                            pending_order = iter(order)
+                            edit["order"] = [next(pending_order) if n in pending else n for n in old_order]
+
+                    def validate(candidate):
+                        rows = candidate["steps"]
+                        prior = [row["step_number"] for row in rows if row["step_number"] in old_order]
+                        if [n for n in prior if n not in pending] != [n for n in old_order if n not in pending]:
+                            raise ValueError("不能改变已执行步骤的相对顺序")
+                        if any(n not in pending and prior[i] != n for i, n in enumerate(old_order)):
+                            raise ValueError("不能移动已执行步骤")
+                        first_pending = next(i for i, n in enumerate(old_order) if n in pending)
+                        if [row["step_number"] for row in rows[:first_pending]] != old_order[:first_pending]:
+                            raise ValueError("不能在已执行步骤之前插入")
+                        rebuilt = adapt_route(candidate)
+                        new_numbers = {row["step_number"] for row in rows} - set(old_order)
+                        route_change["pending_stages"] = [stage for stage in rebuilt
+                            if stage.extra.get("massomics_step_number") in pending | new_numbers
+                            and stage.stage not in context.get("finished_stage_labels", [])]
+                        if not route_change["pending_stages"]:
+                            raise ValueError("路线编辑后没有可执行步骤")
+
+                    apply_action(run_dir, edit, validate=validate)
+                except (ValueError, TypeError, KeyError) as exc:
+                    state["last_result"] = {"issues": [f"路线编辑无效: {exc}"]}
+                    continue
                 return {"action": action.action, "reason": action.reason,
                         "route_change": route_change}
             raise ValueError("route changes require the B plan editor")
@@ -798,6 +858,31 @@ def _save_summary(
     return path
 
 
+def _adapt_execution_route(source_document, data_path, metadata_path):
+    stages = adapt_massomics_plan(
+        source_document, data_path=data_path, metadata_path=metadata_path
+    )
+    source_steps = {int(item.get("step_number", index)): item
+                    for index, item in enumerate(source_document.get("steps") or [], 1)}
+    for stage in stages:
+        number = stage.extra.get("massomics_step_number")
+        source_step = source_steps.get(int(number)) if number is not None else None
+        stage.extra.update({
+            "plan_goal": str(source_document.get("goal") or ""),
+            "plan_constraints": list(source_document.get("constraints") or []),
+            "step_description": str((source_step or {}).get("description") or
+                                     (source_step or {}).get("purpose") or stage.task or ""),
+            "data_probe_path": str((stage.extra.get("module_input_binding") or {}).get("source") or
+                                    stage.parameters.get("input_dir") or
+                                    (next(iter(stage.extra.get("dependency_sources") or []), "")
+                                     if stage.extra.get("pending_dispatch") else "") or
+                                    stage.parameters.get("metadata_csv") or metadata_path or ""),
+            "data_probe_parameter": str((stage.extra.get("module_input_binding") or {}).get("parameter") or
+                                         "input_dir"),
+        })
+    return stages
+
+
 def main(argv: list[str] | None = None, *, run_output_dir: str = "",
          runtime_state: dict | None = None, artifact_manifest=None,
          initial_stage_output_dirs=None, allow_input_conversion: bool = True,
@@ -846,34 +931,15 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
             completed_steps: set[int] = set()
             resume_final = None
             if resumed_from_execution_plan:
-                source_document, completed_steps = _apply_final_plan_routes(source_document, resume_root)
-                _save_json(str(resume_root / "plan_execution.json"), source_document)
                 final_path = resume_root / "plan_final.json"
                 resume_final = json.loads(final_path.read_text(encoding="utf-8")) if final_path.is_file() else None
+                if resume_final is not None:
+                    source_document, completed_steps = _apply_final_plan_routes(
+                        source_document, resume_root, final=resume_final)
             source_document = compile_registered_plot_specs(source_document)
             plot_specs = adapt_plot_specs(source_document)
-            stages = adapt_massomics_plan(
-                source_document, data_path=args.data, metadata_path=args.metadata
-            )
-            source_steps = {int(item.get("step_number", index)): item
-                            for index, item in enumerate(source_document.get("steps") or [], 1)}
-            for stage in stages:
-                number = stage.extra.get("massomics_step_number")
-                source_step = source_steps.get(int(number)) if number is not None else None
-                stage.extra.update({
-                    "plan_goal": str(source_document.get("goal") or ""),
-                    "plan_constraints": list(source_document.get("constraints") or []),
-                    "step_description": str((source_step or {}).get("description") or
-                                             (source_step or {}).get("purpose") or stage.task or ""),
-                    "data_probe_path": str((stage.extra.get("module_input_binding") or {}).get("source") or
-                                            stage.parameters.get("input_dir") or
-                                            (next(iter(stage.extra.get("dependency_sources") or []), "")
-                                             if stage.extra.get("pending_dispatch") else "") or
-                                            stage.parameters.get("metadata_csv") or args.metadata or ""),
-                    "data_probe_parameter": str((stage.extra.get("module_input_binding") or {}).get("parameter") or
-                                                 "input_dir"),
-                })
-            if completed_steps and resume_final is not None:
+            stages = _adapt_execution_route(source_document, args.data, args.metadata)
+            if resume_final is not None:
                 manifest = artifact_manifest or ArtifactManifest()
                 stages = _prime_completed_artifacts(stages, completed_steps, resume_final, manifest)
                 artifact_manifest = manifest
@@ -883,6 +949,19 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
         print(f"❌ 方案解析失败: {e}")
         _write_receipt(args.receipt, status="invalid_plan", exit_code=2, error=str(e))
         return 2
+    if not stages and massomics_plan and completed_steps and resume_final is not None:
+        from agent_b.plan_facts import _atomic_json
+        _atomic_json(resume_root / "plan_execution.json", source_document)
+        manifest_path = resume_root / "artifact_manifest.json"
+        payload = artifact_manifest.to_dict(compact=True, root=resume_root)
+        payload.setdefault("feature_views", [])
+        _atomic_json(manifest_path, payload)
+        if runtime_state is not None:
+            runtime_state["artifact_manifest"] = artifact_manifest
+        _write_receipt(args.receipt, status="completed", exit_code=0, reused_steps=sorted(completed_steps),
+                       run_dir=str(resume_root), artifact_manifest_path=str(manifest_path),
+                       resumed_from_execution_plan=True)
+        return 0
     if not stages:
         print("❌ 方案为空，无法执行（FR-7.2）")
         _write_receipt(args.receipt, status="invalid_plan", exit_code=2, error="方案为空")
@@ -915,6 +994,10 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
                 _write_receipt(args.receipt, status="upstream_input_unresolved", exit_code=2,
                                error=message, phase_id=args.phase, raw_refs=raw_refs[:20])
                 return 2
+
+    if massomics_plan and resumed_from_execution_plan:
+        from agent_b.plan_facts import _atomic_json
+        _atomic_json(resume_root / "plan_execution.json", source_document)
 
     # —— 运行目录创建 + 双路日志 + 方案存档 ——
     run_dir = str(_select_run_directory(args.outputspace, plan_source, run_output_dir))
@@ -962,11 +1045,17 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
     # previously published artifacts resolvable instead of resetting each phase.
     manifest = artifact_manifest if artifact_manifest is not None else (
         ArtifactManifest() if massomics_plan else None)
+    def adapt_edited_route(final_plan):
+        from copy import deepcopy
+
+        document, _ = _apply_final_plan_routes(deepcopy(source_document), run_dir, final=final_plan)
+        return _adapt_execution_route(document, args.data, args.metadata)
+
     step_decision_callback = _build_step_decision_callback(
         run_dir, enabled=massomics_plan,
         goal=str(source_document.get("goal") or args.goal) if isinstance(source_document, dict) else args.goal,
         constraints=list(source_document.get("constraints") or []) if isinstance(source_document, dict) else [],
-        artifact_manifest=manifest,
+        artifact_manifest=manifest, adapt_route=adapt_edited_route,
     )
     cfg = RunConfig(
         run_output_dir=run_dir,
@@ -1026,7 +1115,7 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
                 current = json.loads(Path(run_dir, "plan_final.json").read_text(encoding="utf-8"))
                 final_step = next((item for item in current.get("steps", [])
                                    if item.get("step_number") == int(step_number)), {})
-                if final_step.get("execution", {}).get("status") in {"success", "failed", "scientific_infeasible"}:
+                if final_step.get("invocations") or final_step.get("execution", {}).get("status") in {"success", "failed", "scientific_infeasible"}:
                     continue
                 issues = list(result.issues or [])
                 errors = (result.structured or {}).get("errors", []) if isinstance(result.structured, dict) else []
@@ -1039,6 +1128,8 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
                                    if item.get("step_number") == int(step_number)), None)
                 # The scientific decision adapter records its own reason and
                 # classification before returning. Preserve that exact fact.
+                if final_step and final_step.get("invocations"):
+                    continue
                 if not final_step or final_step.get("execution", {}).get("status") not in {
                         "skipped", "scientific_infeasible"}:
                     mark_skipped(run_dir, int(step_number),
@@ -1083,6 +1174,7 @@ def main(argv: list[str] | None = None, *, run_output_dir: str = "",
     manifest_path = ""
     if res.artifact_manifest is not None:
         manifest_payload = compact_manifest_payload(res.artifact_manifest, run_dir)
+        manifest_payload.setdefault("feature_views", [])
         manifest_path = _save_json(
             os.path.join(run_dir, "artifact_manifest.json"), manifest_payload
         )

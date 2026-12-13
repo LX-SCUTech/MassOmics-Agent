@@ -40,11 +40,13 @@ def _validate_endpoint(endpoint: Any, context: str) -> None:
         raise ValueError(f"{context} must be an object")
     required = {"parameter", "artifact_type"}
     if not required.issubset(endpoint) or not set(endpoint).issubset(
-        required | {"required_fields", "contract_note", "alternative_artifact_types"}
+        required | {"when", "required_fields", "contract_note", "alternative_artifact_types"}
     ):
         raise ValueError(f"{context} must contain parameter and artifact_type with optional table contract")
     _require_string(endpoint["parameter"], f"{context}.parameter")
     _require_string(endpoint["artifact_type"], f"{context}.artifact_type")
+    if "when" in endpoint and (not isinstance(endpoint["when"], dict) or not endpoint["when"]):
+        raise ValueError(f"{context}.when must be a non-empty object")
     if "alternative_artifact_types" in endpoint:
         alternatives = endpoint["alternative_artifact_types"]
         if not isinstance(alternatives, list) or any(not isinstance(value, str) or not value for value in alternatives):

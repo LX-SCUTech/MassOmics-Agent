@@ -63,13 +63,13 @@ def artifact_compatible(actual: str, expected: str) -> bool:
     }:
         return True
     if expected == "ranked_feature_directory" and actual in {
-        "statistical_result_directory", "annotated_feature_directory",
+        "statistical_result_directory", "statistical_result_csv", "annotated_feature_directory",
     }:
         return True
-    if expected == "statistical_result_directory" and actual == "annotated_feature_directory":
+    if expected == "statistical_result_directory" and actual in {"annotated_feature_directory", "statistical_result_csv"}:
         return True
     if expected == "annotated_compound_directory" and actual in {
-        "compound_annotation_directory", "library_match_directory", "annotated_feature_directory",
+        "compound_annotation_directory", "library_match_directory", "annotated_feature_directory", "annotation_candidates",
     }:
         return True
     return False
@@ -100,6 +100,7 @@ def output_artifacts(
     except ValueError:
         return set()
     result = {entry["primary_output"]["artifact_type"]}
+    result.update(item["artifact_type"] for item in entry.get("additional_outputs", []))
     input_artifacts = set(input_artifacts or [])
     for dependent in entry.get("input_dependent_outputs", []):
         if any(artifact_compatible(actual, dependent["input_artifact_type"]) for actual in input_artifacts):

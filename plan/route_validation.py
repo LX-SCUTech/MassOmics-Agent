@@ -152,7 +152,7 @@ def validate_route(plan, *, data_profile=None, original_plan=None, completed_ste
             if len(branches) > 1 and all(ancestor(number, module) is None for number in branches):
                 result.warnings.append({"type": "parallel_branch_notice", "module": module})
     if original_plan is not None:
-        for key in ("goal", "replanning_budget", "execution_strategy", "exploration_phase", "group_design_policy"):
+        for key in ("goal", "constraints", "replanning_budget", "execution_strategy", "exploration_phase", "group_design_policy"):
             if plan.get(key) != original_plan.get(key):
                 reject("locked_field", note=key)
         if (plan.get("method_trace") or {}).get("input_provenance", []) != (original_plan.get("method_trace") or {}).get("input_provenance", []):

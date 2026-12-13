@@ -199,10 +199,16 @@ class ArtifactManifest:
 
     def register_step_model(self, number, model, *, aliases=()):
         models = self._step_models.setdefault(number, [])
-        if not any(item["invocation_key"] == model["invocation_key"] for item in models):
-            models.append(dict(model))
+        models[:] = [item for item in models if item["invocation_key"] != model["invocation_key"]]
+        models.append(dict(model))
         for alias in aliases:
             self._model_aliases[alias] = number
+
+    def model_choices(self, source):
+        number = self._model_aliases.get(source.removeprefix(ARTIFACT_URI_PREFIX))
+        return [{"step_number": number, "groups": row["groups"], "contrast_id": row["contrast_id"],
+                 "reference": source, "model": ARTIFACT_URI_PREFIX + row["logical_name"]}
+                for row in self._step_models.get(number, []) if row.get("logical_name")]
 
     def select_step_model(self, number, *, contrast_id, groups):
         matches = [model for model in self._step_models.get(number, [])

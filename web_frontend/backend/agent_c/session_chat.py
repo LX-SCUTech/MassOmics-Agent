@@ -18,18 +18,6 @@ def find_session_plan(output_root: Path, upload_root: Path) -> Path | dict | Non
     final_plan = output_root / "plan_final.json"
     if final_plan.is_file():
         return final_plan
-    for folder in (output_root, upload_root):
-        for name in ("analysis_plan.json", "analysis_plan.md"):
-            cand = folder / name
-            if cand.is_file():
-                return cand
-        # MassOmics manifest: plan_<timestamp>.json（取最新）
-        massomics = sorted(folder.glob("plan_*.json"), reverse=True)
-        if massomics:
-            return massomics[0]
-        massomics_md = sorted(folder.glob("plan_*.md"), reverse=True)
-        if massomics_md:
-            return massomics_md[0]
     return None
 
 
@@ -155,64 +143,14 @@ def stream_session_agent_c(
 
     yield {"delta": "🎨 **Agent C**：按方案与已有结果出图/写报告（不执行分析计算）。\n\n"}
 
-    inv = inventory_results(results_root)
-    requested = resolve_all_plot_types(user_message)
+    plan_src = find_session_plan(results_root, upload_root)
+    if not plan_src or not (results_root / "artifact_manifest.json").is_file():
+        yield {"error": "缺少新版 B 执行计划或产物清单"}
+        return
     out = output_root / "agent_c_output"
-    report_only = bool(
-        intent == "c_report" and not requested
-        and re.search(r"报告|report", user_message, re.I)
-        and not re.search(r"重新(?:出图|作图|绘图|画图)|重绘|re-?plot|re-?render", user_message, re.I)
-    )
-    plottable_types = {str(p.get("plot_type")) for p in (inv.get("plottable") or [])}
-    can_plot = bool(inv.get("plottable"))
-    if requested:
-        can_plot = any(pt in plottable_types for pt in requested)
-
-    if intent == "b_analysis":
-        yield {"delta": _handoff_message(
-            user_message=user_message,
-            inventory=inv,
-            requested_types=requested,
-        )}
-        return
-
-    if intent == "c_from_results" and requested and not can_plot:
-        yield {"delta": _handoff_message(
-            user_message=user_message,
-            inventory=inv,
-            requested_types=requested,
-        )}
-        return
-
-    plan_src: Any = find_session_plan(results_root, upload_root)
+    report_only = False
+    meta = None
     figure_mode = "plan"
-    if plan_src is None:
-        if requested:
-            plan_src = _synthetic_plan(user_message, requested)
-            figure_mode = "plan"
-        else:
-            plan_src = {
-                "objective": user_message.strip()[:500] or "根据已有结果出图",
-                "required_visualization": [],
-                "reporting_plan": {"language": "zh"},
-            }
-            figure_mode = "available"
-            yield {"delta": "ℹ️ 未找到 `analysis_plan.md`，按结果目录中已有数据出图。\n\n"}
-    elif intent == "c_from_results" and requested:
-        figure_mode = "plan_then_available"
-
-    if not can_plot and figure_mode == "available" and not (report_only and (out / "agent_c_manifest.json").is_file()):
-        if intent == "c_report":
-            yield {"error": "当前会话未找到可用于生成报告的分析结果。请先导入已有结果文件，再重新生成报告。"}
-            return
-        yield {"delta": _handoff_message(
-            user_message=user_message,
-            inventory=inv,
-            requested_types=requested,
-        )}
-        return
-
-    meta = inv.get("metadata_csv") or find_metadata_csv(results_root, upload_root / "metadata.csv")
     use_insights = _use_report_insights(user_message, intent)
     from agent_c.figure_vision import vision_enabled
 
@@ -229,18 +167,7 @@ def stream_session_agent_c(
                 "📝 报告将包含 **结果解读与科研意义**（AI 深度解读，基于现有结果文件）。\n\n"
             )
         }
-    parsed_for_goal: dict[str, Any] = {}
-    try:
-        if isinstance(plan_src, dict):
-            parsed_for_goal = plan_src
-        elif plan_src is not None:
-            parsed_for_goal = parse_plan(plan_src)
-    except Exception:
-        parsed_for_goal = {}
-    plot_goal = effective_plot_goal_text(
-        user_message=goal_text or user_message,
-        plan=parsed_for_goal,
-    )
+    plot_goal = goal_text
     yield {"delta": ("正在复用已有图表并更新报告…\n\n"
                      if report_only and (out / "agent_c_manifest.json").is_file()
                      else "正在渲染图表并组装 `final_report.md`…\n\n")}
@@ -268,6 +195,9 @@ def stream_session_agent_c(
         yield {"delta": checklist_md + "\n\n"}
 
     status = manifest.get("status")
+    if status == "failed":
+        yield {"error": "Agent C 未生成有效图件或完整报告"}
+        return
     n_ok = manifest.get("n_rendered") or 0
     n_bad = manifest.get("n_incomplete") or 0
     report = (manifest.get("report") or {}).get("markdown") or ""

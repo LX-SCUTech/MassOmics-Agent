@@ -750,6 +750,8 @@
         "artifact_type": "feature_table_directory"
       },
       "additional_inputs": [
+        {"parameter": "vip_input_dir", "artifact_type": "supervised_model_directory",
+         "when": {"selection_rule": "statistics_and_vip"}},
         {
           "parameter": "metadata_csv",
           "artifact_type": "sample_metadata_csv"
@@ -820,6 +822,7 @@
           "artifact_type": "sample_metadata_csv"
         }
       ],
+      "additional_outputs": [{"parameter": "output_dir", "artifact_type": "supervised_model_directory"}],
       "primary_output": {
         "parameter": "output_dir",
         "artifact_type": "statistical_result_directory"
@@ -866,6 +869,7 @@
           "artifact_type": "sample_metadata_csv"
         }
       ],
+      "additional_outputs": [{"parameter": "output_dir", "artifact_type": "supervised_model_directory"}],
       "primary_output": {
         "parameter": "output_dir",
         "artifact_type": "statistical_result_directory"
@@ -1517,6 +1521,9 @@
         ],
         "contract_note": "需要全量特征的有效 log2fc 排序；parameters.annotation_candidates_dir 可连接04候选，按各自 feature_namespace+feature_id 关联完整InChIKey与真实KEGG ID，保留所有排序行，不能用显著子集或伪造分数。"
       },
+      "additional_inputs": [
+        {"parameter": "parameters.annotation_candidates_dir", "artifact_type": "annotated_compound_directory"}
+      ],
       "primary_output": {
         "parameter": "output_dir",
         "artifact_type": "enrichment_result_directory"
@@ -1558,6 +1565,9 @@
         ],
         "contract_note": "需要含 pvalue、mz 的全量统计背景；parameters.annotation_candidates_dir 可连接04候选并保留来源及歧义证据，实际算法仍使用完整特征与原始p值。"
       },
+      "additional_inputs": [
+        {"parameter": "parameters.annotation_candidates_dir", "artifact_type": "annotated_compound_directory"}
+      ],
       "primary_output": {
         "parameter": "output_dir",
         "artifact_type": "enrichment_result_directory"

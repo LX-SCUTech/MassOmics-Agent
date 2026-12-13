@@ -183,9 +183,6 @@ def normalize_massomics_plan(data: dict[str, Any], *, producer_facts=None) -> di
     from src.plot_contract import normalize_visualization_method_identities
 
     data = normalize_visualization_method_identities(data, producer_facts=producer_facts)
-    from agent_c.compat.plot_contract import normalize_visualization_method_identities
-
-    data = normalize_visualization_method_identities(data, producer_facts=producer_facts)
     steps = data.get("steps") or []
     if not isinstance(steps, list):
         steps = []

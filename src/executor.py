@@ -407,7 +407,8 @@ def _decision_parameter_error(tool_name: str, overrides: dict[str, Any], base: d
     nested = overrides.get("parameters")
     if isinstance(nested, dict):
         nested_base = base.get("parameters") or {}
-        for name in protected & nested.keys():
+        inner_protected = protected | {key.split(".", 1)[1] for key in protected if key.startswith("parameters.")}
+        for name in inner_protected & nested.keys():
             if name not in nested_base or nested[name] != nested_base[name]:
                 return f"B cannot replace executor-owned parameter parameters.{name}"
     schema = info.get("params") or {}
@@ -528,7 +529,15 @@ def _prepare_attempt_parameters(st: Stage, tool_name: str, raw_parameters: dict[
     except (ValueError, TypeError) as exc:
         raise _RecoverablePreparationError(str(exc)) from exc
     if cfg.artifact_manifest is not None:
-        params = cfg.artifact_manifest.resolve_parameters(params)
+        for name, endpoint in st.extra.get("conditional_inputs", {}).items():
+            if all(params.get(k) == v for k, v in endpoint["when"].items()):
+                params[name] = endpoint["source"]
+            else:
+                params.pop(name, None)
+        try:
+            params = cfg.artifact_manifest.resolve_parameters(params)
+        except ValueError as exc:
+            raise _RecoverablePreparationError(str(exc)) from exc
     schema = (registry.get(tool_name) or {}).get("params") or {}
     if cfg.step_decision_callback is not None:
         required = set((registry.get(tool_name) or {}).get("required") or [])
@@ -777,6 +786,9 @@ async def _execute_stage(
                     "dependency_sources": list(st.extra.get("dependency_sources") or []),
                     "attempted_tool_names": list(st.extra.get("attempted_tool_names") or []),
                     "resume_error": st.extra.get("resume_error", ""),
+                    "pending_steps": st.extra.get("_pending_steps", []),
+                    "finished_stage_labels": st.extra.get("_finished_stage_labels", []),
+                    "route_change_limit_reached": _route_change_limit_reached(stats),
                     "attempt": attempts, "last_result": last_qc,
                     "repeated_error_hint": "相同错误已连续出现三次，请调整参数或方法。"
                         if max(repeated_errors.values(), default=0) >= 3 else "",
@@ -903,7 +915,7 @@ async def _execute_stage(
                 if st.extra.get("supervised_invocation") and structured.get("success") and not mcp_is_error:
                     _check_model_audit(actual_output, st.extra["supervised_invocation"])
                 if st.extra.get("required_output_options") and structured.get("success"):
-                    from src.artifact_manifest import ArtifactManifest, is_valid_mgf
+                    from src.artifact_manifest import is_valid_mgf
                     published = ArtifactManifest._extract_files(structured, actual_output)
                     if not any(path.lower().endswith(".mgf") and is_valid_mgf(path) for path in published):
                         raise ValueError("下游需要 MGF，生产者未发布合法谱图，请检查输入和导出参数或说明科学限制")
@@ -985,9 +997,17 @@ async def _execute_stage(
                     if not candidate.is_absolute() and actual_out:
                         candidate = Path(actual_out) / candidate
                     output_paths.append(str(candidate.resolve()))
+                from agent_b.invocations import stage_signature
                 cfg.successful_call_callback({
                     "step_number": st.extra.get("massomics_step_number"),
                     "tool_name": tool_name,
+                    "output_dir": actual_out,
+                    "execution_signature": stage_signature(st, params, cfg.artifact_manifest),
+                    "primary_artifact": structured.get("primary_artifact") or
+                                        (structured.get("metrics") or {}).get("primary_artifact"),
+                    "contrast_id": structured.get("contrast_id") or params.get("contrast_id") or "",
+                    "preprocessing_leakage": structured.get("preprocessing_leakage") or "",
+                    "feature_views": ArtifactManifest._extract_feature_views(structured, actual_out or ""),
                     "method_identity": st.extra.get("massomics_tool") or tool_name,
                     "effective_parameters": params,
                     "input_paths": input_paths,
@@ -1146,6 +1166,7 @@ async def _execute_with(
                 # Resolve declared path references before legacy filesystem
                 # validation can relocate them to an unrelated recent stage.
                 # Collection matrices remain unmaterialized until B executes.
+                st.extra["_logical_parameters"] = st.parameters
                 st.parameters = cfg.artifact_manifest.resolve_parameters(st.parameters)
                 binding_source = (st.extra.get("module_input_binding") or {}).get("source", "")
                 if str(binding_source).startswith("artifact://") and cfg.artifact_manifest.identity(binding_source) is None:
@@ -1372,6 +1393,14 @@ async def _execute_with(
                 return RunResult(results=results, stage_output_dirs=stage_output_dirs, stats=stats,
                                  trials=trial_results)
         else:
+            pending = plan_stages[stage_index:]
+            finished = {r.stage for r in results if r.status != "route_changed"}
+            prior = plan_stages[:stage_index]
+            st.extra["_pending_steps"] = sorted(
+                {s.extra["massomics_step_number"] for s in pending if s.extra.get("massomics_step_number") is not None}
+                - {s.extra.get("massomics_step_number") for s in prior
+                   if s.stage in finished})
+            st.extra["_finished_stage_labels"] = sorted(finished)
             stage_result = await _execute_stage(st, vs, cfg, reg, call_tool, stage_output_dirs, stats)
         if stage_result.status == "route_changed":
             if _route_change_limit_reached(stats):
@@ -1384,7 +1413,14 @@ async def _execute_with(
                 continue
             change = (stage_result.structured or {}).get("route_change") or {}
             inserted = change.get("inserted_step") if isinstance(change, dict) else None
-            if isinstance(inserted, dict):
+            rebuilt = change.pop("pending_stages", None)
+            if rebuilt is not None:
+                remaining = [item for item in plan_stages[stage_index:]
+                             if item.extra.get("massomics_step_number") not in st.extra["_pending_steps"]]
+                plan_stages[stage_index + 1:] = [*remaining, *rebuilt]
+                stats["route_changes"] = stats.get("route_changes", 0) + 1
+                results.append(stage_result)
+            elif isinstance(inserted, dict):
                 try:
                     replay = replace(st, extra={**st.extra, "_b_route_replay": True})
                     plan_stages[stage_index + 1:stage_index + 1] = [
@@ -1461,18 +1497,18 @@ async def _execute_with(
                 pending = [st, *plan_stages[stage_index + 1:]]
                 indexed = [(index, item) for index, item in enumerate(pending)
                            if item.extra.get("massomics_step_number") is not None]
-                by_number = {int(item.extra["massomics_step_number"]): (index, item)
-                             for index, item in indexed}
-                if len(by_number) != len(indexed) or not set(by_number).issubset(set(order)):
+                by_number = {}
+                for _, item in indexed:
+                    by_number.setdefault(int(item.extra["massomics_step_number"]), []).append(item)
+                if not set(by_number).issubset(set(order)):
                     stage_result.status = "failed"
                     stage_result.issues.append("B 路线重排必须包含全部待执行步骤且不能重复")
                     stats["failed"] = stats.get("failed", 0) + 1
                     results.append(stage_result)
                     continue
                 ordered_indexes = {index for index, _item in indexed}
-                reordered = [replace(by_number[number][1],
-                                     extra={**by_number[number][1].extra, "_b_route_replay": False})
-                             for number in order if number in by_number]
+                reordered = [replace(item, extra={**item.extra, "_b_route_replay": False})
+                             for number in order for item in by_number.get(number, [])]
                 remainder = [item for index, item in enumerate(pending) if index not in ordered_indexes]
                 plan_stages[stage_index + 1:] = reordered + remainder
                 stats["route_changes"] = stats.get("route_changes", 0) + 1

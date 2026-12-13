@@ -28,6 +28,14 @@ def _column(metadata, explicit, aliases, label):
     return next((columns[a.casefold()] for a in aliases if a.casefold() in columns), None)
 
 
+def _positive_qc_flags(metadata):
+    column = next((c for c in metadata if str(c).strip().casefold() == "is_qc"), None)
+    if column is None:
+        return [False] * len(metadata)
+    return metadata[column].astype(str).str.strip().str.casefold().isin(
+        {"true", "1", "1.0", "yes", "t"}).tolist()
+
+
 def resolve_metadata_roles(metadata: pd.DataFrame, sample_cols, *, sample_column=None,
                            role_column=None, sample_aliases=None, role_aliases=None):
     """Return (normalized sample -> semantic role or None, sample column, role column).
@@ -51,13 +59,30 @@ def resolve_metadata_roles(metadata: pd.DataFrame, sample_cols, *, sample_column
         raise ValueError(f"metadata 样本名重复，无法确定角色: {duplicate}")
     roles = {name: _ROLE_VALUES.get(str(value).strip().casefold())
              for name, value in zip(names, metadata[role_col])}
-    columns = {str(c).strip().casefold(): c for c in metadata.columns}
-    if role_column is None and "is_qc" in columns:
-        flags = metadata[columns["is_qc"]].astype(str).str.strip().str.casefold()
-        for name, flag in zip(names, flags):
-            if flag in {"true", "1", "yes", "t"}:
+    if role_column is None:
+        for name, flag in zip(names, _positive_qc_flags(metadata)):
+            if flag:
                 roles[name] = "qc"
     return roles, sample_col, role_col
+
+
+def statistical_roles(metadata, sample_column, group_column):
+    """Use the legacy biological default only for unmarked statistical samples.
+
+    Positive QC flags override even an explicit sample label.
+    """
+    from src.tool_capabilities import statistical_role
+
+    roles, _, role_column = resolve_metadata_roles(metadata, [], sample_column=sample_column)
+    flags = _positive_qc_flags(metadata)
+    result = []
+    for i, (sample, group) in enumerate(zip(metadata[sample_column], metadata[group_column])):
+        raw = metadata[role_column].iloc[i] if role_column else "sample"
+        role = (roles or {}).get(sample_name(sample)) or raw
+        if flags[i]:
+            role = "qc"
+        result.append(statistical_role(role, group))
+    return result
 
 
 def roles_for_columns(sample_cols, roles):

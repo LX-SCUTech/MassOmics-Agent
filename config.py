@@ -378,6 +378,10 @@ TEMPERATURE = float(os.environ.get("TEMPERATURE") or _env.get("TEMPERATURE") or 
 MOA_PLANNING_ROLES = {role: planning_role_config(role) for role in _PLANNING_ROLE_NAMES}
 
 # 执行 Agent 使用通用 OpenAI 兼容变量；共享传输，规划模型可独立覆盖。
+# Record which settings were supplied by the caller before exporting legacy defaults.
+LLM_DEFAULTED_FIELDS = frozenset(
+    name for name in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL_ID") if name not in os.environ
+)
 if DEEPSEEK_API_KEY:
     os.environ.setdefault("LLM_API_KEY", DEEPSEEK_API_KEY)
 os.environ.setdefault("LLM_BASE_URL", DEEPSEEK_BASE_URL)

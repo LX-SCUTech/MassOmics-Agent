@@ -63,9 +63,6 @@ def find_agent_c_output_dir(results_dir: Path) -> Path | None:
     if (direct.is_dir() and (direct / "final_report.md").is_file()
             and not is_invalidated_artifact(direct / "final_report.md")):
         return direct
-    for hit in results_dir.rglob("final_report.md"):
-        if "agent_c_output" in hit.parts and not is_invalidated_artifact(hit):
-            return hit.parent
     return None
 
 
@@ -446,7 +443,9 @@ def load_report_bundle(*, session_id: str, results_dir: Path) -> dict[str, Any]:
                 }
             )
 
-    existing = list_existing_result_pngs(root, exclude_under=out_dir)
+    existing = []
+    facts_path = out_dir / "report_facts.json"
+    facts = json.loads(facts_path.read_text(encoding="utf-8")) if facts_path.is_file() else {}
 
     layout, figure_cards = _load_figure_cards_bundle(
         out_dir=out_dir,
@@ -492,6 +491,7 @@ def load_report_bundle(*, session_id: str, results_dir: Path) -> dict[str, Any]:
             if insights.get(k)
         },
         "manifest_status": manifest.get("status"),
+        "report_facts": facts,
         "n_rendered": manifest.get("n_rendered"),
         "figures": c_figures,
         "existing_figures": existing,
