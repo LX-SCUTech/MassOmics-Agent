@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from pydantic import Field
+from src.tools.statistics.differential.feature_selection import FC_DEFINITIONS
 
 from src.mcp_server.registrations._result import (
     dataframe_from_table,
@@ -303,6 +304,8 @@ def register_statistics(mcp) -> list[str]:
     vip_selected feature view，缺失即报错，不伪造 VIP）。每次运行只做一个显式比较。
     contrast_id / contrast / fc_definition / fdr_method 必须显式给出，use_fdr 必须与
     fdr_method 一致；fc_definition=log2_mean_ratio 需要线性强度源（intensity_scale 或上游声明）。
+    多组 one_way_anova 必须设 use_fc_threshold=false 与 fc_definition='not_applicable'；
+    不计算方向性 FC，不生成 log2fc 列。两组如使用 FC 阈值，必须明确选择适用的 FC 定义。
     输出全量背景（differential_selection_statistics.csv）、入选子集、上下调子集与审计；
     untestable 特征保留在背景中但从不计入入选。只做筛选，不提取 MGF 谱图。
     output_dir 必须是 src.run_directories 分配的运行目录；本次只说明 Python 函数已可调用。""",
@@ -313,7 +316,7 @@ def register_statistics(mcp) -> list[str]:
         metadata_csv: str,
         contrast_id: str,
         contrast: str,
-        fc_definition: str,
+        fc_definition: Annotated[str, Field(json_schema_extra={"enum": list(FC_DEFINITIONS)})],
         fdr_method: Annotated[str, Field(json_schema_extra={"enum": ["benjamini_hochberg", "none"]})],
         use_fdr: bool,
         use_fc_threshold: bool,

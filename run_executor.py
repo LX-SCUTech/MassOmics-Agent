@@ -405,6 +405,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
             "repeated_error_hint": context.get("repeated_error_hint", "")}
         probes = {}
         repeated_probes = set()
+        confirmed_selectors = {}
         for _ in range(20):
             action = agent.decide(state)
             with Path(run_dir, "b_model_actions.jsonl").open("a", encoding="utf-8") as handle:
@@ -469,19 +470,36 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                         supplied = {**declared, **{k: v for k, v in supplied.items() if k != "parameters"}}
                     else:
                         supplied = {**declared, **supplied}
-                if entry and (route_error := dispatch_selection_error(entry, {**raw_parameters, **supplied})):
-                    state["last_result"] = {"issues": [route_error]}
+                selectors = (entry or {}).get("dispatch", {}).get("selector_parameters", [])
+                base = raw_parameters if requested_tool == tool else {}
+                if selectors:
+                    supplied = {**confirmed_selectors.get(requested_tool, {}), **supplied}
+                if entry and (route_error := dispatch_selection_error(entry, {**base, **supplied})):
+                    state["last_result"] = {"issues": [route_error, f"重试时请保留顶层分派选择器 {selectors}"]}
                     continue
+                if selectors:
+                    choice = {key: supplied.get(key, base.get(key)) for key in selectors}
+                    confirmed_selectors[requested_tool] = choice
+                    supplied = {**choice, **supplied}
+                    if requested_tool == tool:
+                        state["current_parameters"] = {**raw_parameters, **choice}
                 from agent_b.decision_agent import normalize_decision_parameters
 
+                owned = (executor_owned_parameters(entry, requested_info, {})
+                         if entry else {"output_dir", "metadata_csv"})
+                if requested_tool == tool:
+                    owned.update(managed_parameters)
                 try:
                     supplied = normalize_decision_parameters(
                         supplied, requested_info,
                         producer_parameter_contracts(entry) if entry and "parameters" in requested_info.get("params", {}) else [],
-                        raw_parameters,
+                        base, executor_owned_parameters=owned,
                     )
                 except ValueError as exc:
-                    state["last_result"] = {"issues": [str(exc)]}
+                    issues = [str(exc)]
+                    if selectors:
+                        issues.append(f"重试时请保留顶层分派选择器 {confirmed_selectors[requested_tool]}")
+                    state["last_result"] = {"issues": issues}
                     continue
                 action.parameters = supplied
                 from src.executor import _decision_parameter_error

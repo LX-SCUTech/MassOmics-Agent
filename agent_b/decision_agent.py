@@ -10,9 +10,14 @@ from plan.agents.base import BasePlanningAgent
 
 
 def normalize_decision_parameters(supplied: dict, tool_info: dict,
-                                  contracts: list[dict], current: dict | None = None) -> dict:
+                                  contracts: list[dict], current: dict | None = None, *,
+                                  executor_owned_parameters=()) -> dict:
     """Place only declared producer options inside an MCP wrapper argument."""
     outer = tool_info.get("params") or {}
+    owned = {name.removeprefix("parameters.") for name in executor_owned_parameters}
+    nested = supplied.get("parameters")
+    if isinstance(nested, dict) and owned.intersection(nested):
+        raise ValueError(f"producer parameters cannot contain bound resource fields: {sorted(owned.intersection(nested))}")
     if "parameters" not in outer:
         result = dict(supplied)
         if "parameters" in result:
@@ -27,24 +32,32 @@ def normalize_decision_parameters(supplied: dict, tool_info: dict,
     selected = [contract for contract in contracts if all(
         supplied.get(key, (current or {}).get(key)) == value
         for key, value in (contract.get("when") or {}).items())]
-    if len(selected) != 1:
-        return dict(supplied)
-    contract = selected[0]
-    nested = supplied.get("parameters")
     if nested is not None and not isinstance(nested, dict):
         raise ValueError("parameters must be an object")
     inner = dict(nested or {})
-    allowed = set(contract.get("parameters") or {}) - set(outer)
-    forbidden = set(inner) & set(contract.get("reserved_parameters") or [])
+    reserved = {name for contract in selected or contracts for name in contract.get("reserved_parameters", [])}
+    forbidden = set(inner) & reserved
     if forbidden:
         raise ValueError(f"producer parameters cannot contain bound resource fields: {sorted(forbidden)}")
+    result = dict(supplied)
+    if "parameters" in inner:
+        raise ValueError("parameters cannot contain another parameters object")
+    for name in set(inner) & set(outer):
+        value = inner.pop(name)
+        if name in result and (type(result[name]) is not type(value) or result[name] != value):
+            raise ValueError(f"conflicting flat/nested producer parameter: {name}")
+        result[name] = value
+    if "parameters" in result:
+        result["parameters"] = inner
+    if len(selected) != 1:
+        return result
+    allowed = set(selected[0].get("parameters") or {}) - set(outer)
     unknown = set(inner) - allowed
     if unknown:
         raise ValueError(f"unknown producer parameters: {sorted(unknown)}")
-    result = dict(supplied)
     for name in set(result) & allowed:
         value = result.pop(name)
-        if name in inner and inner[name] != value:
+        if name in inner and (type(inner[name]) is not type(value) or inner[name] != value):
             raise ValueError(f"conflicting flat/nested producer parameter: {name}")
         inner[name] = value
     if inner or "parameters" in result:

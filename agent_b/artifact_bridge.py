@@ -115,7 +115,7 @@ def prepare_tool_args(
         prepared = prepare_tool_args(route["legacy_tool"], {**nested, **fixed},
                                      run_output_dir=run_output_dir)
         # Only the chosen operation's public endpoints remain top-level.
-        top_level = {"output_dir", route["primary_input"]["parameter"],
+        top_level = {*fixed, "output_dir", route["primary_input"]["parameter"],
                      *(item["parameter"] for item in route.get("additional_inputs", []))}
         if "input_mgf" not in top_level and "input_mgf" not in nested:
             # Legacy normalization may synthesize this convenience argument;

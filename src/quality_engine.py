@@ -53,6 +53,8 @@ _DEFAULT_MIN_ROWS = 1
 _MIXOMICS_TOOL = "statistical_analysis_mixomics"
 _MUMMICHOG_TOOL = "enrichment_analysis_mummichog"
 _PUBLIC_MUMMICHOG_TOOL = "pathway_enrichment_mummichog"
+_ORA_TOOL = "pathway_enrichment_ora"
+_ORA_DATABASE_COLUMNS = {"kegg": "kegg_id", "hmdb": "hmdb_id", "biocyc": "biocyc_id", "reactome": "chebi_id"}
 _DIFFERENTIAL_TOOL = "statistics_differential_selection"
 _DIFFERENTIAL_SELECTED = "differential_selection_selected.csv"
 _DIFFERENTIAL_STATISTICS = "differential_selection_statistics.csv"
@@ -369,9 +371,104 @@ def _library_match_cosine_zero_evidence(structured_result: dict, rel: str) -> bo
     ))
 
 
+def _is_ora_result(result: dict, rel: str) -> bool:
+    return result.get("tool") == _ORA_TOOL and bool(re.fullmatch(
+        r"(?:pathway_analysis_(?:kegg|hmdb|biocyc|reactome)|enrichment_analysis_metaboanalyst)_result\.csv",
+        Path(rel).name))
+
+
+def _ora_zero_evidence(result: dict, rel: str, info: dict, params: dict) -> dict | None:
+    from src.tool_catalog import CATALOG_ENTRIES, resolve_dispatch_route
+
+    identity = result.get("backend_identity")
+    if result.get("success") is not True or result.get("errors") or not isinstance(identity, dict):
+        return None
+    entry = next(item for item in CATALOG_ENTRIES if _ORA_TOOL in item["mcp_tools"])
+    route = resolve_dispatch_route(entry, identity, strict=False)
+    if not route or any(params.get(key, value) != value for key, value in route["when"].items()):
+        return None
+    implementation = route["implementation"]
+    name = route["legacy_tool"]
+    if (rel != f"{name}_result.csv" or identity.get("backend_tool") != route["backend_tool"]
+            or result.get("implementation") != f"{implementation['module']}.{implementation['callable']}"):
+        return None
+    try:
+        root, = result["output_dirs"]
+        if params.get("output_dir") and Path(params["output_dir"]).resolve() != Path(root).resolve():
+            return None
+        table = _published_method_file(result, rel, root)
+        summary = _published_method_file(result, f"{name}_summary.txt", root)
+        audit_file = _published_method_file(result, "pathway_input_audit.json", root)
+        if not table or not summary or not audit_file:
+            return None
+        metabo = identity["backend"] == "metaboanalyst_style"
+        required = {"pathway", "total", "hits", "raw_p"} if metabo else {"ID", "Description", "pvalue"}
+        with table.open(encoding="utf-8-sig", newline="") as handle:
+            reader = csv.reader(handle, strict=True)
+            columns = next(reader, [])
+            if (len(columns) != len(set(columns)) or not required.issubset(columns)
+                    or info.get("columns") != columns or next(reader, None) is not None):
+                return None
+        audit = json.loads(audit_file.read_text(encoding="utf-8"))
+        if (not isinstance(audit, dict) or audit.get("status") != "success"
+                or audit.get("mapping_error") or audit.get("error") or audit.get("errors")
+                or audit.get("mapping_status") not in {"mapped", "no_mapping", "no_query_hits"}
+                or audit.get("database_id_column") != _ORA_DATABASE_COLUMNS[identity["database"]]
+                or audit.get("background_scope") != "mapped_compound"
+                or result.get("input_connection", audit) != audit):
+            return None
+        mapped, query = audit["n_mapped_compounds"], audit["n_query_compounds"]
+        if identity["database"] == "kegg" and audit["mapping_status"] != ("mapped" if query else "no_query_hits"):
+            return None
+        universe, hits = audit["observed_universe"], audit["query_compounds"]
+        if (type(mapped) is not int or type(query) is not int or mapped < 1 or not 0 <= query <= mapped
+                or not isinstance(universe, list) or not isinstance(hits, list)
+                or not all(isinstance(value, str) and value.strip() for value in universe + hits)
+                or len(universe) != mapped or len(set(universe)) != mapped or len(hits) != query
+                or len(set(hits)) != query or not set(hits).issubset(universe)):
+            return None
+        text = summary.read_text(encoding="utf-8").strip()
+        if re.search(r"(?i)\b(?:error|failed|failure|exception|interrupted|aborted|traceback)\b|失败|报错|中断", text):
+            return None
+        counts = re.findall(
+            r"background_mode=observed_universe, background_requested=(\d+), background_mapped=(\d+), "
+            r"query_requested=(\d+), query_in_background=(\d+), query_outside_background=(\d+)(?!\d)", text)
+        if len(counts) != 1 or text.count("background_mode=") != 1:
+            return None
+        requested, background, requested_query, matched, outside = map(int, counts[0])
+        if not (0 < background <= requested and matched <= background and matched + outside == requested_query
+                and requested_query <= requested and outside <= requested - background):
+            return None
+        expected = (background, matched) if name == "pathway_analysis_kegg" else (requested, requested_query)
+        if (mapped, query) != expected:
+            return None
+        if metabo:
+            if not text.startswith(f"tool: {name}\n") or re.findall(r"(?m)^result_rows: (.*)$", text) != ["0"]:
+                return None
+        elif (not text.startswith(f"# {name} 摘要\n") or "富集通路数:" in text
+              or not ("无显著通路（或富集结果为空）" in text.splitlines()
+                      or (matched == 0 and "# 原因: 没有输入化合物落在统计背景中" in text))):
+            return None
+        options = params.get("parameters") or {}
+        if not isinstance(options, dict):
+            return None
+        minimum = options.get("min_gs")
+        if minimum is not None and (type(minimum) is not int or minimum < 1):
+            return None
+        reason = ("no_query_in_background" if not matched else
+                  "insufficient_background" if minimum and background < minimum else
+                  "query_equals_background" if matched == background else "no_reportable_pathways")
+        return {"reason": reason, "database": identity["database"], "background_mapped": background,
+                "query_in_background": matched, "min_gs": minimum, "audit": str(audit_file),
+                "summary": str(summary)}
+    except (KeyError, TypeError, ValueError, OSError, csv.Error):
+        return None
+
+
 def _is_known_role(structured_result: dict, rel: str) -> bool:
     return ((structured_result.get("tool") == _DIFFERENTIAL_TOOL
              and os.path.basename(str(rel)) == _DIFFERENTIAL_SELECTED)
+            or _is_ora_result(structured_result, rel)
             or _is_selected_statistics(structured_result, rel)
             or _is_mummichog_result(structured_result, rel)
             or _is_library_match_cosine_result(structured_result, rel))
@@ -423,12 +520,17 @@ def _mummichog_zero_evidence(structured_result: dict) -> bool:
     return False
 
 
-def _default_empty_allowed(structured_result: dict, rel: str, info: dict) -> tuple[bool, str | None]:
+def _default_empty_allowed(structured_result: dict, rel: str, info: dict, *,
+                           ora_zero: dict | None = None) -> tuple[bool, str | None]:
     """合法零命中判定：只有已知生产工具角色且证据完整时才允许 0 行。
 
     返回 (是否允许为空, 不允许时的原因)。默认对其他目标保持 ≥1 行。
     """
     columns = info.get("columns") or []
+    if _is_ora_result(structured_result, rel):
+        if info.get("row_count") == 0 and ora_zero:
+            return True, None
+        return False, "ORA 空表缺少一致的实际结果、输入审计或完成摘要"
     if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
             and os.path.basename(str(rel)) == _DIFFERENTIAL_SELECTED):
         evidence = _differential_selection_evidence(structured_result)
@@ -468,7 +570,8 @@ def _default_empty_allowed(structured_result: dict, rel: str, info: dict) -> tup
 
 
 def _decide_min_rows(
-    thresholds: dict[str, Any], structured_result: dict, rel: str, info: dict
+    thresholds: dict[str, Any], structured_result: dict, rel: str, info: dict, *,
+    ora_zero: dict | None = None,
 ) -> tuple[int, str, str | None]:
     """决定 R4 的行数下限。
 
@@ -494,7 +597,7 @@ def _decide_min_rows(
 
     # bound 为 0 或 None：可能出现合法空表，但已知生产工具角色必须先满足证据。
     if _is_known_role(structured_result, rel):
-        empty_ok, blocked_reason = _default_empty_allowed(structured_result, rel, info)
+        empty_ok, blocked_reason = _default_empty_allowed(structured_result, rel, info, ora_zero=ora_zero)
         if not empty_ok:
             return _DEFAULT_MIN_ROWS, "保守默认 (≥1 行)", blocked_reason
         source = ("quality_check 文本（允许为空）" if (bound == 0 or allow_empty)
@@ -772,6 +875,11 @@ def _pick_target_csv(structured_result: dict, target_name: str | None, *,
     """
     summaries = structured_result.get("csv_summaries") or {}
     tool_name = producer_tool or str(structured_result.get("tool") or "")
+    if not target_name and tool_name == _ORA_TOOL:
+        results = [name for name in summaries if _is_ora_result(structured_result, name)]
+        if len(results) != 1:
+            raise ValueError("ORA 必须发布唯一的通路富集结果表")
+        return results[0], summaries[results[0]]
     if not target_name and structured_result.get("tool") in {"identification_annotation_consensus", _DIFFERENTIAL_TOOL}:
         primary = structured_result.get("primary_artifact")
         if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
@@ -1049,6 +1157,14 @@ def run_quality_checks(
             metrics["target_csv"] = rel
         else:
             row_count = int(info.get("row_count", 0))
+            ora_zero = None
+            if _is_ora_result(structured_result, rel):
+                actual = _locate_real_file(structured_result, rel)
+                if not actual or _count_csv_rows(actual) != row_count:
+                    r4 = False
+                    issues.append("R4: ORA 结果表与真实文件行数不一致")
+                if r1 and r2 and r3 and r4 and row_count == 0:
+                    ora_zero = _ora_zero_evidence(structured_result, rel, info, params or {})
             if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
                     and os.path.basename(rel) in {_DIFFERENTIAL_SELECTED, _DIFFERENTIAL_STATISTICS}):
                 actual_table = _published_differential_file(structured_result, os.path.basename(rel))
@@ -1072,13 +1188,16 @@ def run_quality_checks(
             metrics["target_csv"] = rel
             metrics["target_csv_rows"] = row_count
             min_rows, threshold_source, blocked_reason = _decide_min_rows(
-                thresholds, structured_result, rel, info
+                thresholds, structured_result, rel, info, ora_zero=ora_zero
             )
             if row_count < min_rows:
                 r4 = False
                 detail = f"（{blocked_reason}）" if blocked_reason and row_count == 0 else ""
                 issues.append(f"R4: {rel} 行数 {row_count} < 阈值 {min_rows}{detail}")
             metrics["min_rows"] = min_rows
+            if r4 and ora_zero:
+                metrics["valid_zero_hits"] = True
+                metrics["ora_zero_evidence"] = ora_zero
 
             # R5 列名
             required_cols = thresholds.get("required_columns") or []

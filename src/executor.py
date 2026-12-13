@@ -405,6 +405,17 @@ def _decision_parameter_error(tool_name: str, overrides: dict[str, Any], base: d
         choices = definition.get("enum")
         if choices and value not in choices:
             return f"{name} must be one of {choices}; got {value!r}"
+    if {"fc_definition", "test_method", "use_fc_threshold"} <= schema.keys():
+        from src.tools.statistics.differential.feature_selection import validate_fc_contract
+
+        values = {**base, **overrides}
+        groups = values.get("comparison_groups")
+        count = len(set(groups)) if isinstance(groups, list) and all(isinstance(group, str) for group in groups) else 0
+        try:
+            validate_fc_contract(values.get("test_method"), values.get("fc_definition"),
+                                 values.get("use_fc_threshold"), count)
+        except ValueError as exc:
+            return str(exc)
     if entry and "parameters" in schema:
         return required_producer_parameter_error(entry, {**base, **overrides}, outer=schema, managed=protected)
     return None

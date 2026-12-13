@@ -14,8 +14,8 @@
 显式契约（任一缺失即报错，不做隐式默认）：
 
 - ``contrast_id``：比较身份，例如 ``"Treatment_vs_Control"``；
-- ``fc_definition``：``"log2_mean_ratio"`` 或 ``"difference_of_transformed_means"``；
-  后者依赖上游变换尺度，``contrast`` 必须说明该尺度；
+- ``fc_definition``：两组可使用 ``"log2_mean_ratio"`` 或 ``"difference_of_transformed_means"``；
+  后者须在 ``contrast`` 说明变换尺度。多组必须使用 ``"not_applicable"`` 并关闭 FC 阈值；
 - ``fdr_method``：``"benjamini_hochberg"``（既有 BH 实现）或 ``"none"``
   （``use_fdr=False`` 时仅允许用原始 p 阈值）；
 - ``pvalue_threshold`` / ``padj_threshold`` / ``log2fc_threshold`` 与
@@ -40,7 +40,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-FC_DEFINITIONS = ("log2_mean_ratio", "difference_of_transformed_means")
+FC_DEFINITIONS = ("log2_mean_ratio", "difference_of_transformed_means", "not_applicable")
 FDR_METHODS = {"benjamini_hochberg": "BH (existing step8 _bh_fdr; equivalent to R p.adjust(method='fdr'))",
                "none": "no multiplicity correction; raw p threshold only"}
 TEST_METHODS = ("welch_t", "mannwhitney_u", "one_way_anova")
@@ -56,6 +56,14 @@ DOWN_FILE = "differential_selection_down.csv"
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+def validate_fc_contract(test_method, fc_definition, use_fc_threshold, group_count=0):
+    if test_method == "one_way_anova" or group_count >= 3:
+        _require(fc_definition == "not_applicable" and use_fc_threshold is False,
+                 "Multi-group comparisons require fc_definition='not_applicable' and use_fc_threshold=false")
+    elif fc_definition == "not_applicable":
+        _require(use_fc_threshold is False, "fc_definition='not_applicable' requires use_fc_threshold=false")
 
 
 def _validate_request(*, contrast_id: Any, fc_definition: Any, fdr_method: Any,
@@ -74,10 +82,11 @@ def _validate_request(*, contrast_id: Any, fc_definition: Any, fdr_method: Any,
     _require(fdr_method == "benjamini_hochberg" if use_fdr else fdr_method == "none",
              "use_fdr and fdr_method disagree: use_fdr=True requires fdr_method='benjamini_hochberg', "
              "use_fdr=False requires fdr_method='none'")
-    _require(use_fc_threshold in (True, False),
+    _require(isinstance(use_fc_threshold, bool),
              "use_fc_threshold must be an explicit True/False")
     _require(test_method in TEST_METHODS,
              f"test_method must be one of {TEST_METHODS}; got {test_method!r}")
+    validate_fc_contract(test_method, fc_definition, use_fc_threshold)
     _require(selection_rule in SELECTION_RULES,
              f"selection_rule must be one of {SELECTION_RULES}; got {selection_rule!r}")
     for name, value in (("pvalue_threshold", pvalue_threshold),
@@ -92,7 +101,7 @@ def _validate_request(*, contrast_id: Any, fc_definition: Any, fdr_method: Any,
 
 def _comparison_samples(role_frame: pd.DataFrame, sample_cols: list[str],
                         comparison_groups: list[str] | None,
-                        test_method: str) -> tuple[list[str], list[str]]:
+                        test_method: str, fc_definition: str, use_fc_threshold: bool) -> tuple[list[str], list[str]]:
     """返回（比较样本列, 该比较的分析组，按字母序）。QC/blank 永不进入比较。"""
     bio = role_frame.loc[role_frame["Role"] == "sample"]
     if comparison_groups is not None:
@@ -102,6 +111,7 @@ def _comparison_samples(role_frame: pd.DataFrame, sample_cols: list[str],
         _require(not missing, f"comparison_groups not present among Role=='sample' metadata: {missing}")
         bio = bio.loc[bio["Group"].isin(comparison_groups)]
     levels = sorted(bio["Group"].unique().tolist())
+    validate_fc_contract(test_method, fc_definition, use_fc_threshold, len(levels))
     _require(len(levels) >= 2, "the declared comparison has fewer than two biological groups")
     if len(levels) == 2:
         _require(test_method != "one_way_anova", "one_way_anova requires >=3 comparison groups")
@@ -277,7 +287,7 @@ def select_differential_features(
     columns, levels = _comparison_samples(
         role_frame, sample_cols,
         list(comparison_groups) if comparison_groups else None,
-        test_method,
+        test_method, fc_definition, use_fc_threshold,
     )
     if len(levels) == 2:
         _require(levels[0] in contrast and levels[1] in contrast,
@@ -289,8 +299,6 @@ def select_differential_features(
         _require("transform" in contrast or transform_method in contrast,
                  "fc_definition='difference_of_transformed_means' requires the contrast to "
                  "declare the transform scale of the effect size")
-    if use_fc_threshold:
-        _require(len(levels) == 2, "an FC threshold requires exactly two comparison groups")
 
     raw = frame[columns].to_numpy(dtype=float)
     _require(np.isfinite(raw).all(),
@@ -336,6 +344,8 @@ def select_differential_features(
         transformed, groups, test_method=test_method,
         raw=raw if linear_scale else None,
         effect_size_method=effect_size_method, linear_scale=linear_scale)
+    if fc_definition == "not_applicable":
+        effect = np.full_like(pvalue, np.nan, dtype=float)
     if fdr_method == "none":
         padj_filled = np.full_like(pvalue, np.nan)
     else:
@@ -412,7 +422,7 @@ def select_differential_features(
         "comparison_samples": columns,
         "comparison_group_sizes": {level: int(np.count_nonzero(groups == level)) for level in levels},
         "group_order": levels,
-        "effect_direction": (f"{levels[1]} minus {levels[0]}" if len(levels) == 2 else "not defined"),
+        "effect_direction": (f"{levels[1]} minus {levels[0]}" if fc_definition != "not_applicable" else "not defined"),
         "transform_method": transform_method,
         "transform_history": transform_history,
         "n_zero_cells_in_used_samples": zero_cells,
