@@ -55,7 +55,7 @@ LIMITATIONS = (
 
 
 def run_opls_da(input_dir: str, output_dir: str, metadata_csv: str | None = None,
-                *, contrast_id: str = "", validation_scope: str = "fixed_matrix",
+                *, use_fc_threshold: bool, contrast_id: str = "", validation_scope: str = "fixed_matrix",
                 component_selection: str = "fixed",
                 preprocessing_config: dict | None = None,
                 preprocessing_input_dir: str | None = None,
@@ -97,9 +97,10 @@ def run_opls_da(input_dir: str, output_dir: str, metadata_csv: str | None = None
     if allow_python_fallback:
         reject(output_dir, audit,
                "OPLS-DA adapter never accepts the Python approximation as this method identity")
-    if parameters.get("use_fc_threshold") is None:
+    if not isinstance(use_fc_threshold, bool):
         reject(output_dir, audit,
-               "OPLS-DA adapter requires an explicit use_fc_threshold so the FC rule is declared")
+               "OPLS-DA adapter requires an explicit boolean use_fc_threshold so the FC rule is declared")
+    parameters["use_fc_threshold"] = use_fc_threshold
     try:
         metadata_path = _resolve_metadata_csv(input_dir, metadata_csv)
     except FileNotFoundError as exc:

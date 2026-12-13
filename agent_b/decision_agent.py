@@ -82,6 +82,7 @@ class SingleStepDecisionAgent(BasePlanningAgent):
         "when current scientific options are already correct. Do not repeatedly inspect the same data. "
         "Match the MCP outer argument shape exactly: when scientific options belong to an outer "
         "parameters object, return StepAction.parameters={parameters:{scientific_option:value}}. "
+        "Use the selected producer contract to explicitly decide its required scientific options if absent. "
         "inspect_data accepts path/input_dir/metadata_csv; use data_probe_path for the current upstream input."
     )
 

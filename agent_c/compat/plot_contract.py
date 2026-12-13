@@ -100,15 +100,17 @@ def bound_supervised_producer(item: dict[str, Any], producer_facts: list[dict]) 
     """Bind a view to one physical current producer, intersecting explicit identities."""
     hint = item.get("plot_config_hint") or {}
     artifact = str(item.get("source_artifact") or hint.get("source_artifact") or "")
+    contrast = str(item.get("contrast_id") or hint.get("contrast_id") or "")
     step = int(item.get("source_step") or 0)
     matches = []
     for fact in producer_facts:
         bindings = fact.get("bindings") or []
         if fact.get("manifest_authoritative"):
             if not any((not artifact or binding.get("source_artifact") == artifact)
+                       and (not contrast or binding.get("contrast_id") == contrast)
                        and (not step or binding.get("source_step") == step) for binding in bindings):
                 continue
-        elif artifact:
+        elif artifact or contrast:
             continue  # An unrecorded artifact name is never a legacy alias.
         matches.append(fact)
     physical = {fact["producer_dir"]: fact for fact in matches}

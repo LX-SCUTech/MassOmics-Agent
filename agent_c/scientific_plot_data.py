@@ -1616,6 +1616,7 @@ def prepare_scientific_views(plan, results_dir, output_dir, metadata_csv=None) -
     exclude = [out_root, root / "agent_c_output", root / "_canonical_inputs"]
     plottable: list[dict] = []
     errors: list[dict] = []
+    not_applicable = {}
     for index, figure in enumerate(_figures(plan), start=1):
         figure_id = str(figure.get("figure_id", index))
         plot_type = figure.get("plot_type")
@@ -1659,7 +1660,14 @@ def prepare_scientific_views(plan, results_dir, output_dir, metadata_csv=None) -
                 outcome = prepare_abundance_view(
                     table.parent, view_dir, _opt(figure, "feature_ids"),
                     display_transform=str(_opt(figure, "display_transform") or "none"),
+                    results_dir=root,
                 )
+                if outcome.get("status") == "not_applicable":
+                    not_applicable[figure_id] = {"missing_reason": outcome["reason"],
+                                                 "semantic_audit": outcome["audit"],
+                                                 "data_dir": str(table.parent)}
+                    continue
+                figure.setdefault("plot_config_hint", {})["feature_ids"] = outcome["audit"]["feature_ids"]
             elif plot_type == "hca_dendrogram":
                 outcome = _hca_view(figure, root, view_dir, exclude, metadata_csv)
             elif plot_type == "annotated_heatmap":
@@ -1675,4 +1683,4 @@ def prepare_scientific_views(plan, results_dir, output_dir, metadata_csv=None) -
                               "data_files": outcome["data_files"]})
         except Exception as exc:  # noqa: BLE001 - one bad figure must not abort the run
             errors.append({"figure_id": figure_id, "reason": f"{type(exc).__name__}: {exc}"})
-    return {"plottable": plottable, "errors": errors}
+    return {"plottable": plottable, "errors": errors, "not_applicable": not_applicable}

@@ -365,7 +365,7 @@ def _decision_parameter_error(tool_name: str, overrides: dict[str, Any], base: d
                               registry: dict[str, Any], *, has_binding: bool) -> str | None:
     from plan.param_domains import check_value_type
     from src.module_handoff import MATRIX_DERIVED_PARAMETERS, executor_owned_parameters
-    from src.tool_catalog import CATALOG_ENTRIES
+    from src.tool_catalog import CATALOG_ENTRIES, required_producer_parameter_error
 
     info = registry.get(tool_name) or {}
     entry = next((item for item in CATALOG_ENTRIES if tool_name in item.get("mcp_tools", [])), None)
@@ -402,6 +402,8 @@ def _decision_parameter_error(tool_name: str, overrides: dict[str, Any], base: d
         choices = definition.get("enum")
         if choices and value not in choices:
             return f"{name} must be one of {choices}; got {value!r}"
+    if entry and "parameters" in schema:
+        return required_producer_parameter_error(entry, {**base, **overrides}, outer=schema, managed=protected)
     return None
 
 

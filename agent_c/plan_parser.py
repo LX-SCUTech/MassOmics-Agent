@@ -235,7 +235,10 @@ def _figure_from_mapping(item: dict[str, Any], index: int) -> dict:
     if isinstance(panels, list):
         fig["panels"] = [p for p in panels if isinstance(p, dict)]
     hint = item.get("plot_config_hint") or item.get("plot_config") or {}
-    fig["plot_config_hint"] = hint if isinstance(hint, dict) else {}
+    fig["plot_config_hint"] = dict(hint) if isinstance(hint, dict) else {}
+    for key in ("source_artifact", "contrast_id", "feature_ids"):
+        if key in item:
+            fig["plot_config_hint"][key] = item[key]
     if not fig["plot_type"]:
         from src.plot_contract import supervised_view_intent
         intent = supervised_view_intent({"title": fig["title"], "plot_type": plot_raw})

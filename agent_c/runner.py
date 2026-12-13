@@ -9,6 +9,7 @@ from typing import Any
 
 from agent_c.contract import CONTRACT_VERSION
 from agent_c.figure_pipeline import (
+    expand_supervised_figures,
     match_figures,
     render_jobs,
     supervised_producer_facts,
@@ -262,7 +263,9 @@ def run_agent_c(
     results = Path(results_dir)
     from plan.knowledge_service import prepare_run_knowledge, read_evidence
     project_root = Path(__file__).resolve().parents[1]
-    prepare_run_knowledge(results, [project_root / "skills", project_root / "agent_c" / "skills"])
+    out = Path(output_dir) if output_dir else results / "agent_c_output"
+    knowledge_dir = out if output_dir and out.resolve() != (results / "agent_c_output").resolve() else results
+    prepare_run_knowledge(knowledge_dir, [project_root / "skills", project_root / "agent_c" / "skills"])
     shared_evidence = read_evidence(results)
     inv = inventory_results(results, metadata_csv=metadata_csv)
     try:
@@ -289,12 +292,12 @@ def run_agent_c(
     parsed["references"] = []
     from agent_c.publication_defaults import publication_plan
 
-    parsed = publication_plan(parsed)
+    parsed = publication_plan(expand_supervised_figures(parsed, producer_facts))
     from agent_c.report_manuscript import research_context
 
     original_report_goal = (parsed.get("objective", "") if final_plan is not None
                             else original_goal or goal_text or parsed.get("objective", ""))
-    _record_supplied_references(results, original_report_goal, enabled=use_literature)
+    _record_supplied_references(knowledge_dir, original_report_goal, enabled=use_literature)
     task_context = research_context(original_report_goal)
     parsed["original_objective"] = original_report_goal
     parsed["objective"] = task_context["objective"]
@@ -303,9 +306,12 @@ def run_agent_c(
     from agent_c.compat.knowledge import read_run_knowledge_context
 
     knowledge_context = read_run_knowledge_context(results)
-    shared_evidence = read_evidence(results)
-    knowledge_context["run_skill_index"] = str(results / "knowledge_index.json")
-    knowledge_context["evidence_ledger"] = str(results / "evidence_ledger.jsonl")
+    if knowledge_dir != results:
+        shared_evidence.extend(read_evidence(knowledge_dir))
+    else:
+        shared_evidence = read_evidence(results)
+    knowledge_context["run_skill_index"] = str(knowledge_dir / "knowledge_index.json")
+    knowledge_context["evidence_ledger"] = str(knowledge_dir / "evidence_ledger.jsonl")
     knowledge_context["evidence_count"] = len(shared_evidence)
     generic_only_run = knowledge_context["knowledge_policy"] == "generic_only"
     interpretation_literature = use_literature
@@ -320,7 +326,6 @@ def run_agent_c(
         user_description=user_description, language=language, plan=parsed,
     )
     parsed.setdefault("reporting_plan", {})["language"] = language
-    out = Path(output_dir) if output_dir else results / "agent_c_output"
     out.mkdir(parents=True, exist_ok=True)
     from agent_c.report_regeneration import load_report_snapshot
 
@@ -337,6 +342,7 @@ def run_agent_c(
         inv["plottable"].extend(scientific_views["plottable"])
         inv["scientific_view_errors"] = {item["figure_id"]: item["reason"]
                                          for item in scientific_views["errors"]}
+        inv["scientific_view_skips"] = scientific_views["not_applicable"]
 
     from web_frontend.backend.literature_plot_knowledge import effective_plot_goal_text
 
@@ -763,6 +769,9 @@ def run_agent_c(
                 "language_audit": f.get("language_audit"),
                 "layout_manifest": f.get("layout_manifest"),
                 "data_dir": f.get("data_dir"),
+                "source_artifact": (f.get("plot_config_hint") or {}).get("source_artifact"),
+                "contrast_id": (f.get("plot_config_hint") or {}).get("contrast_id"),
+                "groups": (f.get("plot_config_hint") or {}).get("groups"),
                 "execution_facts": f.get("execution_facts"),
                 "execution_fact_corrections": f.get("execution_fact_corrections"),
                 "facts": f.get("facts"),

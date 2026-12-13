@@ -112,6 +112,12 @@ def supervised_producer_facts(inventory: dict[str, Any]) -> list[dict]:
         paths = files.values() if isinstance(files, dict) else [directory / str(name) for name in files]
         directories.setdefault(directory, set()).update(Path(path).resolve() for path in paths if path)
     manifest = inventory.get("artifact_manifest")
+    indexed = {}
+    for step, models in (manifest or {}).get("step_models", {}).items():
+        for model in models:
+            if model.get("output_dir") and model.get("contrast_id") and model.get("logical_name"):
+                key = (str(step), model["logical_name"], Path(model["output_dir"]).resolve())
+                indexed[key] = model
     facts = []
     for directory, paths in sorted(directories.items()):
         if (directory / generic_permutation).is_file():
@@ -122,8 +128,13 @@ def supervised_producer_facts(inventory: dict[str, Any]) -> list[dict]:
             if (stage[:1] != ["statistical_analysis"] or not record.get("output_dir")
                     or Path(record["output_dir"]).resolve() != directory):
                 continue
-            bindings.append({"source_step": int(stage[1]) if len(stage) > 1 and stage[1].isdigit() else 0,
-                             "source_artifact": str(record.get("logical_name") or "")})
+            step = int(stage[1]) if len(stage) > 1 and stage[1].isdigit() else 0
+            artifact = str(record.get("logical_name") or "")
+            model = indexed.get((str(step), artifact, directory))
+            binding = {"source_step": step, "source_artifact": artifact}
+            if model:
+                binding.update(contrast_id=model["contrast_id"], groups=list(model.get("groups") or []))
+            bindings.append(binding)
         if manifest is not None and not bindings:
             continue
         evidence = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths
@@ -185,6 +196,34 @@ def supervised_producer_facts(inventory: dict[str, Any]) -> list[dict]:
     return facts
 
 
+def expand_supervised_figures(plan: dict, producer_facts: list[dict]) -> dict:
+    figures = []
+    for figure in plan.get("required_visualization") or []:
+        hint = figure.get("plot_config_hint") or {}
+        step = figure.get("source_step")
+        candidates = [(fact, binding) for fact in producer_facts for binding in fact["bindings"]
+                      if binding.get("contrast_id") and binding["source_step"] == step]
+        if (not step or not supervised_view_intent_for_figure(figure)
+                or any(figure.get(key) or hint.get(key) for key in ("source_artifact", "contrast_id"))
+                or len({fact["producer_dir"] for fact, _binding in candidates}) < 2):
+            figures.append(figure)
+            continue
+        for _fact, binding in candidates:
+            comparison = " vs ".join(binding["groups"]) or binding["contrast_id"]
+            identity = {key: binding[key] for key in ("source_artifact", "contrast_id", "groups")}
+            figures.append({**figure, "figure_id": f"{figure['figure_id']} {binding['contrast_id']}",
+                            "title": f"{figure.get('title') or figure['figure_id']} ({comparison})",
+                            "plot_config_hint": {**hint, **identity}})
+    return {**plan, "required_visualization": figures}
+
+
+def supervised_view_intent_for_figure(figure: dict) -> bool:
+    from agent_c.compat.plot_contract import supervised_view_intent
+
+    kind = figure.get("plot_type")
+    return kind in _SUPERVISED_PLOT_TYPES or (not kind and bool(supervised_view_intent(figure)))
+
+
 def _pick_plottable(
     plot_type: str,
     *,
@@ -223,15 +262,9 @@ def match_figures(
 
     新增：自动推断图件契约（core_conclusion, panel_role, results_question）。
     """
-    from src.plot_contract import (bound_supervised_producer, normalize_visualization_method_identities,
-                                    supervised_view_intent)
     if producer_facts is None:
         producer_facts = supervised_producer_facts(inventory)
-    plan = normalize_visualization_method_identities(plan, producer_facts=producer_facts)
-    from agent_c.compat.plot_contract import (bound_supervised_producer, normalize_visualization_method_identities,
-                                    supervised_view_intent)
-    if producer_facts is None:
-        producer_facts = supervised_producer_facts(inventory)
+    from agent_c.compat.plot_contract import bound_supervised_producer, normalize_visualization_method_identities
     plan = normalize_visualization_method_identities(plan, producer_facts=producer_facts)
     plottable = list(inventory.get("plottable") or [])
     # The generic SIMCA permutation filename is registered as a legacy OPLS
@@ -296,14 +329,19 @@ def match_figures(
                 "plot_config_hint": fig.get("plot_config_hint") or {},
                 "source": "plan",
             }
-            if (plot_type in {"oplsda", "plsda", "oplsda_permutation", "plsda_permutation"}
-                    or (not plot_type and supervised_view_intent(fig))):
+            skip = (inventory.get("scientific_view_skips") or {}).get(job["figure_id"])
+            if skip:
+                jobs.append({**job, **skip, "status": "not_applicable"})
+                continue
+            bound_dir = None
+            if supervised_view_intent_for_figure(fig):
                 fact = bound_supervised_producer(fig, producer_facts)
                 if fact["status"] != "observed":
                     job.update(status="missing_data", missing_reason=fact.get("reason", "supervised method unknown"))
                     jobs.append(job)
                     continue
-            artifact = str(job["plot_config_hint"].get("source_artifact") or "")
+                bound_dir = fact["producer_dir"]
+            artifact = str(fig.get("source_artifact") or job["plot_config_hint"].get("source_artifact") or "")
             records = (inventory.get("artifact_manifest") or {}).get("artifacts", [])
             recorded_dirs = {str(Path(r["output_dir"]).resolve()) for r in records
                              if r.get("output_dir")}
@@ -320,7 +358,8 @@ def match_figures(
                 allowed_dirs = {str(Path(r["output_dir"]).resolve()) for r in records
                                 if r.get("output_dir")}
             candidates = [p for p in by_type.get(plot_type, [])
-                          if allowed_dirs is None or str(Path(p["data_dir"]).resolve()) in allowed_dirs]
+                          if (allowed_dirs is None or str(Path(p["data_dir"]).resolve()) in allowed_dirs)
+                          and (bound_dir is None or str(Path(p["data_dir"]).resolve()) == bound_dir)]
             # Aliases may name the same physical producer; they are not distinct models.
             candidates = list({str(Path(p["data_dir"]).resolve()): p for p in candidates}.values())
             hit = candidates[0] if len(candidates) == 1 else None

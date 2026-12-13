@@ -142,7 +142,7 @@ def _plot_spec_to_figure(item: dict[str, Any], index: int) -> dict[str, Any]:
     hint = figure["plot_config_hint"]
     for key in (
         "field_mapping", "transforms", "thresholds", "statistical_method", "output_file",
-        "evidence_refs", "source_artifact", "source_file", "sort_by", "sort_order", "limit",
+        "evidence_refs", "source_artifact", "contrast_id", "source_file", "sort_by", "sort_order", "limit",
     ):
         if key in item:
             hint[key] = item[key]

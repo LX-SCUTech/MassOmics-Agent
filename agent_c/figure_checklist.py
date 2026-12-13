@@ -59,6 +59,21 @@ def is_observed_score_inapplicable(figure: dict[str, Any]) -> bool:
 
     if figure.get("status") != "not_applicable" or not figure.get("missing_reason"):
         return False
+    if figure.get("plot_type") == "feature_abundance":
+        import pandas as pd
+        from agent_c.feature_abundance import significant_feature_ids
+
+        audit = figure.get("semantic_audit") or {}
+        source = Path(str(audit.get("selection_file") or "")).resolve()
+        try:
+            if source != (Path(figure["data_dir"]) / "differential_feature_table.csv").resolve():
+                return False
+            if hashlib.sha256(source.read_bytes()).hexdigest() != audit.get("statistics_sha256"):
+                return False
+            return not significant_feature_ids(pd.read_csv(source, dtype={"feature_id": str}),
+                                               threshold=audit["padj_threshold"])
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
     if figure.get("plot_type") == "volcano":
         evidence = observed_anova_volcano_evidence(figure.get("data_dir") or "",
                                                   figure.get("plot_config_hint"))

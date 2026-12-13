@@ -188,9 +188,28 @@ def resolve_dispatch_route(entry: dict[str, Any], parameters: dict[str, Any] | N
 
 
 @lru_cache(maxsize=None)
-def _producer_signature(module: str, function: str) -> inspect.Signature:
+def _producer_signature(module: str, function: str, *, resolve_types: bool = False) -> inspect.Signature:
     # Importing the producer resolves thin aliases; it never runs the analysis.
-    return inspect.signature(getattr(importlib.import_module(module), function))
+    return inspect.signature(getattr(importlib.import_module(module), function), eval_str=resolve_types)
+
+
+def _producer_parameters(implementation, *, resolve_types=False):
+    signature = _producer_signature(implementation["module"], implementation["callable"],
+                                    resolve_types=resolve_types)
+    parameters = dict(signature.parameters)
+    adapter = importlib.import_module(implementation["module"])
+    if hasattr(adapter, "FORWARDED_PARAMETERS") and hasattr(adapter, "EXISTING_IMPLEMENTATION"):
+        module, function = adapter.EXISTING_IMPLEMENTATION.rsplit(".", 1)
+        forwarded = _producer_signature(module, function, resolve_types=resolve_types)
+        parameters = {name: parameter for name, parameter in forwarded.parameters.items()
+                      if name in adapter.FORWARDED_PARAMETERS}
+        parameters.update({name: parameter for name, parameter in signature.parameters.items()
+                           if parameter.kind not in {
+                               inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}})
+        if "group_mapping" in parameters:
+            parameters["group_mapping"] = parameters["group_mapping"].replace(
+                annotation=(dict | str | None) if resolve_types else "dict | str | None")
+    return signature, parameters
 
 
 def producer_parameter_contracts(entry: dict[str, Any]) -> list[dict[str, Any]]:
@@ -214,25 +233,8 @@ def producer_parameter_contracts(entry: dict[str, Any]) -> list[dict[str, Any]]:
     result = []
     for route in routes:
         implementation = route["implementation"]
-        signature = _producer_signature(implementation["module"], implementation["callable"])
         supervised = entry["keyword"] in {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}
-        parameters = dict(signature.parameters)
-        if supervised:
-            # These adapters enforce a finite whitelist around **parameters.
-            # Read defaults/types from the real backend, then apply explicit
-            # adapter arguments (including its fixed validation defaults).
-            adapter = importlib.import_module(implementation["module"])
-            module, function = adapter.EXISTING_IMPLEMENTATION.rsplit(".", 1)
-            forwarded = _producer_signature(module, function)
-            parameters = {name: parameter for name, parameter in forwarded.parameters.items()
-                          if name in adapter.FORWARDED_PARAMETERS}
-            parameters.update({name: parameter for name, parameter in signature.parameters.items()
-                               if parameter.kind not in {
-                                   inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}})
-            # The PLS backend leaves this annotation implicit; its shared
-            # metadata mapping reader accepts a mapping or serialized mapping.
-            if "group_mapping" in parameters:
-                parameters["group_mapping"] = parameters["group_mapping"].replace(annotation="dict | str | None")
+        signature, parameters = _producer_parameters(implementation)
         endpoints = [route.get("primary_input", {}), route.get("primary_output", {}),
                      *(route.get("additional_inputs") or [])]
         reserved = {endpoint.get("parameter") for endpoint in endpoints}
@@ -261,6 +263,7 @@ def producer_parameter_contracts(entry: dict[str, Any]) -> list[dict[str, Any]]:
         if supervised:
             from src.tool_capabilities import capability_contract
 
+            adapter = importlib.import_module(implementation["module"])
             result[-1]["conditions"] = {
                 "model_identity": adapter.METHOD,
                 "shared_capability": capability_contract("statistical_analysis_simca"),
@@ -268,6 +271,42 @@ def producer_parameter_contracts(entry: dict[str, Any]) -> list[dict[str, Any]]:
                 "resource_fields": "input_dir/output_dir/metadata_csv are outer arguments only",
             }
     return result
+
+
+def required_producer_parameter_error(entry, arguments, *, outer, managed):
+    """Validate the selected contract's required nested scientific arguments."""
+    from pydantic import TypeAdapter, ValidationError
+
+    selected = [contract for contract in producer_parameter_contracts(entry) if all(
+        arguments.get(key) == value for key, value in contract["when"].items())]
+    if len(selected) != 1:
+        return None
+    contract = selected[0]
+    required = [name for name, field in contract["parameters"].items()
+                if field["required"] and name not in outer and name not in managed]
+    if not required:
+        return None
+    nested = arguments.get("parameters")
+    if nested is not None and not isinstance(nested, dict):
+        return "parameters 必须是对象"
+    nested = nested or {}
+    for name in required:
+        if name not in nested:
+            return f"缺少必填科学参数 parameters.{name}"
+        if nested[name] is None:
+            return f"必填科学参数 parameters.{name} 不能为 null"
+    module, function = contract["producer"].rsplit(".", 1)
+    _, parameters = _producer_parameters({"module": module, "callable": function},
+                                         resolve_types=True)
+    for name in required:
+        annotation = parameters[name].annotation
+        if annotation is inspect.Parameter.empty:
+            continue
+        try:
+            TypeAdapter(annotation).validate_python(nested[name], strict=True)
+        except ValidationError:
+            return f"科学参数 parameters.{name} 类型错误，期望 {contract['parameters'][name]['annotation']}"
+    return None
 
 
 def _validate_catalog(catalog: Any) -> None:

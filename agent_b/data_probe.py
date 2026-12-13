@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 from collections import Counter
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -13,10 +14,20 @@ def probe_table(path: str | Path, *, sample_rows: int = 5000, head_rows: int = 5
         return {"status": "missing_input", "reason": "inspect_data requires path, input_dir, or metadata_csv"}
     source = Path(requested).expanduser().resolve()
     if source.is_dir():
-        candidates = sorted(source.glob("*.csv")) + sorted(source.glob("*.tsv"))
+        def tabular_files(pattern):
+            return (item for item in source.glob(pattern)
+                    if item.suffix.lower() in {".csv", ".tsv"} and item.is_file()
+                    and item.resolve().is_relative_to(source))
+
+        candidates = list(islice(tabular_files("*"), 20))
+        if not candidates:
+            candidates = list(islice(tabular_files("*/*"), 20))
+            candidates.extend(islice(tabular_files("*/*/*"), 20 - len(candidates)))
+        if not candidates:
+            return {"status": "missing_input", "path": str(source), "reason": "no CSV or TSV within two subdirectory levels"}
         if len(candidates) != 1:
             return {"status": "ambiguous_input", "path": str(source),
-                    "candidates": [item.name for item in candidates[:20]]}
+                    "candidates": sorted(item.relative_to(source).as_posix() for item in candidates)}
         source = candidates[0]
     if not source.is_file() or source.suffix.lower() not in {".csv", ".tsv"}:
         return {"status": "unsupported_input", "path": str(source)}

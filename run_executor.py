@@ -279,7 +279,8 @@ def _phase_slug(phase_id: str) -> str:
     return slug or "phase"
 
 
-def _decision_probe_path(path: str, parameter: str, view: str, artifact_manifest=None) -> str:
+def _decision_probe_path(path: str, parameter: str, view: str, artifact_manifest=None, *,
+                         available_views: list[dict[str, str]] | None = None) -> str:
     """Resolve only the published table path needed for bounded B inspection."""
     from src.artifact_manifest import ARTIFACT_URI_PREFIX
 
@@ -289,14 +290,21 @@ def _decision_probe_path(path: str, parameter: str, view: str, artifact_manifest
     record = getattr(artifact_manifest, "_records", {}).get(logical_name)
     if record is None:
         return ""
-    if parameter == "table":
-        wanted = "preprocessing_model" if view in {"scaled", "model"} else "preprocessing_linear"
-        matches = [item.get("path", "") for item in record.feature_views
-                   if item.get("kind") == wanted and item.get("path")]
-        if len(matches) == 1:
-            return str(matches[0])
-        if matches:
-            return ""
+    if parameter == "table" or parameter.endswith("_dir") or not parameter:
+        kinds = {"linear": "preprocessing_linear", "scaled": "preprocessing_model",
+                 "model": "preprocessing_model"}
+        wanted = kinds.get(view)
+        priorities = list(dict.fromkeys((wanted or kinds["linear"], kinds["linear"], kinds["model"])))
+        published = {(str(item.get("kind") or ""), str(item["path"]))
+                     for item in record.feature_views if item.get("path")}
+        ordered = sorted(published, key=lambda item: (
+            priorities.index(item[0]) if item[0] in priorities else len(priorities), item[1], item[0]))
+        if available_views is not None:
+            available_views.extend({"kind": kind, "path": filename} for kind, filename in ordered)
+        if ordered:
+            chosen = wanted or ordered[0][0]
+            matches = [filename for kind, filename in ordered if kind == chosen]
+            return matches[0] if len(matches) == 1 else ""
     try:
         return artifact_manifest.resolve(path, parameter or "input_dir")
     except (OSError, ValueError, TypeError):
@@ -343,7 +351,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
         for field in ("table", "data", "candidates", "feature_ids", "sample_ids"):
             raw_parameters.pop(field, None)
         from src.module_handoff import executor_owned_parameters
-        from src.tool_catalog import CATALOG_ENTRIES
+        from src.tool_catalog import CATALOG_ENTRIES, producer_parameter_contracts
         selected_entry = next((entry for entry in CATALOG_ENTRIES
                                if tool in entry.get("mcp_tools", [])), None)
         if selected_entry and selected_entry.get("dispatch"):
@@ -375,11 +383,15 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
             "data_probe_parameter": context.get("data_probe_parameter", ""),
             "data_facts": {}, "tool_contract": {"name": tool,
                 "description": info.get("description", ""), "parameters": info.get("params", {}),
+                "producer_parameter_contracts": producer_parameter_contracts(selected_entry)
+                    if selected_entry and "parameters" in (info.get("params") or {}) else [],
                 "defaults": info.get("defaults", {})}, "tool_manual": [],
                     "last_result": context.get("last_result") or (
                         {"issues": [context.get("resume_error")]}
                         if context.get("resume_error") else None),
             "repeated_error_hint": context.get("repeated_error_hint", "")}
+        probes = {}
+        repeated_probes = set()
         for _ in range(20):
             action = agent.decide(state)
             with Path(run_dir, "b_model_actions.jsonl").open("a", encoding="utf-8") as handle:
@@ -391,12 +403,33 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
             if action.action == "inspect_data":
                 requested_path = next((action.parameters.get(key) for key in
                     ("path", "input_dir", "metadata_csv") if action.parameters.get(key)), None)
+                requested_path = str(requested_path or state.get("data_probe_path") or "")
+                views = []
                 probe_path = _decision_probe_path(
-                    str(requested_path or state.get("data_probe_path") or ""),
+                    requested_path,
                     str(state.get("data_probe_parameter") or ""),
-                    str(raw_parameters.get("view") or ""), artifact_manifest,
+                    str((raw_parameters.get("parameters") or {}).get("view") or raw_parameters.get("view") or ""),
+                    artifact_manifest, available_views=views,
                 )
-                state["data_facts"] = probe_table(probe_path)
+                probe_path = str(Path(probe_path).expanduser().resolve()) if probe_path.strip() else ""
+                probe_key = probe_path or requested_path
+                if probe_key in probes:
+                    facts = probes[probe_key]
+                    hint = (f"禁止重复探测 {probe_key!r}（上次状态：{facts['status']}）。"
+                            "请依据现有事实和工具契约选择 execute，或说明科学上不可行并选择 skip_scientific；"
+                            "仅在需要新证据时探测不同文件。")
+                    if probe_key in repeated_probes:
+                        raise RuntimeError(hint)
+                    repeated_probes.add(probe_key)
+                    state["last_result"] = {"issues": [hint]}
+                    state["repeated_error_hint"] = hint
+                else:
+                    try:
+                        facts = probe_table(probe_path)
+                    except (OSError, ValueError) as exc:
+                        facts = {"status": "read_error", "path": probe_path, "reason": str(exc)}
+                    probes[probe_key] = facts
+                state["data_facts"] = {**facts, "available_feature_views": views} if views else facts
                 continue
             if action.action == "read_tool_manual":
                 requested_tool = action.tool_name or tool
@@ -424,7 +457,6 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                     else:
                         supplied = {**declared, **supplied}
                 from agent_b.decision_agent import normalize_decision_parameters
-                from src.tool_catalog import producer_parameter_contracts
 
                 try:
                     supplied = normalize_decision_parameters(
