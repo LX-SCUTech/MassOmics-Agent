@@ -222,10 +222,10 @@ def _producer_parameters(implementation, *, resolve_types=False):
     return signature, parameters
 
 
-def producer_parameter_contracts(entry: dict[str, Any]) -> list[dict[str, Any]]:
+def producer_parameter_contracts(entry: dict[str, Any], *, include_reserved: bool = False) -> list[dict[str, Any]]:
     """Describe nested producer arguments from the same callables used at dispatch.
 
-    Route selectors and executor-bound inputs remain top-level arguments. Each
+    Runtime validation may include reserved fields hidden from model decisions. Each
     route retains its own parameter domain; fields are never unioned across
     GNPS operations or ORA backends. Direct module methods cover pathway tools
     whose registered frontdoor forwards a generic ``parameters`` object.
@@ -253,7 +253,7 @@ def producer_parameter_contracts(entry: dict[str, Any]) -> list[dict[str, Any]]:
         reserved.discard(None)
         fields = {}
         for name, parameter in parameters.items():
-            if name in reserved or parameter.kind in {
+            if (not include_reserved and name in reserved) or parameter.kind in {
                     inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
                 continue
             field = {"required": parameter.default is inspect.Parameter.empty}

@@ -46,6 +46,8 @@ class CatalogRuntimeError(RuntimeError):
 
 def validate_catalog_runtime() -> dict[str, Any]:
     """Validate that every supported catalog entry points to a live MCP tool."""
+    from src.tool_catalog import producer_parameter_contracts
+
     try:
         registry = _runtime_registry()
     except Exception as exc:
@@ -71,7 +73,14 @@ def validate_catalog_runtime() -> dict[str, Any]:
                 problems.append(f"{mcp_tool} resource_parameters 包含未注册参数: {unknown_resources}")
             endpoints = [entry["primary_input"], *(entry.get("additional_inputs") or []), entry["primary_output"]]
             for endpoint in endpoints:
-                if endpoint["parameter"] not in registered_params:
+                outer, dot, inner = endpoint["parameter"].partition(".")
+                valid = outer in registered_params
+                if valid and dot:
+                    valid = outer == "parameters" and any(
+                        inner in contract["parameters"]
+                        for contract in producer_parameter_contracts(entry, include_reserved=True)
+                    )
+                if not valid:
                     problems.append(f"{mcp_tool} 缺少参数 {endpoint['parameter']}")
             declared_required = {
                 endpoint["parameter"]

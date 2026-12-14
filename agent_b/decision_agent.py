@@ -80,6 +80,7 @@ class StepAction(BaseModel):
                     "switch_tool", "insert_step", "reorder_steps", "skip_scientific"]
     tool_name: str = ""
     parameters: dict[str, Any] = Field(default_factory=dict)
+    input_sources: dict[str, str] = Field(default_factory=dict)
     reason: str = ""
 
 
@@ -88,7 +89,7 @@ class SingleStepDecisionAgent(BasePlanningAgent):
     allowed_fields = frozenset({"goal", "constraints", "step", "alternative_tools", "selected_tool",
                                 "alternative_tool_parameters",
                                 "attempted_tool_names",
-                                "data_facts", "tool_contract", "tool_manual", "last_result",
+                                "ambiguous_inputs", "data_facts", "tool_contract", "tool_manual", "last_result",
                                 "route_context", "repeated_error_hint", "current_parameters",
                                 "data_probe_path", "dependency_sources", "executor_owned_parameters"})
     system_prompt = (
@@ -106,6 +107,9 @@ class SingleStepDecisionAgent(BasePlanningAgent):
         "Match the MCP outer argument shape exactly: when scientific options belong to an outer "
         "parameters object, return StepAction.parameters={parameters:{scientific_option:value}}. "
         "Use the selected producer contract to explicitly decide its required scientific options if absent. "
+        "For each active ambiguous_inputs port explicitly choose one listed reference in the separate "
+        "StepAction.input_sources map using exact port names and artifact:// references. "
+        "Use producer and file evidence, check full background versus selected subset. Never guess a path. "
         "When dispatch is declared, choose one complete when combination as outer parameters; "
         "use dependency_sources to pick a compatible route. The executor binds its declared inputs. "
         "inspect_data accepts path/input_dir/metadata_csv; use data_probe_path for the current upstream input."

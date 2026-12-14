@@ -18,7 +18,7 @@ _MODES = {"sequential", "comparison"}
 _MODULE_ALTERNATIVE_CAPABILITIES = {"04_identification", "05_pathway_enrichment"}
 
 
-def select_artifact_source(endpoint, sources, output_types, *, required=True):
+def select_artifact_source(endpoint, sources, output_types, *, required=True, ambiguous=None):
     from src.type_planner import artifact_compatible
 
     expected = [endpoint["artifact_type"], *endpoint.get("alternative_artifact_types", [])]
@@ -40,6 +40,9 @@ def select_artifact_source(endpoint, sources, output_types, *, required=True):
     candidates = sorted(set(source for source in sources if any(
         artifact_compatible(actual, wanted) for actual in output_types.get(str(source).removeprefix("artifact://"), set())
         for wanted in expected)))
+    if len(candidates) > 1 and ambiguous is not None:
+        ambiguous[endpoint["parameter"]] = candidates
+        return None
     if len(candidates) == 1:
         return candidates[0]
     if not candidates and not required:
@@ -517,6 +520,12 @@ def adapt_massomics_plan(
                         upstream.extra.setdefault("required_output_options", {}).update(condition["when"])
                         for alias in aliases:
                             output_types[alias].add(condition["artifact_type"])
+            ambiguous = {}
+
+            def select_input(endpoint, options, *, required=True):
+                return select_artifact_source(endpoint, options, output_types,
+                                              required=required, ambiguous=ambiguous)
+
             if pending:
                 if not sources and step_index == 0:
                     sources = [data_path]
@@ -531,12 +540,12 @@ def adapt_massomics_plan(
             elif any(item["parameter"].startswith("parameters.") for item in entry.get("additional_inputs", [])) and dependency_sources:
                 secondary = next(item for item in entry["additional_inputs"]
                                  if item["parameter"].startswith("parameters."))
-                source = select_artifact_source({**entry["primary_input"],
-                    "prefer_other_than": secondary["artifact_type"]}, sources, output_types)
+                source = select_input({**entry["primary_input"],
+                    "prefer_other_than": secondary["artifact_type"]}, sources)
             elif input_names:
                 source = source_for_input(input_names[0])
             elif dependency_sources:
-                source = select_artifact_source(entry["primary_input"], dependency_sources, output_types)
+                source = select_input(entry["primary_input"], dependency_sources)
             else:
                 source = ""
             input_binding = None
@@ -546,7 +555,7 @@ def adapt_massomics_plan(
                 input_binding = {"parameter": primary_input, "source": source,
                                  "requires_rows": "rows" in required,
                                  "tool_name": mcp_tool}
-            else:
+            elif primary_input not in ambiguous:
                 params[primary_input] = source
 
             # Bind additional required file inputs from the remaining logical input names.
@@ -574,21 +583,21 @@ def adapt_massomics_plan(
             for endpoint in ([] if pending else entry.get("additional_inputs", [])):
                 name = endpoint["parameter"]
                 if endpoint.get("when"):
-                    candidate = select_artifact_source(endpoint, [item for item in sources if item != source],
-                                                       output_types, required=False)
+                    candidate = select_input(endpoint, [item for item in sources if item != source],
+                                                       required=False)
                     if candidate:
                         conditional_inputs[name] = {"source": candidate, "when": endpoint["when"]}
                     continue
                 if name.startswith("parameters."):
-                    selected_source = select_artifact_source(
-                        endpoint, [item for item in sources if item != source], output_types, required=False)
+                    selected_source = select_input(
+                        endpoint, [item for item in sources if item != source], required=False)
                     if selected_source:
                         params.setdefault("parameters", {}).setdefault(name.split(".", 1)[1], selected_source)
                     continue
                 if name not in params and name != "metadata_csv":
                     candidates = [source_for_input(value) for value in remaining_inputs]
                     selected_source = (candidates[0] if input_names and candidates else
-                        select_artifact_source(endpoint, candidates, output_types, required=name in required))
+                        select_input(endpoint, candidates, required=name in required))
                     if selected_source:
                         params[name] = selected_source
             deferred = {primary_input} if input_binding else set()
@@ -639,6 +648,16 @@ def adapt_massomics_plan(
                 # Trial artifacts are diagnostic evidence, never formal manifest inputs.
                 publish = []
 
+            provenance = {
+                ARTIFACT_URI_PREFIX + alias: {
+                    "step_number": upstream.extra["massomics_step_number"],
+                    "tool_name": upstream.tool, "description": upstream.extra["step_description"],
+                    "artifact_types": sorted(output_types.get(alias, ())),
+                    "reference": ARTIFACT_URI_PREFIX + alias,
+                }
+                for upstream in adapted for alias in upstream.extra["publish_artifacts"]
+                if ARTIFACT_URI_PREFIX + alias in sources
+            }
             adapted.append(Stage(
                 stage=f"{stage}:{step_number}:{keyword}",
                 mode="standard",
@@ -654,7 +673,10 @@ def adapt_massomics_plan(
                     "massomics_mode": mode,
                     "depends_on": list(dependencies),
                     "dependency_artifacts": dependency_sources,
-                "explicit_sources": [source_for_input(name) for name in input_names],
+                    "source_provenance": provenance,
+                    "ambiguous_inputs": {name: [provenance[ref] for ref in refs]
+                                         for name, refs in ambiguous.items()},
+                    "explicit_sources": [source_for_input(name) for name in input_names],
                     "dependency_sources": sources,
                     "conditional_inputs": conditional_inputs,
                     "pending_dispatch": pending,

@@ -443,7 +443,7 @@ def _decision_parameter_error(tool_name: str, overrides: dict[str, Any], base: d
 
 def _prepare_attempt_parameters(st: Stage, tool_name: str, raw_parameters: dict[str, Any],
                                 vs: ValidatedStage, cfg: RunConfig,
-                                registry: dict[str, Any]) -> dict[str, Any]:
+                                registry: dict[str, Any], input_sources=None) -> dict[str, Any]:
     params = dict(raw_parameters)
     for name in ("metadata_csv", "output_dir"):
         for container in (None, "parameters"):
@@ -464,6 +464,30 @@ def _prepare_attempt_parameters(st: Stage, tool_name: str, raw_parameters: dict[
     if vs.output_dir:
         params["output_dir"] = vs.output_dir
     binding = st.extra.get("module_input_binding")
+    if st.extra.get("ambiguous_inputs") or st.extra.get("pending_dispatch") or input_sources:
+        from src.module_handoff import input_candidates, check_input_sources
+        from src.tool_catalog import CATALOG_ENTRIES
+
+        entry = next(item for item in CATALOG_ENTRIES if tool_name in item["mcp_tools"])
+        choices = input_candidates(entry, params, st.extra, cfg.artifact_manifest)
+        try:
+            check_input_sources(choices, input_sources or {})
+        except ValueError as exc:
+            raise _RecoverablePreparationError(str(exc)) from exc
+        if not st.extra.get("pending_dispatch"):
+            for name, ref in (input_sources or {}).items():
+                if binding and name == binding["parameter"]:
+                    binding = {**binding, "source": ref}
+                elif name.startswith("parameters."):
+                    params["parameters"] = {**(params.get("parameters") or {}), name.split(".", 1)[1]: ref}
+                else:
+                    params[name] = ref
+            unused = {item["reference"] for rows in choices.values() for item in rows}
+            unused.difference_update((input_sources or {}).values())
+            unused.difference_update(v for v in [*params.values(), *(params.get("parameters") or {}).values()]
+                                     if isinstance(v, str))
+            if unused:
+                vs.warnings.append(f"当前工具未消费顺序依赖 {sorted(unused)}")
     if st.extra.get("pending_dispatch"):
         from src.module_handoff import bind_dispatch_inputs
         from src.tool_catalog import CATALOG_ENTRIES, dispatch_selection_error
@@ -476,7 +500,8 @@ def _prepare_attempt_parameters(st: Stage, tool_name: str, raw_parameters: dict[
                                           cfg.artifact_manifest, cfg.metadata_csv_path,
                                           (registry.get(tool_name) or {}).get("params", {}),
                                           order_only=set(st.extra.get("dependency_artifacts", []))
-                                          - set(st.extra.get("explicit_sources", [])), warnings=vs.warnings)
+                                          - set(st.extra.get("explicit_sources", [])), warnings=vs.warnings,
+                                          input_sources=input_sources)
         except (ValueError, TypeError) as exc:
             raise _RecoverablePreparationError(str(exc)) from exc
     if cfg.step_decision_callback is not None:
@@ -767,6 +792,7 @@ async def _execute_stage(
     structured = None
     while attempts < cfg.max_retries:
         attempts += 1
+        input_sources = {}
         if cfg.step_decision_callback is not None and not (
                 attempts == 1 and st.extra.get("_b_route_replay")):
             try:
@@ -783,6 +809,9 @@ async def _execute_stage(
                     "expected_output": st.expected_output,
                     "data_probe_path": st.extra.get("data_probe_path", ""),
                     "data_probe_parameter": st.extra.get("data_probe_parameter", ""),
+                    "ambiguous_inputs": st.extra.get("ambiguous_inputs", {}),
+                    "source_provenance": st.extra.get("source_provenance", {}),
+                    "pending_dispatch": st.extra.get("pending_dispatch", False),
                     "dependency_sources": list(st.extra.get("dependency_sources") or []),
                     "attempted_tool_names": list(st.extra.get("attempted_tool_names") or []),
                     "resume_error": st.extra.get("resume_error", ""),
@@ -849,6 +878,7 @@ async def _execute_stage(
                             "attempted_tool_names": [tool_name] if tool_invoked else []})
                 if decision.get("supervised_scope") is not None:
                     st.extra["supervised_scope"] = decision["supervised_scope"]
+                input_sources = decision.get("input_sources", {})
                 current_parameters = merge_parameters(current_parameters, overrides)
             except Exception as exc:
                 stats["failed"] = stats.get("failed", 0) + 1
@@ -861,7 +891,8 @@ async def _execute_stage(
                         "error": f"单步决策失败: {exc}", "effective_parameters": current_parameters})
                 return failed
         try:
-            params = _prepare_attempt_parameters(st, tool_name, current_parameters, vs, cfg, reg)
+            params = _prepare_attempt_parameters(st, tool_name, current_parameters, vs, cfg, reg,
+                                                 **({"input_sources": input_sources} if input_sources else {}))
         except (OSError, ValueError, TypeError) as exc:
             recoverable = isinstance(exc, _RecoverablePreparationError)
             if recoverable and cfg.step_decision_callback is not None and attempts < cfg.max_retries:

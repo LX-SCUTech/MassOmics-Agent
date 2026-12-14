@@ -401,7 +401,9 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                 if choices:
                     dependencies[source]["supervised_models"] = choices
         dispatch = (selected_entry or {}).get("dispatch") or {}
-        state = {"goal": str(context.get("goal") or goal or "Execute the current analysis step"),
+        from src.module_handoff import check_input_sources, input_candidates
+        state = {"ambiguous_inputs": input_candidates(selected_entry, raw_parameters, context, artifact_manifest),
+            "goal": str(context.get("goal") or goal or "Execute the current analysis step"),
             "executor_owned_parameters": sorted(managed_parameters),
             "constraints": list(context.get("constraints") or constraints or []),
             "step": {"stage": context.get("stage"), "tool_name": tool,
@@ -557,6 +559,14 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                         issues.append(f"重试时请保留顶层分派选择器 {confirmed_selectors[requested_tool]}")
                     state["last_result"] = {"issues": issues}
                     continue
+                if requested_tool == tool:
+                    choices = input_candidates(entry, {**base, **supplied}, context, artifact_manifest)
+                    state["ambiguous_inputs"] = choices
+                    try:
+                        check_input_sources(choices, action.input_sources)
+                    except ValueError as exc:
+                        state["last_result"] = {"issues": [str(exc)]}
+                        continue
                 action.parameters = supplied
                 from src.executor import _decision_parameter_error
 
@@ -612,7 +622,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                                              "parameters": action.parameters,
                                              "reason": action.reason}}
                 return {"action": action.action, "tool_name": tool, "supervised_scope": scope,
-                        "parameters": action.parameters, "reason": action.reason}
+                        "input_sources": action.input_sources, "parameters": action.parameters, "reason": action.reason}
             if action.action == "skip_scientific":
                 apply_action(run_dir, {"action": action.action,
                                        "step_number": context.get("step_number"),

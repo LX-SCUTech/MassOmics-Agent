@@ -58,8 +58,79 @@ def executor_owned_parameters(entry: dict, tool_info: dict, parameters: dict | N
     return {"output_dir", "metadata_csv", primary} | file_input_parameters(entry, tool_info, parameters)
 
 
+def _table_evidence(files):
+    """Read only registered table headers, without inferring completeness from filenames."""
+    evidence = []
+    for file in files:
+        path = Path(file["path"])
+        if file.get("missing") or path.suffix.lower() not in {".csv", ".tsv"} or not path.is_file():
+            continue
+        try:
+            with path.open(encoding="utf-8-sig", errors="replace") as stream:
+                header = stream.readline(16384)
+            columns = next(csv.reader([header], delimiter="\t" if "\t" in header else ","))
+        except (OSError, csv.Error, StopIteration):
+            continue
+        evidence.append({"table": path.name, "columns": columns[:24], "bytes": file.get("size")})
+        if len(evidence) == 4:
+            break
+    return evidence
+
+
+def input_candidates(entry, params, extra, manifest):
+    """Only offer declared upstream aliases backed by a live manifest record."""
+    from src.massomics_adapter import select_artifact_source
+    from src.tool_catalog import dispatch_selection_error
+    from src.type_planner import effective_entry
+
+    pending = extra.get("pending_dispatch")
+    planned = extra.get("ambiguous_inputs", {})
+    if not pending and not planned:
+        return {}
+    if pending and dispatch_selection_error(entry, params):
+        return {}
+    route = effective_entry(entry, params)
+    provenance = extra.get("source_provenance", {})
+    records = {}
+    types = {}
+    for ref in extra.get("dependency_sources", []):
+        if not ref.startswith(ARTIFACT_URI_PREFIX) or manifest is None:
+            continue
+        record = manifest.identity(ref)
+        if not record:
+            continue
+        files = [Path(f["path"]).name for f in record.get("files", []) if not f.get("missing")]
+        types[ref.removeprefix(ARTIFACT_URI_PREFIX)] = set(record.get("artifact_types", []))
+        records[ref] = {**provenance.get(ref, {}), "reference": ref,
+                        "tool_name": record.get("tool_name"), "producer_stage": record.get("producer_stage"),
+                        "artifact_types": sorted(types[ref.removeprefix(ARTIFACT_URI_PREFIX)]),
+                        "files": files[:20], "file_count": len(files),
+                        "table_evidence": _table_evidence(record.get("files", []))}
+    choices = {}
+    for endpoint in [route["primary_input"], *route.get("additional_inputs", [])]:
+        name = endpoint["parameter"]
+        if name == "metadata_csv" or not (pending or name in planned):
+            continue
+        if any(params.get(k) != v for k, v in endpoint.get("when", {}).items()):
+            continue
+        refs = list(records) if pending else [item["reference"] for item in planned[name]]
+        matches = {}
+        one = select_artifact_source(endpoint, refs, types, required=False, ambiguous=matches)
+        if name in matches or name in planned:
+            choices[name] = [records[r] for r in matches.get(name, [one] if one else [])
+                             if records[r]["file_count"]]
+    return choices
+
+
+def check_input_sources(choices, selection):
+    allowed = {k: [item["reference"] for item in rows] for k, rows in choices.items()}
+    if (not isinstance(selection, dict) or selection.keys() != allowed.keys()
+            or any(selection[k] not in refs for k, refs in allowed.items())):
+        raise ValueError(f"必须在 input_sources 中逐端口选择已登记的 artifact:// 引用，合法候选 {allowed}")
+
+
 def bind_dispatch_inputs(entry, params, sources, manifest, metadata_path, schema, *,
-                         order_only=(), warnings=None):
+                         order_only=(), warnings=None, input_sources=None):
     from src.massomics_adapter import select_artifact_source
     from src.type_planner import effective_entry
 
@@ -75,6 +146,8 @@ def bind_dispatch_inputs(entry, params, sources, manifest, metadata_path, schema
             raise ValueError(f"逻辑产物尚未生成: {source}")
     bound = dict(params)
     remaining = set(sources)
+    alternatives = {}
+    selection = input_sources or {}
     for endpoint in endpoints:
         name = endpoint["parameter"]
         if name == "metadata_csv":
@@ -84,7 +157,12 @@ def bind_dispatch_inputs(entry, params, sources, manifest, metadata_path, schema
             source = sources[0]
         else:
             candidates = remaining if name.startswith("parameters.") else sources
-            source = select_artifact_source(endpoint, candidates, output_types, required=required)
+            source = select_artifact_source(endpoint, candidates, output_types, required=required,
+                                            ambiguous=alternatives)
+            if name in alternatives:
+                source = selection.get(name)
+                if source not in alternatives[name]:
+                    raise ValueError(f"input_sources.{name} 需选择 {alternatives[name]}")
         if not source:
             continue
         remaining.discard(source)
@@ -96,7 +174,9 @@ def bind_dispatch_inputs(entry, params, sources, manifest, metadata_path, schema
             bound["parameters"] = {**nested, key: source}
         else:
             bound[name] = source
-    unused = remaining.intersection(order_only)
+    if set(selection) - alternatives.keys():
+        raise ValueError("input_sources cannot override unambiguous inputs")
+    unused = remaining.intersection(set(order_only).union(*alternatives.values()))
     if unused and warnings is not None:
         warnings.append(f"当前路由未消费顺序依赖 {sorted(unused)}")
     if remaining - unused:

@@ -141,7 +141,9 @@ def build_session_router_context(
     output_root = session_work_dir(root, storage_slug)
     upload_root = session_upload_dir(root, storage_slug)
     plan = find_session_plan(output_root, upload_root)
-    inv = inventory_results(output_root) if output_root.is_dir() else {}
+    # Upload and planning create the workspace before B publishes its receipts.
+    published = all((output_root / name).is_file() for name in ("plan_final.json", "artifact_manifest.json"))
+    inv = inventory_results(output_root) if published else {}
     return SessionRouterContext(
         workflow_status=normalize_status(workflow_status),
         has_result_figures=has_result_figures,
