@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Audit multi-panel figure alignment from rendered layout geometry.
 
-The core auditor consumes a small backend-neutral JSON manifest. Matplotlib
-figures can call :func:`require_matplotlib_panel_alignment` directly after the
-final layout draw. R/patchwork figures use ``panel_alignment.R`` to export the
-same manifest and then invoke this CLI.
+Adapted for MOA from Yuan1z0825/nature-skills, Apache-2.0,
+commit 9cecfef6ac683fa59d7d15d2e22f98fa71dacaf5.
+
+Use matplotlib_layout_manifest after the final draw, or supply a layout
+manifest directly to audit_layout_manifest or the CLI.
 
 This gate checks the plot-area rectangles that readers perceive as panels. It
 does not infer scientific equivalence: comparable row and column groups come
@@ -26,6 +27,7 @@ import re
 import tempfile
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -33,10 +35,6 @@ from typing import Any
 SCHEMA_VERSION = 1
 DEFAULT_TOLERANCE_PT = 1.5
 DEFAULT_GUTTER_TOLERANCE_PT = 1.5
-
-
-class PanelAlignmentError(RuntimeError):
-    """Raised when a required in-memory alignment gate does not pass."""
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -249,6 +247,7 @@ def _validated_layout(manifest: Mapping[str, Any]) -> tuple[dict[str, Any] | Non
             "row",
             "column",
             "panel-width",
+            "overlap",
             "horizontal-gutter",
             "vertical-gutter",
             "panel-label",
@@ -320,10 +319,11 @@ def audit_layout_manifest(
     tolerance_pt: float = DEFAULT_TOLERANCE_PT,
     gutter_tolerance_pt: float = DEFAULT_GUTTER_TOLERANCE_PT,
     require_panel_labels: bool = False,
+    preserve_aspect: bool = False,
 ) -> dict[str, Any]:
-    """Audit a backend-neutral panel-layout manifest."""
-    if tolerance_pt < 0 or gutter_tolerance_pt < 0:
-        raise ValueError("alignment tolerances must be non-negative")
+    """For fitted images compare row tops and column centers, allowing unequal sizes."""
+    if not all(math.isfinite(v) and v >= 0 for v in (tolerance_pt, gutter_tolerance_pt)):
+        raise ValueError("alignment tolerances must be finite and non-negative")
     layout, errors = _validated_layout(manifest)
     if layout is None:
         return {
@@ -355,6 +355,19 @@ def audit_layout_manifest(
     panel_map = {panel["id"]: panel for panel in layout["panels"]}
     findings: list[dict[str, Any]] = []
     comparisons = 0
+    aligned_ids = set()
+    # A missing grid assignment must never hide an overlap.
+    rectangles = {key: panel["bbox_pt"] for key, panel in panel_map.items()
+                  if not _is_exempt(layout, key, "overlap")}
+    for first, second in combinations(rectangles, 2):
+        a, b = rectangles[first], rectangles[second]
+        dx = min(a[2], b[2]) - max(a[0], b[0])
+        dy = min(a[3], b[3]) - max(a[1], b[1])
+        if min(dx, dy) > tolerance_pt:
+            findings.append(_finding(
+                "panel-axes-overlap", {"id": "all-panels"}, [first, second], tolerance_pt,
+                {"overlap": {"width": dx, "height": dy}}, "Panel plot-area rectangles overlap",
+            ))
 
     for orientation, group_key, check_name in (
         ("row", "row_groups", "row"),
@@ -368,6 +381,7 @@ def audit_layout_manifest(
             if len(panel_ids) < 2:
                 continue
             comparisons += 1
+            aligned_ids.update(panel_ids)
             boxes = {panel_id: _bbox(panel_map[panel_id]["bbox_pt"]) for panel_id in panel_ids}
             if orientation == "row":
                 metrics = {
@@ -385,10 +399,17 @@ def audit_layout_manifest(
                 }
                 kind = "column-axes-misalignment"
                 message = "Panels intended for one column do not share left/right edges and width"
+            if preserve_aspect:
+                if orientation == "row":
+                    metrics = {"top": metrics["top"]}
+                    message = "Panel top edges are not aligned"
+                else:
+                    metrics = {"center": {key: (b[0] + b[2]) / 2 for key, b in boxes.items()}}
+                    message = "Panel centers are not aligned in this column"
             if max(_metric_spread(values) for values in metrics.values()) > tolerance_pt:
                 findings.append(_finding(kind, group, panel_ids, tolerance_pt, metrics, message))
 
-            if orientation == "row" and len(group_panel_ids) >= 3:
+            if not preserve_aspect and orientation == "row" and len(group_panel_ids) >= 3:
                 width_candidates = [
                     panel_id
                     for panel_id in group_panel_ids
@@ -469,7 +490,7 @@ def audit_layout_manifest(
 
             gutter_check = "horizontal-gutter" if orientation == "row" else "vertical-gutter"
             gutter_ids = [panel for panel in panel_ids if not _is_exempt(layout, panel, gutter_check)]
-            if len(gutter_ids) >= 2:
+            if not preserve_aspect and len(gutter_ids) >= 2:
                 if orientation == "row":
                     ordered = sorted(gutter_ids, key=lambda panel: boxes[panel][0])
                     gaps = {
@@ -482,18 +503,7 @@ def audit_layout_manifest(
                         f"{first}->{second}": boxes[first][1] - boxes[second][3]
                         for first, second in zip(ordered, ordered[1:])
                     }
-                if gaps and min(gaps.values()) < -tolerance_pt:
-                    findings.append(
-                        _finding(
-                            "panel-axes-overlap",
-                            group,
-                            gutter_ids,
-                            tolerance_pt,
-                            {"gutter": gaps},
-                            "Panel plot-area rectangles overlap",
-                        )
-                    )
-                elif len(gaps) >= 2 and _metric_spread(gaps) > gutter_tolerance_pt:
+                if len(gaps) >= 2 and _metric_spread(gaps) > gutter_tolerance_pt:
                     findings.append(
                         _finding(
                             f"{gutter_check}-misalignment",
@@ -517,6 +527,7 @@ def audit_layout_manifest(
         if len(panel_ids) < 2:
             continue
         comparisons += 1
+        aligned_ids.update(panel_ids)
         coordinate = edge_coordinates[edge]
         metrics = {
             edge: {
@@ -581,7 +592,7 @@ def audit_layout_manifest(
             )
     fail_count = sum(finding["severity"] == "FAIL" for finding in findings)
     warn_count = sum(finding["severity"] == "WARN" for finding in findings)
-    auditable = comparisons > 0
+    auditable = comparisons > 0 or fail_count > 0
     verdict = "FIX BEFORE DELIVERY" if fail_count else "REVIEW REQUIRED" if warn_count else "PASS"
     if not auditable:
         verdict = "NOT AUDITABLE"
@@ -591,6 +602,7 @@ def audit_layout_manifest(
         "auditable": auditable,
         "verdict": verdict,
         "backend": layout["backend"],
+        "outside_alignment_groups": sorted(set(panel_map) - aligned_ids),
         "summary": {
             "fail": fail_count,
             "warn": warn_count,
@@ -701,7 +713,7 @@ def _font_is_bold(weight: Any) -> bool:
 def _matplotlib_panel_label_anchor(ax: Any) -> tuple[str, list[float]] | None:
     for artist in ax.texts:
         label = artist.get_text().strip()
-        if not re.fullmatch(r"[a-z]", label) or not _font_is_bold(artist.get_fontweight()):
+        if not re.fullmatch(r"[a-zA-Z]|[0-9]+", label) or not _font_is_bold(artist.get_fontweight()):
             continue
         display = artist.get_transform().transform(artist.get_position())
         axes_xy = ax.transAxes.inverted().transform(display)
@@ -814,76 +826,11 @@ def matplotlib_layout_manifest(
     return manifest
 
 
-def require_matplotlib_panel_alignment(
-    fig: Any,
-    *,
-    json_out: str | Path | None = None,
-    overlay_svg: str | Path | None = None,
-    tolerance_pt: float = DEFAULT_TOLERANCE_PT,
-    gutter_tolerance_pt: float = DEFAULT_GUTTER_TOLERANCE_PT,
-    require_panel_labels: bool = False,
-    strict: bool = False,
-    **manifest_options: Any,
-) -> dict[str, Any]:
-    """Measure and block delivery when a Matplotlib multi-panel layout is misaligned."""
-    manifest = matplotlib_layout_manifest(fig, **manifest_options)
-    report = audit_layout_manifest(
-        manifest,
-        tolerance_pt=tolerance_pt,
-        gutter_tolerance_pt=gutter_tolerance_pt,
-        require_panel_labels=require_panel_labels,
-    )
-    if json_out is not None:
-        write_json_report(report, json_out)
-    if overlay_svg is not None and report.get("layout"):
-        write_overlay_svg(report, overlay_svg)
-    code = exit_code(report, strict=strict)
-    if code:
-        raise PanelAlignmentError(render_text(report, strict=strict))
-    return report
-
-
-def run_self_tests() -> None:
-    aligned = {
-        "schema_version": 1,
-        "backend": "self-test",
-        "figure": {"width_pt": 300, "height_pt": 200},
-        "panels": [
-            {"id": "a", "bbox_pt": [20, 110, 130, 180], "grid_id": "g", "row_start": 0, "row_stop": 1, "col_start": 0, "col_stop": 1},
-            {"id": "b", "bbox_pt": [170, 110, 280, 180], "grid_id": "g", "row_start": 0, "row_stop": 1, "col_start": 1, "col_stop": 2},
-            {"id": "c", "bbox_pt": [20, 20, 130, 90], "grid_id": "g", "row_start": 1, "row_stop": 2, "col_start": 0, "col_stop": 1},
-            {"id": "d", "bbox_pt": [170, 20, 280, 90], "grid_id": "g", "row_start": 1, "row_stop": 2, "col_start": 1, "col_stop": 2},
-        ],
-    }
-    if exit_code(audit_layout_manifest(aligned)) != 0:
-        raise AssertionError("aligned self-test layout did not pass")
-    shifted = json.loads(json.dumps(aligned))
-    shifted["panels"][1]["bbox_pt"][1] -= 5
-    if exit_code(audit_layout_manifest(shifted)) != 1:
-        raise AssertionError("shifted self-test layout did not fail")
-    unequal_widths = {
-        "schema_version": 1,
-        "backend": "self-test",
-        "figure": {"width_pt": 320, "height_pt": 100},
-        "panels": [
-            {"id": "a", "bbox_pt": [10, 20, 70, 80], "grid_id": "g", "row_start": 0, "row_stop": 1, "col_start": 0, "col_stop": 1},
-            {"id": "b", "bbox_pt": [90, 20, 170, 80], "grid_id": "g", "row_start": 0, "row_stop": 1, "col_start": 1, "col_stop": 2},
-            {"id": "c", "bbox_pt": [190, 20, 290, 80], "grid_id": "g", "row_start": 0, "row_stop": 1, "col_start": 2, "col_stop": 3},
-        ],
-    }
-    unequal_report = audit_layout_manifest(unequal_widths)
-    if exit_code(unequal_report) != 1 or not any(
-        finding.get("kind") == "horizontal-panel-width-misalignment"
-        for finding in unequal_report.get("findings", [])
-    ):
-        raise AssertionError("unequal-width self-test row did not fail")
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Audit rendered multi-panel axes alignment from a JSON layout manifest."
     )
-    parser.add_argument("layout", nargs="?", help="backend-neutral panel-layout JSON")
+    parser.add_argument("layout", help="backend-neutral panel-layout JSON")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("--json-out", help="write the report atomically as JSON")
     parser.add_argument("--overlay-svg", help="write a QA-only SVG of measured panel rectangles")
@@ -891,19 +838,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gutter-tolerance-pt", type=float, default=DEFAULT_GUTTER_TOLERANCE_PT)
     parser.add_argument("--require-panel-labels", action="store_true")
     parser.add_argument("--strict", action="store_true", help="make WARN findings blocking")
-    parser.add_argument("--self-test", action="store_true", help="run dependency-free core tests")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.self_test:
-        run_self_tests()
-        print("Panel alignment self-test: PASS")
-        return 0
-    if not args.layout:
-        parser.error("layout JSON is required unless --self-test is used")
     try:
         manifest = json.loads(Path(args.layout).read_text(encoding="utf-8"))
         report = audit_layout_manifest(

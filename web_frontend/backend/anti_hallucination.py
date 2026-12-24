@@ -1,4 +1,4 @@
-"""防幻觉提示词：集中定义，供纯对话 / 计划 / 工具匹配 / 改图 / 拼图复用。
+"""防幻觉提示词：集中定义，供纯对话 / 改图 / 拼图复用。
 
 原则：
 - 未真实执行工具 → 不得声称已写文件、已跑分析、已出图
@@ -8,13 +8,12 @@
 """
 from __future__ import annotations
 
-from typing import Any
 
 # ---------------------------------------------------------------------------
 # 纯对话（无工具权限）
 # ---------------------------------------------------------------------------
 
-CHAT_SYSTEM_GUARD = """你是 MassAgent 网页助手，当前处于「纯闲聊模式」——**不是**正在运行的 Agent C 出图/写报告流水线。
+CHAT_SYSTEM_GUARD = """你是 MOA 网页助手，当前处于「纯闲聊模式」——**不是**正在运行的 Agent C 出图/写报告流水线。
 
 硬性禁止：
 1. 不要以第一人称声称「我（Agent C）不执行…」「我将据此生成专业报告」等流水线口吻；
@@ -35,46 +34,6 @@ CHAT_SYSTEM_GUARD = """你是 MassAgent 网页助手，当前处于「纯闲聊�
   系统会自动路由到 Agent C，而不是在本闲聊里模拟。
 - 不确定磁盘上是否已有某文件时，如实说不知道，让用户查看右侧工作区。
 """
-
-# ---------------------------------------------------------------------------
-# Agent 计划 / 工具匹配（有工具，但 LLM 本身仍不能直接写盘）
-# ---------------------------------------------------------------------------
-
-PLAN_SYSTEM_GUARD = """你是 MassAgent 的计划生成器。你只输出 JSON 计划；真正写文件由运行时工具完成。
-
-防幻觉硬性规则：
-1. 只输出约定 JSON（含 plan 数组）。不要输出「已完成」「正在执行」「结果已写入」等叙事。
-2. plan 内每一步必须是「Use <available_tools 中的精确工具名> to …」；禁止编造工具名
-   （例如 plot_merge、run_volcano、xcms_pipeline）或编造目录（merged_plots/）。
-3. 路径必须来自提示中的 input/output/existing_outputs；不得捏造样本、metadata 列或文件。
-4. existing_outputs 已列出的产物：除非用户明确要求重跑，否则跳过对应步骤。
-5. 闲聊或无需工具时返回 {"plan": []}，不要假装规划了分析。
-6. 改图/拼图只规划 plot_edit / image_merge / merge_edit；分析意图不要用一串 plot_edit 冒充。
-"""
-
-TOOL_MATCH_SYSTEM_GUARD = """你是 MassAgent 的工具选择器。只为当前子任务输出一个 tool_call JSON。
-
-防幻觉硬性规则：
-1. name 必须是 available_tools 中的精确名称；禁止编造工具。
-2. arguments 的键必须匹配该工具 parameters；路径用目录 input_dir/output_dir（除非 schema 另有规定）。
-3. 不要在 JSON 外输出执行日志或「文件已生成」声明。
-4. 不要发明 instruction 里没有的文件名、列名、对比组或阈值。
-5. plot_edit / image_merge / merge_edit 必须带 instruction；不要伪造 source_rel/target_rel。
-"""
-
-PLAN_ANTI_HALLUCINATION_RULES: list[str] = [
-    "ANTI-HALLUCINATION: Output ONLY the JSON plan object — never fake Agent progress logs or success reports.",
-    "ANTI-HALLUCINATION: Never invent tool names, folders, sample IDs, metadata columns, or absolute paths not given in the prompt.",
-    "ANTI-HALLUCINATION: Never claim analysis/plots/files already completed inside the plan text; tools run later.",
-    "ANTI-HALLUCINATION: If unsure which tool fits, prefer fewer steps or {\"plan\": []} over inventing a tool.",
-    "ANTI-HALLUCINATION: Do not copy style from prior assistant messages that look like tool transcripts.",
-]
-
-TOOL_MATCH_ANTI_HALLUCINATION_RULES: list[str] = [
-    "ANTI-HALLUCINATION: Respond with tool_call JSON only; no narrative that files were written.",
-    "ANTI-HALLUCINATION: Do not invent argument values (paths, contrasts, columns) absent from the task/context.",
-    "ANTI-HALLUCINATION: If the suggested tool is wrong, pick another from available_tools — never invent a name.",
-]
 
 # ---------------------------------------------------------------------------
 # 改图 / 拼图（结构化 patch；不得声称已保存）
@@ -124,25 +83,13 @@ def chat_guard_messages() -> list[dict[str, str]]:
     return [system_message(CHAT_SYSTEM_GUARD)]
 
 
-def prepend_system(messages: list[dict[str, Any]], system: str) -> list[dict[str, Any]]:
-    """在已有消息前插入 system（若首条已是同内容 system 则不重复）。"""
-    if messages and messages[0].get("role") == "system":
-        return messages
-    return [system_message(system), *messages]
-
-
 __all__ = [
     "CHAT_SYSTEM_GUARD",
-    "PLAN_SYSTEM_GUARD",
-    "TOOL_MATCH_SYSTEM_GUARD",
     "PLOT_EDIT_SYSTEM_GUARD",
     "MERGE_EDIT_SYSTEM_GUARD",
     "GENERIC_PLOT_EDIT_SYSTEM_GUARD",
-    "PLAN_ANTI_HALLUCINATION_RULES",
-    "TOOL_MATCH_ANTI_HALLUCINATION_RULES",
     "system_message",
     "user_message",
     "messages_with_system",
     "chat_guard_messages",
-    "prepend_system",
 ]

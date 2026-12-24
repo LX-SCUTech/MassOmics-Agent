@@ -3,69 +3,51 @@ from __future__ import annotations
 
 from typing import Any
 
-from agent_c.figure_data_narrative import format_data_narrative_markdown
-from agent_c.figure_vision import format_vision_markdown, vision_enabled
-from agent_c.report_insights import format_figure_interpretation_block
-
 ECB_LAYOUT_VERSION = 2
-_COMPLETE_STATUSES = frozenset({"rendered", "copied_existing"})
+_COMPLETE_STATUSES = frozenset({"rendered"})
 
 
-def _plan_fields_from_figure(fig: dict[str, Any]) -> dict[str, str]:
-    out = {
-        "purpose": str(fig.get("purpose") or "").strip(),
-        "theme": str(fig.get("theme") or "").strip(),
-        "expected_observation": str(fig.get("expected_observation") or "").strip(),
-    }
-    if out["purpose"] and out["theme"]:
-        return out
-    for line in str(fig.get("caption") or "").splitlines():
-        text = line.strip()
-        if text.startswith("目的："):
-            out["purpose"] = out["purpose"] or text[3:].strip()
-        elif text.startswith("总体主题："):
-            out["theme"] = out["theme"] or text[5:].strip()
-        elif text.startswith("方案预期观察："):
-            out["expected_observation"] = out["expected_observation"] or text[7:].strip()
-    return out
+def format_figure_interpretation_block(item: dict[str, Any] | None, *, zh: bool = True) -> str:
+    if not item:
+        return ""
+    head = "#### 图意解读\n\n" if zh else "#### Figure interpretation\n\n"
+    lines = [head]
+    for key, label in (
+        ("what_it_shows", "本图说明" if zh else "What this figure shows"),
+        ("link_to_objective", "与目标关系" if zh else "Relation to objective"),
+        ("relation_to_goal", "与目标关系" if zh else "Relation to objective"),
+        ("caveats", "解读边界" if zh else "Caveats"),
+    ):
+        val = str(item.get(key) or "").strip()
+        if val and not any(val in ln for ln in lines[1:]):
+            lines.append(f"- **{label}**：{val}")
+    return "\n".join(lines) + "\n" if len(lines) > 1 else ""
 
 
-def _plan_interpretation_fallback(fig: dict[str, Any], *, zh: bool) -> dict[str, Any]:
-    fields = _plan_fields_from_figure(fig)
-    purpose = fields["purpose"]
-    theme = fields["theme"]
-    expected = fields["expected_observation"]
-    parts: list[str] = []
-    if purpose:
-        parts.append(f"{'方案目的' if zh else 'Planned purpose'}：{purpose}")
-    if theme:
-        parts.append(f"{'总体主题' if zh else 'Theme'}：{theme}")
-    if expected:
-        parts.append(f"{'方案预期观察' if zh else 'Planned observation'}：{expected}")
-    if not parts:
-        parts.append(
-            "见本图图注中的方案要求与结果文件事实。"
-            if zh
-            else "See the caption for planned requirements and file facts."
-        )
-    what = "；".join(parts)
-    link = theme or purpose or (
-        "对应分析方案中该图的研究问题。" if zh else "Addresses the figure role in the analysis plan."
-    )
-    caveats = (
-        "本节依据分析方案撰写，未生成 AI 图意解读；不把方案预期观察写成已证实结论。分组分离或相关不等于机制，也不能据此确定因果。"
-        if zh
-        else "Plan-based notes only; no AI interpretation was generated. Planned observations are not confirmed findings. Separation or correlation does not establish mechanism or causation."
-    )
-    return {
-        "what_it_shows": what,
-        "link_to_objective": link,
-        "caveats": caveats,
-        "source": "plan",
-    }
+def format_vision_markdown(obs: dict[str, Any] | None, *, zh: bool = True) -> str:
+    if not obs or obs.get("skipped") or obs.get("error"):
+        return ""
+    patterns = obs.get("visible_patterns") or []
+    if not patterns and not obs.get("group_separation"):
+        return ""
+    head = "#### 读图观察（AI，供参考）\n\n" if zh else "#### Visual observation (AI)\n\n"
+    lines = [head]
+    for p in patterns:
+        if str(p).strip():
+            lines.append(f"- {p}")
+    gs = str(obs.get("group_separation") or "").strip()
+    if gs and gs.upper() != "N/A":
+        lines.append(f"- **组间/分组模式**：{gs}" if zh else f"- **Group patterns**: {gs}")
+    nf = str(obs.get("notable_features") or "").strip()
+    if nf:
+        lines.append(f"- **可见要素**：{nf}" if zh else f"- **Notable features**: {nf}")
+    boundary = str(obs.get("interpretation_boundary") or "").strip()
+    if boundary:
+        lines.append(f"- *解读边界*：{boundary}" if zh else f"- *Interpretation limits*: {boundary}")
+    return "\n".join(lines) + "\n"
 
 
-def _has_llm_interpretation(interp: dict[str, Any]) -> bool:
+def _has_interpretation(interp: dict[str, Any]) -> bool:
     return bool(
         str(interp.get("what_it_shows") or "").strip()
         or str(interp.get("link_to_objective") or interp.get("relation_to_goal") or "").strip()
@@ -80,7 +62,7 @@ def build_ecb_blocks(
     insights_enabled: bool = False,
     zh: bool = True,
 ) -> dict[str, Any]:
-    """为已完成图构建固定的 E/C/B 三模块（缺失时用占位或方案 fallback）。"""
+    """仅展示已保存的说明，不从当前设置或方案补写历史解读。"""
     status = str(fig.get("status") or "")
     if status not in _COMPLETE_STATUSES:
         return {}
@@ -93,19 +75,16 @@ def build_ecb_blocks(
 
     # E — 数据支撑
     e_bullets = list(narr.get("bullets") or narr.get("sentences") or [])
-    if e_bullets:
+    if e_bullets and not narr.get("error"):
+        heading = "数据支撑" if zh else "Data support"
         blocks["e"] = {
             "title": "数据支撑" if zh else "Data support",
             "status": "ready",
             "bullets": e_bullets,
-            "markdown": format_data_narrative_markdown(narr, zh=zh).strip(),
+            "markdown": f"#### {heading}\n\n" + "\n".join(f"- {b}" for b in e_bullets),
         }
     else:
-        msg = (
-            "暂无结构化 CSV 计数；请参见上方图注中的「结果文件事实」。"
-            if zh
-            else "No structured CSV summary; see file facts in the caption above."
-        )
+        msg = str(narr.get("error") or ("没有保存数据说明。" if zh else "No data summary was recorded."))
         blocks["e"] = {
             "title": "数据支撑" if zh else "Data support",
             "status": "placeholder",
@@ -134,29 +113,13 @@ def build_ecb_blocks(
                 if zh
                 else f"Visual observation failed: {vision.get('error')}"
             )
-        elif not insights_enabled:
-            reason = (
-                "AI 深度解读已关闭，本次未请求读图观察。"
-                if zh
-                else "AI insights are disabled; visual observation was not requested for this run."
-            )
-        elif not vision_enabled():
-            reason = (
-                "读图观察已关闭（MASSAGENT_FIGURE_VISION=0）。"
-                if zh
-                else "Visual observation disabled (MASSAGENT_FIGURE_VISION=0)."
-            )
         elif vision.get("skipped"):
             detail = str(vision.get("reason") or "").strip()
             reason = ("读图观察已跳过" if zh else "Visual observation was skipped")
             if detail:
                 reason += f": {detail}"
         else:
-            reason = (
-                "读图观察未产生有效描述。"
-                if zh
-                else "No visual observation was produced."
-            )
+            reason = str(vision.get("reason") or ("没有保存读图观察。" if zh else "No visual observation was recorded."))
         blocks["c"] = {
             "title": "读图观察（AI，供参考）" if zh else "Visual observation (AI)",
             "status": "placeholder",
@@ -166,35 +129,25 @@ def build_ecb_blocks(
         }
 
     # B — 图意解读
-    if _has_llm_interpretation(interp):
+    if _has_interpretation(interp):
         link = str(interp.get("link_to_objective") or interp.get("relation_to_goal") or "").strip()
         blocks["b"] = {
             "title": "图意解读" if zh else "Figure interpretation",
             "status": "ready",
-            "source": "llm",
+            "source": interp.get("source") or "unknown",
             "what_it_shows": str(interp.get("what_it_shows") or "").strip(),
             "link_to_objective": link,
             "caveats": str(interp.get("caveats") or "").strip(),
             "markdown": format_figure_interpretation_block(interp, zh=zh).strip(),
         }
     else:
-        plan_interp = _plan_interpretation_fallback(fig, zh=zh)
+        title = "图意解读" if zh else "Figure interpretation"
+        msg = "没有保存图意解读。" if zh else "No interpretation was recorded."
         blocks["b"] = {
-            "title": "图意解读" if zh else "Figure interpretation",
-            "status": "plan_fallback" if not insights_enabled else "placeholder",
-            "source": plan_interp.get("source") or "plan",
-            "what_it_shows": plan_interp["what_it_shows"],
-            "link_to_objective": plan_interp["link_to_objective"],
-            "caveats": plan_interp["caveats"],
-            "markdown": format_figure_interpretation_block(plan_interp, zh=zh).strip(),
+            "title": title, "status": "placeholder", "source": "unknown", "placeholder_reason": msg,
+            "what_it_shows": "", "link_to_objective": "", "caveats": "",
+            "markdown": f"#### {title}\n\n{msg}",
         }
-        if insights_enabled:
-            extra = (
-                "（深度解读已启用，但未生成本图 LLM 图意解读。）"
-                if zh
-                else " (Insights enabled, but LLM figure interpretation is missing for this figure.)"
-            )
-            blocks["b"]["markdown"] = (blocks["b"]["markdown"] or "") + "\n\n" + extra
 
     return blocks
 
@@ -219,6 +172,7 @@ def format_ecb_markdown_sections(
 
 __all__ = [
     "ECB_LAYOUT_VERSION",
+    "format_figure_interpretation_block",
     "build_ecb_blocks",
     "format_ecb_markdown_sections",
 ]

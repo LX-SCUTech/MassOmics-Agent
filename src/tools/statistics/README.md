@@ -1,13 +1,12 @@
 # 03 statistics：按任务选择的统计方法
 
-本目录按方法类别拆分，每个子包提供独立可调用的正式方法函数。子包之间不互相调用，
-旧综合方法的权威实现保存在 `legacy_workflows.py`，旧根目录导入保持为同一模块对象的兼容别名。
+本目录按方法类别拆分，每个子包提供独立可调用的正式方法函数。统计计算分别归属单变量、差异筛选、无监督、监督与可视化模块，不再通过根目录综合入口分派。
 
-输入约定：调用方传入**已处理矩阵**（samples × features）并显式声明
-`feature_namespace`、`contrast_id` 与数据视图；本目录不做隐式 log/标度/填补，
-通常在 02 六步输出（`pre_statistics` 的 linear / model / pre_imputation 视图）之后使用。
-例外是 `longitudinal/`：它接收一行一条观察记录的长表，subject 与因素列都需显式提供；
-具体边界见该子包说明。
+`parameter_options.py` 统一定义差异筛选的 FC 选项和 HCA 的连接方式。工具注册和实际校验共用这些选项，查询工具清单时无需加载计算库。
+
+单变量和无监督入口接收已处理的样本 × 特征矩阵，由 `_matrix.py` 校验。监督和差异入口读取特征表或定量矩阵及样本元数据，按输入视图和变换历史核验尺度。纵向方法接收一行一条观察记录的长表，受试者与因素列按设计声明。
+
+两组检验和 BH 校正复用 `univariate/_two_group_core.py`。监督模型与差异筛选共用 `differential/_stats.py` 的检验、效应量和阈值计算。
 
 ## 子包（当前实际存在）
 
@@ -21,8 +20,8 @@
 | `visualization/` | 火山图、热图渲染（只渲染，不改数值） | `plots.py` |
 | `longitudinal/` | 两因素 ANOVA、受试者随机截距混合效应模型 | `two_factor_anova.py`、`mixed_effects.py` |
 
-`validation/_fold_validation.py` 保存原 `plsda_validation.py` 的唯一实现；
-`supervised/_ropls.py` 保存原 `ropls_plsda.py` 的 R/ropls 实现。旧路径继续可读。
+`validation/_fold_validation.py` 保存折内验证实现。
+`supervised/_ropls.py` 提供 PLS-DA 后端和共享辅助函数，`supervised/opls_da.py` 提供 OPLS-DA 后端。
 PLS-DA 可通过 `validation_scope="fold_preprocessing"` 使用折内验证；OPLS-DA 不支持该范围。
 两因素 ANOVA、
 混合效应模型由 `longitudinal/` 提供。配对/重复测量设计需显式声明 subject；不平衡的重复
@@ -31,8 +30,6 @@ PLS-DA 可通过 `validation_scope="fold_preprocessing"` 使用折内验证；OP
 
 ## 兼容与限制
 
-- 既有 RF/GBDT、metaX、MetaboAnalyst 等综合能力保存在 `legacy_workflows.py`，
-  原根目录路径作为兼容别名；不因此新增或冒称其他算法。
 - R 后端方法（PLS-DA/OPLS-DA）需要 Rscript 与 ropls；缺失时直接报错，不降级为 Python。
   单元测试使用替身验证身份与拒绝路径，**不能**证明 R 数值结果已经验证。
 - 各子包具体的签名、输出文件与未验证项见其自身 `README.md`。

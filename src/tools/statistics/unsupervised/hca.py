@@ -21,8 +21,12 @@ from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
+
+from src.tools.statistics._matrix import checked_matrix
 from scipy.cluster import hierarchy as sch
-from scipy.spatial.distance import pdist, squareform
+from scipy.spatial.distance import pdist
+
+from src.tools.statistics.parameter_options import LINKAGE_METHODS
 
 #: 允许的输入视图声明。
 VIEWS: tuple[str, ...] = ("linear", "scaled")
@@ -30,34 +34,8 @@ VIEWS: tuple[str, ...] = ("linear", "scaled")
 #: 允许的标度化策略；``scaled`` 视图只接受 ``none``。
 SCALE_METHODS: tuple[str, ...] = ("uv", "none")
 
-#: 允许的连接方式（``scipy.cluster.hierarchy.linkage`` 支持的 method）。
-LINKAGE_METHODS: tuple[str, ...] = (
-    "single", "complete", "average", "weighted", "centroid", "median", "ward",
-)
-
 #: 支持的观测主体；默认聚类样本。
 OBSERVATIONS: tuple[str, ...] = ("samples", "features")
-
-
-def _as_matrix(values, feature_ids: Sequence[str], sample_ids: Sequence[str]) -> np.ndarray:
-    matrix = np.asarray(values, dtype=float)
-    if matrix.ndim != 2:
-        raise ValueError("values 必须是二维矩阵（samples × features）")
-    if list(sample_ids) and matrix.shape[0] != len(sample_ids):
-        raise ValueError(
-            f"values 行数 {matrix.shape[0]} 与 sample_ids 长度 {len(sample_ids)} 不一致"
-        )
-    if list(feature_ids) and matrix.shape[1] != len(feature_ids):
-        raise ValueError(
-            f"values 列数 {matrix.shape[1]} 与 feature_ids 长度 {len(feature_ids)} 不一致"
-        )
-    if matrix.shape[1] == 0:
-        raise ValueError("values 至少需要一个特征列")
-    if not np.isfinite(matrix).all():
-        raise ValueError(
-            "输入矩阵含缺失或非有限值；HCA 不填补、不绕过，需先显式处理"
-        )
-    return matrix
 
 
 def _center_and_scale(matrix: np.ndarray, scale: str) -> tuple[np.ndarray, dict]:
@@ -141,16 +119,14 @@ def run_hca(
         raise ValueError(f"method 必须是 {LINKAGE_METHODS} 之一，收到 {method!r}")
     if observations not in OBSERVATIONS:
         raise ValueError(f"observations 必须是 {OBSERVATIONS} 之一，收到 {observations!r}")
-    if method == "ward" and metric != "euclidean":
-        raise ValueError("ward 连接只支持 euclidean 距离；如需其他度量请改 method")
+    if method in {"ward", "centroid", "median"} and metric != "euclidean":
+        raise ValueError(f"{method} 连接只支持 euclidean 距离；如需其他度量请改 method")
     if (n_clusters is None) == (height is None):
         raise ValueError("n_clusters 与 height 必须且只能给出一个，用于显式切树")
     if n_clusters is not None and int(n_clusters) < 1:
         raise ValueError("n_clusters 必须 >= 1")
 
-    feature_ids = [str(f) for f in feature_ids]
-    sample_ids = [str(s) for s in (sample_ids if sample_ids is not None else range(len(values)))]
-    matrix = _as_matrix(values, feature_ids, sample_ids)
+    matrix, feature_ids, sample_ids = checked_matrix(values, feature_ids, sample_ids, require_samples=True)
     processed, scale_audit = _center_and_scale(matrix, scale)
 
     if observations == "samples":
@@ -165,7 +141,8 @@ def run_hca(
         ids = feature_ids
 
     condensed = pdist(rows, metric=metric)
-    z = sch.linkage(rows, method=method, metric=metric)
+    # 复用已计算的 condensed 距离，避免对同一矩阵再次计算距离。
+    z = sch.linkage(condensed, method=method)
     if n_clusters is not None:
         if int(n_clusters) > len(ids):
             raise ValueError(f"n_clusters={n_clusters} 超过观测数 {len(ids)}")
@@ -218,6 +195,6 @@ def run_hca(
         "linkage": linkage_df,
         "labels": labels_df,
         "condensed_distances": np.asarray(condensed, dtype=float),
-        "distance_matrix_shape": list(squareform(condensed).shape),
+        "distance_matrix_shape": [len(ids), len(ids)],
         "meta": meta,
     }

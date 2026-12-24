@@ -15,8 +15,7 @@
 显式前置条件（生产者既有语义，本模块不改变）：
 
 - 输入表必须有 ``log2FC`` 列（线性 fold change 或重要性分数不能替代）。
-- 必须能得到 KEGG 化合物映射：真实 ``kegg_id`` 列，或显式 ``use_network_kegg=True`` 且
-  网络可用的 m/z→KEGG 质量映射；两者都没有时抛 ``ValueError``（缺资源显式失败）。
+- 读取已有的 kegg_id 或 kegg，可由 04 候选提供。缺少有效映射时报错，不在线补全。
 - ``database_file/compound_pathway.tsv`` 缺失时抛 ``FileNotFoundError``。
 - 通路集合由本地化合物→通路映射构造，不是官方 GMT 基因集；这点写入生产者摘要。
 """
@@ -26,5 +25,6 @@ from src.tools.pathway_enrichment._enrichment import (
 )
 
 METHOD = "GSEA"
+INTERNAL_PARAMETERS = ("use_network_kegg",)
 
 __all__ = ["gsea", "METHOD"]

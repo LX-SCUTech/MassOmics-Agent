@@ -21,7 +21,13 @@ from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
-from scipy import stats as sp_stats
+
+from src.tools.statistics._matrix import checked_matrix
+from src.tools.statistics.univariate._two_group_core import bh_fdr
+from src.tools.statistics.univariate._two_group_core import (
+    mannwhitney_u,
+    welch_t,
+)
 
 #: 本模块支持的两组检验方法名（确切算法名，不允许别名冒充）。
 TWO_GROUP_TEST_METHODS: tuple[str, ...] = ("welch_t", "mannwhitney_u")
@@ -30,6 +36,7 @@ TWO_GROUP_TEST_METHODS: tuple[str, ...] = ("welch_t", "mannwhitney_u")
 RESULT_COLUMNS: tuple[str, ...] = (
     "feature_id",
     "statistic",
+    "calculation_method",
     "pvalue",
     "padj",
     "n",
@@ -37,7 +44,7 @@ RESULT_COLUMNS: tuple[str, ...] = (
     "n2",
     "mean_group1",
     "mean_group2",
-    "group1_mean_minus_group2_mean",
+    "group2_mean_minus_group1_mean",
     "fc_definition",
     "test_method",
     "fdr_method",
@@ -49,36 +56,13 @@ RESULT_COLUMNS: tuple[str, ...] = (
 
 #: 对比方向定义（写进返回元数据，供下游判断符号含义）。
 CONTRAST_DEFINITION = (
-    "group1=control, group2=treatment; "
-    "group1_mean_minus_group2_mean = mean(group2) - mean(group1), "
+    "group2_mean_minus_group1_mean = mean(group2) - mean(group1), "
     "computed on the declared analysis scale of the input matrix (no re-transform)"
 )
 
 #: 只有调用方显式声明输入来自线性视图时，比值才可证明；否则不伪造 FC。
 FC_DEFINITION_PROVEN = "log2(mean_group2/mean_group1) on linear view (caller-declared)"
 FC_DEFINITION_NOT_PROVEN = "not_proven (input scale not declared linear)"
-
-
-def _as_matrix(values, feature_ids: Sequence[str], sample_ids: Sequence[str]) -> np.ndarray:
-    """校验矩阵形状与有限性；不做任何数值变换。"""
-    matrix = np.asarray(values, dtype=float)
-    if matrix.ndim != 2:
-        raise ValueError("values 必须是二维矩阵（samples × features）")
-    if list(sample_ids) and matrix.shape[0] != len(sample_ids):
-        raise ValueError(
-            f"values 行数 {matrix.shape[0]} 与 sample_ids 长度 {len(sample_ids)} 不一致"
-        )
-    if list(feature_ids) and matrix.shape[1] != len(feature_ids):
-        raise ValueError(
-            f"values 列数 {matrix.shape[1]} 与 feature_ids 长度 {len(feature_ids)} 不一致"
-        )
-    if matrix.shape[1] == 0:
-        raise ValueError("values 至少需要一个特征列")
-    if not np.isfinite(matrix).all():
-        raise ValueError(
-            "输入矩阵含缺失或非有限值；本方法不填补、不绕过，需先显式处理或显式声明排除样本"
-        )
-    return matrix
 
 
 def _resolve_two_groups(rows: Sequence[str], group1: str | None, group2: str | None):
@@ -113,22 +97,6 @@ def _resolve_two_groups(rows: Sequence[str], group1: str | None, group2: str | N
     mask1 = labels == g1
     mask2 = labels == g2
     return g1, g2, mask1, mask2
-
-
-def _mannwhitney(values1: np.ndarray, values2: np.ndarray) -> tuple[float, float]:
-    """scipy 原生双侧 Mann–Whitney U（精确 p 在无并列/小样本下，否则自动切换）。"""
-    result = sp_stats.mannwhitneyu(values1, values2, alternative="two-sided")
-    return float(result.statistic), float(result.pvalue)
-
-
-def _welch(values1: np.ndarray, values2: np.ndarray) -> tuple[float, float]:
-    """scipy 原生 Welch t（``equal_var=False``）；每组样本量 >= 2 才可算。"""
-    if len(values1) < 2 or len(values2) < 2:
-        raise ValueError(
-            f"Welch 检验要求每组至少 2 个样本，实际 n1={len(values1)}, n2={len(values2)}"
-        )
-    result = sp_stats.ttest_ind(values1, values2, equal_var=False)
-    return float(result.statistic), float(result.pvalue)
 
 
 def run_two_group_test(
@@ -166,10 +134,10 @@ def run_two_group_test(
     contrast_id : str
         比较身份（必填），用于区分多次比较的输出。
     fdr_method : {"fdr_bh"}
-        多重检验校正；目前只支持 BH-FDR（复用 step8 的 ``_bh_fdr`` 单一实现）。
+        多重检验校正；目前只支持 BH-FDR（复用 共享 ``bh_fdr`` 单一实现）。
     linear_view : bool
         调用方是否**显式声明**输入矩阵是线性视图。仅当为 True 时 ``fc_definition``
-        标记为可证明的 ``log2(mean2/mean1)``；否则 ``not_proven`` 且不提供比值列。
+        标记为可证明的 ``log2(mean2/mean1)``。两种设置均不计算或返回比值。
 
     Returns
     -------
@@ -187,10 +155,12 @@ def run_two_group_test(
         raise ValueError("contrast_id 必填")
     if fdr_method != "fdr_bh":
         raise ValueError("目前仅支持 fdr_method='fdr_bh'")
+    if not isinstance(linear_view, bool):
+        raise TypeError("linear_view 必须是 bool（True 或 False）")
 
-    feature_ids = [str(f) for f in feature_ids]
-    sample_ids = [str(s) for s in (sample_ids if sample_ids is not None else range(len(rows)))]
-    matrix = _as_matrix(values, feature_ids, sample_ids)
+    matrix, feature_ids, sample_ids = checked_matrix(values, feature_ids, sample_ids)
+    if matrix.shape[0] != len(rows):
+        raise ValueError(f"values 行数 {matrix.shape[0]} 与分组行数 {len(rows)} 不一致")
     g1, g2, mask1, mask2 = _resolve_two_groups(rows, group1, group2)
 
     n1 = int(mask1.sum())
@@ -207,17 +177,16 @@ def run_two_group_test(
     n_feat = matrix.shape[1]
     stat = np.full(n_feat, np.nan)
     pvalue = np.full(n_feat, np.nan)
-    test = _welch if test_method == "welch_t" else _mannwhitney
-    test_groups = (block2, block1) if test_method == "welch_t" else (block1, block2)
+    mannwhitney_methods: list[str] = []
     for j in range(n_feat):
-        # A t statistic is signed, so orient it as group2 minus group1.
-        # Mann–Whitney's U is an unsigned rank statistic; retain group1 first.
-        stat[j], pvalue[j] = test(test_groups[0][:, j], test_groups[1][:, j])
+        if test_method == "mannwhitney_u":
+            stat[j], pvalue[j], method_used = mannwhitney_u(block1[:, j], block2[:, j])
+            mannwhitney_methods.append(method_used)
+        else:
+            stat[j], pvalue[j] = welch_t(block1[:, j], block2[:, j])
 
     # 复用唯一 BH-FDR 实现（R p.adjust(method="fdr") 数值一致）。
-    from src.tools.step8_statistical_analysis import _bh_fdr
-
-    padj = _bh_fdr(pvalue)
+    padj = bh_fdr(pvalue)
 
     mean1 = block1.mean(axis=0)
     mean2 = block2.mean(axis=0)
@@ -226,6 +195,7 @@ def run_two_group_test(
         {
             "feature_id": feature_ids,
             "statistic": stat,
+            "calculation_method": mannwhitney_methods or "welch_t",
             "pvalue": pvalue,
             "padj": padj,
             "n": n1 + n2,
@@ -233,7 +203,7 @@ def run_two_group_test(
             "n2": n2,
             "mean_group1": mean1,
             "mean_group2": mean2,
-            "group1_mean_minus_group2_mean": mean2 - mean1,
+            "group2_mean_minus_group1_mean": mean2 - mean1,
             "fc_definition": fc_definition,
             "test_method": test_method,
             "fdr_method": fdr_method,
@@ -255,13 +225,22 @@ def run_two_group_test(
         "group2": g2,
         "contrast_definition": CONTRAST_DEFINITION,
         "effect_sizes": {
-            "group1_mean_minus_group2_mean": "mean(group2) - mean(group1) on the declared analysis scale",
+            "group2_mean_minus_group1_mean": "mean(group2) - mean(group1) on the declared analysis scale",
             "fc": fc_definition,
         },
         "fc_provided": False,
         "fc_status": "declared_provable" if linear_view else "not_proven",
         "fdr_method": fdr_method,
         "fdr_scope": "all tested features",
+        "calculation_method": (
+            "scipy.ttest_ind(equal_var=False)"
+            if test_method == "welch_t"
+            else "scipy.mannwhitneyu(method='auto') per feature"
+        ),
+        "mannwhitney_methods": (
+            {name: mannwhitney_methods.count(name) for name in sorted(set(mannwhitney_methods))}
+            if test_method == "mannwhitney_u" else {}
+        ),
         "feature_namespace": str(feature_namespace),
         "contrast_id": str(contrast_id),
         "transform_applied": "none (input is already-processed matrix)",

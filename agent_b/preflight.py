@@ -1,4 +1,5 @@
-"""Fail-closed preparation of an Agent A plan for Agent B execution."""
+"""Prepare an execution copy of the Agent A plan.
+   负责在 Agent B 正式执行前，对 Agent A 交付的计划进行检查和整理。"""
 
 from __future__ import annotations
 
@@ -9,7 +10,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from src.plot_contract import compile_registered_plot_specs
+from plan.schema import require_current_route
 from src.acquisition_inputs import acquisition_inputs, is_acquisition_container
 
 
@@ -26,6 +27,51 @@ def _load_catalog(catalog_path: str | Path | None = None) -> dict[str, Any]:
     return data
 
 
+def _validate_steps(steps: list[Any]) -> None:
+    for position, raw in enumerate(steps, start=1):
+        if not isinstance(raw, dict):
+            raise ValueError(f"step {position} must be an object")
+        stage = str(raw.get("stage") or "").strip()
+        tools = raw.get("tools") or []
+        if not stage or not isinstance(tools, list) or not tools:
+            raise ValueError(f"step {position} must define stage and tools")
+
+
+def prepare_execution_plan(
+    document: dict[str, Any],
+    *,
+    catalog_path: str | Path | None = None,
+    data_path: str = "",
+    metadata_path: str = "",
+    data_description: str = "",
+    data_profile: dict | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Copy the route and initialize execution status. The adapter derives required exports.
+
+    Input paths, descriptions and profiles remain accepted for existing callers.
+    Tools check sample roles at execution time.
+    """
+    if not isinstance(document, dict):
+        raise ValueError("plan must be an object")
+    require_current_route(document)
+    execution = copy.deepcopy(document)
+    steps = execution.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("plan has no executable steps")
+
+    _validate_steps(steps)
+    # Check that the configured tool catalog is available before adapting the plan.
+    _load_catalog(catalog_path)
+    for step in steps:
+        step.setdefault("tool_parameters", {})
+        step.setdefault("execution", {})
+        step["execution"].setdefault("status", "pending")
+    execution.setdefault("preflight", {})["mode"] = "compatibility_only"
+    return execution, []
+
+
+# Historical acceptance tests call the following helpers directly.
+# They are outside the execution preparation path.
 def _catalog_index(catalog: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
     index: dict[tuple[str, str], dict[str, Any]] = {}
     for entry in catalog.get("tools") or []:
@@ -70,159 +116,17 @@ def _statistical_tool_parameters(step, tool):
     return supplied
 
 
-def _supervised_capability_parameters(step, tool):
-    """Read scientific options without changing the caller's tool parameters."""
-    if tool in _SUPERVISED_STATISTICAL_MODELS:
-        return {
-            **_statistical_tool_parameters(step, tool),
-            "model_type": _SUPERVISED_STATISTICAL_MODELS[tool],
-        }
-    supplied = (step.get("tool_parameters") or {}).get(tool, {})
-    if tool == "statistical_analysis_simca":
-        return supplied
-    return None
-
-
-def _validate_preprocessing_roles(steps, catalog, metadata_path):
-    from src.metadata_roles import validate_preprocessing_roles
-    from src.table_contracts import read_table
-
-    index = _catalog_index(catalog)
-    for step in steps:
-        for tool in step.get("tools") or []:
-            entry = index.get((step.get("stage"), tool)) or {}
-            if "pre_statistics_batch_pipeline" in entry.get("mcp_tools", []):
-                from plan.type_repair import step_params
-                from src.metadata_roles import validate_batch_preprocessing_metadata
-
-                parameters = step_params(step, entry)
-                inputs = step.get("input_filename") or []
-                inputs = inputs if isinstance(inputs, list) else [inputs]
-                path = parameters.get("metadata_csv") or (inputs[1] if len(inputs) > 1 else metadata_path)
-                if not path or not Path(path).is_file():
-                    raise ValueError("batch metadata_role_contract: metadata CSV is required before execution")
-                validate_batch_preprocessing_metadata(read_table(path), parameters)
-                continue
-            if "pre_statistics_general_pipeline" in entry.get("mcp_tools", []):
-                from plan.type_repair import step_params
-                from src.metadata_roles import validate_preprocessing_roles
-                from src.table_contracts import read_table
-
-                parameters = step_params(step, entry)
-                inputs = step.get("input_filename") or []
-                inputs = inputs if isinstance(inputs, list) else [inputs]
-                path = parameters.get("metadata_csv") or (inputs[1] if len(inputs) > 1 else metadata_path)
-                if not path or not Path(path).is_file():
-                    raise ValueError("general preprocessing metadata_role_contract: metadata CSV is required")
-                validate_preprocessing_roles(read_table(path), {**parameters, "neighbor_scope": "sample_only"})
-                continue
-            if "pre_statistics_qc_pipeline" in entry.get("mcp_tools", []):
-                from plan.type_repair import step_params
-                from src.metadata_roles import resolve_metadata_roles
-                from src.tools.pre_statistics.qc_pipeline import prepare_qc_recipe
-                from src.table_contracts import sample_name
-
-                parameters = step_params(step, entry)
-                inputs = step.get("input_filename") or []
-                inputs = inputs if isinstance(inputs, list) else [inputs]
-                path = parameters.get("metadata_csv") or (inputs[1] if len(inputs) > 1 else metadata_path)
-                if not path or not Path(path).is_file():
-                    raise ValueError("QC-RLSC metadata_role_contract: metadata CSV is required before execution")
-                metadata = read_table(path)
-                # Require semantic roles even when no upstream matrix exists yet.
-                validate_preprocessing_roles(metadata, {**parameters, "neighbor_scope": "sample_only"})
-                roles, sample_column, _ = resolve_metadata_roles(
-                    metadata, [], role_column=parameters.get("role_column"))
-                metadata = metadata.copy()
-                metadata[sample_column] = metadata[sample_column].map(sample_name)
-                metadata = metadata.set_index(sample_column)
-                samples = [sample for sample in metadata.index if roles.get(sample) != "blank"]
-                metadata = metadata.loc[samples]
-                context = {"batch_column": None, "injection_order_column": None,
-                           **copy.deepcopy(parameters), "samples": samples,
-                           "role_by_col": roles, "effective_parameters": {}}
-                # Reuse the numerical producer's read-only prerequisite decision.
-                # Its context mutations stay on this private copy.
-                result = prepare_qc_recipe(context, None, samples, metadata, roles)
-                if result.get("blocked"):
-                    raise ValueError("QC-RLSC metadata_precondition: " + result["blocked"]["reason"])
-                continue
-            if "feature_filtering_and_missing_value_imputation_knn" not in entry.get("mcp_tools", []):
-                continue
-            from plan.type_repair import step_params
-
-            parameters = step_params(step, entry)
-            path = parameters.get("metadata_csv") or metadata_path
-            metadata = read_table(path) if path else None
-            try:
-                validate_preprocessing_roles(metadata, parameters)
-            except ValueError as exc:
-                raise ValueError(f"kNN metadata_role_contract: {exc}") from exc
-
-
-def _validate_steps(steps: list[Any], catalog: dict[str, Any]) -> None:
-    index = _catalog_index(catalog)
-    declared_outputs = set()
-    for position, raw in enumerate(steps, start=1):
-        if not isinstance(raw, dict):
-            raise ValueError(f"step {position} must be an object")
-        stage = str(raw.get("stage") or "").strip()
-        tools = raw.get("tools") or []
-        if not stage or not isinstance(tools, list) or not tools:
-            raise ValueError(f"step {position} must define stage and tools")
-        for tool in tools:
-            name = str(tool or "").strip()
-            entry = index.get((stage, name))
-            if entry is None:
-                # Tool applicability is decided by B against the live registry.
-                # Keep the route intact so a failed call can trigger a retry or
-                # tool switch; preflight is only an interface compatibility layer.
-                continue
-            if entry.get("support_status") != "supported":
-                continue
-            inputs = raw.get("input_filename") or []
-            inputs = inputs if isinstance(inputs, list) else [inputs]
-            from plan.type_repair import endpoints as input_endpoints, step_params
-            from src.type_planner import effective_entry
-
-            try:
-                parameters = step_params(raw, entry)
-                effective_entry(entry, parameters)
-                endpoints = input_endpoints(entry, parameters)
-            except (TypeError, ValueError):
-                # Signature and parameter errors belong to the execution loop.
-                continue
-            for input_name, endpoint in zip(inputs, endpoints):
-                if endpoint["artifact_type"] == "mgf_file" and input_name not in declared_outputs:
-                    from plan.validate_tools import _external_mgf_input_error
-                    error = _external_mgf_input_error(str(input_name))
-                    if error:
-                        continue
-        outputs = raw.get("output_filename") or []
-        declared_outputs.update(outputs if isinstance(outputs, list) else [outputs])
-
-
-def _tools_with_backend(legacy_names):
+def _complete_xcms_tools():
     from src.tool_catalog import CATALOG_ENTRIES
 
-    return set(legacy_names) | {
+    return {
         name for entry in CATALOG_ENTRIES
-        if any(not route.get("when") and route["legacy_tool"] in legacy_names
+        if any(not route.get("when") and route.get("backend_tool") == "XCMS-Centwave"
                for route in entry.get("dispatch", {}).get("routes", []))
         for name in [entry["keyword"], *entry["mcp_tools"]]
     }
 
 
-def _producer_parameters(step, tool):
-    from src.tool_catalog import CATALOG_ENTRIES
-
-    parameters = step.setdefault("tool_parameters", {}).setdefault(tool, {})
-    entry = next((entry for entry in CATALOG_ENTRIES
-                  if tool == entry["keyword"] or tool in entry["mcp_tools"]), None)
-    return parameters.setdefault("parameters", {}) if entry and entry.get("dispatch") else parameters
-
-
-_COMPLETE_XCMS_TOOLS = _tools_with_backend({"XCMS-Centwave", "data_preprocessing_xcms"})
 _XCMS_ALIGNMENT_TOOLS = {
     "XCMS-Obiwarp",
     "XCMS-LOESS",
@@ -230,32 +134,11 @@ _XCMS_ALIGNMENT_TOOLS = {
     "peak_alignment_xcms_loess",
 }
 
-_MS2_REQUIRED_TOOLS = {
-    "spectral_annotation",
-    "library_match_jaccard",
-    "library_match_cosine",
-    "library_match_spectral_entropy",
-    "library_match_spec2vec",
-    "library_match_ms2deepscore",
-    "library_match_blink",
-    "library_match_msbert",
-    "molecular_networking_gnps",
-    "molecular_networking_fbmn",
-    "molecular_networking_ms2lda",
-    "cfm_id_annotation",
-    "sirius_annotation",
-    "deepmass_annotation",
-    "csu_ms2_annotation",
-    "metdna_annotation",
-    "e_sgmn_annotation",
-    "neims_annotation",
-}
-
-
 def _remove_redundant_xcms_alignment(
     steps: list[dict[str, Any]],
     original_numbers: dict[int, int],
 ) -> list[dict[str, Any]]:
+    complete_xcms_tools = _complete_xcms_tools()
     changes: list[dict[str, Any]] = []
     index = 1
     while index < len(steps):
@@ -264,9 +147,9 @@ def _remove_redundant_xcms_alignment(
         previous_tools = set(previous.get("tools") or [])
         current_tools = set(current.get("tools") or [])
         selected = previous.get("selected_output_tool")
-        previous_uses_xcms = bool(previous_tools & _COMPLETE_XCMS_TOOLS) and (
+        previous_uses_xcms = bool(previous_tools & complete_xcms_tools) and (
             previous.get("mode", "sequential") != "comparison"
-            or selected in _COMPLETE_XCMS_TOOLS
+            or selected in complete_xcms_tools
         )
         redundant = (
             previous_uses_xcms
@@ -287,55 +170,10 @@ def _remove_redundant_xcms_alignment(
             "type": "remove_step",
             "tool": ", ".join(str(tool) for tool in current.get("tools") or []),
             "original_step": original_numbers[id(current)],
-            "reason": "data_preprocessing_xcms_already_performs_retention_time_alignment",
+            "reason": "ms_preprocessing_xcms_already_performs_retention_time_alignment",
         })
         steps.pop(index)
     return changes
-
-
-def _inject_explicit_xcms_blank_pattern(
-    document: dict[str, Any],
-    steps: list[dict[str, Any]],
-    data_description: str = "",
-) -> list[dict[str, Any]]:
-    text_parts = [str(data_description or ""), str(document.get("goal") or "")]
-    text_parts.extend(str(step.get("description") or "") for step in steps)
-    match = re.search(
-        r"blank_pattern\s*=\s*['\"]([^'\"]+)['\"]",
-        "\n".join(text_parts),
-        flags=re.IGNORECASE,
-    )
-    reason = "explicit_blank_pattern_in_plan"
-    if match is None:
-        match = re.search(
-            r"(?:空白样本|blank samples?)\s*([A-Za-z][A-Za-z0-9]*-)",
-            "\n".join(text_parts),
-            flags=re.IGNORECASE,
-        )
-        reason = "blank_sample_prefix_in_plan"
-    if match is None:
-        return []
-
-    blank_pattern = match.group(1).strip()
-    if not blank_pattern:
-        return []
-    for step in steps:
-        tools = step.get("tools") or []
-        target = next((tool for tool in tools if tool in _COMPLETE_XCMS_TOOLS), None)
-        if target is None:
-            continue
-        parameters = _producer_parameters(step, target)
-        if parameters.get("blank_pattern"):
-            return []
-        parameters["blank_pattern"] = blank_pattern
-        return [{
-            "type": "set_parameter",
-            "tool": target,
-            "parameter": "blank_pattern",
-            "value": blank_pattern,
-            "reason": reason,
-        }]
-    return []
 
 
 def _infer_blank_pattern(data_path: str, metadata_path: str) -> tuple[str | None, str]:
@@ -385,64 +223,6 @@ def _infer_blank_pattern(data_path: str, metadata_path: str) -> tuple[str | None
         if len(prefixes) == 1:
             return re.escape(next(iter(prefixes))), "raw_filename_blank_prefix"
     return None, ""
-
-
-def _plan_requires_ms2(steps: list[dict[str, Any]]) -> bool:
-    from src.tool_catalog import CATALOG_ENTRIES
-    from src.type_planner import effective_entry
-    from plan.type_repair import step_params
-
-    for step in steps:
-        for tool in step.get("tools") or []:
-            if tool in _MS2_REQUIRED_TOOLS:
-                return True
-            entry = next((entry for entry in CATALOG_ENTRIES
-                          if tool == entry["keyword"] or tool in entry["mcp_tools"]), None)
-            if entry:
-                try:
-                    entry = effective_entry(entry, step_params(step, entry))
-                except ValueError:
-                    continue
-                if entry["primary_input"]["artifact_type"] in {"spectra_directory", "mgf_file", "differential_feature_directory"}:
-                    return True
-    return False
-
-
-def _inject_xcms_requirements(
-    document: dict[str, Any],
-    steps: list[dict[str, Any]],
-    *,
-    data_path: str,
-    metadata_path: str,
-) -> list[dict[str, Any]]:
-    changes: list[dict[str, Any]] = []
-    blank_pattern, blank_reason = _infer_blank_pattern(data_path, metadata_path)
-    requires_ms2 = _plan_requires_ms2(steps)
-    for step in steps:
-        target = next((tool for tool in step.get("tools") or [] if tool in _COMPLETE_XCMS_TOOLS), None)
-        if target is None:
-            continue
-        parameters = _producer_parameters(step, target)
-        if requires_ms2 and parameters.get("extract_ms2") is not True:
-            parameters["extract_ms2"] = True
-            changes.append({
-                "type": "set_parameter",
-                "tool": target,
-                "parameter": "extract_ms2",
-                "value": True,
-                "reason": "downstream_ms2_tool_requires_spectra",
-            })
-        if blank_pattern and not parameters.get("blank_pattern"):
-            parameters["blank_pattern"] = blank_pattern
-            changes.append({
-                "type": "set_parameter",
-                "tool": target,
-                "parameter": "blank_pattern",
-                "value": blank_pattern,
-                "reason": blank_reason,
-            })
-        break
-    return changes
 
 
 def _validate_metadata_coverage(data_path: str, metadata_path: str, *, input_type="feature_table",
@@ -563,7 +343,6 @@ def _validate_metadata_coverage(data_path: str, metadata_path: str, *, input_typ
     }
 
 
-_GROUP_COLUMNS = {"group", "class", "sample_group", "sampletype", "sample_type", "组别", "分组"}
 _EFFECT_SIZE_FIGURE_TOKENS = ("volcano", "火山")
 
 
@@ -634,74 +413,6 @@ def _prune_inapplicable_visualizations(
     }]
 
 
-def _has_differential_step(steps: list[dict[str, Any]]) -> bool:    return any(
-        "extract_differential_features" in {str(tool) for tool in step.get("tools") or []}
-        or step.get("stage") == "differential_feature_extraction"
-        for step in steps
-    )
-
-
-def _inject_differential_extraction(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    from src.tool_catalog import CATALOG_ENTRIES
-
-    active_modules = {name for entry in CATALOG_ENTRIES if entry.get("module")
-                      for name in [entry["keyword"], *entry["mcp_tools"]]}
-    if any(active_modules.intersection(step.get("tools") or []) for step in steps):
-        return []
-    if not _plan_requires_ms2(steps) or _has_differential_step(steps):
-        return []
-    stats_index = next(
-        (index for index, step in enumerate(steps) if step.get("stage") == "statistical_analysis"),
-        None,
-    )
-    if stats_index is None:
-        return []
-    xcms_output = next(
-        (step.get("output_filename") for step in steps[:stats_index]
-         if set(str(tool) for tool in step.get("tools") or []) & _COMPLETE_XCMS_TOOLS),
-        None,
-    )
-    stats_output = steps[stats_index].get("output_filename")
-    if not xcms_output or not stats_output:
-        return []
-    inserted = {
-        "step_number": 0,
-        "stage": "differential_feature_extraction",
-        "description": "Extract differential features and their MS/MS spectra",
-        "tools": ["extract_differential_features"],
-        "input_filename": [copy.deepcopy(stats_output), copy.deepcopy(xcms_output)],
-        "output_filename": "auto_differential_features",
-        "expected_output": "differential_feature_table.csv and differential_spectra.mgf",
-        "mode": "sequential",
-        "tool_parameters": {},
-        "quality_check": "differential feature table and MS/MS spectra are non-empty",
-        "input_contract": {"artifact_type": "differential_feature_table_csv", "required_fields": []},
-        "output_contract": {"artifact_type": "differential_feature_directory", "required_fields": []},
-        "evidence_refs": [],
-        "assumptions": ["Inserted because a downstream MS2 tool requires differential spectra."],
-    }
-    steps.insert(stats_index + 1, inserted)
-    sources = {stats_output, xcms_output}
-    for downstream in steps[stats_index + 2:]:
-        if _MS2_REQUIRED_TOOLS.intersection(str(tool) for tool in downstream.get("tools") or []):
-            current = downstream.get("input_filename")
-            if isinstance(current, list):
-                # 多输入工具（如 FBMN 的 input_mgf + input_feature_table）只替换 MGF 那一路，
-                # 保留其它输入，避免把两输入压成一个导致"缺少必需输入参数"。
-                downstream["input_filename"] = [
-                    "auto_differential_features" if name in sources else name
-                    for name in current
-                ]
-            elif current in sources:
-                downstream["input_filename"] = "auto_differential_features"
-    return [{
-        "type": "insert_step",
-        "tool": "extract_differential_features",
-        "before_original_step": int(stats_index + 2),
-        "reason": "downstream_ms2_tool_requires_differential_spectra",
-    }]
-
-
 _EXECUTION_QUALITY_CHECKS = {
     "data_conversion": "converted files exist and are non-empty",
     "feature_detection": "feature_table.csv exists and has at least 1 row",
@@ -737,8 +448,8 @@ def _separate_scientific_quality_checks(steps: list[dict[str, Any]]) -> list[dic
         stage_kind = stage.split(":", 1)[0].strip()
         execution_check = _EXECUTION_QUALITY_CHECKS.get(stage_kind)
         tools = step.get("tools") or []
-        selected = step.get("selected_output_tool") or (tools[-1] if tools else "")
-        entry = find_entry(stage_kind, str(selected))
+        selected = step.get("selected_output_tool") or (tools[0] if len(tools) == 1 else "")
+        entry = find_entry(stage_kind, str(selected)) if selected else None
         parameters = step_params(step, entry) if entry else {}
         matrix_producer = bool(entry and "preprocess_feature_matrix" in entry.get("mcp_tools", []))
         diagnostic_check = next((_DIAGNOSTIC_EXECUTION_CHECKS[name]
@@ -803,7 +514,7 @@ def _resolve_table_from_values(values) -> Path | None:
         if not path.is_dir():
             continue
         try:
-            from src.tools._artifact_resolve import resolve_feature_table_csv
+            from src.tools.shared.artifact_resolve import resolve_feature_table_csv
 
             return Path(resolve_feature_table_csv(str(path)))
         except (FileNotFoundError, ValueError, ImportError):
@@ -896,173 +607,3 @@ def _statistics_input_finiteness(
         matrix_schema=parameters.get("matrix_schema"),
         metadata_path=parameters.get("metadata_path") or parameters.get("metadata_csv"),
     )
-
-
-def _renumber_steps(document: dict[str, Any], original_numbers: dict[int, int]) -> None:
-    if any(step.get("phase") for step in document["steps"]):
-        # Stable logical artifact names must survive downstream revisions.
-        numbers = [step.get("step_number") for step in document["steps"]]
-        if len(numbers) != len(set(numbers)) or any(not isinstance(n, int) or n <= 0 for n in numbers):
-            raise ValueError("staged plans require unique positive step numbers")
-        return
-    number_map: dict[int, int] = {}
-    for new_number, step in enumerate(document["steps"], start=1):
-        object_id = id(step)
-        if object_id in original_numbers:
-            number_map[original_numbers[object_id]] = new_number
-        step["step_number"] = new_number
-    for spec in [*(document.get("plot_specs") or []), *(document.get("visualizations") or []),
-                 *(document.get("figure_requirements") or [])]:
-        if not isinstance(spec, dict):
-            continue
-        source_step = spec.get("source_step")
-        if isinstance(source_step, int) and source_step in number_map:
-            spec["source_step"] = number_map[source_step]
-
-
-def _prepare_qc_correction(steps, metadata_path, data_path=""):
-    """Bind actual QC metadata without mechanically inserting imputation.
-
-    QC-SVR requires finite intensities, but silently appending a kNN step (or filling
-    zeros) changes the research design. We therefore only *verify* the correction input
-    when it is already materialized; missing/non-finite input is handed back to the
-    Agent as an explicit error, and not-yet-generated input defers the boundary check
-    to execution.
-    """
-    changes = []
-    for correction in list(steps):
-        tools = correction.get("tools") or []
-        names = [t for t in tools if t in {"MetNormalizer", "batch_effect_correction_metnormalizer"}]
-        if not names:
-            continue
-        if metadata_path:
-            import pandas as pd
-
-            from src.tools.step7_batch_effect_correction import _QC_COL_ALIASES, _QC_TRUE_VALUES
-
-            meta = pd.read_csv(metadata_path)
-            parameters = correction.setdefault("tool_parameters", {})
-            for tool in names:
-                params = parameters.setdefault(tool, {})
-                requested = params.get("qc_column")
-                column = requested if requested in meta.columns else next(
-                    (c for c in _QC_COL_ALIASES if c in meta.columns), None
-                )
-                if column is None:
-                    raise ValueError("MetNormalizer requires QC metadata: add is_qc or SampleType for every QC sample")
-                count = meta[column].astype(str).str.strip().str.lower().isin(_QC_TRUE_VALUES).sum()
-                if count < 3:
-                    raise ValueError(f"MetNormalizer requires at least 3 QC samples; metadata identifies {count}")
-                params["qc_column"] = column
-                if requested != column:
-                    changes.append({"type": "bind_metadata_column", "tool": tool, "parameter": "qc_column",
-                                    "value": column, "reason": "validated_actual_metadata_column"})
-        prior = _prior_outputs(steps, steps.index(correction))
-        candidates = _step_input_candidates(correction, data_path, prior)
-        status, detail = _matrix_finiteness(_resolve_table_from_values(candidates))
-        if status in {"missing", "nonfinite"}:
-            kind = "缺失值" if status == "missing" else "非有限值"
-            raise ValueError(
-                f"MetNormalizer 输入矩阵存在{kind}（{detail}）；QC-SVR 需要有限强度。"
-                "缺失值处理必须由 Agent 明确选择（例如显式加入缺失值填补步骤），"
-                "preflight 不会自动插入 kNN，也不会静默填 0。"
-            )
-        if status == "unknown":
-            changes.append({
-                "type": "defer_boundary_check",
-                "tool": names[0],
-                "check": "correction_input_finiteness",
-                "reason": "correction_input_not_materialized_at_preflight",
-                "on_failure": "return_to_agent_no_implicit_zero_fill",
-            })
-        elif status == "finite":
-            changes.append({
-                "type": "verified_finite_input",
-                "tool": names[0],
-                "check": "correction_input_finiteness",
-                "reason": "finite_matrix_used_directly_without_auto_imputation",
-            })
-    return changes
-
-
-def _record_execution_transformations(execution: dict[str, Any], changes: list[dict[str, Any]]) -> None:
-    """Persist preflight changes in the adapted plan without changing their execution semantics."""
-    trace = execution.setdefault("method_trace", {})
-    existing = trace.get("execution_transformations")
-    transformations = list(existing) if isinstance(existing, list) else []
-    for change in changes:
-        if not isinstance(change, dict):
-            continue
-        change_type = str(change.get("type") or "execution_adjustment")
-        tool = str(change.get("tool") or "")
-        parameter = str(change.get("parameter") or "")
-        value = change.get("value")
-        summary_parts = [change_type]
-        if tool:
-            summary_parts.append(tool)
-        if parameter:
-            rendered_value = f"={value}" if value is not None else ""
-            summary_parts.append(f"{parameter}{rendered_value}")
-        transformations.append({
-            "kind": "execution_adjustment",
-            "summary": ": ".join(summary_parts),
-            "reason": str(change.get("reason") or ""),
-        })
-    trace["execution_transformations"] = transformations
-
-
-def prepare_execution_plan(
-    document: dict[str, Any],
-    *,
-    catalog_path: str | Path | None = None,
-    data_path: str = "",
-    metadata_path: str = "",
-    data_description: str = "",
-    data_profile: dict | None = None,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Return a validated execution copy and an explicit transformation log."""
-    if not isinstance(document, dict):
-        raise ValueError("plan must be an object")
-    execution = copy.deepcopy(document)
-    steps = execution.get("steps")
-    if not isinstance(steps, list) or not steps:
-        raise ValueError("plan has no executable steps")
-
-    catalog = _load_catalog(catalog_path)
-    from plan.type_repair import enable_required_conditional_outputs
-
-    conditional_changes = enable_required_conditional_outputs(steps)
-    _validate_steps(steps, catalog)
-    # Metadata role contracts are useful diagnostics, but missing or evolving
-    # columns must be observable by B at the actual tool boundary so it can
-    # inspect data and repair the request. Preserve the issue in the
-    # transformation log instead of aborting plan preparation.
-    deferred_preflight_issues: list[dict[str, Any]] = []
-    try:
-        _validate_preprocessing_roles(steps, catalog, metadata_path)
-    except (OSError, TypeError, ValueError) as exc:
-        deferred_preflight_issues.append({
-            "type": "defer_boundary_check",
-            "check": "metadata_role_contract",
-            "reason": str(exc),
-            "on_failure": "return_to_agent_for_data_inspection",
-        })
-
-    # The preparation boundary now performs only lossless interface work. A
-    # route may contain several tools, unknown or temporarily unsupported
-    # tools, incomplete parameters, and inputs produced by a previous step.
-    # B observes the live signature/data at execution time and can retry or
-    # switch tools. Helpers remain available for direct compatibility callers.
-    changes = [*deferred_preflight_issues, *conditional_changes]
-    for step in steps:
-        tools = step.get("tools") or []
-        if not isinstance(tools, list):
-            step["tools"] = [tools]
-        step.setdefault("tool_parameters", {})
-        step.setdefault("execution", {})
-        step["execution"].setdefault("status", "pending")
-    execution.setdefault("preflight", {})["mode"] = "compatibility_only"
-    if changes:
-        execution["preflight"]["deferred_boundary_checks"] = changes
-    _record_execution_transformations(execution, changes)
-    return execution, changes

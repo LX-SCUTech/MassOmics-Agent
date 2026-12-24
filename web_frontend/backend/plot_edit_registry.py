@@ -1,4 +1,4 @@
-"""可 Agent 改图的类型注册与目标解析。"""
+"""网页改图指令、目标图片和版本选择。图型与数据源由共享注册表提供。"""
 from __future__ import annotations
 
 import re
@@ -6,589 +6,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent_c.plotting.gallery import REGISTRY as _display_registry
+from agent_c.plotting.plot_edit_registry import (
+    PLOT_ALIASES, PLOT_STEM_ALIASES,
+    WEB_PLOT_SPECS as PLOT_SPECS, WEB_REGISTRY as _registry, PlotSpec,
+    _NETWORK_DATA_ALIASES, plot_data_files_ready, plot_spec_data_ready,
+    resolve_plot_data_file,
+)
 from web_frontend.backend.session_storage import EDITED_PLOTS_SUBDIR
+from web_frontend.backend.plot_versioning import find_effective_plot_rel
+from agent_c.plotting.literature_evidence import looks_like_literature_plot_restyle
 
-IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
-
-
-@dataclass(frozen=True)
-class PlotSpec:
-    plot_type: str
-    stem_prefix: str
-    default_title: str
-    data_files: tuple[str, ...]
-    color_keys_hint: str
-    # "all"：每个 data_files 都要命中；"any"：命中其中一个即可（论文图两个丰度表互为备选）
-    data_mode: str = "all"
-
-
-PLOT_SPECS: tuple[PlotSpec, ...] = (
-    PlotSpec("pca", "pca_plot", "PCA", ("pca_scores.csv",), "分组名（metadata Group）"),
-    PlotSpec("plsda", "plsda_plot", "PLS-DA", ("plsda_scores.csv",), "分组名（metadata Group）"),
-    PlotSpec(
-        "volcano",
-        "volcano_plot",
-        "Volcano Plot",
-        ("volcano_results.csv",),
-        "significant / nonsignificant",
-    ),
-    PlotSpec(
-        "vip_bar",
-        "vip_scores",
-        "VIP Scores",
-        ("vip_scores.csv",),
-        "bar 主色 bar_color",
-    ),
-    PlotSpec(
-        "heatmap_vip",
-        "heatmap_top_vip",
-        "Top VIP Heatmap",
-        ("heatmap_top_vip_matrix.csv",),
-        "热图色标",
-    ),
-    PlotSpec(
-        "family_size",
-        "family_size_distribution",
-        "Molecular Family Size Distribution",
-        ("network_nodes.csv",),
-        "bar 类别名（分子家族名）",
-    ),
-    PlotSpec(
-        "degree_hist",
-        "degree_distribution",
-        "Node Degree Distribution",
-        ("network_nodes.csv",),
-        "直方图主色 histogram_color",
-    ),
-    PlotSpec(
-        "cosine_hist",
-        "cosine_distribution",
-        "Cosine Similarity Distribution",
-        ("network_edges.csv",),
-        "直方图主色 histogram_color",
-    ),
-    PlotSpec(
-        "network_topology",
-        "network_topology",
-        "Molecular Network Topology",
-        ("network_layout.csv",),
-        "分子家族调色板",
-    ),
-    PlotSpec(
-        "precursor_mass_diff",
-        "precursor_mass_diff",
-        "Precursor Mass Difference",
-        ("network_nodes.csv", "network_edges.csv"),
-        "histogram_color",
-    ),
-    PlotSpec(
-        "pearson_hist",
-        "pearson_distribution",
-        "Pearson Correlation Distribution",
-        ("network_edges.csv",),
-        "histogram_color / scatter",
-    ),
-    PlotSpec(
-        "mass2motif_overview",
-        "mass2motif_overview",
-        "Mass2Motif Overview",
-        ("mass2motifs.csv",),
-        "bar 主色 / n_top_spectra 色标",
-    ),
-    PlotSpec(
-        "mass2motif_fragments",
-        "mass2motif_fragments",
-        "Mass2Motif Top Fragments",
-        ("mass2motifs.csv",),
-        "fragment_color / loss_color",
-    ),
-    PlotSpec(
-        "motif_spectrum_heatmap",
-        "motif_spectrum_heatmap",
-        "Spectrum–Mass2Motif Association",
-        ("spectra_motif_scores.csv",),
-        "热图色标",
-    ),
-    PlotSpec(
-        "chemical_class_distribution",
-        "chemical_class_distribution",
-        "Chemical Class Distribution",
-        ("chemical_class_distribution.csv",),
-        "化学类别调色板",
-    ),
-    PlotSpec(
-        "family_chemical_consensus",
-        "family_chemical_consensus",
-        "Family Chemical Consensus",
-        ("chemical_class_distribution.csv",),
-        "化学类别调色板",
-    ),
-    PlotSpec(
-        "annotation_propagation",
-        "annotation_propagation_summary",
-        "Annotation Propagation Summary",
-        ("enhanced_nodes.csv",),
-        "direct / propagated",
-    ),
-    PlotSpec(
-        "kegg_bubble",
-        "kegg_compound_bubble",
-        "KEGG Compound Pathway Enrichment",
-        ("kegg_compound_enrich.csv",),
-        "点大小 Count / 颜色 -log10(FDR)",
-    ),
-    PlotSpec(
-        "kegg_dotplot",
-        "kegg_compound_dotplot",
-        "KEGG Compound Enrichment Dotplot",
-        ("kegg_compound_enrich.csv",),
-        "点大小 / 颜色",
-    ),
-    PlotSpec(
-        "kegg_barplot",
-        "kegg_compound_barplot",
-        "KEGG Compound Enrichment Barplot",
-        ("kegg_compound_enrich.csv",),
-        "bar_color",
-    ),
-    PlotSpec(
-        "fbmn_group_intensity",
-        "fbmn_group_intensity",
-        "FBMN Group Intensity Comparison",
-        ("fbmn_group_intensity.csv",),
-        "分组调色板",
-    ),
-    PlotSpec(
-        "mass2motif_network",
-        "mass2motif_network",
-        "Mass2Motif–Spectrum Network",
-        ("mass2motif_network_nodes.csv", "mass2motif_network_edges.csv"),
-        "motif / spectrum",
-    ),
-    PlotSpec(
-        "feature_group_plot",
-        "feature_group_plot",
-        "Features by group",
-        ("differential_metabolites_abundance.csv", "heatmap_top_vip_matrix.csv"),
-        "组别颜色与 PCA 一致",
-        "any",
-    ),
-    PlotSpec(
-        "ordered_group_trend",
-        "ordered_group_trend",
-        "Ordered group trend",
-        ("differential_metabolites_abundance.csv", "heatmap_top_vip_matrix.csv"),
-        "有序组别",
-        "any",
-    ),
-    PlotSpec(
-        "class_subset_bar",
-        "class_subset_bar",
-        "Chemical class subset",
-        ("chemical_class_distribution.csv",),
-        "化学类别",
-    ),
-    # —— 都匀毛尖论文 (Food Chem X 2026) 复现图型 ——
-    PlotSpec(
-        "constituent_bar",
-        "fig01_constituents",
-        "TPC / TFC / TFAA",
-        ("tea_constituents.csv",),
-        "grade 分组柱色",
-    ),
-    PlotSpec(
-        "relative_abundance_heatmap",
-        "fig_diff_abundance",
-        "Relative Abundance Heatmap",
-        ("differential_metabolites_abundance.csv", "volatile_differential_abundance.csv"),
-        "热图色标",
-        "any",
-    ),
-    PlotSpec(
-        "hca_heatmap",
-        "fig05b_hca",
-        "Hierarchical Cluster Heatmap",
-        ("hca_matrix.csv",),
-        "样本聚类热图",
-    ),
-    PlotSpec(
-        "correlation_heatmap",
-        "fig08_correlation",
-        "Pearson Correlation Heatmap",
-        ("correlation_matrix.csv",),
-        "相关矩阵 RdBu",
-    ),
-    PlotSpec(
-        "bioactivity_bar",
-        "fig06_bioactivity",
-        "Bioactivity Assays",
-        ("bioactivity_assays.csv",),
-        "assay 分组柱色",
-    ),
-    PlotSpec(
-        "sensory_scores",
-        "fig07_sensory",
-        "Sensory Evaluation Scores",
-        ("sensory_scores.csv",),
-        "attribute 分组",
-    ),
-    PlotSpec(
-        "plsda_permutation",
-        "fig05d_permutation",
-        "PLS-DA Permutation Test",
-        ("plsda_permutation.csv",),
-        "R2/Q2 scatter",
-    ),
-    PlotSpec(
-        "paper_fig2_composite",
-        "fig02_volatile_composite",
-        "Volatile profiling (PCA / PLS-DA / network)",
-        (
-            "volatile_pca_scores.csv",
-            "volatile_plsda_scores.csv",
-            "volatile_network_nodes.csv",
-            "pca_scores.csv",
-        ),
-        "grade 分组色",
-        "any",
-    ),
-    PlotSpec(
-        "paper_fig5_composite",
-        "fig05_nonvolatile_composite",
-        "Non-volatile metabolomics (PCA / HCA / PLS-DA / permutation / heatmap)",
-        (
-            "pca_scores.csv",
-            "hca_matrix.csv",
-            "plsda_scores.csv",
-            "plsda_permutation.csv",
-            "differential_metabolites_abundance.csv",
-        ),
-        "grade 分组色",
-        "any",
-    ),
-    # —— Agent B step8 变体图（metaX / SIMCA-ropls）：C 侧此前只能通用改标题 ——
-    PlotSpec(
-        "splot",
-        "statistical_analysis_simca_splot",
-        "OPLS-DA S-plot",
-        ("statistical_analysis_simca_result.csv",),
-        "significant / nonsignificant",
-    ),
-    PlotSpec(
-        "opls_outlier",
-        "statistical_analysis_simca_outlier_plot",
-        "Observation Diagnostics (SD/OD)",
-        ("statistical_analysis_simca_outlier_distances.csv",),
-        "outlier / normal",
-    ),
-    PlotSpec(
-        "roc_auc_hist",
-        "statistical_analysis_metax_roc_plot",
-        "Univariate ROC AUC Distribution",
-        ("statistical_analysis_metax_roc.csv",),
-        "histogram_color / threshold_color",
-    ),
-    PlotSpec(
-        "significance_venn",
-        "statistical_analysis_metax_significance_venn",
-        "Significance Set Intersections",
-        ("statistical_analysis_metax_significance_sets.csv",),
-        "集合名（t.test / wilcox.test / VIP）",
-    ),
-    PlotSpec(
-        "log2fc_hist",
-        "statistical_analysis_metax_log2fc_hist",
-        "log2(Ratio) Distribution",
-        ("statistical_analysis_metax_quant_table.csv",),
-        "histogram_color / threshold_color",
-    ),
-)
-
-# Agent B 的同型异名产物（metaX/SIMCA/MetaboAnalyst/sklearn 变体、Act 流水线短名）。
-# 这些 PNG 与已注册图型同型，仅前缀不同，直接复用同一 plot_type 与渲染器。
-PLOT_STEM_ALIASES: dict[str, str] = {
-    "statistical_analysis_metax_pca_plot": "pca",
-    "statistical_analysis_metax_volcano_plot": "volcano",
-    "statistical_analysis_sklearn_volcano_plot": "volcano",
-    "statistical_analysis_metaboanalyst_volcano_plot": "volcano",
-    "statistical_analysis_simca_vip_plot": "vip_bar",
-    "statistical_analysis_simca_permutation_plot": "plsda_permutation",
-}
-
-# 最长前缀优先匹配
-_PLOT_SPECS_SORTED = tuple(sorted(PLOT_SPECS, key=lambda s: len(s.stem_prefix), reverse=True))
-_PLOT_STEM_ALIASES_SORTED = tuple(
-    sorted(PLOT_STEM_ALIASES.items(), key=lambda item: len(item[0]), reverse=True)
-)
-
-PLOT_ALIASES: dict[str, str] = {
-    "pca": "pca_plot",
-    "主成分": "pca_plot",
-    "plsda": "plsda_plot",
-    "pls-da": "plsda_plot",
-    "火山": "volcano_plot",
-    "volcano": "volcano_plot",
-    "vip": "vip_scores",
-    "vip得分": "vip_scores",
-    "vip分数": "vip_scores",
-    "vip热图": "heatmap_top_vip",
-    "heatmap": "heatmap_top_vip",
-    "热图": "heatmap_top_vip",
-    "家族大小": "family_size_distribution",
-    "family size": "family_size_distribution",
-    "分子家族": "family_size_distribution",
-    "度数分布": "degree_distribution",
-    "degree": "degree_distribution",
-    "余弦": "cosine_distribution",
-    "cosine": "cosine_distribution",
-    "相似度分布": "cosine_distribution",
-    "余弦分布": "cosine_distribution",
-    "gnps余弦": "cosine_distribution",
-    "gnps 余弦": "cosine_distribution",
-    "网络拓扑": "network_topology",
-    "topology": "network_topology",
-    "network topology": "network_topology",
-    "pearson": "pearson_distribution",
-    "皮尔逊": "pearson_distribution",
-    "precursor": "precursor_mass_diff",
-    "质量差": "precursor_mass_diff",
-    "fbmn": "fbmn_group_intensity",
-    "组强度": "fbmn_group_intensity",
-    "mass2motif": "mass2motif_overview",
-    "motif overview": "mass2motif_overview",
-    "motif fragments": "mass2motif_fragments",
-    "碎片": "mass2motif_fragments",
-    "motif heatmap": "motif_spectrum_heatmap",
-    "motif network": "mass2motif_network",
-    "化学类别": "chemical_class_distribution",
-    "chemical class": "chemical_class_distribution",
-    "化学共识": "family_chemical_consensus",
-    "注释传播": "annotation_propagation_summary",
-    "annotation": "annotation_propagation_summary",
-    "kegg": "kegg_compound_bubble",
-    "气泡图": "kegg_compound_bubble",
-    "kegg dot": "kegg_compound_dotplot",
-    "kegg bar": "kegg_compound_barplot",
-    "富集气泡": "kegg_compound_bubble",
-    "富集柱状": "kegg_compound_barplot",
-    # 都匀毛尖论文 Fig 1–8
-    "tpc": "fig01_constituents",
-    "tfaa": "fig01_constituents",
-    "成分柱图": "fig01_constituents",
-    "constituent": "fig01_constituents",
-    "相对丰度": "fig_diff_abundance",
-    "relative abundance": "fig_diff_abundance",
-    "hca": "fig05b_hca",
-    "层次聚类": "fig05b_hca",
-    "correlation heatmap": "fig08_correlation",
-    "相关热图": "fig08_correlation",
-    "pearson correlation": "fig08_correlation",
-    "bioactivity": "fig06_bioactivity",
-    "抗氧化": "fig06_bioactivity",
-    "感官": "fig07_sensory",
-    "sensory": "fig07_sensory",
-    "permutation": "fig05d_permutation",
-    "置换检验": "fig05d_permutation",
-    "fig 2 composite": "fig02_volatile_composite",
-    "fig 5 composite": "fig05_nonvolatile_composite",
-    # Agent B step8 变体
-    "s-plot": "statistical_analysis_simca_splot",
-    "splot": "statistical_analysis_simca_splot",
-    "s 图": "statistical_analysis_simca_splot",
-    "opls": "statistical_analysis_simca_splot",
-    "离群": "statistical_analysis_simca_outlier_plot",
-    "outlier": "statistical_analysis_simca_outlier_plot",
-    "roc": "statistical_analysis_metax_roc_plot",
-    "auc": "statistical_analysis_metax_roc_plot",
-    "venn": "statistical_analysis_metax_significance_venn",
-    "韦恩": "statistical_analysis_metax_significance_venn",
-    "维恩": "statistical_analysis_metax_significance_venn",
-    "log2fc分布": "statistical_analysis_metax_log2fc_hist",
-    "倍数变化分布": "statistical_analysis_metax_log2fc_hist",
-}
-
-# 已全部纳入语义 SVG；保留空集合便于兼容旧判断
-UNSUPPORTED_EDIT_STEMS = frozenset()
-
-# FBMN / MolNetEnhancer / KEGG / Agent B step8 变体的数据文件别名。
-# 同一逻辑数据在不同工具下文件名不同，按候选顺序取第一个存在的。
-_NETWORK_DATA_ALIASES: dict[str, tuple[str, ...]] = {
-    "pca_scores.csv": ("pca_scores.csv", "statistical_analysis_metax_pca_scores.csv"),
-    "volcano_results.csv": (
-        "volcano_results.csv",
-        "statistical_analysis_metax_result.csv",
-        "statistical_analysis_sklearn_result.csv",
-        "statistical_analysis_metaboanalyst_result.csv",
-        "statistical_analysis_simca_result.csv",
-    ),
-    "vip_scores.csv": (
-        "vip_scores.csv",
-        "statistical_analysis_metaboanalyst_vip.csv",
-        "statistical_analysis_simca_result.csv",
-    ),
-    "plsda_permutation.csv": (
-        "plsda_permutation.csv",
-        "statistical_analysis_simca_permutation.csv",
-    ),
-    "network_nodes.csv": ("network_nodes.csv", "fbmn_nodes.csv", "enhanced_nodes.csv"),
-    "network_edges.csv": ("network_edges.csv", "fbmn_edges.csv"),
-    "chemical_class_distribution.csv": (
-        "chemical_class_distribution.csv",
-        "enhanced_nodes.csv",
-    ),
-    "enhanced_nodes.csv": ("enhanced_nodes.csv",),
-    "kegg_compound_enrich.csv": ("kegg_compound_enrich.csv",),
-    "mass2motifs.csv": ("mass2motifs.csv",),
-    "spectra_motif_scores.csv": ("spectra_motif_scores.csv",),
-    # 下面三类 Agent B 只写上游表，坐标/聚合表由 semantic_plot_renderer 现算
-    "network_layout.csv": (
-        "network_layout.csv",
-        "network_nodes.csv",
-        "fbmn_nodes.csv",
-        "enhanced_nodes.csv",
-    ),
-    "fbmn_group_intensity.csv": (
-        "fbmn_group_intensity.csv",
-        "fbmn_nodes.csv",
-        "network_nodes.csv",
-    ),
-    "mass2motif_network_nodes.csv": (
-        "mass2motif_network_nodes.csv",
-        "spectra_motif_scores.csv",
-    ),
-    "mass2motif_network_edges.csv": (
-        "mass2motif_network_edges.csv",
-        "spectra_motif_scores.csv",
-    ),
-    "heatmap_top_vip_matrix.csv": ("heatmap_top_vip_matrix.csv",),
-    "differential_metabolites_abundance.csv": (
-        "differential_metabolites_abundance.csv",
-        "volatile_differential_abundance.csv",
-    ),
-    "volatile_differential_abundance.csv": (
-        "volatile_differential_abundance.csv",
-        "differential_metabolites_abundance.csv",
-    ),
-}
-
-
-def resolve_plot_data_file(data_dir: Path, filename: str) -> Path | None:
-    """在 data_dir 中解析语义数据文件（含 FBMN 别名）。"""
-    root = Path(data_dir)
-    for candidate in _NETWORK_DATA_ALIASES.get(filename, (filename,)):
-        path = root / candidate
-        if path.is_file():
-            return path
-    return None
-
-
-def plot_data_files_ready(
-    data_dir: Path,
-    data_files: tuple[str, ...],
-    mode: str = "all",
-) -> bool:
-    if not data_files:
-        return False
-    hits = [resolve_plot_data_file(data_dir, name) is not None for name in data_files]
-    if mode == "any":
-        return any(hits)
-    return all(hits)
-
-
-def plot_spec_data_ready(data_dir: Path, spec: PlotSpec) -> bool:
-    return plot_data_files_ready(data_dir, spec.data_files, spec.data_mode)
-
-
-def find_ready_data_dir(output_root: Path, spec: PlotSpec) -> Path | None:
-    """图文件和 CSV 不在同一目录时，在会话结果里找一份可用数据。"""
-    root = Path(output_root)
-    if not root.is_dir():
-        return None
-    skip = {"edited_plots", "merged_figures", "_abc_handoff", "__pycache__"}
-    found: list[Path] = []
-    if plot_spec_data_ready(root, spec):
-        found.append(root)
-    for path in root.rglob("*"):
-        if not path.is_dir() or set(path.parts) & skip:
-            continue
-        if plot_spec_data_ready(path, spec):
-            found.append(path)
-    if not found:
-        return None
-
-    def rank(path: Path) -> tuple[int, int]:
-        text = path.as_posix()
-        if "_b_contract" in text:
-            priority = 0
-        elif text.endswith("结果") or "/结果/" in text:
-            priority = 1
-        else:
-            priority = 2
-        return priority, len(text)
-
-    found.sort(key=rank)
-    return found[0]
-
-
-# 仍走通用 Agent 改图（暂无稳定语义数据或布局过复杂）
-GENERIC_AGENT_PLOT_STEMS = frozenset()
-
-
-_FIGURE_FILE_PREFIX = re.compile(r"^figure_\d+__", re.IGNORECASE)
-
-
-def plot_stem_candidates(stem: str) -> list[str]:
-    """Figure_2__pca_plot 与 pca_plot 都要能对上同一类图。"""
-    text = str(stem or "").strip()
-    if not text:
-        return []
-    found = [text]
-    stripped = _FIGURE_FILE_PREFIX.sub("", text)
-    if stripped and stripped not in found:
-        found.append(stripped)
-    if "__" in text:
-        tail = text.split("__")[-1]
-        if tail and tail not in found:
-            found.append(tail)
-    return found
-
-
-def plot_type_from_stem(stem: str) -> str | None:
-    for candidate in plot_stem_candidates(stem):
-        for spec in _PLOT_SPECS_SORTED:
-            if candidate == spec.stem_prefix or candidate.startswith(f"{spec.stem_prefix}_"):
-                return spec.plot_type
-        for prefix, plot_type in _PLOT_STEM_ALIASES_SORTED:
-            if candidate == prefix or candidate.startswith(f"{prefix}_"):
-                return plot_type
-    return None
-
-
-def stem_prefix_for_plot_type(plot_type: str) -> str | None:
-    for spec in PLOT_SPECS:
-        if spec.plot_type == plot_type:
-            return spec.stem_prefix
-    return None
-
-
-def get_plot_spec(plot_type: str) -> PlotSpec | None:
-    for spec in PLOT_SPECS:
-        if spec.plot_type == plot_type:
-            return spec
-    return None
-
-
-def agent_editable_stems() -> frozenset[str]:
-    return frozenset(spec.stem_prefix for spec in PLOT_SPECS) | frozenset(PLOT_STEM_ALIASES)
-
-
-def is_agent_plot_editable_stem(stem: str) -> bool:
-    """是否具备语义重绘能力（有 PlotSpec）。通用 PNG 改图不依赖此判断。"""
-    if UNSUPPORTED_EDIT_STEMS and (
-        stem in UNSUPPORTED_EDIT_STEMS or stem.startswith(tuple(UNSUPPORTED_EDIT_STEMS))
-    ):
-        return False
-    return plot_type_from_stem(stem) is not None
+get_plot_spec = _registry.get_plot_spec
+plot_type_from_stem = _registry.plot_type_from_stem
+plot_type_from_source = _display_registry.plot_type_from_source
 
 
 def _png_stem(name: str) -> str:
@@ -601,8 +32,6 @@ def _resolve_edited_plots_match(output_root: Path, basename: str) -> str | None:
     用户常传 ``cosine_distribution_edited.png``：该文件只在 edited_plots，
     若此处缺失会误落到分析原图，连续改图会丢掉上一版标题等配置。
     """
-    from web_frontend.backend.plot_versioning import find_effective_plot_rel
-    from web_frontend.backend.session_storage import MERGED_FIGURES_SUBDIR, edited_plots_dir
 
     name = Path(str(basename or "").strip()).name
     if not name or not name.lower().endswith(".png"):
@@ -615,30 +44,12 @@ def _resolve_edited_plots_match(output_root: Path, basename: str) -> str | None:
         return str(effective)
 
     # 2) edited_plots 精确文件名
-    edit_dir = edited_plots_dir(output_root)
+    edit_dir = output_root / EDITED_PLOTS_SUBDIR
     exact = edit_dir / name
     if exact.is_file():
         return exact.relative_to(output_root).as_posix()
 
-    # 3) 全树同名（跳过 merged），优先 edited_plots、较新 mtime
-    matches: list[Path] = []
-    for png in output_root.rglob(name):
-        if png.suffix.lower() != ".png":
-            continue
-        parts = png.relative_to(output_root).parts
-        if parts and parts[0] == MERGED_FIGURES_SUBDIR:
-            continue
-        matches.append(png)
-    if not matches:
-        return None
-
-    def _rank(path: Path) -> tuple[int, float]:
-        parts = path.relative_to(output_root).parts
-        in_edited = 1 if parts and parts[0] == EDITED_PLOTS_SUBDIR else 0
-        return (in_edited, path.stat().st_mtime)
-
-    matches.sort(key=_rank, reverse=True)
-    return matches[0].relative_to(output_root).as_posix()
+    return None
 
 
 def resolve_plot_source_rel(
@@ -653,62 +64,39 @@ def resolve_plot_source_rel(
     ``molecular_network_results/cosine_distribution.png``。
     若存在 edited_plots 中的 intent/edited 版，优先返回当前生效版本。
     """
-    plots = list_editable_plots(output_root)
     rel = str(source_rel or "").strip().lstrip("/")
     if rel:
         candidate = (output_root / rel).resolve()
-        try:
-            candidate.relative_to(output_root.resolve())
-            if candidate.is_file() and candidate.suffix.lower() == ".png":
-                # 明确路径也升到同底图当前生效版，保证连续改图继承上一版 config
-                from web_frontend.backend.plot_versioning import find_effective_plot_rel
+        if not candidate.is_relative_to(output_root.resolve()):
+            raise ValueError("图片不在本次运行目录中")
+        if candidate.is_file() and candidate.suffix.lower() == ".png":
+            info = find_effective_plot_rel(output_root, rel)
+            return str(info.get("effective_rel") or rel)
 
-                info = find_effective_plot_rel(output_root, rel)
-                effective = info.get("effective_rel")
-                if effective and (output_root / effective).is_file():
-                    return str(effective)
-                return Path(rel).as_posix()
-        except ValueError:
-            pass
-
+        if "/" in rel:
+            raise ValueError(f"指定图片不存在：{rel}")
         basename = Path(rel).name
         edited_hit = _resolve_edited_plots_match(output_root, basename)
         if edited_hit:
             return edited_hit
 
-        if plots:
-            by_name = [item for item in plots if item["name"] == basename]
-            if by_name:
-                # 分析原图命中后仍尝试升级到生效版
-                from web_frontend.backend.plot_versioning import find_effective_plot_rel
+    plots = list_editable_plots(output_root)
+    if rel and plots:
+        stem = _png_stem(basename)
+        by_stem = [
+            item
+            for item in plots
+            if item["stem"] == stem or item["stem"].startswith(f"{stem}_")
+        ]
+        if len(by_stem) > 1:
+            raise ValueError("匹配到多张图片，请指定完整相对路径")
+        if by_stem:
+            info = find_effective_plot_rel(output_root, by_stem[0]["rel"])
+            return str(info.get("effective_rel") or by_stem[0]["rel"])
 
-                info = find_effective_plot_rel(output_root, by_name[0]["rel"])
-                return str(info.get("effective_rel") or by_name[0]["rel"])
-
-            stem = _png_stem(basename)
-            by_stem = [
-                item
-                for item in plots
-                if item["stem"] == stem or item["stem"].startswith(f"{stem}_")
-            ]
-            if by_stem:
-                from web_frontend.backend.plot_versioning import find_effective_plot_rel
-
-                info = find_effective_plot_rel(output_root, by_stem[0]["rel"])
-                return str(info.get("effective_rel") or by_stem[0]["rel"])
-
-            if rel in {item["rel"] for item in plots}:
-                from web_frontend.backend.plot_versioning import find_effective_plot_rel
-
-                info = find_effective_plot_rel(output_root, rel)
-                return str(info.get("effective_rel") or rel)
+        raise ValueError(f"无法在本次运行中找到图片：{rel}")
 
     if not plots:
-        # 仅有 edited_plots 产物时也允许改图
-        if rel:
-            edited_hit = _resolve_edited_plots_match(output_root, Path(rel).name)
-            if edited_hit:
-                return edited_hit
         raise ValueError(
             "未找到可 Agent 改图的图片。请先完成分析生成结果图。"
         )
@@ -717,8 +105,6 @@ def resolve_plot_source_rel(
     if hint.strip():
         target = resolve_plot_target(hint, plots)
         if target:
-            from web_frontend.backend.plot_versioning import find_effective_plot_rel
-
             info = find_effective_plot_rel(output_root, target)
             return str(info.get("effective_rel") or target)
 
@@ -731,14 +117,16 @@ def list_editable_plots(output_root: Path) -> list[dict[str, Any]]:
 
     - 语义图（有 PlotSpec + 数据 CSV）：edit_mode=semantic
     - 其余结果 PNG（含分子网络附加图）：edit_mode=generic
-    同 stem 多目录只保留最新一份。
+    同名图片保留完整相对路径，不能跨比较按时间替换。
     """
     from web_frontend.backend.session_storage import MERGED_FIGURES_SUBDIR
 
     if not output_root.is_dir():
         return []
     found: list[dict[str, Any]] = []
-    for png in sorted(output_root.rglob("*.png")):
+    from .plot_versioning import current_files
+    output_root = output_root.resolve()
+    for png in current_files(output_root,"*.png"):
         rel_parts = png.relative_to(output_root).parts
         if rel_parts and rel_parts[0] in {EDITED_PLOTS_SUBDIR, MERGED_FIGURES_SUBDIR}:
             continue
@@ -747,11 +135,14 @@ def list_editable_plots(output_root: Path) -> list[dict[str, Any]]:
         if stem.endswith("_edited") or stem.startswith("tmp_"):
             continue
         rel = png.relative_to(output_root).as_posix()
-        plot_type = plot_type_from_stem(stem)
+        from .gallery import confirmed_binding
+        binding = confirmed_binding(output_root, png)
+        data = (output_root / binding["data_dir"]) if binding else png.parent
+        plot_type = binding["plot_type"] if binding else plot_type_from_stem(stem, data)
         spec = get_plot_spec(plot_type or "") if plot_type else None
         edit_mode = "generic"
         title = stem.replace("_", " ")
-        if spec and plot_spec_data_ready(png.parent, spec):
+        if spec and plot_spec_data_ready(data, spec, source_stem=stem, config=binding):
             edit_mode = "semantic"
             title = spec.default_title
             plot_type = spec.plot_type
@@ -770,32 +161,8 @@ def list_editable_plots(output_root: Path) -> list[dict[str, Any]]:
                 "modified": png.stat().st_mtime,
             }
         )
-    by_stem: dict[str, dict[str, Any]] = {}
-
-    def _network_method_rank(rel: str) -> int:
-        parts = Path(rel).parts
-        lower = {p.lower() for p in parts}
-        if lower & {"gnps", "fbmn", "ms2lda", "molnetenhancer"}:
-            return 2
-        if len(parts) == 2 and parts[0] == "molecular_network_results":
-            return 0
-        return 1
-
-    for item in found:
-        prev = by_stem.get(item["stem"])
-        if prev is None:
-            by_stem[item["stem"]] = item
-            continue
-        # 同 stem：优先方法子目录，其次较新 mtime
-        prev_rank = _network_method_rank(prev["rel"])
-        cur_rank = _network_method_rank(item["rel"])
-        if cur_rank > prev_rank:
-            by_stem[item["stem"]] = item
-        elif cur_rank == prev_rank and item["modified"] >= prev["modified"]:
-            by_stem[item["stem"]] = item
-    deduped = list(by_stem.values())
-    deduped.sort(key=lambda item: item["modified"], reverse=True)
-    return deduped
+    add_gallery_names(output_root, found)
+    return sorted(found, key=lambda item: item["modified"], reverse=True)
 
 
 _PLOT_EDIT_INTENT_RE = re.compile(
@@ -812,21 +179,6 @@ _PLOT_EDIT_INTENT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-
-_LITERATURE_RESTYLE_RE = re.compile(
-    r"知识库|RAG|ggsci|\bnpg\b|nature|lancet|jama|DOI[:\s]*\d|doi\.org|论文风|期刊风|"
-    r"(?:参考(?!文献)|按照?|对照|对齐).{0,24}(?:文献|论文|期刊|知识库|skill)|"
-    r"(?:文献|论文|期刊).{0,16}(?:规范|风格|配色|画法)|按.{0,24}(?:那篇|这篇)",
-    re.IGNORECASE,
-)
-
-
-def looks_like_literature_plot_restyle(message: str) -> bool:
-    text = (message or "").strip()
-    return bool(_LITERATURE_RESTYLE_RE.search(text) and re.search(
-        r"图|plot|figure|pca|pls-?da|volcano|heatmap|vip", text, re.IGNORECASE
-    ))
-
 
 _PLOT_REFERENCE_RE = re.compile(
     r"(?:"
@@ -858,6 +210,9 @@ def looks_like_plot_edit_request(message: str) -> bool:
 
     if looks_like_literature_plot_restyle(text):
         return True
+    from agent_c.plotting.volcano_instruction import volcano_action
+    if volcano_action(text) == "reference":
+        return True
     if _PLOT_REFERENCE_RE.search(text) and re.search(r"改.{0,4}色", text):
         return True
     if _PLOT_EDIT_INTENT_RE.search(text):
@@ -867,20 +222,14 @@ def looks_like_plot_edit_request(message: str) -> bool:
     return False
 
 
-def should_route_plot_edit(message: str) -> bool:
-    """是否应走改图 SSE（比 looks_like 略宽，支持多行拆分）。"""
-    if looks_like_plot_edit_request(message):
-        return True
-    lines = split_plot_edit_lines(message)
-    return len(lines) > 0
-
-
 def split_plot_edit_lines(message: str) -> list[str]:
     """将一条消息拆成多条改图指令（按换行）。"""
     text = (message or "").strip()
     if not text:
         return []
-    parts = re.split(r"\n+", text)
+    from .analysis_intent import mask_visual_text
+    breaks = [m.start() for m in re.finditer(r"\n", mask_visual_text(text))]
+    parts = [text[start+1:end] for start, end in zip([-1, *breaks], [*breaks, len(text)])]
     lines: list[str] = []
     for part in parts:
         line = re.sub(r"^\s*\d+[.、)\]]\s*", "", part.strip())
@@ -891,88 +240,166 @@ def split_plot_edit_lines(message: str) -> list[str]:
     return [line for line in lines if looks_like_plot_edit_request(line)]
 
 
-def _alias_matches(message: str) -> list[tuple[int, int, str]]:
-    lower = message.lower()
-    occupied: set[int] = set()
-    found: list[tuple[int, int, str]] = []
-    for alias, stem in sorted(PLOT_ALIASES.items(), key=lambda x: len(x[0]), reverse=True):
-        for match in re.finditer(re.escape(alias.lower()), lower):
-            positions = set(range(match.start(), match.end()))
-            if positions & occupied:
+def add_gallery_names(root, rows):
+    """只对已有候选补充核实后的展示名称，不能据此指定数据或更改编辑方式。"""
+    from .gallery import verified_images, _from_record
+
+    names = set()
+    by_path = {}
+    for row in rows:
+        rel = row.get("original") or row["rel"]
+        path = Path(rel)
+        if path.parts[0] == "custom_figures":
+            names.add((path.parent / "source.json").as_posix())
+        elif path.parent.name == "figures":
+            names.add((path.parent.parent / "agent_c_manifest.json").as_posix())
+        else:
+            continue
+        names.add(rel)
+        by_path[rel] = row
+    for pair, record, custom, merged in verified_images(root, names):
+        row = by_path.get(pair.get("png"))
+        if row is None:
+            continue
+        info = _from_record(record, custom, merged)
+        labels = {info["name"]}
+        if not custom and isinstance(record.get("figure_id"), str):
+            labels.add(record["figure_id"])
+        if info["type"]:
+            row["display_type"] = info["type"]
+            labels.update(info["type_labels"])
+        if info["groups"]:
+            labels.update(f"{name} · {info['groups']}" for name in list(labels) if name)
+        row["display_names"] = sorted(
+            name for name in labels if name and not re.search(r"\.(png|svg|jpe?g|gif|webp)$", name, re.I)
+        )
+
+
+@dataclass
+class ImageMention:
+    start: int
+    end: int
+    name: str
+    matches: list[dict]
+
+
+def image_mentions(text, images):
+    """完整路径、文件名、展示名、图型别名共用同一套消歧规则，按用户顺序返回。"""
+    lookup = {}
+    for item in images:
+        keys = [item["rel"], item.get("vector")]
+        if not item.get("explicit_only"):
+            spec = _display_registry.get_plot_spec(item.get("plot_type", ""))
+            if spec:
+                keys.extend([spec.label_zh, spec.label_en, spec.plot_type])
+            keys.extend([item["name"], item["stem"], item.get("original"), *item.get("display_names", ())])
+            if item.get("vector"):
+                keys.append(Path(item["vector"]).name)
+        for key in keys:
+            if key:
+                lookup.setdefault(key.lower(), {})[item["rel"]] = item
+    for alias, stem in PLOT_ALIASES.items():
+        kind = _display_registry.stems.get(stem)
+        matches = [row for row in images if not row.get("explicit_only") and (
+            row["stem"] == stem or row["stem"].startswith(stem + "_")
+            or (kind and kind in (row.get("plot_type"), row.get("display_type"))))]
+        if len(matches) > 1 and not any("original" in row for row in matches):
+            matches = [row for row in matches if row.get("in_edited")] or matches
+        targets = lookup.setdefault(alias.lower(), {})
+        for row in matches:
+            targets[row["rel"]] = row
+    pattern = "|".join(map(re.escape, sorted(lookup, key=len, reverse=True)))
+    for m in re.finditer(r"(?<![a-z0-9_./-])(?:" + pattern + r")(?![a-z0-9_./-])", text.lower()):
+        yield ImageMention(m.start(), m.end(), text[m.start():m.end()], list(lookup[m[0]].values()))
+
+
+def unmatched_images(text, mentions):
+    """把已识别名称从原句遮住，保留未识别的文件、图名和并列项。"""
+    for ref in reversed(mentions):
+        text = text[:ref.start] + "@" + text[ref.end:]
+    text = re.sub(r"@[^\S\n]*(?:得分图|分布图|图片|图|plots?|figures?)?", "@", text, flags=re.I)
+    text = re.sub(
+        r"论文组图|组图|拼图|改图|合并图[片像]?|所有图片?|全部图片?|每张图|每一张图|子图|这张图|原图|结果图|一张图|大图",
+        " ", text,
+    )
+    unknown = re.findall(
+        r"[^\s，,、；;和与@]+?\.(?:png|svg|jpe?g|gif|webp)|[\w-]+?图(?!例|注|内|片|像)|[a-z-]+\s+(?:plot|chart)\b",
+        text, re.I,
+    )
+    # 并列项也可以是没有文件后缀的短名称。不要把单独的排版要求当成图名。
+    if "@" in text:
+        for part in re.split(r"、|以及|和|与|\band\b|\+|&|,(?!\s*\d)", text, flags=re.I):
+            if "@" in part:
                 continue
-            occupied.update(positions)
-            found.append((match.start(), match.end(), stem))
-    return sorted(found)
-
-
-def _alias_stem_from_message(message: str) -> str | None:
-    matches = _alias_matches(message)
-    return matches[0][2] if matches else None
+            target = re.split(r"[，,。；;\n]|的顺序|的标题|拼在|拼成|做论文", part)[0].strip()
+            if target and not re.search(
+                r"标题|字号|标签|字体|颜色|配色|行|列|宽度|高度|间距|顺序|图例|大小|布局|改成|改为|"
+                r"font|labels?|columns?|gap|spacing|exclude|except|only", target, re.I,
+            ):
+                unknown.append(target)
+    cleaned = [re.sub(r"^(?:合并|排除|以及|和|与|把|将|请|不要|除了|merge\s+)+", "", name, flags=re.I).strip()
+               for name in unknown]
+    return list(dict.fromkeys(name for name in cleaned if name))
 
 
 def resolve_plot_target(message: str, plots: list[dict[str, Any]]) -> str | None:
-    """从用户消息与可用图中解析 source_rel。"""
-    if not plots:
+    from .analysis_intent import mask_visual_text
+
+    text = mask_visual_text(message)
+    mentions = list(image_mentions(text, plots))
+    if unmatched_images(text, mentions) or any(len(m.matches) != 1 for m in mentions):
         return None
-
-    alias_stem = _alias_stem_from_message(message)
-    if alias_stem:
-        if alias_stem in UNSUPPORTED_EDIT_STEMS:
-            return None
-        for item in plots:
-            if item["stem"] == alias_stem or item["stem"].startswith(f"{alias_stem}_"):
-                return item["rel"]
-        for item in plots:
-            if alias_stem.replace("_", "") in item["stem"].replace("_", ""):
-                return item["rel"]
-
-    # 消息里直接写了文件名
-    for item in plots:
-        if item["name"] in message or item["rel"] in message:
-            return item["rel"]
-
-    # 仅一张可改图时默认选它
-    if len(plots) == 1:
+    targets = {m.matches[0]["rel"] for m in mentions}
+    if len(targets) == 1:
+        return targets.pop()
+    if not mentions and len(plots) == 1 and re.search(r"这张图|当前图|^\s*(?:请)?(?:改标题|重绘$|标题改)", text):
         return plots[0]["rel"]
-
-    # 多张图：按 plot_type / 别名关键词打分
-    lower = message.lower()
-    best_rel = None
-    best_score = -1
-    alias_stem = _alias_stem_from_message(message)
-    for item in plots:
-        score = 0
-        stem = item["stem"]
-        ptype = item.get("plot_type") or ""
-        if alias_stem and (item["stem"] == alias_stem or item["stem"].startswith(f"{alias_stem}_")):
-            score += 10
-        if ptype and ptype in lower:
-            score += 3
-        if "pca" in lower and "pca" in stem:
-            score += 5
-        if ("火山" in message or "volcano" in lower) and "volcano" in stem:
-            score += 5
-        if ("余弦" in message or "cosine" in lower) and "cosine" in stem:
-            score += 5
-        if stem.replace("_", "") in lower.replace("_", "").replace(" ", ""):
-            score += 2
-        if score > best_score:
-            best_score = score
-            best_rel = item["rel"]
-    if best_score > 0:
-        return best_rel
-
-    return plots[0]["rel"]
+    return None
 
 
-_ALL_PLOTS_RE = re.compile(
-    r"(所有|全部|每一张|每张|\ball\b).{0,8}(图片|图|figures?|plots?)",
-    re.IGNORECASE,
+_ALL_IMAGES = re.compile(
+    r"(?:所有|全部|每一张|每张)(?:的)?(?:结果图|子图|图片?|照片)|全部(?=合并|拼在一起)|"
+    r"(?<=合并)全部(?=$|[，。；,; ])|\ball\s+(?:images?|figures?|plots?)\b", re.I,
 )
+_EXCLUDE = re.compile(
+    r"排除|去掉|不含|不包括|不要|别|不合并|不选|不拼|不改|不修改|除(?:了)?|except\b|excluding\b|without\b|do not|don't", re.I,
+)
+_INCLUDE = re.compile(r"(?:只|再|请|仅)(?:合并|拼|选|用|修改)|以?外|[，,；;。\n]")
 
 
-def message_targets_all_plots(message: str) -> bool:
-    return bool(_ALL_PLOTS_RE.search(message or ""))
+def _excluded(prefix):
+    return bool(_EXCLUDE.search(_INCLUDE.split(prefix)[-1]))
+
+
+def select_images(text, images):
+    """按用户顺序解析子图。明确全选才扩展范围，有排除要求时先扣除。"""
+    refs = list(image_mentions(text, images))
+    missing = unmatched_images(text, refs)
+    all_images = any(
+        not _excluded(text[:m.start()])
+        and not re.match(r"\s*(?:都)?(?:不要|别|不合并|不拼|不选|不改)", text[m.end():])
+        for m in _ALL_IMAGES.finditer(text)
+    )
+    selection, excluded = {}, set()
+    for ref in refs:
+        if len(ref.matches) != 1:
+            missing.append(ref.name)
+            continue
+        row = ref.matches[0]
+        if _excluded(text[:ref.start]):
+            excluded.add(row["rel"])
+            continue
+        word = ref.name.lower()
+        rel = row.get("vector") or row["rel"]
+        if word.endswith(".png"):
+            original = row.get("original") or row["rel"]
+            rel = original if word in {original.lower(), row["name"].lower()} else row["rel"]
+        selection[row["rel"]] = rel
+    if all_images and not re.search(r"(?:只|仅)(?:合并|选|拼|修改)|\bonly\b", text, re.I):
+        for row in images:
+            if not row.get("explicit_only"):
+                selection.setdefault(row["rel"], row.get("vector") or row["rel"])
+    return [rel for key, rel in selection.items() if key not in excluded], list(dict.fromkeys(missing))
 
 
 def is_redraw_only_request(message: str) -> bool:
@@ -1002,20 +429,7 @@ def extract_plot_edit_tasks(
     """解析为 (source_rel, instruction) 列表，支持一条消息改多张图。"""
     if not plots:
         return []
-    if message_targets_all_plots(message):
-        tasks: list[tuple[str, str]] = []
-        seen: set[str] = set()
-        ordered = sorted(
-            plots,
-            key=lambda item: (0 if item.get("edit_mode") == "semantic" else 1, item.get("rel") or ""),
-        )
-        for item in ordered:
-            key = str(item.get("plot_type") or item.get("stem") or item.get("rel"))
-            if key in seen:
-                continue
-            seen.add(key)
-            tasks.append((str(item["rel"]), message))
-        return tasks
+    from .analysis_intent import mask_visual_text, split_title_instruction
     lines = split_plot_edit_lines(message)
     if not lines:
         if not looks_like_plot_edit_request(message):
@@ -1023,38 +437,55 @@ def extract_plot_edit_tasks(
         lines = [message]
 
     tasks: list[tuple[str, str]] = []
-    seen_rels: set[str] = set()
+    grouped = {}
+    unresolved = []
+    def collect(rel, text):
+        if rel:
+            grouped.setdefault(rel, []).append(text)
+        else:
+            unresolved.append(("", text))
+
     for line in lines:
-        matches = _alias_matches(line)
-        stems = list(dict.fromkeys(stem for _, _, stem in matches))
-        if len(stems) > 1:
-            clauses = [part.strip() for part in re.split(r"[;；，,。]+", line) if part.strip()]
-            local = [part for part in clauses if len({m[2] for m in _alias_matches(part)}) == 1]
-            local_stems = {m[2] for part in local for m in _alias_matches(part)}
-            if len(clauses) > 1 and local_stems == set(stems):
-                # Keep plot-specific clauses apart; carry shared clauses to every target.
-                shared = [part for part in clauses if not _alias_matches(part)]
-                for part in local:
-                    rel = resolve_plot_target(part, plots)
-                    if rel and rel not in seen_rels:
-                        seen_rels.add(rel)
-                        tasks.append((rel, "；".join([part, *shared])))
-                continue
-            if len(clauses) > 1 and local:
-                raise ValueError("多张图的修改要求无法明确对应，请分行写出每张图的要求")
-            for stem in stems:
-                candidates = [p for p in plots if p["stem"] == stem or p["stem"].startswith(f"{stem}_")]
-                if not candidates:
-                    raise ValueError(f"当前会话没有找到目标图：{stem}")
-                rel = resolve_plot_target(line, candidates)
-                if rel and rel not in seen_rels:
-                    seen_rels.add(rel)
-                    tasks.append((rel, line))
+        text = mask_visual_text(line)
+        if _ALL_IMAGES.search(text) or _EXCLUDE.search(text):
+            rels, missing = select_images(text, plots)
+            if missing or not rels:
+                collect(None, line)
+            else:
+                for rel in rels:
+                    collect(rel, line)
             continue
-        rel = resolve_plot_target(line, plots)
-        if not rel or rel in seen_rels:
+        refs = list(image_mentions(text, plots))
+        if len(refs) < 2:
+            collect(resolve_plot_target(line, plots), line)
             continue
-        # 同一 source 只改一次：Agent 常把「用户原话 + 计划英文步骤」用换行拼进 instruction
-        seen_rels.add(rel)
-        tasks.append((rel, line))
-    return tasks
+        if unmatched_images(text, refs) or any(len(ref.matches) != 1 for ref in refs):
+            collect(None, line)
+            continue
+        # 分句分别指定样式时仅向对应的图发送该段，独立的全局要求共用。
+        ends = [m.start() for m in re.finditer(r"[;；，,。]", text)] + [len(line)]
+        start = 0
+        local, shared = [], []
+        for end in ends:
+            part = line[start:end].strip()
+            targets = {ref.matches[0]["rel"] for ref in refs if start <= ref.start < end}
+            if targets:
+                local.append((targets, part))
+            elif part:
+                shared.append(part)
+            start = end + 1
+        if len(local) == 1:
+            for ref in refs:
+                collect(ref.matches[0]["rel"], line)
+        elif all(len(targets) == 1 for targets, _ in local):
+            for targets, part in local:
+                collect(next(iter(targets)), "；".join([part, *shared]))
+        else:
+            collect(None, line)
+    for rel, requests in grouped.items():
+        titles = {value for request in requests if (value := split_title_instruction(request)[0])}
+        if len(titles) > 1:
+            unresolved.append(("", f"{rel} 收到多个不同标题，请明确保留哪一个"))
+        else:
+            tasks.append((rel, "；".join(dict.fromkeys(requests))))
+    return tasks + unresolved

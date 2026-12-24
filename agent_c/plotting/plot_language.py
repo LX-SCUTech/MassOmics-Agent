@@ -21,10 +21,9 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_LANGUAGE = "en"
-SUPPORTED_LANGUAGES = ("en", "zh")
 
-_ZH_ALIASES = {"zh", "zh-cn", "zh-hans", "chinese", "cn"}
-_EN_ALIASES = {"en", "en-us", "en-gb", "english"}
+_ZH_ALIASES = {"zh", "zh-cn", "zh-hans", "chinese", "cn", "中文", "简体中文"}
+_EN_ALIASES = {"en", "en-us", "en-gb", "english", "英语", "英文"}
 
 
 def normalize_language(value: Any, *, default: str = DEFAULT_LANGUAGE) -> str:
@@ -60,12 +59,17 @@ _TEXTS: dict[str, tuple[str, str]] = {
     "cluster": ("Cluster", "聚类"),
     "sample": ("Sample", "样本"),
     "feature": ("Feature", "特征"),
+    "direction": ("Direction", "方向"),
+    "permutation_index": ("Permutation index", "置换序号"),
+    "permutation_similarity": ("Response similarity", "响应相似度"),
+    "observed_value": ("Observed {metric} = {value:.4g}", "观测值 {metric} = {value:.4g}"),
     "metric": ("Metric", "指标"),
     "node": ("Node", "节点"),
     "nodes": ("Nodes", "节点数"),
     "pathway": ("Pathway", "通路"),
     "count": ("Count", "数量"),
     "distribution": ("Distribution", "分布"),
+    "significant": ("Significant", "显著"),
     "not_significant": ("Not significant", "不显著"),
     "upregulated": ("Upregulated", "上调"),
     "downregulated": ("Downregulated", "下调"),
@@ -228,6 +232,11 @@ _TEXTS: dict[str, tuple[str, str]] = {
     ),
     "row_zscore": ("Row Z-score", "行 Z 分数"),
     "display_value_provided": ("Display value (as provided)", "显示值（按原始提供）"),
+    "stored_value": ("Stored value", "保存值"),
+    "rank_zoom_suffix": (" (zoomed axis)", "（横轴已缩放）"),
+    "rank_zoom_start_suffix": (
+        " (zoomed axis // starts at {start:.6g})", "（横轴已缩放，起点为 {start:.6g}）",
+    ),
     # Localized defaults.  Custom titles are handled by ``title_for``; these
     # strings only apply when the caller supplied no title at all.
     "chemical_class_default_title": ("Chemical class distribution", "化学类别分布"),
@@ -255,6 +264,8 @@ _TEXTS: dict[str, tuple[str, str]] = {
 }
 
 _AXIS_TRANSLATIONS: dict[str, str] = {
+    "permutation index": "permutation_index",
+    "response similarity": "permutation_similarity",
     "effect size": "effect_size",
     "number of nodes": "number_of_nodes",
     "number of edges": "number_of_edges",
@@ -295,6 +306,7 @@ _AXIS_TRANSLATIONS: dict[str, str] = {
 }
 
 _LEGEND_TRANSLATIONS: dict[str, str] = {
+    "direction": "direction",
     "group": "group",
     "cluster": "cluster",
     "sample": "sample",
@@ -315,6 +327,7 @@ _LEGEND_TRANSLATIONS: dict[str, str] = {
 }
 
 _VALUE_TRANSLATIONS: dict[str, str] = {
+    "significant": "significant",
     "not significant": "not_significant",
     "upregulated": "upregulated",
     "downregulated": "downregulated",
@@ -359,6 +372,7 @@ _TITLES: dict[str, tuple[str, str]] = {
     "network_topology": ("Molecular network topology", "分子网络拓扑"),
     "precursor_mass_diff": ("Precursor mass difference", "前体质量差分布"),
     "pearson_hist": ("Pearson correlation distribution", "Pearson 相关分布"),
+    "mass2motif_association": ("Measured feature–Mass2Motif associations", "实测特征与 Mass2Motif 关联总览"),
     "mass2motif_overview": ("Mass2Motif overview", "Mass2Motif 总览"),
     "mass2motif_fragments": ("Mass2Motif top fragments", "Mass2Motif 主要碎片"),
     "motif_spectrum_heatmap": ("Spectrum–Mass2Motif association", "谱图–Mass2Motif 关联"),
@@ -374,16 +388,19 @@ _TITLES: dict[str, tuple[str, str]] = {
     "constituent_bar": ("Constituent contents by grade", "不同等级的成分含量"),
     "relative_abundance_heatmap": ("Relative abundance heatmap", "相对丰度热图"),
     "hca_heatmap": ("Hierarchical clustering heatmap", "层次聚类热图"),
-    "correlation_heatmap": ("Pearson correlation heatmap", "Pearson 相关性热图"),
+    "correlation_heatmap": ("Correlation heatmap", "相关性热图"),
     "bioactivity_bar": ("Bioactivity assays", "生物活性测定"),
     "sensory_scores": ("Sensory evaluation scores", "感官评价得分"),
 }
 
 # Exact generic title phrases (normalised) -> canonical plot type.
 _TITLE_ALIASES: dict[str, str] = {
+    "KEGG Compound Enrichment Dotplot": "kegg_dotplot",
+    "KEGG Compound Enrichment Barplot": "kegg_barplot",
     "pca": "pca",
     "pca plot": "pca",
     "pca score plot": "pca",
+    "pca scores plot": "pca",
     "pca scores": "pca",
     "pca score": "pca",
     "principal component analysis": "pca",
@@ -398,6 +415,8 @@ _TITLE_ALIASES: dict[str, str] = {
     "pls da plot": "plsda",
     "pls-da plot": "plsda",
     "plsda score plot": "plsda",
+    "plsda scores plot": "plsda",
+    "pls da scores plot": "plsda",
     "pls da score plot": "plsda",
     "pls-da score plot": "plsda",
     "pls-da scores": "plsda",
@@ -485,46 +504,6 @@ _LEGEND_TRANSLATIONS = {_phrase(key): value for key, value in _LEGEND_TRANSLATIO
 _VALUE_TRANSLATIONS = {_phrase(key): value for key, value in _VALUE_TRANSLATIONS.items()}
 _TITLE_ALIASES = {_phrase(key): value for key, value in _TITLE_ALIASES.items()}
 
-# Words that only describe a figure, never a specific finding.  A request made
-# of these words can be replaced by the canonical title of its plot type.
-_GENERIC_TITLE_TOKENS = frozenset(
-    {
-        "pca",
-        "pls",
-        "plsda",
-        "opls",
-        "oplsda",
-        "da",
-        "score",
-        "scores",
-        "plot",
-        "plots",
-        "analysis",
-        "volcano",
-        "sample",
-        "samples",
-        "level",
-        "feature",
-        "features",
-        "abundance",
-        "distribution",
-        "heatmap",
-        "top",
-        "vip",
-        "group",
-        "groups",
-        "comparison",
-        "box",
-        "boxplot",
-        "of",
-        "and",
-        "the",
-        "by",
-        "for",
-        "with",
-    }
-)
-
 _AXIS_SUFFIXES: tuple[tuple[str, str], ...] = (
     (" (predictive)", "（预测成分）"),
     (" (orthogonal)", "（正交成分）"),
@@ -552,14 +531,14 @@ def _lookup(mapping: Mapping[str, str], value: Any) -> str | None:
 def axis_text(value: Any, language: Any = None) -> str:
     """Translate a generic axis meaning; identifiers and notation stay verbatim."""
     lang = normalize_language(language)
-    if lang == "zh" and str(value).lower() == "difference of transformed means":
+    if lang == "zh" and str(value).lower() in {"difference of transformed means", "difference in transformed means"}:
         return "变换后均值之差"
     raw = str(value or "")
     if lang == "en":
         if raw == "变换后均值之差":
-            return "Difference in transformed means"
+            return "Difference of transformed means"
         return _english_generic(raw)
-    if not raw or lang == "en":
+    if not raw:
         return raw
     key = _lookup(_AXIS_TRANSLATIONS, raw)
     if key == "vip":
@@ -578,7 +557,7 @@ def legend_text(value: Any, language: Any = None) -> str:
     raw = str(value or "")
     if lang == "en":
         return _english_generic(raw)
-    if not raw or lang == "en":
+    if not raw:
         return raw
     key = _lookup(_LEGEND_TRANSLATIONS, raw)
     return _text(key, lang) if key else raw
@@ -590,7 +569,7 @@ def value_text(value: Any, language: Any = None) -> str:
     raw = str(value or "")
     if lang == "en":
         return _english_generic(raw)
-    if not raw or lang == "en":
+    if not raw:
         return raw
     key = _lookup(_VALUE_TRANSLATIONS, raw)
     return _text(key, lang) if key else raw
@@ -604,14 +583,26 @@ def _english_generic(value: str) -> str:
     return value
 
 
-def audit_svg_text(paths: list[Path]) -> dict[str, Any]:
-    """Audit visible vector text, excluding metadata, paths and requested titles.
+def _visible_text(node, inside=False):
+    name = node.tag.rsplit("}", 1)[-1]
+    style = dict(part.split(":", 1) for part in node.get("style", "").replace(" ", "").split(";") if ":" in part)
+    attrs = {**node.attrib, **style}
+    if (name in {"metadata", "defs", "clipPath", "mask", "pattern", "symbol", "title", "desc"}
+            or attrs.get("display") == "none" or attrs.get("visibility") in {"hidden", "collapse"}
+            or attrs.get("opacity") in {"0", "0.0"}):
+        return
+    inside = inside or name == "text"
+    if inside and node.text and node.text.strip():
+        yield node.text.strip()
+    for child in node:
+        yield from _visible_text(child, inside)
+        if inside and child.tail and child.tail.strip():
+            yield child.tail.strip()
 
-    Unknown Chinese identifiers are reported, never renamed or removed. Raster-only
-    images cannot be proven English by this check and remain explicitly unverified.
-    """
-    findings = []
-    errors = []
+
+def audit_svg_text(paths: list[Path]) -> dict[str, Any]:
+    """旧图的可读取文字仅作提示。文字可能是样本名，位图和轮廓无法核验。"""
+    findings, errors = [], []
     checked = 0
     for path in paths:
         try:
@@ -619,19 +610,19 @@ def audit_svg_text(paths: list[Path]) -> dict[str, Any]:
         except (OSError, ET.ParseError) as exc:
             errors.append({"file": str(path), "reason": str(exc)})
             continue
+        values = list(_visible_text(root))
+        if not values:
+            errors.append({"file": str(path), "reason": "没有可核验的可见文字"})
+            continue
         checked += 1
-        for node in root.iter():
-            if node.tag.rsplit("}", 1)[-1] == "text":
-                value = "".join(node.itertext()).strip()
-                if has_cjk(value):
-                    findings.append({"file": str(path), "text": value})
+        findings.extend({"file": str(path), "text": value} for value in values if has_cjk(value))
     return {
         "language": "en",
-        "status": "fail" if findings else "unverified" if errors or not checked else "pass",
+        "status": "unverified" if errors or not checked else "warning" if findings else "pass",
         "checked_svg_files": checked,
         "findings": findings,
         "errors": errors,
-        "scope": "Visible SVG text; raster-only text requires separate review.",
+        "scope": "Readable SVG text only. Identifiers may contain Chinese characters.",
     }
 
 
@@ -675,7 +666,8 @@ def page_title(
     lang = normalize_language(language)
     if lang == "zh":
         return f"{title}（第 {page}/{total} 页，{rows} 行）"
-    return f"{title} (page {page}/{total}, {rows} rows)"
+    unit = "row" if rows == 1 else "rows"
+    return f"{title} (page {page}/{total}, {rows} {unit})"
 
 
 def page_scope_note(
@@ -702,31 +694,24 @@ def figure_label(figure_id: Any, language: Any = None) -> str:
     return raw
 
 
-def title_for(plot_type: Any, requested: Any, language: Any = None) -> str:
-    """Return a target-language figure title.
+def generic_title(plot_type: str, title: str) -> bool:
+    return (_lookup(_TITLE_ALIASES, title) == plot_type or
+            any(_phrase(title) == _phrase(text) for text in _TITLES.get(plot_type, ())))
 
-    A title already written in the target language is kept verbatim.  A known
-    generic phrase (or any custom title in the other language) falls back to the
-    canonical title of its plot type instead of leaving an untranslated English
-    sentence in a Chinese figure.  The caller must keep ``requested`` in its
-    audit: :func:`title_audit` reports whether the original was replaced and
-    flags plot types that have no canonical title as untranslated/partial.
-    """
+
+def title_for(plot_type: Any, requested: Any, language: Any = None) -> str:
+    """只翻译当前图型的通用标题，保留指定文字和编号。"""
     lang = normalize_language(language)
     key = str(plot_type or "").strip()
-    canonical = _TITLES.get(key, ("", ""))[1 if lang == "zh" else 0]
+    pair = _TITLES.get(key, ("", ""))
+    canonical = pair[1 if lang == "zh" else 0]
     raw = str(requested or "").strip()
     if not raw:
         return canonical or key
     if (lang == "zh") == has_cjk(raw):
         return raw
-    alias = _lookup(_TITLE_ALIASES, raw)
-    if alias:
-        return _TITLES[alias][1 if lang == "zh" else 0]
-    if canonical:
+    if canonical and generic_title(key, raw):
         return canonical
-    # No canonical title is registered for this plot type.  Keep the source
-    # text rather than inventing a translation; ``title_audit`` marks it partial.
     return raw
 
 
@@ -737,33 +722,20 @@ def title_audit(
     *,
     default: Any = None,
 ) -> dict[str, Any]:
-    """Describe title rendering for audits without modifying figure text.
-
-    ``requested`` is always preserved in the returned dict.  ``status`` is one
-    of ``verbatim`` (already target language), ``canonical_alias`` (known
-    generic phrase), ``canonical_for_foreign_custom`` (custom source title
-    replaced by the plot-type canonical title), ``untranslated_no_canonical``
-    (no canonical title exists; the source text was retained) or
-    ``localized_default`` (no requested title).
-    """
+    """如实记录可确认的替换，不推定自定义标题已经翻译。"""
     lang = normalize_language(language)
     key = str(plot_type or "").strip()
     raw = str(requested or "").strip()
     canonical = _TITLES.get(key, ("", ""))[1 if lang == "zh" else 0]
-    if raw:
-        rendered = title_for(key, raw, lang)
-        if (lang == "zh") == has_cjk(raw):
-            status = "verbatim"
-        elif _lookup(_TITLE_ALIASES, raw) or _is_generic_title(raw):
-            status = "canonical_alias"
-        elif rendered != raw:
-            status = "canonical_for_foreign_custom"
-        else:
-            status = "untranslated_no_canonical"
-    else:
-        default_text = str(default or "").strip()
-        rendered = default_text or canonical or key
+    rendered = title_for(key, raw or default, lang)
+    if not raw:
         status = "localized_default"
+    elif rendered != raw:
+        status = "canonical_alias"
+    elif (lang == "zh") == has_cjk(raw):
+        status = "verbatim"
+    else:
+        status = "untranslated_custom"
     return {
         "plot_type": key,
         "language": lang,
@@ -772,10 +744,5 @@ def title_audit(
         "canonical": canonical,
         "status": status,
         "original_preserved": bool(raw),
-        "translation_complete": status != "untranslated_no_canonical",
+        "translation_complete": bool(rendered) and (lang == "zh") == has_cjk(rendered),
     }
-
-
-def _is_generic_title(value: str) -> bool:
-    tokens = re.findall(r"[a-z0-9]+", value.casefold())
-    return bool(tokens) and all(token in _GENERIC_TITLE_TOKENS for token in tokens)

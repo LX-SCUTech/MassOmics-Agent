@@ -1,26 +1,11 @@
-"""02 pre_statistics 六步配方的私有编排（两个 pipeline 共用；不对外暴露为公共入口）。
+"""02 pre_statistics 六步配方的私有编排（三个入口共用；不对外暴露为公共入口）。
 
 固定顺序（契约 §3.2）：过滤与填补 → 样本归一化(total_area) → 批次/漂移 → log2 →
 标度化 → PCA 异常复核。每个入口每一步只声明一个方法，禁止并行跑两个方法再择一。
 
-复用原则（不复制算法）：
-
-- 步骤 1：``step6.fit_feature_preprocessor`` + ``transform_feature_preprocessor``，显式
-  ``intensity_filter=False``；调用前自行判定“原始特征表存在全 NA 特征” → ``failed``
-  （step6 会把全 NA 特征静默排除，不能让它冒充成功）。
-- 步骤 2：``feature_matrix_preprocessing.preprocess_feature_matrix_impl``
-  （``imputation_method="none"``、``min_presence=None``、``normalization_method="total_area"``、
-  ``intensity_scale="linear"``）；重复 total_area 由该实现既有规则拒绝（契约 §2.3、§9.1-7）。
-- 步骤 3：只做编排；数学来自 ``src.tools.shared.preprocessing``（独立作者交付）：
-  ``fit_qc_rlsc_on_log``（QC-RLSC 工程变体：log 域拟合，本步显式 ln/exp 往返）与
-  ``batch_ratio_correct``（批内正峰比例校正）。本模块**不**实现 LOWESS，也不另行计算
-  中位数/乘数；只对共享函数审计字段按契约 §3.1 做公式一致性校验。
-- 步骤 4：唯一一次 log2；``zero_policy="error"`` 时存在 ≤0 或非有限值即 ``failed``。
-- 步骤 5：``model_view == (log2(linear_view) - mean) / std``，ddof 显式记录（0，与 statsmodels
-  ``WLS/Sm.var`` 一致）；``scaling="auto"`` 在消费者视图里与 ``uv`` 同义并显式记录该映射。
-- 步骤 6：PCA 距离诊断（log2 域模型特征；零中心 SVD，等价于 correlation-matrix PCA；
-  n_components 选择原则注释引用 step6 ``_select_knn_neighbors`` 的遮蔽重建误差思路，不新增
-  第二套 KNN 实现）；默认不删除样本。
+步骤 1 在原始输入上核实尺度并按需比较空白背景。只有非空白样本参与 KNN 和后续计算。
+步骤 2 使用共享特征表实现归一化。步骤 3 按路线调用共享校正函数并核验结果。
+步骤 4 至 6 依次执行 log2、UV 和标准化主成分距离诊断，不自动删除样本。
 
 状态语义（契约 §6）：任一步非 ``success`` → 后续步骤 ``not_applicable`` 且带
 ``caused_by_step``；整体 ``status`` 取首个非成功步的状态优先级
@@ -28,7 +13,6 @@
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import shutil
@@ -41,23 +25,23 @@ import numpy as np
 import pandas as pd
 
 from src.measurement_provenance import (
+    STATE_FILE, EVENTS_FILE,
     build_feature_view,
     copy_acquisition_provenance,
     load_feature_views,
     load_measurement_state,
+    select_table_view,
     write_feature_views,
 )
 from src.metadata_roles import (
     resolve_metadata_roles as _resolve_metadata_roles,
     roles_for_columns as _roles_for_columns,
 )
-from src.table_contracts import normalize_feature_table, read_table, sample_name
-from src.tools._artifact_resolve import resolve_feature_table_csv
+from src.table_contracts import normalize_feature_table, read_table, sample_name, table_sha256
+from src.tools.shared.artifact_resolve import publish_table_copy, resolve_feature_table_csv
 
-#: 真实运行时缺失的兄弟模块（本 checkout 未包含）；不得在导入期冻结成错误绑定，
-#: 否则 monkeypatch 无法替换，缺模块时也只能在步骤 1/2 才暴露。运行时按契约取用。
-FEATURE_MATRIX_MODULE = "src.tools.feature_matrix_preprocessing"
-STEP6_MODULE = "src.tools.step6_missing_value_imputation"
+FEATURE_MATRIX_MODULE = "src.tools.shared.preprocessing.feature_matrix"
+IMPUTATION_MODULE = "src.tools.shared.preprocessing.imputation"
 
 
 def _dependency_problem(exc: BaseException) -> str:
@@ -70,10 +54,10 @@ def _dependency_problem(exc: BaseException) -> str:
     return ""
 
 
-def _load_step6():
+def _load_imputation():
     import importlib
 
-    return importlib.import_module(STEP6_MODULE)
+    return importlib.import_module(IMPUTATION_MODULE)
 
 
 def _load_feature_matrix():
@@ -87,7 +71,6 @@ STAGES_DIR = "stages"
 AUDIT_FILE = "processing_audit.json"
 SUMMARY_FILE = "summary.json"
 LOG_FILE = "pre_statistics.log"
-DESIGN_FILE = "design_note.txt"
 
 STAGE_ORDER: dict[int, str] = {
     1: "filter_impute",
@@ -149,7 +132,7 @@ class SharedPreprocessingUnavailable(ImportError):
 
 
 class PreStatisticsDependencyUnavailable(ImportError):
-    """运行环境缺少必需兄弟模块（step6 / total_area / run_directories）：依赖问题。"""
+    """运行环境缺少必需兄弟模块（imputation / total_area）：依赖问题。"""
 
 
 # ============================================================ 基础工具
@@ -159,35 +142,23 @@ def _choice(value, name, choices):
 
 
 def _sha256(path) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return table_sha256(Path(path))
 
 
-def _allocate_run_dir(target) -> Path:
-    """使用 ``create_run_directory`` 分配的运行目录；绝不用 ``exist_ok=True`` 复用旧运行。
-
-    - ``target`` 存在且为空（分配器刚创建）→ 直接使用，不建多余层级；
-    - ``target`` 存在但非空 → 拒绝；
-    - ``target`` 不存在 → 交给官方分配器在父目录下按北京时间时间戳分配。
-    """
-    target = Path(target)
-    if target.exists():
-        if not target.is_dir():
-            raise ValueError(f"output_dir 不是目录: {target}")
-        if any(target.iterdir()):
-            raise ValueError(
-                f"output_dir 非空，不能复用一次运行: {target}；"
-                "请用 python -m src.run_directories（或 create_run_directory）分配新目录"
-            )
-        return target
-    try:
-        from src.run_directories import create_run_directory
-    except ImportError as exc:
-        raise PreStatisticsDependencyUnavailable(
-            f"无法导入 src.run_directories.create_run_directory：{exc}"
-        ) from exc
-
-    allocated = Path(create_run_directory(target.parent))
-    return allocated
+def _validate_output_dir(target) -> Path:
+    """只使用调用方已创建的空目录，不分配或更换输出位置。"""
+    if not target or not str(target).strip():
+        raise ValueError("output_dir 不能为空")
+    path = Path(target)
+    if path.is_symlink():
+        raise ValueError(f"output_dir 不能是符号链接: {path}")
+    if not path.exists():
+        raise FileNotFoundError(f"output_dir 不存在，请由调用方先创建步骤结果目录: {path}")
+    if not path.is_dir():
+        raise ValueError(f"output_dir 不是目录: {path}")
+    if any(path.iterdir()):
+        raise ValueError(f"output_dir 非空，不能复用已有结果: {path}")
+    return path
 
 
 def _prepare_dirs(run_dir: Path) -> dict[str, Path]:
@@ -232,14 +203,14 @@ def _check_clear_input(source: str, input_dir: str | None = None) -> None:
             )
 
 
-def _load_matrix(source: str):
+def _load_matrix(source: str, *, expect_linear: bool = True):
     frame, samples = normalize_feature_table(read_table(source))
     frame = frame.copy()
     frame["feature_id"] = frame.feature_id.astype(str)
     if frame.empty or not samples:
         raise ValueError("输入特征表为空或没有样本列")
     values = frame[list(samples)].to_numpy(dtype=float)
-    if np.isinf(values).any() or (values < 0).any():
+    if expect_linear and (np.isinf(values).any() or (values < 0).any()):
         raise ValueError("线性测量不得包含负值或 Inf")
     return frame, list(samples)
 
@@ -283,7 +254,7 @@ def _column_values(metadata: pd.DataFrame, column: str | None, samples: Sequence
     missing: list[str] = []
     for sample in samples:
         raw = metadata.at[sample, column] if sample in metadata.index else None
-        if raw is None or (isinstance(raw, float) and np.isnan(raw)) or str(raw).strip() == "":
+        if pd.isna(raw) or str(raw).strip() == "":
             missing.append(sample)
             continue
         values[sample] = raw
@@ -296,10 +267,6 @@ def _finite_number(raw):
     except (TypeError, ValueError):
         return None
     return value if math.isfinite(value) else None
-
-
-def _zero_cells(frame: pd.DataFrame, samples: Sequence[str]) -> int:
-    return int(np.sum(frame[list(samples)].to_numpy(dtype=float) == 0))
 
 
 def _all_na_features(frame: pd.DataFrame, samples: Sequence[str]) -> list[str]:
@@ -341,7 +308,7 @@ def _new_steps(recipe: str) -> list[dict[str, Any]]:
             "name": STEP_NAMES[number],
             "method": methods[number],
             "status": "pending",
-            "input_scale": INPUT_SCALE,
+            "input_scale": scales.get(number - 1, INPUT_SCALE),
             "output_scale": scales[number],
             "parameters": {},
             "artifact_paths": {},
@@ -399,11 +366,64 @@ def _json_safe(value):
     return value
 
 
+def _prepare_common_params(*, recipe: str, **params) -> dict[str, Any]:
+    """核对三个入口传入的原值，不把字符串当布尔值，也不截断小数。"""
+    for name, choices in (
+        ("presence_basis", PRESENCE_BASES),
+        ("zero_policy", ZERO_POLICIES),
+        ("scaling", SCALING_CHOICES),
+        ("missing_value_policy", ("preserve_zero", "zero_as_missing")),
+        ("presence_scope", ("all_samples", "any_group")),
+    ):
+        _choice(params[name], name, choices)
+    basis = params["missing_value_basis"]
+    if params["missing_value_policy"] == "zero_as_missing" and not (
+        isinstance(basis, str) and basis.strip()
+    ):
+        raise ValueError("zero_as_missing requires missing_value_basis evidence or explicit assumption")
+    if not isinstance(params["contrast_id"], str) or not params["contrast_id"].strip():
+        raise ValueError("contrast_id is required and must be a non-empty string")
+    for name in ("presence_filter", "exclude_constant_features", "background_ratio_filter"):
+        if not isinstance(params[name], (bool, np.bool_)):
+            raise ValueError(f"{name} 必须是布尔值")
+        params[name] = bool(params[name])
+    for name in ("knn_neighbors", "pca_n_components", "qc_rlsc_it"):
+        if name not in params:
+            continue
+        value = params[name]
+        minimum = 0 if name == "qc_rlsc_it" else 1
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < minimum:
+            raise ValueError(f"{name} 必须是大于等于 {minimum} 的整数")
+        params[name] = int(value)
+    for name in ("min_presence", "qc_rlsc_frac", "blank_ratio_threshold"):
+        if name not in params:
+            continue
+        value = params[name]
+        if (isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating))
+                or not math.isfinite(value)):
+            raise ValueError(f"{name} 必须是有限数值")
+        params[name] = float(value)
+    if params["presence_filter"] and not 0 <= params["min_presence"] <= 1:
+        raise ValueError("min_presence 必须位于 [0, 1]")
+    if params["blank_ratio_threshold"] <= 0:
+        raise ValueError("blank_ratio_threshold 必须是有限正数")
+    params.update(intensity_filter=False, started_at_utc=_utc_timestamp(), started_at_seconds=_utc_seconds())
+    params["effective_parameters"] = _base_effective_parameters(params, recipe)
+    return params
+
+
 # ============================================================ 步骤 1
 def _step1_filter_impute(frame, samples, metadata, params, out_dir, step, log, source):
-    """步骤 1：存在率/空白过滤 + KNN 填补（只调用 step6 fit/transform）。"""
+    """步骤 1：存在率/空白过滤 + KNN 填补（只调用 imputation fit/transform）。"""
     basis = params["presence_basis"]
-    parties = list(params["fit_samples"])
+    parties = params["numeric_samples"]
+    blanks = [s for s in samples if params["role_by_col"][s] == "blank"]
+    use_background = params["background_ratio_filter"] and bool(blanks)
+    step["audit"].update(
+        background_ratio_filter=use_background,
+        background_filter_reason=("applied" if use_background else "no_blank_samples" if not blanks else "disabled"),
+        excluded_blank_samples=blanks,
+    )
     step["parameters"].update(
         {
             "imputation_method": "knn",
@@ -417,14 +437,16 @@ def _step1_filter_impute(frame, samples, metadata, params, out_dir, step, log, s
             "min_presence": params["min_presence"],
             "presence_scope": params["presence_scope"],
             "presence_basis": basis,
-            "background_ratio_filter": True,
+            "background_ratio_filter": params["background_ratio_filter"],
+            "blank_ratio_threshold": params["blank_ratio_threshold"],
+            "role_column": params["role_column"],
             "all_na_policy": "error",
             "missing_value_policy": params["missing_value_policy"],
             "missing_value_basis": params["missing_value_basis"],
-            "helper": "step6.fit_feature_preprocessor/transform_feature_preprocessor",
+            "helper": "shared.preprocessing.imputation.fit_feature_preprocessor/transform_feature_preprocessor",
         }
     )
-    values = frame[samples].to_numpy(dtype=float)
+    values = frame[parties].to_numpy(dtype=float)
     finite = np.isfinite(values)
     zero_as_missing = params["missing_value_policy"] == "zero_as_missing"
     step["audit"].update(
@@ -442,7 +464,9 @@ def _step1_filter_impute(frame, samples, metadata, params, out_dir, step, log, s
         "intensity_filter": False,
         "presence_scope": params["presence_scope"],
         "presence_basis": basis,
-        "background_ratio_filter": True,
+        "background_ratio_filter": use_background,
+        "blank_ratio_threshold": params["blank_ratio_threshold"],
+        "role_column": params["role_column"],
         "n_neighbors": int(params["knn_neighbors"]),
         "weights": "uniform",
         "metric": "nan_euclidean",
@@ -451,17 +475,15 @@ def _step1_filter_impute(frame, samples, metadata, params, out_dir, step, log, s
         "all_na_policy": "error",
     }
     extra_cols = [c for c in frame.columns if c not in samples and c != "feature_id"]
-    working = frame[["feature_id", *extra_cols]].copy()
-    working[parties] = frame[parties].astype(float)
-    for column in samples:
-        if column not in parties:
-            working[column] = np.nan
+    # The shared fit uses blanks only for the background comparison and excludes them from donors.
+    fit_columns = samples if use_background else parties
+    working = frame[["feature_id", *extra_cols, *fit_columns]].copy()
     if zero_as_missing:
         working[parties] = working[parties].mask(working[parties].eq(0))
     states = None
-    if basis != "legacy_finite":
+    if params["presence_filter"] and basis != "legacy_finite":
         states, state_meta = load_measurement_state(
-            str(Path(source).parent), frame.feature_id.tolist(), samples
+            source, frame.feature_id.tolist(), samples
         )
         step["audit"]["measurement_state_status"] = state_meta.get("status")
         if state_meta.get("status") != "observed":
@@ -474,24 +496,24 @@ def _step1_filter_impute(frame, samples, metadata, params, out_dir, step, log, s
             return None
     before = _sha256(source)
     try:
-        step6 = _load_step6()
+        imputation = _load_imputation()
     except ImportError as exc:
         raise PreStatisticsDependencyUnavailable(
-            f"步骤 1 需要 {STEP6_MODULE}（fit/transform），当前 checkout 不可用：{exc}"
+            f"步骤 1 需要 {IMPUTATION_MODULE}（fit/transform），当前 checkout 不可用：{exc}"
         ) from exc
     try:
-        fitted = step6.fit_feature_preprocessor(
-            working, parties, metadata=metadata.reset_index(), config=config, states=states
+        fitted = imputation.fit_feature_preprocessor(
+            working, fit_columns, metadata=metadata.reset_index(), config=config, states=states
         )
-        transformed, transform_audit = step6.transform_feature_preprocessor(fitted, working, parties)
+        transformed, transform_audit = imputation.transform_feature_preprocessor(fitted, working, parties)
     except ValueError as exc:
-        _mark(step, "failed", f"step6 fit/transform 拒绝该输入（不放宽阈值）：{exc}")
+        _mark(step, "failed", f"imputation fit/transform 拒绝该输入（不放宽阈值）：{exc}")
         return None
     except ImportError as exc:
-        # step6 的 _check_state_preconditions 依赖 src.tool_capabilities 等兄弟模块。
+        # imputation 的 _check_state_preconditions 依赖 src.tool_capabilities 等兄弟模块。
         if _dependency_problem(exc):
             raise PreStatisticsDependencyUnavailable(
-                f"步骤 1 的 step6 依赖不可用（{exc}）；这是运行环境/依赖问题，不是数据 failed"
+                f"步骤 1 的 imputation 依赖不可用（{exc}）；这是运行环境/依赖问题，不是数据 failed"
             ) from exc
         raise
     if _sha256(source) != before:
@@ -509,7 +531,6 @@ def _step1_filter_impute(frame, samples, metadata, params, out_dir, step, log, s
         {
             "fit_sample_ids": list(fitted["train_samples"]),
             "donor_sample_ids": list(fitted["donor_samples"]),
-            "excluded_blank_samples": [c for c in samples if c not in set(parties)],
             "n_neighbors_used": int(transform_audit["n_neighbors"]),
             "imputed_cells": int(transform_audit["imputed_cells"]),
             "test_samples_used_as_donors": list(transform_audit["test_samples_used_as_donors"]),
@@ -519,7 +540,7 @@ def _step1_filter_impute(frame, samples, metadata, params, out_dir, step, log, s
             "n_features_input": int(frame.shape[0]),
             "n_features_output": int(result.shape[0]),
             "qc_after_imputation_is_not_raw_qc_precision": True,
-            "note": "KNN 只填补步骤 1 范围内（非 blank）样本；blank 保留为缺失，不参与六步",
+            "note": "KNN 只填补步骤 1 范围内（非 blank）样本；空白强度仅供背景过滤",
         }
     )
     if not kept:
@@ -538,9 +559,9 @@ def _step1_filter_impute(frame, samples, metadata, params, out_dir, step, log, s
     )
     imputed_mask = transform_audit["imputed_mask"]
     if int(transform_audit["imputed_cells"]):
-        # 复用 step6 的 provenance 写端（同一份 sidecar 契约），不新写一种记录格式。
+        # 复用 imputation 的 provenance 写端（同一份 sidecar 契约），不新写一种记录格式。
         columns = ["feature_id", *extra_cols, *parties]
-        paths, note = step6._write_state_provenance(
+        paths, note = imputation._write_state_provenance(
             frame.loc[frame.feature_id.isin(kept), columns],
             result[columns],
             parties,
@@ -549,11 +570,13 @@ def _step1_filter_impute(frame, samples, metadata, params, out_dir, step, log, s
             imputed_mask=imputed_mask,
             operations={
                 "method": "knn_imputation",
+                "intensity_scale": "linear",
                 "step_id": "02-step1",
                 "presence_basis": basis,
                 "n_neighbors": int(transform_audit["n_neighbors"]),
             },
             source_path=source,
+            final_path=step["artifact_paths"]["feature_table_post_impute"],
             presence_basis=basis,
             qc_measurement_basis=basis,
             namespace=params["feature_namespace"],
@@ -582,7 +605,7 @@ def _step2_total_area(frame, parties, metadata_csv, out_dir, step, log, source, 
             "presence_basis": "declared",
             "missing_value_policy": "preserve_zero",
             "no_second_filter": "步骤 1 已过滤；步骤 2 不重做 presence/intensity/QC 过滤",
-            "helper": "feature_matrix_preprocessing.preprocess_feature_matrix_impl",
+            "helper": "shared.preprocessing.feature_matrix.preprocess_feature_matrix_impl",
         }
     )
     try:
@@ -607,6 +630,18 @@ def _step2_total_area(frame, parties, metadata_csv, out_dir, step, log, source, 
         processing = provenance / "processing_audit.json"
         if processing.is_file():
             operations.extend(json.loads(processing.read_text(encoding="utf-8")).get("operations") or [])
+    # Filtering and blank removal can change both axes. Keep stage 1 intact.
+    stage_views = load_feature_views(stage1)
+    upstream = stage1 / "feature_table_post_impute.csv" if stage_views else Path(source)
+    producer = select_table_view(upstream, stage_views or load_feature_views(original))
+    if producer:
+        publish_table_copy(producer, upstream, handoff, samples=parties,
+                           features=frame.feature_id.astype(str).tolist())
+    if any((parent / "_provenance" / EVENTS_FILE).is_file() for parent in (original, stage1)):
+        feature_matrix.carry_imputation_events(
+            (original, stage1), handoff, frame.feature_id.astype(str).tolist(), parties,
+            params["feature_namespace"],
+        )
     processing = handoff / "_provenance" / "processing_audit.json"
     if processing.is_file():
         audit = json.loads(processing.read_text(encoding="utf-8"))
@@ -620,6 +655,7 @@ def _step2_total_area(frame, parties, metadata_csv, out_dir, step, log, source, 
             str(handoff),
             str(out_dir),
             metadata_csv=str(metadata_csv),
+            role_column=params.get("role_column"),
             intensity_scale="linear",
             missing_value_policy="preserve_zero",
             presence_basis="declared",
@@ -655,6 +691,8 @@ def _step2_total_area(frame, parties, metadata_csv, out_dir, step, log, source, 
             "dropped_features": dropped,
             "n_features_output": int(normalized.shape[0]),
             "imputation_in_step2": "none",
+            "new_imputed_events": audit.get("new_imputed_events", 0),
+            "cumulative_imputed_events": audit.get("cumulative_imputed_events", 0),
             "filtering_in_step2": "min_presence=None（避免重复过滤）",
         }
     )
@@ -676,8 +714,7 @@ def _step2_total_area(frame, parties, metadata_csv, out_dir, step, log, source, 
     extra = [c for c in normalized.columns if c not in set(full_samples) and c != "feature_id"]
     ordered = normalized[["feature_id", *extra]].copy()
     ordered[list(parties)] = normalized[list(parties)].astype(float)
-    # 保留全部输入样本列：blank 在步骤 1 未填补（=缺失），不进入六步数值路径，
-    # 但列必须存在，供步骤 3–6 统一按全样本列访问（它们只处理非 blank 样本）。
+    # 中间表按原样本顺序保留空白占位，后续计算只取非空白列。
     for column in full_samples:
         if column not in ordered.columns:
             ordered[column] = np.nan
@@ -704,14 +741,14 @@ def _step3_qc_rlsc(frame, samples, params, out_dir, step, log):
             "back_transform": "exp",
             "equivalence_claim": "variant_not_equivalent",
             "frac": float(params["qc_rlsc_frac"]),
-            "frac_basis": "engineering_default",
+            "frac_basis": "engineering_default" if params["qc_rlsc_frac"] == 0.67 else "explicit",
             "it": int(params["qc_rlsc_it"]),
             "qc_sample_ids": qc,
             "injection_order": {s: injection[s] for s in samples},
             "fit_scope": "QC 样本行拟合 LOWESS；趋势 interp 到全部保留样本",
             "inference_scope": "全部保留（非 blank）样本",
             "helper": "shared.preprocessing.fit_qc_rlsc_on_log",
-            "implementation_note": "共享函数只在 log 域拟合；ln/exp 由本步显式配对",
+            "implementation_note": "本步传入 ln 强度，共享函数返回线性校正结果",
         }
     )
     if len(qc) < 3:
@@ -759,9 +796,9 @@ def _step3_qc_rlsc(frame, samples, params, out_dir, step, log):
     except ValueError as exc:
         _mark(step, "failed", f"fit_qc_rlsc_on_log 拒绝输入: {exc}")
         return None
-    if not isinstance(fitted, Mapping) or "trend" not in fitted or "ref" not in fitted:
+    if not isinstance(fitted, Mapping) or not {"trend", "ref", "corrected_linear"} <= fitted.keys():
         raise SharedPreprocessingUnavailable(
-            "fit_qc_rlsc_on_log 必须返回含 trend/ref 的 dict（契约 §3.1）"
+            "fit_qc_rlsc_on_log 必须返回含 trend/ref/corrected_linear 的 dict（契约 §3.1）"
         )
     trend = np.asarray(fitted["trend"], dtype=float)
     ref = np.asarray(fitted["ref"], dtype=float)
@@ -774,7 +811,10 @@ def _step3_qc_rlsc(frame, samples, params, out_dir, step, log):
     if not np.allclose(ref, np.median(trend[qc_mask], axis=0), rtol=1e-9, atol=1e-12):
         _mark(step, "failed", "共享函数 ref != median(trend@QC)；与契约 §3.1 不符，拒绝发布")
         return None
-    corrected = np.exp(log_values - (trend - ref)).T
+    corrected = np.asarray(fitted["corrected_linear"], dtype=float).T
+    if corrected.shape != values.T.shape:
+        _mark(step, "failed", "共享 LOWESS 校正矩阵形状不符")
+        return None
     if not np.isfinite(corrected).all() or not (corrected > 0).all():
         _mark(step, "failed", "exp 还原后出现非有限或非正值；不裁剪、不加常数")
         return None
@@ -838,7 +878,7 @@ def _batch_design_precondition(samples, params):
             "batch_effect_evidence": params["batch_effect_evidence"],
             "batch_ids": sorted({str(v) for v in batches.values()}),
             "reference_median_basis": "池化所有批次的正测值后取中位数（不是批中位数再取中位数）",
-            "zero_handling": "只在正测单元上取中位数；ref/meas 非法 → failed；不加常数、不裁剪",
+            "zero_handling": "所有参与校正的测值必须严格为正，不加常数、不裁剪",
             "helper": "shared.preprocessing.batch_ratio_correct",
             "log2_applications_here": 0,
         }
@@ -877,8 +917,8 @@ def _batch_design_precondition(samples, params):
         for group, count in row.items():
             group_totals[group] = group_totals.get(group, 0) + count
     valid_groups = {g for g, total in group_totals.items() if total >= 2}
-    confounded_groups = sorted(set(group_totals) - valid_groups)
-    confounded_batches = sorted(
+    small_groups = sorted(set(group_totals) - valid_groups)
+    sparse_batches = sorted(
         b for b, row in contingency.items() if len([g for g in row if g in valid_groups]) < 2
     )
     complete_batches = sorted(
@@ -904,25 +944,14 @@ def _batch_design_precondition(samples, params):
             "batch_effect_evidence": params["batch_effect_evidence"],
         }
     )
-    if confounded_groups:
-        _mark(
-            step,
-            "blocked",
-            f"分组 {confounded_groups} 的样本集中在单一批次（完全混杂）：乘性校正会同时"
-            "抹去生物信号，拒绝执行",
-        )
-        return step
-    if confounded_batches:
-        _mark(
-            step,
-            "blocked",
-            f"批次与分组混杂：批次 {confounded_batches} 只含一个有效生物分组，"
-            "批间校正无法与分组效应分离",
-        )
+    if small_groups:
+        _mark(step, "blocked", f"生物分组 {small_groups} 的样本数不足 2，当前批次校正要求每组至少 2 个样本")
         return step
     if design_rank < design.shape[1]:
-        _mark(step, "blocked", "生物分组与批次设计矩阵不满秩（完全混杂），拒绝抹去生物信号")
+        _mark(step, "blocked", "生物分组与批次设计矩阵不满秩（完全混杂），无法区分两种效应")
         return step
+    if sparse_batches:
+        _mark(step, "blocked", f"批次 {sparse_batches} 的有效生物分组不足 2 个，无法按当前方法校正")
     return step
 
 
@@ -938,8 +967,8 @@ def _step3_batch_ratio(frame, samples, params, out_dir, step, log):
     # batch_ratio_correct also takes sample-major values; transpose back only
     # when restoring the persisted feature-major table below.
     values = frame[samples].to_numpy(dtype=float).T
-    if not np.isfinite(values).all() or (values < 0).any():
-        _mark(step, "failed", "步骤 2 输出有负值或非有限单元；乘性校正只允许非负有限强度")
+    if not np.isfinite(values).all() or (values <= 0).any():
+        _mark(step, "failed", "乘性校正只允许严格为正的有限强度")
         return None
     function = _shared("batch_ratio_correct")
     try:
@@ -955,34 +984,39 @@ def _step3_batch_ratio(frame, samples, params, out_dir, step, log):
     except ValueError as exc:
         _mark(step, "failed", f"batch_ratio_correct 拒绝输入: {exc}")
         return None
-    corrected, shared_audit = _split_batch_ratio_result(outcome)
-    corrected = np.asarray(corrected, dtype=float)
+    if not isinstance(outcome, dict) or "corrected" not in outcome:
+        raise SharedPreprocessingUnavailable("batch_ratio_correct 必须返回含 corrected 的字典")
+    corrected = np.asarray(outcome["corrected"], dtype=float)
     if corrected.shape != values.shape:
         _mark(step, "failed", f"batch_ratio_correct 输出形状 {corrected.shape} != {values.shape}")
         return None
-    if not np.isfinite(corrected).all() or (corrected < 0).any():
-        _mark(step, "failed", "批内比例校正输出出现非有限或负值；不裁剪、不加常数")
+    if not np.isfinite(corrected).all() or (corrected <= 0).any():
+        _mark(step, "failed", "批内比例校正输出出现非有限或非正值；不裁剪、不加常数")
         return None
     feature_ids = frame.feature_id.astype(str).tolist()
-    checks = _verify_batch_ratio_audit(shared_audit, values, corrected, batch_ids, feature_ids)
-    step["audit"].update(checks)
+    checks = _verify_batch_ratio_audit(outcome, values, corrected, batch_ids, feature_ids)
+    step["audit"].update({key: value for key, value in checks.items()
+                          if key not in {"batch_median", "multiplier"}})
     if checks["status"] != "consistent":
         _mark(step, "failed", "; ".join(checks["problems"]))
         return None
     out = frame[["feature_id", *[c for c in frame.columns if c not in samples and c != "feature_id"]]].copy()
     out[samples] = corrected.T
-    step["audit"]["shared_function_audit"] = _json_safe(shared_audit)
+    step["audit"]["shared_function_audit"] = {
+        "parameters": outcome["parameters"], "batch_ids": list(outcome["batch_ids"]),
+        "fit_sample_ids": list(samples),
+    }
     pd.DataFrame(
         [
             {
                 "feature_id": fid,
                 "batch_id": batch,
                 "reference_median": checks["reference_median"].get(fid),
-                "batch_median": checks["batch_median"].get((fid, batch)),
-                "multiplier": checks["multiplier"].get((fid, batch)),
+                "batch_median": checks["batch_median"][b, i],
+                "multiplier": checks["multiplier"][b, i],
             }
-            for fid in feature_ids
-            for batch in sorted(set(batch_ids))
+            for i, fid in enumerate(feature_ids)
+            for b, batch in enumerate(outcome["batch_ids"])
         ]
     ).to_csv(out_dir / "batch_ratio_audit.csv", index=False)
     step["artifact_paths"].update(
@@ -996,160 +1030,45 @@ def _step3_batch_ratio(frame, samples, params, out_dir, step, log):
     return out
 
 
-def _split_batch_ratio_result(outcome):
-    """接受 ``(corrected, audit)`` 或 ``{"corrected": ..., "audit": ...}`` 两种契约形状。"""
-    if isinstance(outcome, tuple) and len(outcome) == 2:
-        return outcome[0], outcome[1]
-    if isinstance(outcome, Mapping):
-        for key in ("corrected", "values", "matrix"):
-            if key in outcome:
-                return outcome[key], outcome.get("audit", outcome)
-    raise SharedPreprocessingUnavailable(
-        "batch_ratio_correct 必须返回 (corrected, audit) 或含 "
-        "'corrected'/'audit' 的 dict（契约 §3.1）"
-    )
-
-
-def _verify_batch_ratio_audit(shared_audit, values, corrected, batch_ids, feature_ids):
-    """按契约 §3.1 的公式复核共享函数审计；只校验，不另算一套算法。
-
-    共享审计缺字段/无法解析 → ``status="unverifiable"``（依赖待核对，不冒充一致）；
-    任一公式不符 → ``status="inconsistent"`` 并使步骤失败。
-    """
-    empty = {"reference_median": {}, "batch_median": {}, "multiplier": {}}
-    if not isinstance(shared_audit, Mapping):
-        return {**empty, "status": "unverifiable",
-                "problems": ["batch_ratio_correct 未返回审计 dict（return_audit 不支持或为空）"]}
-    reference = _parse_audit_map(shared_audit.get("reference_median"), "feature")
-    batch_median = _parse_audit_map(shared_audit.get("batch_median"), "feature_batch")
-    multiplier = _parse_audit_map(shared_audit.get("multiplier"), "feature_batch")
-    # The actual shared producer returns feature vectors and batch-major arrays.
-    # Bind their declared axes without changing any numeric audit values.
-    if isinstance(shared_audit.get("reference_median"), np.ndarray):
-        labels = list(map(str, shared_audit.get("batch_ids", [])))
-        ref = np.asarray(shared_audit["reference_median"])
-        med = np.asarray(shared_audit.get("batch_median"))
-        mult = np.asarray(shared_audit.get("multiplier"))
-        if (len(labels) == len(set(labels)) and set(labels) == set(batch_ids)
-                and ref.shape == (len(feature_ids),)
-                and med.shape == mult.shape == (len(labels), len(feature_ids))):
-            reference = dict(zip(feature_ids, ref))
-            batch_median = {(fid, label): med[b, f] for b, label in enumerate(labels)
-                            for f, fid in enumerate(feature_ids)}
-            multiplier = {(fid, label): mult[b, f] for b, label in enumerate(labels)
-                          for f, fid in enumerate(feature_ids)}
-    if reference is None or batch_median is None or multiplier is None:
-        return {**empty, "status": "unverifiable",
-                "problems": ["共享审计缺少/无法解析 reference_median、batch_median 或 multiplier"
-                             "（键需含 feature_id 与 batch 标签）"]}
-    problems: list[str] = []
-    for field in ("fit_sample_ids", "batch_ids"):
-        if field not in shared_audit:
-            problems.append(f"共享审计缺少 {field} 字段（契约 §3.1）")
-    reported_batches = set(map(str, shared_audit.get("batch_ids") or []))
-    if reported_batches and not reported_batches <= set(batch_ids):
-        problems.append(f"审计 batch_ids {sorted(reported_batches)} 含目标样本之外的批次")
-    expected_ref: dict[str, float | None] = {}
-    for index, fid in enumerate(feature_ids):
-        positive = values[:, index][values[:, index] > 0]
-        expected_ref[fid] = float(np.median(positive)) if positive.size else None
-        if expected_ref[fid] is None:
-            problems.append(f"特征 {fid} 无正测值，参考中位数不可估计")
-        elif not _close(reference.get(fid), expected_ref[fid]):
-            problems.append(
-                f"特征 {fid} reference_median={reference.get(fid)} != 批次池化正测中位数 {expected_ref[fid]}"
-            )
-    unique_batches = sorted(set(batch_ids))
-    for index, fid in enumerate(feature_ids):
-        for batch in unique_batches:
-            mask = np.array([b == batch for b in batch_ids])
-            positive = values[mask, index][values[mask, index] > 0]
-            meas = float(np.median(positive)) if positive.size else None
-            if meas is None or meas <= 0:
-                problems.append(f"特征 {fid} 在批次 {batch} 无正测值；乘数非法")
-                continue
-            if not _close(batch_median.get((fid, batch)), meas):
-                problems.append(
-                    f"特征 {fid} 批次 {batch} batch_median={batch_median.get((fid, batch))} != {meas}"
-                )
-            mult = multiplier.get((fid, batch))
-            want = expected_ref[fid] / meas if expected_ref[fid] else None
-            if want is None or not _close(mult, want):
-                problems.append(f"特征 {fid} 批次 {batch} multiplier={mult} != ref/meas={want}")
-                continue
-            target = values[mask, index] * float(mult)
-            if not np.allclose(corrected[mask, index], target, rtol=1e-9, atol=1e-12):
-                problems.append(f"特征 {fid} 批次 {batch} 校正值 != P*multiplier")
-    median_of_medians: dict[str, float | None] = {}
-    for index, fid in enumerate(feature_ids):
-        per_batch = []
-        for batch in unique_batches:
-            mask = np.array([b == batch for b in batch_ids])
-            positive = values[mask, index][values[mask, index] > 0]
-            if positive.size:
-                per_batch.append(float(np.median(positive)))
-        median_of_medians[fid] = float(np.median(per_batch)) if per_batch else None
-    differs = [
-        fid for fid in feature_ids
-        if median_of_medians[fid] is not None and not _close(reference.get(fid), median_of_medians[fid])
-    ]
+def _verify_batch_ratio_audit(outcome, values, corrected, batch_ids, feature_ids):
+    """按共享函数声明的批次顺序独立核对各列中位数、乘数及输出。"""
+    fields = ("reference_median", "batch_median", "multiplier")
+    invalid = {"status": "unverifiable", "problems": ["共享函数的批次、样本或审计数组不完整"]}
+    if not all(isinstance(outcome.get(key), np.ndarray) for key in fields):
+        return invalid
+    labels = outcome.get("batch_ids")
+    if (not isinstance(labels, list) or len(labels) != len(set(batch_ids)) or set(labels) != set(batch_ids)
+            or outcome.get("fit_sample_ids") != list(range(len(values)))
+            or not isinstance(outcome.get("parameters"), dict)):
+        return invalid
+    ref, med, mult = (outcome[key] for key in fields)
+    if ref.shape != (len(feature_ids),) or med.shape != mult.shape or med.shape != (len(labels), len(feature_ids)):
+        return invalid
+    indices = np.array([labels.index(label) for label in batch_ids])
+    pooled = np.median(values, axis=0)
+    expected = np.stack([np.median(values[indices == i], axis=0) for i in range(len(labels))])
+    problems = []
+    for field, actual, wanted in (
+        ("reference_median", ref, pooled), ("batch_median", med, expected),
+        ("multiplier", mult, pooled / expected), ("corrected", corrected, values * mult[indices]),
+    ):
+        if not np.allclose(actual, wanted, rtol=1e-9, atol=0):
+            problems.append(f"批次校正的 {field} 与公式不符")
+    median_of_medians = np.median(expected, axis=0)
     return {
         "status": "inconsistent" if problems else "consistent",
         "problems": problems,
-        "reference_median": reference,
-        "batch_median": batch_median,
-        "multiplier": multiplier,
-        "median_of_batch_medians": median_of_medians,
+        "reference_median": dict(zip(feature_ids, ref.tolist())),
+        "batch_median": med, "multiplier": mult,
+        "median_of_batch_medians": dict(zip(feature_ids, median_of_medians.tolist())),
         "median_of_batch_medians_used": False,
-        "reference_differs_from_median_of_medians": differs,
+        "reference_differs_from_median_of_medians": [
+            fid for fid, same in zip(feature_ids, np.isclose(ref, median_of_medians, rtol=1e-9, atol=0)) if not same
+        ],
         "formula_verified": "ref=median(pooled positive); multiplier=ref/median(batch positive)",
     }
 
 
-def _close(left, right) -> bool:
-    if left is None or right is None:
-        return False
-    try:
-        return math.isclose(float(left), float(right), rel_tol=1e-9, abs_tol=1e-12)
-    except (TypeError, ValueError):
-        return False
-
-
-def _parse_audit_map(value, kind):
-    """解析 {feature: v} / {(feature, batch): v}；也接受带 feature_id 的行列表。"""
-    if value is None:
-        return None
-    result: dict[Any, Any] = {}
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            if kind == "feature":
-                if isinstance(key, (tuple, list)):
-                    return None
-                result[str(key)] = item
-            else:
-                if not isinstance(key, (tuple, list)) or len(key) != 2:
-                    return None
-                result[(str(key[0]), str(key[1]))] = item
-        return result
-    if isinstance(value, (list, tuple)) and value and isinstance(value[0], Mapping):
-        for row in value:
-            fid = row.get("feature_id")
-            if fid is None:
-                return None
-            batch = row.get("batch_id", row.get("batch"))
-            if kind == "feature":
-                if batch is not None:
-                    return None
-                result[str(fid)] = row.get("reference_median", row.get("value"))
-            else:
-                if batch is None:
-                    return None
-                result[(str(fid), str(batch))] = row.get("value", row.get("multiplier", row.get("batch_median")))
-        return result
-    return None
-
-
-# ============================================================ 步骤 4
 def _step4_log2(frame, samples, params, out_dir, step, log):
     """步骤 4：对步骤 3 的线性正值做**唯一一次** log2；zero_policy='error'。"""
     step["parameters"].update(
@@ -1278,52 +1197,60 @@ def _step6_outlier_review(model, samples, params, out_dir, step, log):
             "diagnosis": "pca_distance",
             "n_pcs": n_components,
             "n_components_selection": (
-                "固定 2；选择原则沿用 step6._select_knn_neighbors 的遮蔽重建误差思路，"
-                "本步只诊断、不参与建模样本选择"
+                f"按 pca_n_components 请求 {n_components}，本步只诊断、不参与建模样本选择"
             ),
             "pca_fit": "零中心 SVD（等价于 correlation-matrix PCA）",
             "distance": "PC 空间内按 PC 标准差(ddof=0)归一化后的欧氏距离",
             "outlier_rule": (
-                f"任一 PC 距离 > median + {PCA_MAD_FACTOR} * {PCA_MAD_SCALE} * MAD 时标记"
+                f"综合距离 > median + {PCA_MAD_FACTOR} * {PCA_MAD_SCALE} * MAD 时标记"
             ),
             "sample_removal": "none（默认永不自动删样本）",
-            "domain": "log2 模型特征（UV 之前）",
+            "domain": "log2 后经 UV 标度的模型特征",
         }
     )
     X = model[samples].to_numpy(dtype=float).T  # samples × features
     n_samples, n_features = X.shape
-    available = max(0, min(n_samples - 1, n_features))
-    step["audit"].update(
-        {"n_samples": n_samples, "n_model_features": n_features, "n_pcs_available": available}
-    )
-    if available < n_components:
-        _mark(
-            step,
-            "blocked",
-            f"样本/特征不足：请求 n_pcs={n_components}，当前最多可用 {available} 个主成分；"
-            "不放宽主成分数冒充成功",
-        )
-        return None
-    step["audit"]["masked_cell_neighbor_choice"] = {
-        "helper": "step6._select_knn_neighbors",
-        "used_for": "diagnostic 参考（本步不拟合模型）",
-    }
     centered = X - X.mean(axis=0)
-    _, singular, vt = np.linalg.svd(centered, full_matrices=False)
-    scores = centered @ vt[:n_components].T
+    if not np.isfinite(centered).all():
+        _mark(step, "failed", "PCA 输入中心化后存在非有限值")
+        return None
+    try:
+        u, singular, _ = np.linalg.svd(centered, full_matrices=False)
+    except np.linalg.LinAlgError as exc:
+        _mark(step, "failed", f"PCA 奇异值分解失败：{exc}")
+        return None
+    # Match the default relative tolerance of numpy.linalg.matrix_rank.
+    tol = singular.max(initial=0.0) * max(centered.shape) * np.finfo(singular.dtype).eps
+    available = min(max(0, n_samples - 1), int(np.count_nonzero(singular > tol)))
+    step["audit"].update(n_samples=n_samples, n_model_features=n_features,
+                         n_pcs_available=available, rank_tolerance=float(tol))
+    if available < n_components:
+        _mark(step, "blocked", f"PCA 有效秩不足：请求 {n_components} 个主成分，实际可用 {available} 个")
+        return None
+    scores = u[:, :n_components] * singular[:n_components]
     pc_std = scores.std(axis=0, ddof=0)
-    distances = np.sqrt(((scores / pc_std) ** 2).sum(axis=1))
+    if not np.isfinite(pc_std).all() or (pc_std <= 0).any():
+        _mark(step, "failed", "PCA 得分标准差必须为正且有限")
+        return None
+    distances = np.linalg.norm(scores / pc_std, axis=1)
+    if not np.isfinite(distances).all():
+        _mark(step, "failed", "PCA 复核距离含非有限值")
+        return None
     median = float(np.median(distances))
     mad = float(np.median(np.abs(distances - median)))
     threshold = median + PCA_MAD_FACTOR * PCA_MAD_SCALE * mad
-    flagged = [s for s, d in zip(samples, distances) if d > threshold]
+    if not math.isfinite(threshold):
+        _mark(step, "failed", "PCA 复核阈值非有限")
+        return None
+    flags = distances > threshold
+    flagged = [s for s, flag in zip(samples, flags) if flag]
     explained = (singular[:n_components] ** 2) / np.sum(singular ** 2)
     pd.DataFrame(
         {
             "sample_id": list(samples),
             **{f"PC{i + 1}": scores[:, i] for i in range(n_components)},
             "distance": distances,
-            "flagged": [s in set(flagged) for s in samples],
+            "flagged": flags,
         }
     ).to_csv(out_dir / "sample_pca_distances.csv", index=False)
     step["audit"].update(
@@ -1331,6 +1258,8 @@ def _step6_outlier_review(model, samples, params, out_dir, step, log):
             "explained_variance_ratio": [float(v) for v in explained],
             "distance_median": median,
             "distance_mad": mad,
+            "distance_threshold": threshold,
+            "pc_std": pc_std.tolist(),
             "flagged_samples": flagged,
             "samples_removed": [],
             "n_removed": 0,
@@ -1343,16 +1272,12 @@ def _step6_outlier_review(model, samples, params, out_dir, step, log):
 
 
 # ============================================================ 发布
-def _artifact_uri(logical: str, name: str) -> str:
-    return f"artifact://{logical}:{name}"
-
-
 def _consumer_views(params, module_dir, *, samples):
     """构造交给 ArtifactManifest.publish 的 feature_views（namespace/contrast/变换/泄漏）。"""
     linear_path = str(module_dir / "feature_table_linear.csv")
     model_path = str(module_dir / "feature_table_model.csv")
     pre_path = str(module_dir / "feature_table_pre_imputation.csv")
-    audit_path = str(module_dir / AUDIT_FILE)
+    audit_path = str(module_dir / "_provenance" / AUDIT_FILE)
     contrast = params["contrast_id"]
     if params["recipe"] == "qc_rlsc_v1":
         linear_quantity = "qc_rlsc_corrected_intensity"
@@ -1362,7 +1287,7 @@ def _consumer_views(params, module_dir, *, samples):
         transform_history = ["total_area", "batch_ratio", "log2", "uv"]
     else:
         linear_quantity = "total_area_normalized_intensity"
-        transform_history = ["total_area", "log2", params["scaling"]]
+        transform_history = ["total_area", "log2", "uv"]
     linear_ids = read_table(linear_path)["feature_id"].astype(str).tolist()
     model_ids = read_table(model_path)["feature_id"].astype(str).tolist()
     pre_ids = read_table(pre_path)["feature_id"].astype(str).tolist()
@@ -1379,6 +1304,7 @@ def _consumer_views(params, module_dir, *, samples):
         extra={
             "contrast_id": contrast,
             "transform_history": transform_history[:2] if params["recipe"] != "general_v1" else ["total_area"],
+            "scaled": False,
             "step": 3,
             "producer": params["recipe"],
         },
@@ -1397,6 +1323,9 @@ def _consumer_views(params, module_dir, *, samples):
         extra={
             "contrast_id": contrast,
             "transform_history": transform_history,
+            "requested_scaling": params["scaling"],
+            "effective_scaling": "uv",
+            "scaled": True,
             "preprocessing_leakage": params["leakage"],
             "step": 5,
             "producer": params["recipe"],
@@ -1410,27 +1339,30 @@ def _consumer_views(params, module_dir, *, samples):
         sample_ids=samples,
         namespace=params["feature_namespace"],
         processing_audit_path=audit_path,
-        quantity="knn_completed_pre_batch_intensity",
+        measurement_state_path=params["raw_state_path"],
+        quantity="pre_filter_pre_imputation_intensity",
         intensity_scale="linear",
         extra={
             "contrast_id": contrast,
-            "transform_history": ["filter_and_knn_scope"],
-            "step": 1,
+            "transform_history": [],
+            "scaled": False,
+            "step": 0,
+            "measurement_state_sha256": _sha256(params["raw_state_path"]) if params["raw_state_path"] else "",
+            "sample_roles": {s: params["role_by_col"][s] for s in samples},
             "producer": params["recipe"],
             "pre_imputation": True,
-            "post_knn_matrix": True,
+            "post_knn_matrix": False,
             "committed_to_six_step": False,
         },
     )
     return [linear_view, model_view, pre_view]
 
 
-def _publish_success(params, paths, steps, samples, log):
+def _publish_success(params, paths, steps, samples, log, raw_frame):
     """六步全部成功后才发布消费者视图；返回结果字段字典。"""
     module_dir = paths["module"]
     linear_path = steps[2]["artifact_paths"]["feature_table_linear"]
     model_path = steps[4]["artifact_paths"]["feature_table_model"]
-    pre_internal = steps[0]["artifact_paths"]["feature_table_post_impute"]
     linear = read_table(linear_path)
     model = read_table(model_path)
     linear_ids = linear.feature_id.astype(str).tolist()
@@ -1442,32 +1374,41 @@ def _publish_success(params, paths, steps, samples, log):
         raise RuntimeError("model view 必须全有限；拒绝发布")
     if not set(model_ids) <= set(linear_ids):
         raise RuntimeError("model view 特征必须是 linear view 的子集")
-    # Blank injections remain in internal stage evidence, but are never
-    # published as untransformed numeric columns in consumer matrices.
+    # Blank intensities belong only to the original input and background comparison.
     blank_columns = [sample for sample in params["all_samples"]
                      if params["role_by_col"].get(sample) == "blank"]
     consumer_linear = _write_matrix(linear.drop(columns=blank_columns, errors="ignore"),
                                     module_dir / "feature_table_linear.csv")
     consumer_model = _write_matrix(model.drop(columns=blank_columns, errors="ignore"),
                                    module_dir / "feature_table_model.csv")
-    consumer_pre = _write_matrix(read_table(pre_internal).drop(columns=blank_columns, errors="ignore"),
+    consumer_pre = _write_matrix(raw_frame.drop(columns=blank_columns, errors="ignore"),
                                  module_dir / "feature_table_pre_imputation.csv")
+    # Use the unfiltered input's own state, including features dropped by step 1.
+    state = Path(params["source"]).parent / "_provenance" / STATE_FILE
+    params["raw_state_path"] = ""
+    if state.is_file():
+        load_measurement_state(params["source"], raw_frame.feature_id.tolist(), samples)
+        target = module_dir / "_provenance" / STATE_FILE
+        target.parent.mkdir(exist_ok=True)
+        shutil.copyfile(state, target)
+        params["raw_state_path"] = str(target)
     views = _consumer_views(params, module_dir, samples=samples)
+    for view in views:
+        view["sha256"] = _sha256(view["path"])
     write_feature_views(str(module_dir), views)
     copy_acquisition_provenance(str(Path(params["source"]).parent), str(module_dir))
-    _collect_provenance(
-        module_dir / "_provenance",
-        [Path(linear_path).parent / "_provenance", Path(model_path).parent / "_provenance"],
-    )
-    method_audit = paths["stages"] / "normalize" / "method_audit.json"
-    if method_audit.is_file():
-        (module_dir / "method_audit.json").write_bytes(method_audit.read_bytes())
+    # Only the cumulative events belong to the processed matrices. The raw state stays intact.
+    events = paths["stages"] / "normalize" / "_provenance" / EVENTS_FILE
+    if events.is_file():
+        target = module_dir / "_provenance" / EVENTS_FILE
+        shutil.copyfile(events, target)
+        params["imputation_events_path"] = str(target)
     log.append(f"[publish] views={[v['kind'] for v in views]}")
     return {
-        "linear_view": _artifact_uri(params["logical_name"], "linear"),
-        "model_view": _artifact_uri(params["logical_name"], "model"),
-        "pre_imputation_view": _artifact_uri(params["logical_name"], "pre_imputation"),
-        "downstream_preprocessing_input_dir": consumer_pre,
+        "linear_view": consumer_linear,
+        "model_view": consumer_model,
+        "pre_imputation_view": consumer_pre,
+        "downstream_preprocessing_input_dir": str(module_dir),
         "feature_views": views,
         "published_paths": {
             "linear": consumer_linear,
@@ -1477,26 +1418,10 @@ def _publish_success(params, paths, steps, samples, log):
     }
 
 
-def _collect_provenance(target: Path, sources: Sequence[Path]) -> None:
-    """把各步 ``_provenance`` sidecar 汇总到消费者视图目录（同名内容冲突即报错）。"""
-    target.mkdir(parents=True, exist_ok=True)
-    for directory in sources:
-        if not directory.is_dir():
-            continue
-        for path in sorted(directory.iterdir()):
-            if not path.is_file():
-                continue
-            destination = target / path.name
-            if destination.exists():
-                if destination.read_bytes() != path.read_bytes():
-                    raise RuntimeError(f"_provenance 冲突: {path} 与 {destination} 内容不同")
-                continue
-            destination.write_bytes(path.read_bytes())
-
-
 def _write_outputs(paths, result, params, log):
     module_dir = paths["module"]
     (module_dir / "_provenance").mkdir(parents=True, exist_ok=True)
+    steps_imputed = result["steps"][1]["audit"].get("cumulative_imputed_events", 0)
     audit = {
         "schema_version": 1,
         "tool": "pre_statistics",
@@ -1504,6 +1429,7 @@ def _write_outputs(paths, result, params, log):
         "status": result["status"],
         "contrast_id": params["contrast_id"],
         "feature_namespace": params["feature_namespace"],
+        "namespace": params["feature_namespace"],
         "preprocessing_leakage": result["preprocessing_leakage"],
         "effective_parameters": _json_safe(params["effective_parameters"]),
         "steps": _json_safe(result["steps"]),
@@ -1513,10 +1439,11 @@ def _write_outputs(paths, result, params, log):
         "pre_imputation_view": result["pre_imputation_view"],
         "downstream_preprocessing_input_dir": result["downstream_preprocessing_input_dir"],
         "feature_views": _json_safe(result["feature_views"]),
+        "imputation_events_path": params.get("imputation_events_path", ""),
+        "imputed_events": steps_imputed,
         "leakage_declaration": (
-            "02 对全体样本（含 QC）的六步结果只用于描述分析与最终拟合，不构成无泄漏交叉验证证据。"
-            "QC-RLSC/批内比例校正是上游条件校正：除非 03 从本审计指向的 statistics_input 视图"
-            "（pre_imputation）在折内重新拟合步骤 3，否则必须标注 preprocessing_leakage=qc_rlsc_upstream。"
+            "全样本预处理不能作为无泄漏交叉验证证据。折内验证须使用筛选和填补前的原始表。"
+            f"当前路线的上游校正标记为 {result['preprocessing_leakage']}。"
         ),
         "unknowns": [
             "KNN 填补后的 QC 精度不等于原始观测 QC 精度。",
@@ -1529,6 +1456,22 @@ def _write_outputs(paths, result, params, log):
         json.dumps(_json_safe(audit), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
     )
     result["audit_path"] = str(audit_path)
+    if result["status"] == "success":
+        method = {
+            "schema_version": 1, "tool": "pre_statistics", "recipe": result["recipe"],
+            "processing_audit_path": str(audit_path),
+            "published_paths": result["published_paths"],
+            "steps": [{"step": item["step"], "method": item["method"], "status": item["status"]}
+                      for item in result["steps"]],
+            "normalization_history": result["steps"][1]["audit"]["normalization_history"],
+            "preprocessing_leakage": result["preprocessing_leakage"],
+        }
+        (module_dir / "method_audit.json").write_text(
+            json.dumps(method, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
+        )
+    for view in result["feature_views"]:
+        if view["processing_audit_path"] != str(audit_path) or not Path(view["path"]).is_file():
+            raise RuntimeError("发布的前处理数据表或审计路径与实际产物不一致")
     summary = {
         "status": result["status"],
         "recipe": result["recipe"],
@@ -1556,21 +1499,28 @@ def _write_outputs(paths, result, params, log):
 
 
 # ============================================================ 驱动
-def _run(recipe: str, params: dict[str, Any], prepare) -> dict[str, Any]:
-    """两个入口共用的驱动：准备 → 六步 → 审计/摘要。返回契约 §3.5 字段。
+def _run(recipe: str, params: dict[str, Any], prepare=None) -> dict[str, Any]:
+    """三个入口共用的驱动：准备 → 六步 → 审计/摘要。返回契约 §3.5 字段。
 
     ``prepare(params, frame, samples, metadata, role_by_col)`` 由各配方模块提供，
     返回 ``{"blocked": {"step", "status", "reason", "audit"}}`` 时在步骤 3 处阻塞。
     """
-    run_dir = _allocate_run_dir(params["output_dir"])
+    run_dir = _validate_output_dir(params["output_dir"]).resolve()
     source = _resolve_source(params["input_dir"])
     _check_clear_input(source, params.get("input_dir"))
     paths = _prepare_dirs(run_dir)
     log = [f"recipe={recipe} contrast_id={params['contrast_id']} source={source}"]
     params["source"] = source
-    params["logical_name"] = run_dir.name
     params["recipe"] = recipe
-    frame, samples = _load_matrix(source)
+    views = load_feature_views(source)
+    producer = select_table_view(source, views)
+    params["feature_namespace"] = producer.get("feature_namespace") or "feature-space:" + str(Path(source).parent)
+    params["incompatible_scales"] = {
+        str(view["intensity_scale"]).strip().casefold() for view in views
+        if view.get("intensity_scale") and view.get("path") and Path(view["path"]).resolve() == Path(source)
+    } - {"linear", "unknown", ""}
+    # 已知非线性表在步骤 1 前统一报告尺度冲突，负对数值不按线性强度解释。
+    frame, samples = _load_matrix(source, expect_linear=not params["incompatible_scales"])
     metadata, role_by_col, unresolved, role_col = _metadata_roles(
         params["metadata_csv"], samples, params.get("role_column")
     )
@@ -1579,11 +1529,11 @@ def _run(recipe: str, params: dict[str, Any], prepare) -> dict[str, Any]:
     params["samples"] = samples
     params["all_samples"] = list(samples)
     params["numeric_samples"] = [s for s in samples if role_by_col.get(s) != "blank"]
+    params["effective_parameters"]["step2_sample_ids"] = params["numeric_samples"]
+    params["effective_parameters"]["resolved_role_column"] = role_col
     params["role_by_col"] = role_by_col
-    params["feature_namespace"] = _feature_namespace(source)
-
     steps = _new_steps(recipe)
-    setup = prepare(params, frame, samples, metadata, role_by_col)
+    setup = prepare(params, frame, samples, metadata, role_by_col) if prepare is not None else {}
     preflight_block = setup.get("blocked")
     if preflight_block and int(preflight_block["step"]) != 3:
         raise RuntimeError(f"步骤 3 配方预判返回了非法步骤号: {preflight_block['step']}")
@@ -1625,7 +1575,7 @@ def _run(recipe: str, params: dict[str, Any], prepare) -> dict[str, Any]:
             "batch_ratio_v1": "batch_ratio_upstream",
             "general_v1": "no_drift_or_batch_correction",
         }[recipe]
-        result.update(_publish_success(params, paths, steps, params["numeric_samples"], log))
+        result.update(_publish_success(params, paths, steps, params["numeric_samples"], log, frame))
         result["preprocessing_leakage"] = params["leakage"]
         for step in (steps[2], steps[4]):
             step["audit"]["preprocessing_leakage"] = params["leakage"]
@@ -1646,12 +1596,18 @@ def _run(recipe: str, params: dict[str, Any], prepare) -> dict[str, Any]:
 def _execute_steps(recipe, params, paths, frame, samples, metadata, steps, log, *, preflight_block=None):
     """按固定顺序执行六步；任一步非 success → 其余 not_applicable。"""
     stage_dirs = {number: _stage_dir(paths, name) for number, name in STAGE_ORDER.items()}
-    all_na = _all_na_features(frame, samples)
+    incompatible = params["incompatible_scales"]
+    if incompatible:
+        _mark(steps[0], "blocked", f"上游明确声明非线性尺度 {sorted(incompatible)}，不能按线性数据处理")
+        _skip_after(steps, 0)
+        log.append(steps[0]["reason"])
+        return
+    all_na = _all_na_features(frame, params["numeric_samples"])
     if all_na:
         _mark(
             steps[0],
             "failed",
-            f"原始特征表存在 {len(all_na)} 个所有样本均缺失的特征 {all_na[:10]}；"
+            f"原始特征表存在 {len(all_na)} 个所有非空白样本均缺失的特征 {all_na[:10]}；"
             "必须在步骤 1 过滤之前 failed，不能靠过滤/填补隐藏",
         )
         steps[0]["audit"].update({"all_na_features": all_na, "checked_before_filtering": True})
@@ -1666,7 +1622,7 @@ def _execute_steps(recipe, params, paths, frame, samples, metadata, steps, log, 
         _skip_after(steps, 0)
         return
     step2 = _step2_total_area(
-        step1, params["fit_samples"], params["metadata_csv"], stage_dirs[2], steps[1], log,
+        step1, params["numeric_samples"], params["metadata_csv"], stage_dirs[2], steps[1], log,
         params["source"], params,
     )
     if step2 is None:
@@ -1700,14 +1656,6 @@ def _execute_steps(recipe, params, paths, frame, samples, metadata, steps, log, 
     _step6_outlier_review(step5, numeric, params, stage_dirs[6], steps[5], log)
 
 
-def _feature_namespace(source: str) -> str:
-    views = load_feature_views(str(Path(source).parent))
-    namespaces = {str(v.get("feature_namespace")) for v in views if v.get("feature_namespace")}
-    if len(namespaces) == 1:
-        return next(iter(namespaces))
-    return "feature-space:" + str(Path(source).resolve().parent)
-
-
 def _utc_seconds() -> float:
     return time.time()
 
@@ -1716,15 +1664,13 @@ def _utc_timestamp() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _step_method_name(recipe: str, number: int) -> str:
-    return STEP_METHODS[recipe][number]
-
-
 def _base_effective_parameters(params: Mapping[str, Any], recipe: str) -> dict[str, Any]:
     """审计里的真实生效参数（与入口签名一一对应，不虚构）。"""
     keys = (
         "presence_basis", "missing_value_basis", "intensity_filter", "presence_filter",
+        "background_ratio_filter", "blank_ratio_threshold",
         "min_presence", "presence_scope", "knn_neighbors", "zero_policy", "scaling",
+        "missing_value_policy", "pca_n_components",
         "exclude_constant_features", "contrast_id", "recipe",
     )
     effective = {key: params.get(key) for key in keys if key in params}
@@ -1739,13 +1685,3 @@ def _base_effective_parameters(params: Mapping[str, Any], recipe: str) -> dict[s
         for number in range(1, 7)
     ]
     return effective
-
-
-def _step2_scope(params: Mapping[str, Any], role_by_col: Mapping[str, str]) -> list[str]:
-    """步骤 2 的样本范围（与步骤 1 一致；与既有 preprocess_feature_matrix 的 blank 排除一致）。"""
-    return [s for s in params["samples"] if role_by_col.get(s) != "blank"]
-
-
-def _knn_config(params: Mapping[str, Any]) -> list[str]:
-    """步骤 1 的拟合样本范围（blank 不参与 KNN donor/填补）。"""
-    return [s for s in params["samples"] if params["role_by_col"].get(s) != "blank"]

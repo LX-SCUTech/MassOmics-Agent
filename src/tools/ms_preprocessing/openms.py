@@ -1,27 +1,7 @@
 # src/tools/ms_preprocessing/openms.py
 # OpenMS 软件平台族业务实现（P03 模块身份迁移的唯一实现位置）。
 #
-# 迁移自 src/tools/OpenMS.py（M15 拆分）：6 个 OpenMS 族 `_impl` 函数及其私有 helper：
-#   - step1_format_conversion.py:        convert_raw_to_mzml_OpenMS_FileConverter_impl
-#   - step2_peak_detection.py:           data_preprocessing_openms_impl
-#   - step2_peak_detection.py:           peak_picking_openms_impl
-#   - step2_peak_detection.py:           feature_detection_openms_featurefinder_impl
-#   - step4_isotope_identification.py:   isotope_analysis_openms_impl
-#   - step5_peak_alignment.py:           peak_group_alignment_openms_impl
-#
-# 仅迁移实现（D-11 / FR-S.3）：注册名、参数签名、工具描述、_TOOL_CATEGORY_MAP、
-# PIPELINE_TEMPLATE 引用、输出目录规范全部不变；函数体逐字节保留，仅把原
-# `from src.tools._shared import glob_ci` 改为包内相对导入 `from .._shared import glob_ci`
-# （解析到同一模块对象）。通用 helper（_get_rscript 等）继续复用 src/tools/_shared.py。
-# 本文件不 import 任何步骤脚本。
-#
-# FR-S.5：族内共享 OpenMS 可执行文件探测封装 —— _resolve_openms_binary()。
-#
-# 兼容契约：src/tools/OpenMS.py 不再是独立实现，而是通过 sys.modules 别名指向本模块，
-# 因此 `from src.tools import OpenMS`、`import src.tools.OpenMS` 与直接导入本模块得到
-# 完全相同的模块对象（`is` 为真），对旧路径的私有名/模块属性 monkeypatch（例如
-# OpenMS.subprocess）直接作用于本模块。
-#
+# 正式入口为 data_preprocessing_openms_impl。
 # 2026-08-14 官方文档对齐轮（参照 test_py/XCMS 验证样式）：对照本机 OpenMS 3.5.0
 # （-write_ini 导出的官方参数）修正参数名/取值、按官方文档扩展参数暴露、修复 bool
 # 参数裸 flag 传参与 ms_levels 逗号解析等 bug。参数映射表见 test_py/OpenMS/sections/。
@@ -37,7 +17,8 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zlib
 
-from .._shared import glob_ci
+from ..shared.runtime_helpers import glob_ci
+
 
 # ============================= 族内共享封装（FR-S.5） =============================
 # OpenMS 官方 docker 镜像（信息性常量：当宿主机未安装 OpenMS 原生二进制时，
@@ -181,8 +162,16 @@ def _write_consensus_feature_table(
         rows.append(row)
     if not rows:
         raise ValueError("consensusXML 没有可导出的共识特征")
-    df, _ = normalize_feature_table(pd.DataFrame(rows))
+    from src.measurement_provenance import write_measurement_provenance
+
+    df, samples = normalize_feature_table(pd.DataFrame(rows), metadata_ids=list(maps.values()))
     df.to_csv(output_csv, index=False)
+    directory = os.path.dirname(os.path.abspath(output_csv))
+    write_measurement_provenance(
+        df, samples, directory, source_path=output_csv, kind="ms1_full",
+        namespace=f"openms:{os.path.realpath(directory)}",
+        operations={"producer": "openms", "rt_unit": "seconds"},
+    )
 
 
 def _openms_result_detail(result) -> str:
@@ -572,7 +561,7 @@ def data_preprocessing_openms_impl(
     input_dir : str
         包含 profile 模式 .mzML 文件的输入目录。
     output_dir : str
-        输出目录（feature_table.csv + mgf/ + 中间文件）。
+        输出目录（原生 feature_table.csv、标准 feature_table_openms.csv 和中间文件）。
     threads : int, default=4
         并行线程数，透传给链上各工具。
     mass_error_ppm : float, default=10.0
@@ -599,13 +588,30 @@ def data_preprocessing_openms_impl(
     os.makedirs(output_dir, exist_ok=True)
     input_abs = os.path.abspath(input_dir)
     output_abs = os.path.abspath(output_dir)
-    mzml_inputs = sorted(glob.glob(os.path.join(input_abs, "*.mzML")))
+    mzml_inputs = glob_ci(input_abs, "*.mzML")
     if not mzml_inputs:
         raise FileNotFoundError(f"在 {input_abs} 中未找到 .mzML 输入文件")
     if len(mzml_inputs) < 2:
         raise ValueError(
             "data_preprocessing_openms requires at least 2 mzML inputs for cross-sample linking"
         )
+    if len({os.path.splitext(os.path.basename(path))[0] for path in mzml_inputs}) != len(mzml_inputs):
+        raise ValueError("OpenMS 输入去掉扩展名后样本名重复，不能写入相同的 featureXML")
+    # PeakPickerHiRes is the first step of this formal chain and requires
+    # profile spectra.  The RAW converters default to centroiding, so fail
+    # before launching a partial OpenMS run when every spectrum is centroided.
+    for mzml_file in mzml_inputs:
+        spectrum_types = _mzml_spectrum_types(mzml_file)
+        if spectrum_types is None:
+            raise ValueError(
+                f"无法确认 {mzml_file} 的谱型；OpenMS 预处理要求 profile 输入，"
+                "请先提供可读的 mzML 或使用 peak_picking=false 重新转换。"
+            )
+        if "profile" not in spectrum_types:
+            raise ValueError(
+                f"OpenMS 预处理要求 profile 输入，但 {mzml_file} 未发现 profile 谱图；"
+                "请使用 peak_picking=false 重新转换。"
+            )
 
     # 如果指定了 openms_path，添加到 PATH 前；所有路径作为 shell literal 注入。
     path_prefix = f'export PATH={shlex.quote(openms_path)}:"$PATH"' if openms_path else ""
@@ -614,7 +620,6 @@ def data_preprocessing_openms_impl(
 #!/bin/bash
 set -e
 
-input_dir={shlex.quote(input_abs)}
 output_dir={shlex.quote(output_abs)}
 threads={threads}
 mass_error_ppm={mass_error_ppm}
@@ -635,10 +640,11 @@ mkdir -p "$output_dir"/{{mzML_centroid,featureXML,aligned,trafo,consensus,mgf}}
 
 # -------------------------- 峰检测：质心化 + FeatureFinder --------------------------
 echo "=== 峰检测（质心化 + FeatureFinder）==="
-mapfile -d '' -t MZML_FILES < <(find "$input_dir" -maxdepth 1 -name "*.mzML" -print0 | sort -z)
+MZML_FILES=({shlex.join(mzml_inputs)})
 
 for mzml in "${{MZML_FILES[@]}}"; do
-  filename=$(basename "$mzml" .mzML)
+  filename=${{mzml##*/}}
+  filename=${{filename%.*}}
   centroid="$output_dir/mzML_centroid/${{filename}}_centroid.mzML"
   feature="$output_dir/featureXML/${{filename}}.featureXML"
 
@@ -863,7 +869,7 @@ def peak_picking_openms_impl(
     file_converter_bin = _resolve_openms_binary("FileConverter", openms_path)
 
     # 查找输入文件
-    mzml_files = sorted(glob_ci(input_abs, file_pattern))
+    mzml_files = glob_ci(input_abs, file_pattern)
     if not mzml_files:
         raise FileNotFoundError(f"在 {input_abs} 中未找到匹配 {file_pattern} 的 .mzML 文件")
 
@@ -1077,7 +1083,7 @@ def feature_detection_openms_featurefinder_impl(
     feature_finder_bin = _resolve_openms_binary("FeatureFinderMetabo", openms_path)
     text_exporter_bin = _resolve_openms_binary("TextExporter", openms_path)
 
-    mzml_files = sorted(glob_ci(input_abs, file_pattern))
+    mzml_files = glob_ci(input_abs, file_pattern)
     if not mzml_files:
         raise FileNotFoundError(f"在 {input_abs} 中未找到匹配 {file_pattern} 的 .mzML 文件")
 
@@ -1444,7 +1450,7 @@ def peak_group_alignment_openms_impl(
     text_exporter_bin = _resolve_openms_binary("TextExporter", openms_path)
 
     # 查找输入文件
-    feature_files = sorted(glob_ci(input_abs, file_pattern))
+    feature_files = glob_ci(input_abs, file_pattern)
     if not feature_files:
         raise FileNotFoundError(f"在 {input_abs} 中未找到匹配 {file_pattern} 的 featureXML 文件")
 

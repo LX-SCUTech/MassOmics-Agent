@@ -108,7 +108,14 @@ def forward(output_dir: str, audit: dict[str, Any], call) -> dict[str, Any]:
 def write_adapter_audit(output_dir: str, audit: dict[str, Any]) -> str:
     """写 ``statistics_supervised_adapter.json``（计划/拒绝/完成都写）。"""
     path = os.path.join(output_dir, ANSWER_FILE)
-    with open(path, "w", encoding="utf-8") as handle:
+    initial = audit["status"] in {"planned", "rejected"}
+    if initial:
+        os.makedirs(output_dir, exist_ok=True)
+        with os.scandir(output_dir) as entries:
+            if next(entries, None) is not None:
+                raise ValueError(f"output_dir 必须为新目录或空目录，禁止复用已有产物或审计: {output_dir}")
+    # Exclusive creation also protects concurrent attempts to claim an empty directory.
+    with open(path, "x" if initial else "w", encoding="utf-8") as handle:
         json.dump({ANSWER_TAG: True, **audit}, handle, ensure_ascii=False, indent=2, default=str)
     return path
 

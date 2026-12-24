@@ -2,27 +2,22 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import os
-import sys
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-from agent_c.compat.platform_utils import mcp_stdio_parameters
+from src.platform_utils import mcp_stdio_parameters
 from web_frontend.backend.agent_backends import (
     agent_b_backend,
     massomics_b_root,
-    massomics_root,
+    massomics_b_available,
 )
-from web_frontend.backend.constants import ALLOWED_TOOL_NAMES
 from web_frontend.backend.mcp_presentation import tool_presentation
 
 
-_PROBE_TIMEOUT_SECONDS = 20
+_PROBE_TIMEOUT_SECONDS = 90
 
 
 class InventoryProbeError(Exception):
@@ -32,46 +27,13 @@ class InventoryProbeError(Exception):
 
 
 def _server_parameters() -> tuple[StdioServerParameters, str, str]:
-    backend = agent_b_backend()
-    if backend == "local":
-        params = mcp_stdio_parameters(agent_label="web-mcp-inventory")
-        return StdioServerParameters(**params), "local", "MOA_tools"
-
-    b_root = massomics_b_root()
-    required = (
-        "src/executor.py",
-        "src/massomics_adapter.py",
-        "src/mcp_server/server.py",
-        "src/tool_catalog.json",
-    )
-    if not all((b_root / item).is_file() for item in required):
+    if not massomics_b_available():
         raise RuntimeError("Agent B 工作区不可用")
-
-    a_root = massomics_root()
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(
-        part for part in (str(b_root), str(a_root), env.get("PYTHONPATH", "")) if part
-    )
-    env["MASSOMICS_B_ROOT"] = str(b_root)
-    env["WEB_MASSOMICS_B_ROOT"] = str(b_root)
-    env["WEB_MASSOMICS_ROOT"] = str(a_root)
-    py_bin = str(Path(sys.executable).resolve().parent)
-    env["PATH"] = py_bin + os.pathsep + env.get("PATH", "")
-    params = StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "src.mcp_server.server"],
-        env=env,
-        cwd=str(b_root),
-    )
-    return params, "massomics", "MOA_tools"
+    params = mcp_stdio_parameters(agent_label="web-mcp-inventory")
+    return StdioServerParameters(**params, cwd=str(massomics_b_root())), agent_b_backend(), "MOA_tools"
 
 
-def _agent_b_tool_names(backend: str) -> set[str]:
-    if backend == "local":
-        return set(ALLOWED_TOOL_NAMES)
-
-    catalog_path = massomics_b_root() / "src" / "tool_catalog.json"
-    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+def _agent_b_tool_names(catalog: dict[str, Any]) -> set[str]:
     if not isinstance(catalog, dict) or not isinstance(catalog.get("tools"), list):
         raise RuntimeError("Agent B 工具目录结构无效")
     return {
@@ -113,6 +75,22 @@ async def _read_tools(params: StdioServerParameters) -> list[Any]:
 
 
 async def get_mcp_inventory() -> dict[str, Any]:
+    from web_frontend.backend.mcp_capabilities import StaleInventory
+
+    deadline = asyncio.get_running_loop().time() + _PROBE_TIMEOUT_SECONDS
+    for attempt in range(2):
+        try:
+            return await _discover(deadline)
+        except StaleInventory as exc:
+            if attempt:
+                return {"servers": [{"id": f"agent-b-{agent_b_backend()}", "connection": "unknown",
+                                     "discovery": "stale", "error": str(exc)}],
+                        "total": None, "observed_at": datetime.now(timezone.utc).isoformat()}
+
+
+async def _discover(deadline: float) -> dict[str, Any]:
+    from web_frontend.backend.mcp_capabilities import StaleInventory, _identity, remember_inventory
+
     observed_at = datetime.now(timezone.utc).isoformat()
     backend = agent_b_backend()
     server: dict[str, Any] = {
@@ -127,7 +105,14 @@ async def get_mcp_inventory() -> dict[str, Any]:
     }
     try:
         params, resolved_backend, server_name = _server_parameters()
-        tools = await asyncio.wait_for(_read_tools(params), timeout=_PROBE_TIMEOUT_SECONDS)
+        identity = await asyncio.to_thread(_identity, params)
+        remaining = deadline - asyncio.get_running_loop().time()
+        tools = await asyncio.wait_for(_read_tools(params), timeout=remaining)
+    except StaleInventory:
+        raise
+    except asyncio.TimeoutError:
+        server.update(connection="failed", discovery="timeout", error="读取 MCP 工具列表超时，请重试")
+        return {"servers": [server], "total": None, "observed_at": observed_at}
     except Exception as exc:
         server["connection"] = "connected" if isinstance(exc, InventoryProbeError) and exc.connected else "failed"
         server["discovery"] = "failed"
@@ -142,8 +127,11 @@ async def get_mcp_inventory() -> dict[str, Any]:
         tool_count=len(tools),
     )
     try:
-        allowed_names = _agent_b_tool_names(resolved_backend)
+        from src.tool_catalog import read_disk_catalog
+        catalog = read_disk_catalog(massomics_b_root() / "src/tool_catalog.json")
+        allowed_names = _agent_b_tool_names(catalog)
     except Exception:
+        catalog = {}
         allowed_names = None
         server["agent_registry"] = "unknown"
         server["agent_registry_error"] = "无法读取 Agent B 工具范围"
@@ -151,11 +139,6 @@ async def get_mcp_inventory() -> dict[str, Any]:
         server["agent_registry"] = "available"
 
     normalized = []
-    catalog_root = massomics_b_root() if resolved_backend == "massomics" else Path(__file__).resolve().parents[2]
-    try:
-        catalog = json.loads((catalog_root / "src/tool_catalog.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        catalog = {}
     for tool in tools:
         name = str(getattr(tool, "name", "") or "")
         discovered = bool(name)
@@ -191,11 +174,12 @@ async def get_mcp_inventory() -> dict[str, Any]:
                 "callability_reason": callability_reason,
             }
         )
-    from web_frontend.backend.mcp_capabilities import remember_inventory
+    if await asyncio.to_thread(_identity, _server_parameters()[0]) != identity:
+        raise StaleInventory("工具发现期间运行环境发生变化，请刷新清单")
 
     discovered_server = {**server, "tools": normalized}
     return {
-        "snapshot_id": remember_inventory(params, discovered_server),
+        "snapshot_id": remember_inventory(params, discovered_server, identity=identity),
         "servers": [discovered_server],
         "total": len(normalized),
         "observed_at": observed_at,

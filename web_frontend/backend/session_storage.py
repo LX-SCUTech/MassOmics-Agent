@@ -7,13 +7,16 @@ import re
 import shutil
 import tempfile
 import threading
-from contextlib import contextmanager
+import time
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 from src.runtime_paths import resolve_runtime_paths
-from src.run_directories import BEIJING, TIMESTAMP_FORMAT
+from src.run_directories import create_run_directory, existing_run_directory
+
+readonly_workspace = ContextVar("readonly_workspace", default=False)
 
 IMPORTABLE_SUFFIXES = {
     ".raw",
@@ -33,36 +36,13 @@ MAX_IMPORT_DEPTH = 5
 INPUTSPACE_ROOT_NAME = "inputspace"
 OUTPUTSPACE_ROOT_NAME = "outputspace"
 # workspace 内旧版目录名
-LEGACY_WORKSPACE_DIR_NAME = "workspace"
 LEGACY_UPLOADS_ROOT_NAME = "uploads"
 LEGACY_SESSIONS_ROOT_NAME = "sessions"
-
-_INVALID_SLUG_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-_MULTI_DASH = re.compile(r"-+")
 
 
 def default_session_title() -> str:
     now = datetime.now()
     return f"对话 {now.strftime('%m-%d %H:%M')}"
-
-
-def slugify_title(title: str, max_len: int = 32) -> str:
-    text = (title or "").strip()
-    if not text:
-        text = "session"
-    text = _INVALID_SLUG_CHARS.sub("", text)
-    text = text.replace(" ", "-").replace(".", "-")
-    text = _MULTI_DASH.sub("-", text).strip("-._")
-    if not text:
-        text = "session"
-    if len(text) > max_len:
-        text = text[:max_len].rstrip("-._")
-    return text or "session"
-
-
-def make_storage_slug(session_id: str, title: str) -> str:
-    """Format a candidate; SessionRepository reserves actual names atomically."""
-    return datetime.now(BEIJING).strftime(TIMESTAMP_FORMAT)
 
 
 _PLACEHOLDER_TITLE_MARKERS = (
@@ -130,22 +110,107 @@ def existing_storage_slug(project_root: Path, session_id: str, storage_slug: str
     return storage_slug or session_id
 
 
+def _release_empty(path: Path, identity: os.stat_result) -> None:
+    try:
+        if os.path.samestat(identity, path.lstat()):
+            path.rmdir()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        import logging
+        logging.getLogger(__name__).warning("无法撤回新建空目录 %s，已保留现场：%s", path, exc)
+
+
+@contextmanager
+def reserve_workspace(project_root: Path):
+    """Only retain the new pair once the enclosing database transaction succeeds."""
+    paths = resolve_runtime_paths(project_root)
+    for _ in range(3):
+        output = create_run_directory(paths.outputspace)
+        output_id = output.lstat()
+        inputs = paths.inputspace / output.name
+        committed = False
+        try:
+            for retry in range(3):
+                try:
+                    inputs.mkdir(parents=True)
+                except FileExistsError:
+                    break
+                except OSError:
+                    if retry == 2:
+                        raise
+                    time.sleep(0.1)
+                else:
+                    input_id = inputs.lstat()
+                    try:
+                        yield output.name
+                        committed = True
+                        return
+                    finally:
+                        if not committed:
+                            _release_empty(inputs, input_id)
+        finally:
+            if not committed:
+                _release_empty(output, output_id)
+    raise FileExistsError("无法分配独立的会话目录，请重试")
+
+
+# Bind the two configured paths for this request, including worker threads.
+_bound_workspace = ContextVar("bound_workspace", default=None)
+
+
+@contextmanager
+def bind_workspace(output: Path):
+    pair = current_workspace_dirs(Path(__file__).resolve().parents[2], output.name)
+    if pair[1] != output:
+        raise ValueError("会话目录已变化")
+    token = _bound_workspace.set(pair)
+    try:
+        yield
+    finally:
+        _bound_workspace.reset(token)
+
+
+def analysis_workspace(project_root: Path, slug: str) -> tuple[Path, Path]:
+    pair = _bound_workspace.get()
+    if pair is None:
+        pair = current_workspace_dirs(project_root, slug)
+    inputs, output = pair
+    if output.name != slug or output.is_symlink() or not output.is_dir():
+        raise ValueError("会话目录已变化，请刷新当前会话")
+    for retry in range(3):
+        if inputs.is_dir() and not inputs.is_symlink():
+            return pair
+        if retry < 2:
+            time.sleep(0.1)
+    raise MissingInputs("当前会话的输入目录暂不可用，分析进度已保留。请恢复目录或在本会话补传原始数据。")
+
+
+class MissingInputs(ValueError):
+    pass
+
+
 def _session_directory(project_root: Path, storage_slug: str, *, upload: bool) -> Path:
     if not storage_slug or storage_slug in {".", ".."} or any(char in storage_slug for char in ("/", "\\", "\x00")):
         raise ValueError("storage_slug must be a single directory name")
+    pair = _bound_workspace.get()
+    if pair and pair[1].name == storage_slug:
+        path = pair[0 if upload else 1]
+        if path.is_symlink():
+            raise ValueError("会话目录指向其他位置")
+        return path
     paths = resolve_runtime_paths(project_root)
     root = paths.inputspace if upload else paths.outputspace
     path = root / storage_slug
-    if not path.resolve().is_relative_to(root.resolve()):
+    if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
         raise ValueError("session directory escapes configured runtime root")
     if not path.exists():
         names = (INPUTSPACE_ROOT_NAME, LEGACY_UPLOADS_ROOT_NAME) if upload else (OUTPUTSPACE_ROOT_NAME, LEGACY_SESSIONS_ROOT_NAME)
         for name in names:
             legacy_root = paths.workspace / name
             legacy = legacy_root / storage_slug
-            if legacy.is_dir() and legacy.resolve().is_relative_to(legacy_root.resolve()):
+            if not legacy.is_symlink() and legacy.is_dir() and legacy.resolve().is_relative_to(legacy_root.resolve()):
                 return legacy
-    path.mkdir(parents=True, exist_ok=True)
     return path
 
 
@@ -153,19 +218,103 @@ def session_upload_dir(project_root: Path, storage_slug: str) -> Path:
     return _session_directory(project_root, storage_slug, upload=True)
 
 
-def upload_target_dir(upload_root: Path, filename: str) -> Path:
-    """.raw 放入 raw/ 子目录；metadata.csv 等仍放在会话根目录。"""
-    if Path(filename).suffix.lower() == ".raw":
-        dest = upload_root / "raw"
-        dest.mkdir(parents=True, exist_ok=True)
-        return dest
-    return upload_root
-
-
 class ImportConflictError(ValueError):
     def __init__(self, names: list[str]):
         self.names = names
         super().__init__('同名文件冲突（未导入任何文件）：' + ', '.join(names))
+
+
+REQUESTED_PLOT_LOCK = ".requested_plot.lock"
+_PLOT_GUARD = threading.Lock()
+_RUNNING_PLOTS: set[Path] = set()
+
+
+class RequestedPlotBusy(Exception):
+    """同一会话已有按需作图任务。"""
+
+
+class RequestedPlotLockError(Exception):
+    """不能可靠确认作图锁状态。"""
+
+
+def _try_plot_lock(handle, *, probe: bool) -> bool:
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                return False
+            raise
+    else:
+        import fcntl
+
+        # 多个状态查询可同时读锁，只有实际作图需要排他。
+        mode = fcntl.LOCK_SH if probe else fcntl.LOCK_EX
+        try:
+            fcntl.flock(handle.fileno(), mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+def _open_plot_lock(path, flags):
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+
+
+@contextmanager
+def _plot_file_lock(root: Path, *, probe: bool):
+    # 文件常驻，关闭句柄即释放。查询不得在历史目录创建文件。
+    path = root / REQUESTED_PLOT_LOCK
+    with ExitStack() as resources:
+        try:
+            if path.is_symlink():
+                raise RequestedPlotLockError("作图锁路径异常")
+            try:
+                handle = resources.enter_context(open(path, "rb" if probe else "a+b", opener=_open_plot_lock))
+            except FileNotFoundError:
+                if not probe:
+                    raise
+                handle = None
+            acquired = handle is None or _try_plot_lock(handle, probe=probe)
+            if not probe and not acquired:
+                # 另一进程可能正在短暂探锁，给它一次释放机会。
+                time.sleep(0.015)
+                acquired = _try_plot_lock(handle, probe=False)
+            if acquired and not probe and os.name == "nt" and not os.fstat(handle.fileno()).st_size:
+                handle.write(b"0")
+                handle.flush()
+        except OSError as exc:
+            raise RequestedPlotLockError("无法访问按需作图锁") from exc
+        yield acquired
+
+
+def requested_plot_running(output: Path) -> bool:
+    root = output.resolve()
+    with _PLOT_GUARD:
+        if root in _RUNNING_PLOTS:
+            return True
+    with _plot_file_lock(root, probe=True) as available:
+        return not available
+
+
+@contextmanager
+def requested_plot_lock(output: Path):
+    root = output.resolve()
+    with _PLOT_GUARD:
+        if root in _RUNNING_PLOTS:
+            raise RequestedPlotBusy
+        _RUNNING_PLOTS.add(root)
+    try:
+        with _plot_file_lock(root, probe=False) as acquired:
+            if not acquired:
+                raise RequestedPlotBusy
+            yield
+    finally:
+        with _PLOT_GUARD:
+            _RUNNING_PLOTS.discard(root)
 
 
 _INPUT_LOCKS: dict[str, threading.RLock] = {}
@@ -185,6 +334,8 @@ def session_input_lock(upload_root: Path):
         if key in held:
             yield
             return
+        if not root.is_dir() and _bound_workspace.get() is not None:
+            raise MissingInputs("输入目录暂不可用，请在本会话补传原始数据")
         root.mkdir(parents=True, exist_ok=True)
         with (root / '.inputs.lock').open('a+b') as handle:
             if os.name == 'nt':
@@ -260,15 +411,22 @@ def _same_contents(left: Path, right: Path) -> bool:
                 return True
 
 
-def link_or_copy_file(src: Path, dest: Path) -> None:
-    """Stage a real file at a new, private path; never follow a source symlink."""
-    src = src.resolve(strict=True)
-    try:
-        os.link(src, dest)
-    except OSError as exc:
-        if exc.errno not in {errno.EXDEV, errno.EPERM, errno.EACCES, errno.ENOTSUP}:
-            raise
-        shutil.copy2(src, dest)
+def _copy_input(src: Path, dest: Path) -> None:
+    """Create an independent file even on systems without copy-on-write support."""
+    import sys
+
+    with src.open("rb") as source, dest.open("xb") as target:
+        if sys.platform.startswith("linux"):
+            import fcntl
+            try:
+                # Linux FICLONE copies the contents into a separate inode.
+                fcntl.ioctl(target.fileno(), getattr(fcntl, "FICLONE", 0x40049409), source.fileno())
+                return
+            except OSError as exc:
+                if exc.errno not in {errno.EXDEV, errno.EINVAL, errno.ENOTTY, errno.ENOSYS,
+                                     errno.EPERM, errno.EACCES, errno.ENOTSUP}:
+                    raise
+        shutil.copyfileobj(source, target, length=1024 * 1024)
 
 
 def import_files_into_upload_dir(
@@ -314,16 +472,10 @@ def import_files_into_upload_dir(
                 src = planned[dest]
                 before = src.stat()
                 stage = Path(temp) / str(len(staged))
-                # Metadata is rewritten by alignment; never share its inode
-                # with the user's source table.
-                if dest.name.lower() == 'metadata.csv':
-                    shutil.copy2(src, stage)
-                else:
-                    link_or_copy_file(src, stage)
+                _copy_input(src, stage)
                 after = src.stat()
-                if (before.st_size, before.st_mtime_ns, before.st_ino) != (
-                    after.st_size, after.st_mtime_ns, after.st_ino
-                ):
+                if (not os.path.samestat(before, after) or stage.stat().st_size != before.st_size
+                        or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
                     raise OSError(f'导入时源文件发生变化，请完成写入后重试：{src}')
                 staged.append((stage, dest))
             published: list[tuple[Path, tuple[int, int]]] = []
@@ -376,131 +528,12 @@ def merged_figures_dir(session_output_root: Path) -> Path:
     return path
 
 
-def _merge_tree_into(src: Path, dest: Path) -> None:
-    if not src.is_dir():
-        return
-    dest.mkdir(parents=True, exist_ok=True)
-    for item in src.iterdir():
-        target = dest / item.name
-        if target.exists():
-            continue
-        if item.is_dir():
-            shutil.copytree(item, target)
-        else:
-            shutil.copy2(item, target)
-    shutil.rmtree(src, ignore_errors=True)
-
-
-def migrate_session_storage_dirs(project_root: Path) -> None:
-    """
-    将 workspace 下的 inputspace/outputspace 及 uploads/sessions 迁到项目根目录。
-    """
-    workspace = project_root / LEGACY_WORKSPACE_DIR_NAME
-    migrations = [
-        (inputspace_root(project_root), [
-            workspace / INPUTSPACE_ROOT_NAME,
-            workspace / LEGACY_UPLOADS_ROOT_NAME,
-        ]),
-        (outputspace_root(project_root), [
-            workspace / OUTPUTSPACE_ROOT_NAME,
-            workspace / LEGACY_SESSIONS_ROOT_NAME,
-        ]),
-    ]
-    for dest_root, sources in migrations:
-        dest_root.mkdir(parents=True, exist_ok=True)
-        for src in sources:
-            _merge_tree_into(src, dest_root)
-
-
-def _candidate_dir_names(session_id: str, storage_slug: Optional[str]) -> list[str]:
-    names: list[str] = []
-    if storage_slug:
-        names.append(storage_slug)
-    if session_id and session_id not in names:
-        names.append(session_id)
-    return names
-
-
-def _iter_input_roots(project_root: Path):
-    workspace = resolve_runtime_paths(project_root).workspace
-    for p in (
-        inputspace_root(project_root),
-        workspace / INPUTSPACE_ROOT_NAME,
-        workspace / LEGACY_UPLOADS_ROOT_NAME,
-    ):
-        if p.is_dir():
-            yield p
-
-
-def _iter_output_roots(project_root: Path):
-    workspace = resolve_runtime_paths(project_root).workspace
-    for p in (
-        outputspace_root(project_root),
-        workspace / OUTPUTSPACE_ROOT_NAME,
-        workspace / LEGACY_SESSIONS_ROOT_NAME,
-    ):
-        if p.is_dir():
-            yield p
-
-
-def rename_workspace_dirs(
-    project_root: Path,
-    session_id: str,
-    old_slug: str,
-    new_slug: str,
-) -> None:
-    if not new_slug or old_slug == new_slug:
-        return
-    for roots in (_iter_input_roots(project_root), _iter_output_roots(project_root)):
-        seen: set[Path] = set()
-        for root in roots:
-            if root in seen:
-                continue
-            seen.add(root)
-            old_path = root / old_slug
-            new_path = root / new_slug
-            if not old_path.exists():
-                legacy = root / session_id
-                if legacy.exists() and legacy != old_path:
-                    old_path = legacy
-            if old_path.exists() and old_path != new_path:
-                if new_path.exists():
-                    for item in old_path.iterdir():
-                        dest = new_path / item.name
-                        if dest.exists():
-                            continue
-                        if item.is_dir():
-                            shutil.copytree(item, dest)
-                        else:
-                            shutil.copy2(item, dest)
-                    shutil.rmtree(old_path, ignore_errors=True)
-                else:
-                    old_path.rename(new_path)
-
-
-def delete_workspace_dirs(
-    project_root: Path,
-    session_id: str,
-    storage_slug: Optional[str],
-) -> None:
-    for roots in (_iter_input_roots(project_root), _iter_output_roots(project_root)):
-        seen: set[Path] = set()
-        for root in roots:
-            if root in seen:
-                continue
-            seen.add(root)
-            for name in _candidate_dir_names(session_id, storage_slug):
-                target = root / name
-                if target.is_dir():
-                    shutil.rmtree(target, ignore_errors=True)
-
-
-def migrate_legacy_dirs_to_slug(
-    project_root: Path,
-    session_id: str,
-    storage_slug: str,
-) -> None:
-    """将旧版 uuid 目录迁移到 slug 目录。"""
-    if session_id == storage_slug:
-        return
-    rename_workspace_dirs(project_root, session_id, session_id, storage_slug)
+def current_workspace_dirs(project_root: Path, storage_slug: str) -> tuple[Path, Path]:
+    """只允许当前运行的两个直接子目录，禁止回查或删除历史目录。"""
+    paths = resolve_runtime_paths(project_root)
+    output = existing_run_directory(paths.outputspace, paths.outputspace / storage_slug)
+    inputs = paths.inputspace / storage_slug
+    if (storage_slug != output.name or inputs.is_symlink()
+            or (inputs.exists() and not inputs.is_dir())):
+        raise ValueError("invalid session workspace")
+    return inputs, output

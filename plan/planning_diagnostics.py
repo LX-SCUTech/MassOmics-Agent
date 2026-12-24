@@ -13,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from src.run_directories import BEIJING, create_run_directory
 
 SCHEMA_VERSION = 1
@@ -57,7 +59,7 @@ def describe_exception(exc: Exception, *, phase: str = "") -> dict:
             "violations": list(exc.violations or []),
             "candidate": exc.candidate,
         }
-    if callable(getattr(exc, "errors", None)):
+    if isinstance(exc, ValidationError):
         violations = []
         for item in exc.errors(include_input=False, include_context=False, include_url=False):
             location = ".".join(str(part) for part in item.get("loc", ()))
@@ -79,15 +81,38 @@ def describe_exception(exc: Exception, *, phase: str = "") -> dict:
     }
 
 
+def record_planning_failure(output_root, exc, *, phase, planner=None, run_dir=None):
+    """Report one failed request or route, keeping the full audit separate."""
+    from plan.validate_tools import PlanConstraintError
+
+    details = describe_exception(exc, phase=phase)
+    rows = getattr(planner, "planning_attempts", None)
+    if rows and phase in {"generation", "review"} and not isinstance(exc, PlanConstraintError):
+        last = rows[-1]
+        # Knowledge failures are handled as warnings before route generation.
+        if last.get("agent_role") == "core_planner" and last.get("status") in {
+            "request_failed", "truncated", "rejected", "context_budget_exceeded",
+        }:
+            details.update(phase=last["agent_role"], attempts=last.get("candidate_attempt", 0))
+    try:
+        saved = save_planning_failure(output_root, planner=planner, run_dir=run_dir, **details)
+    except (OSError, ValueError, TypeError) as error:
+        return details, None, f"{type(error).__name__}: {error}"
+    return details, saved, None
+
+
 def save_planning_failure(output_root: Any, *, phase: str, origin: str = "",
                           attempts: int = 0, violations: list | None = None,
-                          candidate: Any = None, planner: Any = None) -> dict:
-    """Allocate a diagnostic run directory and write the failure records.
+                          candidate: Any = None, planner: Any = None,
+                          run_dir: Path | None = None) -> dict:
+    """Write failure records in the current run or allocate a diagnostic run.
 
     ``OSError`` is intentionally not swallowed: the caller keeps the original
     failure and reports that diagnostics could not be saved.
     """
-    run_dir = Path(create_run_directory(output_root))
+    from plan.confirmation import CONFIRMED_PLAN, PLAN_CONFIRMATION
+
+    run_dir = Path(run_dir) if run_dir is not None else create_run_directory(output_root)
     violations = list(violations or [])
     prompt_audit = list(getattr(planner, "prompt_audit", None) or [])
     attempt_rows = _planning_attempt_rows(planner)
@@ -115,7 +140,8 @@ def save_planning_failure(output_root: Any, *, phase: str, origin: str = "",
         "planning_attempts_recorded": sum(row.get("captured") is not False for row in attempt_rows),
         "planning_attempts_captured": bool(getattr(planner, "planning_attempts", None)),
         "prompt_audit_captured": bool(prompt_audit),
-        "outer_round": getattr(planner, "_planning_outer_round", None),
+        "plan_files_present": [name for name in (CONFIRMED_PLAN, PLAN_CONFIRMATION)
+                               if (run_dir / name).is_file()],
         "logical_requests": int(getattr(planner, "_logical_request_count", 0) or 0),
         "violations": violations,
         "candidate_file": candidate_name,

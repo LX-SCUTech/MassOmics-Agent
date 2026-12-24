@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from src.table_contracts import read_table, sample_name
+from src.table_contracts import is_state_column, read_table, sample_name, state_column_prefix, table_sha256
 
 DETECTED = "detected"
 GAP_FILLED = "gap_filled"
@@ -69,8 +69,6 @@ EVENT_COLUMNS: tuple[str, ...] = (
     "previous_value_origin",
     "fit_sample_ids_ref",
 )
-
-_STATE_COLUMN_SUFFIXES = ("feature_state", "measurement_state", "measurementstate")
 
 # 原生 token → canonical state。未知 token 不是 missing，而是 unknown。
 _NATIVE_STATE_TOKENS: dict[str, str] = {
@@ -125,30 +123,18 @@ def map_native_state(token: object) -> str:
     return _NATIVE_STATE_TOKENS.get(key, UNKNOWN)
 
 
-def is_state_column(column: object) -> bool:
-    """状态列识别：``feature_state`` / ``S1:feature_state`` / ``datafile:S1.mzML:feature_state``。"""
-    key = str(column).strip().casefold().replace(" ", "_")
-    return any(
-        key == suffix or key.endswith(":" + suffix) or key.endswith("_" + suffix)
-        for suffix in _STATE_COLUMN_SUFFIXES
-    )
-
-
 def state_column_sample(column: object) -> str | None:
-    """从状态列名解析样本身份；无样本前缀（全局状态列）返回 ``None``。"""
-    text = str(column).strip()
-    low = text.casefold()
-    for suffix in _STATE_COLUMN_SUFFIXES:
-        if not low.endswith(suffix):
-            continue
-        prefix = text[: len(text) - len(suffix)].rstrip(":_ ")
-        if not prefix:
-            return None
-        if prefix.casefold().startswith("datafile:"):
-            prefix = prefix[len("datafile:"):]
-        prefix = prefix.rsplit(":", 1)[-1]
-        return normalize_sample_id(prefix)
-    return None
+    prefix = state_column_prefix(column)
+    return normalize_sample_id(prefix) if prefix else None
+
+
+def _sample_ids(values):
+    if isinstance(values, (str, bytes)):
+        raise ValueError("sample_ids 必须是样本列表")
+    result = ["" if pd.isna(v) else normalize_sample_id(v) for v in values]
+    if not all(result) or len(result) != len(set(result)):
+        raise ValueError("sample_ids 样本身份为空或归一化后重复")
+    return result
 
 
 def _dedupe(values: Iterable[str]) -> list[str]:
@@ -182,10 +168,7 @@ def measurement_state_from_frame(
     if len(set(feature_ids)) != len(feature_ids):
         raise ValueError("feature_id 重复，无法绑定测量状态")
 
-    samples = _dedupe(normalize_sample_id(value) for value in sample_cols)
-    if any(not value for value in samples):
-        raise ValueError("sample_id 不能为空，无法绑定测量状态")
-
+    samples = _sample_ids(sample_cols)
     states = pd.DataFrame(UNKNOWN, index=pd.Index(feature_ids, name="feature_id"),
                           columns=samples, dtype=object)
     bound: dict[str, str] = {}
@@ -208,7 +191,7 @@ def measurement_state_from_frame(
         bound[sample] = str(column)
 
     for sample in samples:
-        column = bound.get(sample) or (global_columns[0] if global_columns else None)
+        column = bound.get(sample)
         if column is None:
             continue
         series = frame[column]
@@ -221,7 +204,7 @@ def measurement_state_from_frame(
             mapped.append(state)
         states[sample] = mapped
 
-    if len(global_columns) > 1:
+    if global_columns:
         states.attrs["global_state_columns"] = list(global_columns)
     states.attrs["state_columns"] = dict(bound)
     states.attrs["unmapped_state_tokens"] = sorted(raw_tokens)
@@ -241,22 +224,97 @@ def _find_provenance_dir(input_dir: str | os.PathLike[str]) -> Path | None:
     return None
 
 
-def load_feature_views(input_dir: str | os.PathLike[str]) -> list[dict[str, Any]]:
+def load_feature_views(input_dir: str | os.PathLike[str], *, strict: bool = False,
+                       allow_metadata_only: bool = False) -> list[dict[str, Any]]:
     """读取生产者写下的 ``_provenance/feature_views.json``（不存在返回空列表）。"""
     prov = _find_provenance_dir(input_dir)
     if prov is None:
         return []
     path = prov / VIEWS_FILE
-    if not path.is_file():
-        return []
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise
         return []
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"来源记录损坏或无法读取: {path}") from exc
     views = payload.get("views") if isinstance(payload, dict) else None
-    if not isinstance(views, list):
-        return []
-    return [dict(view) for view in views if isinstance(view, dict)]
+    def valid_view(v):
+        if not isinstance(v, dict) or not isinstance(v.get("kind"), str) or not v["kind"]:
+            return False
+        if not v.get("path") and (not strict or (allow_metadata_only and not v["kind"].startswith("preprocessing_"))):
+            return True
+        return isinstance(v.get("path"), str) and bool(v["path"])
+
+    if not isinstance(views, list) or not all(valid_view(v) for v in views):
+        raise ValueError(f"Invalid feature views: {path}")
+    return views
+
+
+def load_table_views(source, *, require_preprocessing=False):
+    """Use only this producer's records. Raw tables need no 02 sidecars."""
+    root = Path(source)
+    if root.is_file():
+        root = root.parent
+    module = root / "pre_statistics"
+    if module.is_dir():
+        root = module
+        require_preprocessing = True
+    require_preprocessing |= ((root / "pre_statistics.log").is_file() or
+                              (root / "feature_table_pre_imputation.csv").is_file() or
+                              (root / "feature_table_linear.csv").is_file() and
+                              (root / "feature_table_model.csv").is_file())
+    path = root / PROVENANCE_DIR / VIEWS_FILE
+    if require_preprocessing and not path.is_file():
+        raise ValueError(f"02 来源记录缺失: {path}")
+    try:
+        views = load_feature_views(root, strict=True, allow_metadata_only=not require_preprocessing)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"来源记录损坏或无法读取: {path}") from exc
+    if require_preprocessing and not any(
+            v["kind"] in {"preprocessing_linear", "preprocessing_model"} for v in views):
+        raise ValueError(f"02 来源记录缺少线性表或建模表声明: {path}")
+    return views
+
+
+def verified_view_path(view, root):
+    """Check the selected file before consuming it, including materialized copies."""
+    path = Path(view["path"]).resolve()
+    if not path.is_file() or not path.is_relative_to(Path(root).resolve()):
+        raise ValueError(f"正式预处理视图缺失或越过输入目录: {path}")
+    if view.get("sha256") and table_sha256(path) != view["sha256"]:
+        raise ValueError(f"数据表内容与来源记录不符: {path}")
+    return path
+
+
+def select_table_view(source, views, *, kind=None):
+    """A table may serve both MS1 and statistics. Only one record travels downstream."""
+    source = Path(source).resolve()
+    matches = [v for v in views if v.get("path") and Path(v["path"]).resolve() == source]
+    if not matches:
+        if views:
+            raise ValueError(f"来源记录没有绑定所选数据表: {source}")
+        return {}
+    for view in matches:
+        verified_view_path(view, source.parent)
+        if not isinstance(view.get("feature_ids"), list) or not isinstance(view.get("sample_ids"), list):
+            raise ValueError("生产者视图缺少特征或样本名单 feature_ids / sample_ids")
+        _sample_ids(view["sample_ids"])
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) != 2 or {v["kind"] for v in matches} != {"ms1_full", "statistics_input"}:
+        raise ValueError("输入文件对应多个生产者视图，无法确定身份")
+    left, right = matches
+    for field in ("feature_namespace", "feature_ids", "sample_ids"):
+        if not left.get(field) or left[field] != right.get(field):
+            raise ValueError(f"同一张表的 {field} 声明冲突")
+    for field in ("quantity", "intensity_scale", "rt_unit", "feature_entity", "source_path",
+                  "measurement_state_path", "processing_audit_path", "measurement_state_sha256"):
+        values = [v[field] for v in matches if v.get(field) and v[field] != "unknown"]
+        if len(values) == 2 and values[0] != values[1]:
+            raise ValueError(f"同一张表的 {field} 来源冲突")
+    return next(v for v in matches if v["kind"] == ("ms1_full" if kind == "ms1_full" else "statistics_input"))
 
 
 def _read_processing_audit(input_dir: str | os.PathLike[str]) -> dict[str, Any]:
@@ -264,13 +322,16 @@ def _read_processing_audit(input_dir: str | os.PathLike[str]) -> dict[str, Any]:
     if prov is None:
         return {}
     path = prov / AUDIT_FILE
-    if not path.is_file():
+    if not path.exists() and not path.is_symlink():
         return {}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"处理记录损坏或无法读取: {path}") from exc
+    if (not isinstance(payload, dict) or not payload
+            or ("namespace" in payload and not isinstance(payload["namespace"], str))):
+        raise ValueError(f"处理记录必须是非空对象: {path}")
+    return payload
 
 
 def _coerce_states(
@@ -286,9 +347,7 @@ def _coerce_states(
     index = [_string_id(value) for value in frame.index]
     if any(not value for value in index) or len(set(index)) != len(index):
         raise ValueError("states 的 feature 身份为空或重复")
-    columns = _dedupe(normalize_sample_id(value) for value in frame.columns)
-    if len(columns) != len(frame.columns):
-        raise ValueError("states 的样本身份归一化后重复")
+    columns = _sample_ids(frame.columns)
     frame.index = index
     frame.columns = columns
     missing_features = [value for value in feature_ids if value not in frame.index]
@@ -320,9 +379,7 @@ def load_measurement_state(
         raise ValueError("feature_ids 含空身份")
     if len(set(requested_features)) != len(requested_features):
         raise ValueError("feature_ids 重复")
-    requested_samples = _dedupe(normalize_sample_id(value) for value in sample_ids)
-    if any(not value for value in requested_samples):
-        raise ValueError("sample_ids 含空身份")
+    requested_samples = _sample_ids(sample_ids)
 
     def _unknown_states(status: str, path: str | None, reason: str) -> tuple[pd.DataFrame, dict]:
         frame = pd.DataFrame(UNKNOWN, index=pd.Index(requested_features, name="feature_id"),
@@ -334,14 +391,19 @@ def load_measurement_state(
             "namespace": None,
             "n_features": len(requested_features),
             "n_samples": len(requested_samples),
-            "state_counts": {state: 0 for state in MEASUREMENT_STATES},
+            "state_counts": state_counts(frame),
         }
 
     prov = _find_provenance_dir(input_dir)
     if prov is None:
         return _unknown_states("absent", None, "no _provenance directory")
+    audit = _read_processing_audit(input_dir)
+    views = load_feature_views(input_dir)
     path = prov / STATE_FILE
     if not path.is_file():
+        if (path.is_symlink() or path.exists() or audit.get("measurement_state_path")
+                or any(v.get("measurement_state_path") and not v.get("pre_imputation") for v in views)):
+            raise ValueError(f"声明的测量状态缺失或无法读取: {path}")
         return _unknown_states("absent", None, f"{STATE_FILE} not found")
 
     frame = read_table(path)
@@ -395,16 +457,32 @@ def load_measurement_state(
     if invalid:
         raise ValueError(f"测量状态含非法枚举值: {sorted(invalid)[:5]}")
 
-    audit = _read_processing_audit(input_dir)
-    # A state file is not transferable evidence just because IDs happen to
-    # coincide. If a producer declares a matching view, its namespace must bind
-    # to the state audit as well.
-    matching = [view for view in load_feature_views(input_dir)
-                if set(requested_features).issubset(set(map(str, view.get("feature_ids") or [])))
-                and set(requested_samples).issubset(set(view.get("sample_ids") or []))]
-    namespaces = {view.get("feature_namespace") for view in matching if view.get("feature_namespace")}
-    if namespaces and (len(namespaces) != 1 or audit.get("namespace") not in namespaces):
+    # XCMS initially writes only the native state table. Once registered,
+    # a state must be attributable to the producer and its declared axes.
+    if Path(input_dir).is_file() and views:
+        views = [select_table_view(input_dir, views)]
+    elif views:
+        for view in views:
+            if view.get("sha256"):
+                verified_view_path(view, prov.parent)
+    matching = [v for v in views if isinstance(v.get("feature_ids"), list)
+                and isinstance(v.get("sample_ids"), list)
+                and set(requested_features) <= set(map(str, v["feature_ids"]))
+                and set(requested_samples) <= set(_sample_ids(v["sample_ids"]))]
+    if (prov / VIEWS_FILE).exists() and not matching:
+        raise ValueError("测量状态与来源声明的特征或样本身份不匹配")
+    namespaces = {view.get("feature_namespace") for view in matching}
+    if matching and (not audit.get("namespace") or namespaces != {audit["namespace"]}):
         raise ValueError("测量状态 namespace 与当前 feature view 不匹配")
+    if audit and not matching:
+        raise ValueError("测量状态有处理记录但缺少对应的来源声明")
+    if "sample_ids" in audit and set(_sample_ids(audit["sample_ids"])) != set(sample_columns):
+        raise ValueError("处理记录的 sample_ids 与测量状态不匹配")
+    if audit.get("feature_ids_count", len(ids)) != len(ids):
+        raise ValueError("处理记录的 feature_ids_count 与测量状态不匹配")
+    for record in [audit, *matching]:
+        if record.get("measurement_state_sha256") and record["measurement_state_sha256"] != table_sha256(path):
+            raise ValueError("测量状态摘要与来源记录不匹配")
     meta = {
         "status": "observed",
         "path": str(path),
@@ -477,23 +555,24 @@ def matrix_measurement_state_facts(input_path, *, metadata_path=None, parameters
         companions = ([provenance_dir / name for name in (STATE_FILE, AUDIT_FILE, VIEWS_FILE)]
                       if provenance_dir else [])
         companion_hashes = {str(path): digest(path) for path in companions}
-        states, meta = load_measurement_state(source.parent, numeric["feature_ids"], samples)
-        biological, qc = list(samples), []
+        states, meta = load_measurement_state(source, numeric["feature_ids"], samples)
+        roles = {}
         if metadata_path:
-            roles, _, _ = _resolve_metadata_roles(read_table(metadata_path), samples,
-                sample_column=p.get("sample_column"), role_column=p.get("role_column"))
-            if roles is not None:
-                roles, missing = _roles_for_columns(samples, roles)
-                if missing:
-                    raise ValueError(f"metadata sample roles unavailable: {missing}")
-                biological = [s for s in samples if roles[s] == "sample"]
-                qc = [s for s in samples if roles[s] == "qc"]
+            from src.metadata_roles import read_sample_sheet
+            sheet, _ = read_sample_sheet(metadata_path)
+            roles, _, _ = _resolve_metadata_roles(sheet, sample_column=p.get("sample_column"),
+                                                   role_column=p.get("role_column"))
+        by_column, missing = _roles_for_columns(samples, roles)
+        scopes = {"biological": [s for s in samples if by_column[s] == "sample"],
+                  "qc": [s for s in samples if by_column[s] == "qc"],
+                  "blank": [s for s in samples if by_column[s] == "blank"],
+                  "unknown": missing}
         if digest(source) != numeric.get("source_sha256") or (metadata_path and
                 digest(Path(metadata_path)) != numeric.get("metadata_sha256")):
             raise ValueError("source or metadata changed during extraction-state inspection")
         if any(digest(Path(path)) != expected for path, expected in companion_hashes.items()):
             raise ValueError("extraction-state companions changed during inspection")
-        facts = measurement_state_availability(states, scopes={"biological": biological, "qc": qc}, metadata=meta)
+        facts = measurement_state_availability(states, scopes=scopes, metadata=meta)
         facts.update(source_path=str(source), source_sha256=numeric.get("source_sha256"),
             metadata_path=numeric.get("metadata_path"), metadata_sha256=numeric.get("metadata_sha256"),
             schema_sha256=numeric.get("schema_sha256"), sample_ids_sha256=numeric.get("sample_ids_sha256"),
@@ -504,22 +583,6 @@ def matrix_measurement_state_facts(input_path, *, metadata_path=None, parameters
         return facts
     except (ValueError, OSError, KeyError) as exc:
         return {"status": "invalid_state_contract", "reason": str(exc)}
-
-
-def bound_preprocessing_state_facts(step, parameters, profile=None, *, prior_outputs=()) -> dict:
-    from src.table_contracts import bound_statistical_numeric_facts
-    profile = profile or {}
-    numeric = bound_statistical_numeric_facts(step, parameters, profile, prior_outputs=prior_outputs)
-    metadata = parameters.get("metadata_csv") or parameters.get("metadata_path") or numeric.get("metadata_path")
-    facts = matrix_measurement_state_facts(numeric.get("source_path"), metadata_path=metadata,
-        parameters=parameters, numeric_facts=numeric)
-    original = profile.get("measurement_state") or {}
-    if (numeric.get("source_path") == original.get("source_path")
-            and original.get("status") == "verified" and facts.get("status") == "verified"):
-        if any(original.get(key) != facts.get(key) for key in
-               ("source_sha256", "state_sha256", "companion_sha256", "namespace", "metadata_sha256", "schema_sha256")):
-            return {"status": "binding_conflict", "reason": "inspected extraction-state binding changed; re-inspect this actual matrix"}
-    return facts
 
 
 def detected_support(states: pd.DataFrame) -> pd.Series:
@@ -552,24 +615,30 @@ def _events_from_mask(
         if "feature_id" in frame.columns:
             frame = frame.set_index("feature_id")
         frame.index = [_string_id(value) for value in frame.index]
-        frame.columns = [normalize_sample_id(value) for value in frame.columns]
-        frame = frame.reindex(index=list(feature_ids), columns=list(sample_ids))
-        for feature_id, row in zip(frame.index.tolist(), frame.to_numpy()):
-            for sample_id, value in zip(frame.columns.tolist(), row.tolist()):
-                lookup[(feature_id, sample_id)] = bool(value) if not pd.isna(value) else False
-    elif isinstance(imputed_mask, Mapping):
+        frame.columns = _sample_ids(frame.columns)
+        if (frame.index.has_duplicates or set(frame.index) != set(feature_ids)
+                or set(frame.columns) != set(sample_ids)):
+            raise ValueError("imputed_mask 特征或样本身份不一致")
+        imputed_mask = frame.loc[list(feature_ids), list(sample_ids)].to_numpy()
+    if isinstance(imputed_mask, Mapping):
+        features, samples = set(feature_ids), set(sample_ids)
         for key, value in imputed_mask.items():
-            if not isinstance(key, (tuple, list)) or len(key) != 2:
+            if not isinstance(key, tuple) or len(key) != 2:
                 raise ValueError("imputed_mask 字典的键必须是 (feature_id, sample_id)")
-            lookup[(_string_id(key[0]), normalize_sample_id(key[1]))] = bool(value)
+            pair = (_string_id(key[0]), normalize_sample_id(key[1]))
+            if pair[0] not in features or pair[1] not in samples or pair in lookup:
+                raise ValueError(f"imputed_mask 含未知或重复身份: {pair}")
+            if not isinstance(value, (bool, np.bool_)):
+                raise ValueError("imputed_mask 必须是布尔值")
+            lookup[pair] = value
     else:
         array = np.asarray(imputed_mask)
-        if array.ndim != 2:
-            raise ValueError("imputed_mask 需要二维布尔结构（DataFrame 或 dict）")
-        for i, feature_id in enumerate(feature_ids):
-            for j, sample_id in enumerate(sample_ids):
-                if i < array.shape[0] and j < array.shape[1]:
-                    lookup[(feature_id, sample_id)] = bool(array[i, j])
+        if array.shape != (len(feature_ids), len(sample_ids)):
+            raise ValueError("imputed_mask 尺寸与特征和样本数不一致")
+        if array.dtype.kind != "b" and not all(isinstance(x, (bool, np.bool_)) for x in array.flat):
+            raise ValueError("imputed_mask 必须是布尔值")
+        for i, j in zip(*np.nonzero(array)):
+            lookup[feature_ids[i], sample_ids[j]] = True
 
     rows: list[dict[str, Any]] = []
     for feature_id in feature_ids:
@@ -652,7 +721,7 @@ def build_feature_view(
     if kind not in FEATURE_VIEW_KINDS:
         raise ValueError(f"feature view kind 必须是 {FEATURE_VIEW_KINDS} 之一，收到 {kind!r}")
     ids = _dedupe(_string_id(value) for value in feature_ids if _string_id(value))
-    samples = _dedupe(normalize_sample_id(value) for value in sample_ids)
+    samples = _sample_ids(sample_ids)
     view: dict[str, Any] = {
         "view_id": str(view_id),
         "path": str(path or ""),
@@ -807,8 +876,12 @@ def write_measurement_provenance(
     feature_ids = [_string_id(value) for value in frame["feature_id"].tolist()]
     if any(not value for value in feature_ids) or len(set(feature_ids)) != len(feature_ids):
         raise ValueError("frame.feature_id 为空或重复，无法绑定测量状态")
-    sample_ids = _dedupe(normalize_sample_id(value) for value in sample_cols)
+    sample_ids = _sample_ids(sample_cols)
     parents = load_feature_views(parent_dir) if parent_dir else []
+    if parents and Path(parent_dir).is_file():
+        parents = [select_table_view(parent_dir, parents, kind=kind)]
+    parents = [v for v in parents if set(feature_ids) <= set(map(str, v.get("feature_ids") or []))
+               and (not v.get("sample_ids") or set(sample_ids) <= set(_sample_ids(v["sample_ids"])))]
 
     if states is None:
         if parent_dir:
@@ -826,6 +899,10 @@ def write_measurement_provenance(
             raise ValueError("Parent measurement views have conflicting feature namespaces")
         if parent_namespaces:
             namespace = next(iter(parent_namespaces))
+    if namespace:
+        if meta.get("namespace") and meta["namespace"] != namespace and (states != UNKNOWN).any().any():
+            raise ValueError("父级测量状态 namespace 与当前来源不一致")
+        parents = [v for v in parents if v.get("feature_namespace") == namespace]
     if namespace is None:
         namespace = "feature-space:" + str(Path(source_path or output_dir).resolve())
     quantity = (str(operations.get("quantity")) if isinstance(operations, Mapping)
@@ -841,25 +918,21 @@ def write_measurement_provenance(
     audit_path = prov_dir / AUDIT_FILE
     ids_path = prov_dir / FEATURE_IDS_FILE
 
-    _write_state(state_path, canonical_states)
-    ids_path.write_text("\n".join(feature_ids) + "\n", encoding="utf-8")
-
     events = _events_from_mask(imputed_mask, feature_ids, sample_ids, canonical_states,
                                namespace, operations)
-    if events is None:
-        # 生产者可能已经写过真实稀疏事件（如 XCMS is_filled）；没有就只保证表头存在。
-        if not events_path.is_file():
-            _write_events(events_path, [])
-        event_count = 0
-        if events_path.is_file():
-            try:
-                with events_path.open(encoding="utf-8") as handle:
-                    event_count = max(0, sum(1 for _ in handle) - 1)
-            except OSError:
-                event_count = 0
+    if events is None and (events_path.exists() or events_path.is_symlink()):
+        existing = read_table(events_path)
+        if list(existing.columns) != list(EVENT_COLUMNS):
+            raise ValueError(f"插补事件表字段不完整: {events_path}")
+        if (not existing.feature_id.isin(feature_ids).all()
+                or not existing.sample_id.map(normalize_sample_id).isin(sample_ids).all()):
+            raise ValueError(f"插补事件表身份与当前矩阵不符: {events_path}")
+        event_count = len(existing)
     else:
-        _write_events(events_path, events)
-        event_count = len(events)
+        _write_events(events_path, events or [])
+        event_count = len(events or [])
+    _write_state(state_path, canonical_states)
+    ids_path.write_text("\n".join(feature_ids) + "\n", encoding="utf-8")
 
     operations_list: list[dict[str, Any]] = []
     if isinstance(operations, Mapping):
@@ -875,6 +948,7 @@ def write_measurement_provenance(
         "source_path": os.path.abspath(source_path) if source_path else "",
         "parent_dir": os.path.abspath(parent_dir) if parent_dir else None,
         "measurement_state_path": str(state_path),
+        "measurement_state_sha256": table_sha256(state_path),
         "imputation_events_path": str(events_path),
         "feature_ids_path": str(ids_path),
         "feature_ids_count": len(feature_ids),
@@ -923,6 +997,8 @@ def write_measurement_provenance(
                 and view_extra["feature_entity"] != extra["feature_entity"]):
             raise ValueError("feature_entity conflicts with declared upstream view")
         view_extra.update(extra)
+    if source_path and Path(source_path).is_file():
+        view_extra["sha256"] = table_sha256(Path(source_path))
     if intensity_unit is not None:
         view_extra["units"] = {**(view_extra.get("units") or {}), "intensity": intensity_unit}
     view = build_feature_view(

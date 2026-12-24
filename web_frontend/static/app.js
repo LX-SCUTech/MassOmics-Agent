@@ -41,6 +41,8 @@ const toolbarStageBadge = document.getElementById("toolbarStageBadge");
 const stageActionBar = document.getElementById("stageActionBar");
 const stageActionTitle = document.getElementById("stageActionTitle");
 const stageActionHint = document.getElementById("stageActionHint");
+const resumePlanBtn = document.getElementById("resumePlanBtn");
+const restartPlanBtn = document.getElementById("restartPlanBtn");
 const confirmPlanBtn = document.getElementById("confirmPlanBtn");
 const revisePlanBtn = document.getElementById("revisePlanBtn");
 const stageStopBtn = document.getElementById("stageStopBtn");
@@ -71,13 +73,15 @@ const attachmentToggle = document.getElementById("attachmentToggle");
 const attachmentSummary = document.getElementById("attachmentSummary");
 const composer = document.getElementById("composer");
 const shareBtn = document.getElementById("shareBtn");
-const shareStatus = document.getElementById("shareStatus");
+const shareDialog = document.getElementById("shareDialog");
+const shareList = document.getElementById("shareList");
+const shareForm = document.getElementById("shareForm");
+const shareRecipient = document.getElementById("shareRecipient");
+const shareFeedback = document.getElementById("shareFeedback");
+const shareLink = document.getElementById("shareLink");
 const sharedBanner = document.getElementById("sharedBanner");
 const exitShareViewBtn = document.getElementById("exitShareViewBtn");
 const welcomePanel = document.getElementById("welcomePanel");
-const toolsPanel = document.getElementById("toolsPanel");
-const toolsSidebar = document.getElementById("toolsSidebar");
-const toolsCount = document.getElementById("toolsCount");
 const runtimeInfo = document.getElementById("runtimeInfo");
 const filesPanel = document.getElementById("filesPanel");
 const refreshFilesBtn = document.getElementById("refreshFilesBtn");
@@ -114,7 +118,6 @@ const editorStage = document.getElementById("editorStage");
 const editorTextInput = document.getElementById("editorTextInput");
 const editorColorInput = document.getElementById("editorColorInput");
 const editorFontSizeInput = document.getElementById("editorFontSizeInput");
-const editorTitlePosition = document.getElementById("editorTitlePosition");
 const editorStageScaler = document.getElementById("editorStageScaler");
 const editorAddTitle = document.getElementById("editorAddTitle");
 const editorAddText = document.getElementById("editorAddText");
@@ -191,11 +194,14 @@ const plotAgentPreviewImg = document.getElementById("plotAgentPreviewImg");
 const plotAgentEditorCancel = document.getElementById("plotAgentEditorCancel");
 const plotAgentEditorApply = document.getElementById("plotAgentEditorApply");
 const plotAgentEditorStatus = document.getElementById("plotAgentEditorStatus");
-const plotAgentLiteratureHints = document.getElementById("plotAgentLiteratureHints");
-const plotAgentLiteratureMeta = document.getElementById("plotAgentLiteratureMeta");
-const plotAgentLiteratureList = document.getElementById("plotAgentLiteratureList");
 const mergeAgentEditor = document.getElementById("mergeAgentEditor");
 const openAgentCReportBtn = document.getElementById("openAgentCReportBtn");
+const openLegacyReportBtn = document.getElementById("openLegacyReportBtn");
+const agentCReportHistory = document.getElementById("agentCReportHistory");
+const agentCReportVersions = document.getElementById("agentCReportVersions");
+const agentCReportOriginal = document.getElementById("agentCReportOriginal");
+const agentCReportNotice = document.getElementById("agentCReportNotice");
+const agentCReportEdits = document.getElementById("agentCReportEdits");
 const agentCReportViewer = document.getElementById("agentCReportViewer");
 const agentCReportBackdrop = document.getElementById("agentCReportBackdrop");
 const agentCReportClose = document.getElementById("agentCReportClose");
@@ -216,32 +222,6 @@ const mergeAgentEditorApply = document.getElementById("mergeAgentEditorApply");
 const mergeAgentEditorStatus = document.getElementById("mergeAgentEditorStatus");
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg)$/i;
-const KONVA_ONLY_IMAGE_STEMS = new Set([]);
-const AGENT_PLOT_STEM_PREFIXES = [
-  "pca_plot",
-  "plsda_plot",
-  "volcano_plot",
-  "vip_scores",
-  "heatmap_top_vip",
-  "family_size_distribution",
-  "degree_distribution",
-  "cosine_distribution",
-  "network_topology",
-  "precursor_mass_diff",
-  "pearson_distribution",
-  "mass2motif_overview",
-  "mass2motif_fragments",
-  "motif_spectrum_heatmap",
-  "chemical_class_distribution",
-  "family_chemical_consensus",
-  "annotation_propagation_summary",
-  "kegg_compound_bubble",
-  "kegg_compound_dotplot",
-  "kegg_compound_barplot",
-  "fbmn_group_intensity",
-  "mass2motif_network",
-];
-const AGENT_PLOT_UNSUPPORTED_STEMS = new Set([]);
 const CHAT_COLOR_PRESETS = [
   "#E64B35",
   "#4DBBD5",
@@ -276,95 +256,6 @@ function isImagePath(path) {
   return IMAGE_EXT_RE.test(normalizePath(path));
 }
 
-/** 图库同名图优先：edited_plots > merged_figures > 更新时间更晚 > 更短路径 */
-function outputGalleryPriorityScore(name) {
-  let score = 0;
-  if (name.startsWith("edited_plots/") || /_intent(_[a-f0-9]+)?\./i.test(name)) score += 100;
-  if (name.includes("statistical_results/")) score += 50;
-  if (name.startsWith("agent_c_output/figures/")) score += 10;
-  if (!name.includes("/")) score += 8;
-  return score;
-}
-
-function preferOutputGalleryImage(a, b) {
-  const aName = String(a?.name || "");
-  const bName = String(b?.name || "");
-  const aScore = outputGalleryPriorityScore(aName);
-  const bScore = outputGalleryPriorityScore(bName);
-  if (aScore !== bScore) return aScore > bScore ? a : b;
-  const aEdited = aName.startsWith("edited_plots/") || /_intent(_[a-f0-9]+)?\./i.test(aName);
-  const bEdited = bName.startsWith("edited_plots/") || /_intent(_[a-f0-9]+)?\./i.test(bName);
-  if (aEdited !== bEdited) return aEdited ? a : b;
-  const aMerged = aName.startsWith("merged_figures/");
-  const bMerged = bName.startsWith("merged_figures/");
-  if (aMerged !== bMerged) return aMerged ? a : b;
-  // 分子网络：优先方法子目录（gnps/fbmn/...），避免根目录扁平副本抢显示
-  const methodDirScore = (name) => {
-    if (/\/(gnps|fbmn|ms2lda|molnetenhancer)\//i.test(name)) return 2;
-    if (/^molecular_network_results\//i.test(name) && name.split("/").length === 2) return 0;
-    return 1;
-  };
-  const aMethod = methodDirScore(aName);
-  const bMethod = methodDirScore(bName);
-  if (aMethod !== bMethod) return aMethod > bMethod ? a : b;
-  const aM = Date.parse(a?.modified || "") || 0;
-  const bM = Date.parse(b?.modified || "") || 0;
-  if (aM !== bM) return aM >= bM ? a : b;
-  return aName.length <= bName.length ? a : b;
-}
-
-/** 聊天预览：pca_plot.png 与 pca_plot_intent*.png 归为同一底图（优先 intent） */
-function outputGalleryBaseKey(rel) {
-  const name = String(rel || "").split("/").pop() || String(rel || "");
-  return name
-    .replace(/\.(png|jpe?g|gif|webp|svg)$/i, "")
-    .replace(/_(?:intent|edited)(_[a-f0-9]+)?$/i, "")
-    .toLowerCase();
-}
-
-/**
- * 右侧图库去重键：按语义图型合并（pca_plot / vip_scores / Figure_1__pca 等），
- * intent 改图单独保留 stem。
- */
-function outputGalleryDedupeKey(rel) {
-  const name = String(rel || "").split("/").pop() || String(rel || "");
-  const stem = name.replace(/\.(png|jpe?g|gif|webp|svg)$/i, "").toLowerCase();
-  if (stem.includes("_intent") || stem.includes("_edited")) return stem;
-  const aliases = [
-    ["pca_plot", "pca"],
-    ["plsda_plot", "plsda"],
-    ["volcano_plot", "volcano"],
-    ["vip_scores", "vip"],
-    ["heatmap_top_vip", "heatmap_vip"],
-  ];
-  for (const [prefix, key] of aliases) {
-    if (stem === prefix || stem.endsWith(`__${prefix}`) || stem.includes(prefix)) {
-      return key;
-    }
-  }
-  return stem;
-}
-
-/**
- * 不同工具目录常产出同名 PNG；图库按文件名 stem 去重（intent 与原图分开展示）。
- * merged_figures 内互不去重。
- */
-function dedupeOutputImagesByBasename(files) {
-  const chosen = new Map();
-  (files || []).forEach((file) => {
-    const rel = String(file?.name || "");
-    if (!rel) return;
-    if (rel.startsWith("merged_figures/")) {
-      chosen.set(`merged:${rel}`, file);
-      return;
-    }
-    const base = outputGalleryDedupeKey(rel);
-    const prev = chosen.get(base);
-    chosen.set(base, prev ? preferOutputGalleryImage(file, prev) : file);
-  });
-  return Array.from(chosen.values());
-}
-
 function outputImageParentDir(rel) {
   const parts = String(rel || "").split("/");
   if (parts.length <= 1) return "";
@@ -377,13 +268,26 @@ function toWorkspaceRel(path) {
   return match ? match[1] : null;
 }
 
-function workspaceFileUrl(sessionId, relOrAbs, version) {
-  if (!sessionId) return null;
+// Markdown and report HTML can contain previously generated workspace links.
+function scopedLink(raw, report = false) {
+  if (!raw) return "";
+  let url;
+  try { url = new URL(raw, location.href); } catch { return ""; }
+  if (url.origin !== location.origin || !url.pathname.startsWith("/api/sessions/")) return raw;
+  if (!activeView || isSharedView || url.pathname.split("/")[3] !== activeView.id) return "";
+  if (url.searchParams.has("run") && url.searchParams.get("run") !== activeView.slug) return "";
+  if (report && url.pathname.endsWith("/workspace-file")) url.searchParams.set("source_kind", "output");
+  url.searchParams.set("run", activeView.slug);
+  return url.href;
+}
+
+function workspaceFileUrl(sessionId, relOrAbs, version, source = "output") {
+  if (!sessionId || sessionId !== activeView?.id) return null;
   const rel = relOrAbs.includes("/") && !relOrAbs.startsWith("outputspace")
     ? toWorkspaceRel(relOrAbs) || relOrAbs.replace(/^\/+/, "")
     : relOrAbs;
   if (!rel || rel.includes("..")) return null;
-  const base = `/api/sessions/${sessionId}/workspace-file?rel=${encodeURIComponent(rel)}`;
+  const base = `/api/sessions/${sessionId}/workspace-file?rel=${encodeURIComponent(rel)}&source_kind=${source}&run=${encodeURIComponent(activeView.slug)}`;
   if (version == null || version === "") return base;
   return `${base}&v=${encodeURIComponent(String(version))}`;
 }
@@ -425,13 +329,14 @@ function getChatMarkdown() {
       return self.renderToken(tokens, idx, options);
     };
   md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
+    tokens[idx].attrSet("href", scopedLink(tokens[idx].attrGet("href")));
     tokens[idx].attrSet("target", "_blank");
     tokens[idx].attrSet("rel", "noopener noreferrer");
     return defaultLinkOpen(tokens, idx, options, env, self);
   };
   md.renderer.rules.image = (tokens, idx) => {
     const token = tokens[idx];
-    const src = token.attrGet("src") || "";
+    const src = scopedLink(token.attrGet("src"));
     const alt = token.content || "";
     if (!/^(https?:)/i.test(src) && !src.startsWith("/api/sessions/")) {
       return `<code>${escapeHtml(`[${alt}](${src})`)}</code>`;
@@ -490,40 +395,19 @@ function cacheAgentCFigureCards(cards) {
 
 function lookupAgentCFigureCard(rel) {
   const key = String(rel || "").trim();
-  if (!key) return null;
-  if (agentCFigureCardByRel.has(key)) return agentCFigureCardByRel.get(key);
-  const base = key.split("/").pop() || key;
-  for (const [k, v] of agentCFigureCardByRel.entries()) {
-    if (k === key || k.endsWith(`/${base}`) || k.split("/").pop() === base) return v;
-  }
-  return null;
+  return agentCFigureCardByRel.get(key) || null;
 }
 
-async function prefetchAgentCFigureCards(sessionId) {
-  if (!sessionId) return null;
-  try {
-    const res = await fetch(`/api/sessions/${sessionId}/agent-c/report`);
-    if (!res.ok) return null;
-    const data = await res.json();
-    cacheAgentCFigureCards(data.figure_cards);
-    return data;
-  } catch {
-    return null;
-  }
-}
-
-function buildFigureEcbBlockElements(blocks, { compact = false } = {}) {
+function buildFigureEcbBlockElements(blocks) {
   const container = document.createElement("div");
-  container.className = compact ? "report-figure-ecb-grid report-figure-ecb-grid-compact" : "report-figure-ecb-grid";
+  container.className = "report-figure-ecb-grid";
   ["e", "c", "b"].forEach((key) => {
     const block = blocks?.[key];
     if (!block) return;
     const section = document.createElement("div");
     const isPlaceholder = block.status === "placeholder";
     const isPlanFallback = block.status === "plan_fallback";
-    section.className = compact
-      ? `figure-ecb-block figure-ecb-block-compact${isPlaceholder ? " figure-ecb-block-placeholder" : ""}${isPlanFallback ? " figure-ecb-block-plan" : ""}`
-      : `figure-ecb-block${isPlaceholder ? " figure-ecb-block-placeholder" : ""}${isPlanFallback ? " figure-ecb-block-plan" : ""}`;
+    section.className = `figure-ecb-block${isPlaceholder ? " figure-ecb-block-placeholder" : ""}${isPlanFallback ? " figure-ecb-block-plan" : ""}`;
     section.dataset.block = key;
     const head = document.createElement("div");
     head.className = "figure-ecb-block-title";
@@ -540,7 +424,7 @@ function buildFigureEcbBlockElements(blocks, { compact = false } = {}) {
       body.appendChild(p);
     } else if (key === "e" && block.bullets?.length) {
       const ul = document.createElement("ul");
-      block.bullets.slice(0, compact ? 2 : 20).forEach((item) => {
+      block.bullets.slice(0, 20).forEach((item) => {
         const li = document.createElement("li");
         li.textContent = item;
         ul.appendChild(li);
@@ -548,8 +432,8 @@ function buildFigureEcbBlockElements(blocks, { compact = false } = {}) {
       body.appendChild(ul);
     } else if (key === "c") {
       const lines = [];
-      (block.patterns || []).slice(0, compact ? 2 : 10).forEach((p) => lines.push(p));
-      if (!compact && block.group_separation && block.group_separation.toUpperCase() !== "N/A") {
+      (block.patterns || []).slice(0, 10).forEach((p) => lines.push(p));
+      if (block.group_separation && block.group_separation.toUpperCase() !== "N/A") {
         lines.push(block.group_separation);
       }
       if (lines.length) {
@@ -565,8 +449,8 @@ function buildFigureEcbBlockElements(blocks, { compact = false } = {}) {
       const parts = [];
       if (block.what_it_shows) parts.push(block.what_it_shows);
       if (block.link_to_objective) parts.push(block.link_to_objective);
-      if (!compact && block.caveats) parts.push(block.caveats);
-      parts.slice(0, compact ? 1 : 5).forEach((line) => {
+      if (block.caveats) parts.push(block.caveats);
+      parts.slice(0, 5).forEach((line) => {
         const p = document.createElement("p");
         p.textContent = line;
         body.appendChild(p);
@@ -606,23 +490,24 @@ function renderReportFigureCard(sessionId, fig) {
   }
   card.appendChild(head);
 
-  const imgUrl = fig.image_url || workspaceFileUrl(sessionId, fig.rel);
+  const imgUrl = fig.rel ? workspaceFileUrl(sessionId, fig.rel) : scopedLink(fig.image_url, true);
   if (imgUrl) {
     const imgWrap = document.createElement("div");
     imgWrap.className = "report-figure-card-image-wrap";
     const img = document.createElement("img");
     img.loading = "lazy";
     img.alt = fid;
+    img.onerror = () => { imgWrap.textContent = t("report.imageMissing"); };
     img.src = imgUrl;
-    img.addEventListener("click", () => openImageLightbox({ url: imgUrl, title: fid }));
+    img.addEventListener("click", () => openImageLightbox({ url: img.src, title: img.alt }));
     imgWrap.appendChild(img);
     card.appendChild(imgWrap);
-  }
+  } else card.append(t("report.imageMissing"));
 
   if (fig.caption) {
     const cap = document.createElement("div");
     cap.className = "report-figure-card-caption";
-    cap.innerHTML = fig.caption.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+    cap.innerHTML = escapeHtml(fig.caption).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
     card.appendChild(cap);
   }
 
@@ -630,6 +515,68 @@ function renderReportFigureCard(sessionId, fig) {
     card.appendChild(buildFigureEcbBlockElements(fig.blocks));
   }
   return card;
+}
+
+function setReportHtml(container, html) {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  template.content.querySelectorAll("img[src], a[href]").forEach(el => {
+    const attr = el.tagName === "IMG" ? "src" : "href";
+    const link = scopedLink(el.getAttribute(attr), true);
+    if (link) el.setAttribute(attr, link);
+    else el.removeAttribute(attr);
+  });
+  container.replaceChildren(template.content);
+}
+
+function attachReportPages(sessionId, container, figures) {
+  const sources = new Map();
+  for (const fig of figures || []) {
+    if (!Array.isArray(fig.pages) || fig.pages.length < 2 || fig.pages[0].rel !== fig.rel) continue;
+    const urls = fig.pages.map(page => workspaceFileUrl(sessionId, page.rel));
+    if (urls.every(Boolean)) sources.set(fig.rel, { pages: fig.pages, urls });
+  }
+  if (!sources.size) return;
+  for (const img of container.querySelectorAll("img[src]")) {
+    const url = new URL(img.src, location.href);
+    if (url.origin !== location.origin || url.pathname !== '/api/sessions/' + sessionId + '/workspace-file') continue;
+    const source = sources.get(url.searchParams.get("rel"));
+    if (!source) continue;
+    const { pages, urls } = source;
+    const link = img.closest("a");
+    const pager = document.createElement("span");
+    pager.className = "report-page-controls";
+    const previous = document.createElement("button");
+    const next = document.createElement("button");
+    previous.type = next.type = "button";
+    previous.textContent = t("report.previousPage");
+    next.textContent = t("report.nextPage");
+    const status = document.createElement("span");
+    status.setAttribute("aria-live", "polite");
+    const title = img.alt;
+    let index = 0;
+    function show(i) {
+      if (!pages[i]) return;
+      index = i;
+      previous.disabled = i === 0;
+      next.disabled = i === pages.length - 1;
+      const key = pages[i].n_rows === 1 ? "report.pageOneRow" : "report.pageRows";
+      status.textContent = t(key, { page: i + 1, total: pages.length, rows: pages[i].n_rows });
+      img.alt = [title, status.textContent].filter(Boolean).join(" · ");
+      img.hidden = false;
+      img.src = urls[i];
+      if (link) link.href = urls[i];
+    }
+    img.onerror = () => {
+      img.hidden = true;
+      status.textContent = t("report.imageMissing");
+    };
+    previous.onclick = () => show(index - 1);
+    next.onclick = () => show(index + 1);
+    pager.append(previous, status, next);
+    (link || img).after(pager);
+    show(0);
+  }
 }
 
 function renderAgentCReportBody(sessionId, data) {
@@ -657,19 +604,25 @@ function renderAgentCReportBody(sessionId, data) {
       wrap.appendChild(proseTitle);
       const prose = document.createElement("div");
       prose.className = "report-prose markdown-body agent-c-report-body";
-      prose.innerHTML = proseHtml;
+      setReportHtml(prose, proseHtml);
       wrap.appendChild(prose);
     }
   } else {
     const fallback = document.createElement("div");
     fallback.className = "agent-c-report-body";
-    fallback.innerHTML = data.html || `<pre>${escapeHtml(data.markdown || "")}</pre>`;
+    setReportHtml(fallback, data.html || `<pre>${escapeHtml(data.markdown || "")}</pre>`);
     wrap.appendChild(fallback);
   }
+  attachReportPages(sessionId, wrap, data.figures);
   return wrap;
 }
 
 async function syncAgentCReportButton(sessionId) {
+  const view = activeView;
+  if (sessionId && sessionId !== view?.id) return;
+  const seq = Symbol();
+  if (view) view.reportRequest = seq;
+  openLegacyReportBtn?.classList.add("hidden");
   if (!openAgentCReportBtn || !sessionId || isSharedView) {
     openAgentCReportBtn?.classList.add("hidden");
     hasAgentCReport = false;
@@ -677,17 +630,31 @@ async function syncAgentCReportButton(sessionId) {
     return;
   }
   try {
-    const res = await fetch(`/api/sessions/${sessionId}/agent-c/report`);
-    hasAgentCReport = res.ok;
-    openAgentCReportBtn.classList.toggle("hidden", !res.ok);
-    if (res.ok) {
-      prefetchAgentCFigureCards(sessionId);
+    const res = await sessionFetch(`/api/sessions/${sessionId}/agent-c/report`);
+    const report = res.ok ? await res.json() : null;
+    if (view !== activeView || view?.reportRequest !== seq) return;
+    const current = Boolean(report && !report.historical);
+    if (sessionId !== currentSessionId) return;
+    hasAgentCReport = current;
+    openAgentCReportBtn.classList.toggle("hidden", !current);
+    cacheAgentCFigureCards(current ? report.figure_cards : []);
+    const extra = current ? "" : "?include_versions=true";
+    const options = await sessionFetch(`/api/sessions/${sessionId}/agent-c/report-options${extra}`).catch(() => null);
+    const info = options?.ok ? await options.json().catch(() => ({})) : {};
+    if (view !== activeView || view?.reportRequest !== seq) return;
+    if (sessionId === currentSessionId && !isSharedView) {
+      const onlyHistory = !current && info.versions?.length;
+      openAgentCReportBtn.dataset.i18n = onlyHistory ? "report.past" : "report.open";
+      openAgentCReportBtn.textContent = t(openAgentCReportBtn.dataset.i18n);
+      openAgentCReportBtn.classList.toggle("hidden", !current && !onlyHistory);
+      openLegacyReportBtn?.classList.toggle("hidden", !info.has_history);
     }
   } catch {
+    if (view !== activeView || view?.reportRequest !== seq) return;
     hasAgentCReport = false;
     openAgentCReportBtn.classList.add("hidden");
   }
-  if (stageReportBtn && currentWorkflowStatus === "COMPLETED") {
+  if (stageReportBtn && ["COMPLETED", "PARTIAL"].includes(currentWorkflowStatus)) {
     stageReportBtn.classList.toggle("hidden", !hasAgentCReport);
   }
 }
@@ -706,38 +673,199 @@ function attachAgentCReportButton(messageEl, sessionId) {
   messageEl.div.appendChild(wrap);
 }
 
-async function openAgentCReportViewer(sessionId) {
-  if (!agentCReportViewer || !sessionId) return;
+let reportViewRequest = 0;
+
+async function showReportEdits(sessionId, snapshotId, request) {
+  const view = activeView;
+  const response = await sessionFetch(`/api/sessions/${sessionId}/agent-c/report-options?snapshot_id=${encodeURIComponent(snapshotId)}`);
+  const data = await response.json();
+  if (view !== activeView) return;
+  if (request !== reportViewRequest || isSharedView) return;
+  if (!response.ok) throw new Error(data.detail || response.statusText);
+  const notices = (data.unavailable_edits || []).map(item => {
+    const note = document.createElement("div");
+    note.textContent = `${item.figure_id} · ${item.file} — ${t(item.reason === "groups" ? "report.editGroups" : "report.editSources")}`;
+    return note;
+  });
+  if (!data.edits?.length) {
+    agentCReportEdits.replaceChildren(...notices);
+    agentCReportEdits.classList.toggle("hidden", !notices.length);
+    return;
+  }
+  const select = document.createElement("select");
+  select.style.maxWidth = "100%";
+  select.setAttribute("aria-label", t("report.chooseEdit"));
+  select.add(new Option(t("report.chooseEdit"), ""));
+  data.edits.forEach((item, i) => select.add(new Option(`${item.figure_id} · ${item.file.split("/").pop()}`, String(i))));
+  const preview = document.createElement("a");
+  preview.textContent = t("report.previewEdit");
+  preview.target = "_blank";
+  preview.rel = "noopener";
+  preview.hidden = true;
+  const apply = document.createElement("button");
+  apply.type = "button";
+  apply.className = "secondary-btn";
+  apply.textContent = t("report.applyEdit");
+  apply.disabled = true;
+  const status = document.createElement("span");
+  status.setAttribute("role", "status");
+  select.onchange = () => {
+    const edit = data.edits[select.value];
+    apply.disabled = preview.hidden = !edit;
+    if (edit) preview.href = workspaceFileUrl(sessionId, edit.file) + "&edit=" + edit.digest;
+    status.textContent = "";
+  };
+  apply.onclick = async () => {
+    if (currentSessionId !== sessionId || isSharedView || request !== reportViewRequest) return;
+    select.disabled = apply.disabled = true;
+    status.textContent = t("report.reviewing");
+    try {
+      const res = await sessionFetch(`/api/sessions/${sessionId}/agent-c/run`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          report_only: true, edit: data.edits[select.value],
+          model: getEffectiveModelId(), ...getClientLlmPayload(),
+        }),
+      });
+      const result = await res.json().catch(() => ({}));
+      if (view !== activeView) return;
+      if (!res.ok || !["ok", "partial"].includes(result.status))
+        throw new Error(result.detail || result.error || t("report.editFailed"));
+      if (sessionId !== currentSessionId) return;
+      if (request === reportViewRequest) await openAgentCReportViewer(sessionId);
+      if (view !== activeView) return;
+      await loadWorkspaceFiles(sessionId);
+    } catch (err) {
+      if (view !== activeView) return;
+      status.textContent = err.message;
+      select.disabled = apply.disabled = false;
+    }
+  };
+  agentCReportEdits.replaceChildren(select, " ", preview, " ", apply, " ", status, ...notices);
+  agentCReportEdits.classList.remove("hidden");
+}
+
+function reportDate(version) {
+  return version.replace(/^(....)(..)(..)_(..)(..)(..)_.+$/, "$1-$2-$3  $4:$5:$6");
+}
+
+function showReportVersions(sessionId, data) {
+  agentCReportHistory.classList.toggle("hidden", !data.versions?.length);
+  agentCReportVersions.replaceChildren();
+  for (const entry of data.versions || []) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.title = entry.version;
+    button.setAttribute("aria-pressed", String(entry.version === data.version));
+    const date = document.createElement("strong");
+    date.textContent = reportDate(entry.version);
+    const status = document.createElement("span");
+    status.className = entry.status === "ok" ? "complete" : "partial";
+    status.textContent = t(entry.status === "ok" ? "report.complete" : "report.partial");
+    button.append(date, status);
+    if (entry.current) {
+      const badge = document.createElement("span");
+      badge.textContent = t("report.active");
+      button.append(badge);
+    }
+    button.onclick = () => openAgentCReportViewer(sessionId, false, entry);
+    agentCReportVersions.append(button);
+  }
+}
+
+function showReportPdf(sessionId, pdf, original) {
+  const copied = pdf && pdf !== original;
+  agentCReportOriginal.classList.toggle("hidden", !copied || !original);
+  if (copied && original) agentCReportOriginal.href = workspaceFileUrl(sessionId, original);
+  agentCReportPdfLink.classList.toggle("hidden", !pdf);
+  agentCReportPdfLink.dataset.i18n = copied ? "report.copy" : "report.openPdf";
+  agentCReportPdfLink.textContent = t(agentCReportPdfLink.dataset.i18n);
+  if (pdf) agentCReportPdfLink.href = workspaceFileUrl(sessionId, pdf);
+}
+
+async function openAgentCReportViewer(sessionId, history = false, selected = null) {
+  if (!agentCReportViewer || !sessionId || sessionId !== currentSessionId) return;
+  const view = activeView;
+  const request = ++reportViewRequest;
+  if (!selected) showReportVersions(sessionId, {});
+  agentCReportNotice.classList.add("hidden");
+  agentCReportOriginal.classList.add("hidden");
+  agentCReportRegenPdfBtn.disabled = false;
+  agentCReportEdits.classList.add("hidden");
+  agentCReportEdits.replaceChildren();
   agentCReportBody.innerHTML = `<p class="muted">${t("report.loading")}</p>`;
   agentCReportSummary.textContent = "";
+  const downloads = { pdf: "agentCBook", zip: "agentCZip", manifest: "agentCManifest" };
+  for (const id of Object.values(downloads)) document.getElementById(id).classList.add("hidden");
   agentCReportPdfLink.classList.add("hidden");
   agentCReportRegenPdfBtn?.classList.add("hidden");
   agentCReportViewer.classList.remove("hidden");
   agentCReportViewer.setAttribute("aria-hidden", "false");
   try {
-    const res = await fetch(`/api/sessions/${sessionId}/agent-c/report`);
+    const query = selected ? "?" + new URLSearchParams({
+      version: selected.version, snapshot_id: selected.snapshot_id
+    }) : history ? "?history=true" : "";
+    const res = await sessionFetch(`/api/sessions/${sessionId}/agent-c/report${query}`);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || res.statusText);
-    cacheAgentCFigureCards(data.figure_cards);
-    const summaryParts = [];
+    if (request !== reportViewRequest || activeView !== view) return;
+    if (!res.ok) {
+      if (!history && !selected) {
+        const choices = await sessionFetch(`/api/sessions/${sessionId}/agent-c/report-options?include_versions=true`);
+        const options = choices.ok ? await choices.json() : {};
+        if (request !== reportViewRequest || activeView !== view) return;
+        if (options.versions?.length) {
+          showReportVersions(sessionId, options);
+          agentCReportBody.textContent = t("report.selectPrevious");
+          agentCReportNotice.textContent = data.detail || res.statusText;
+          agentCReportNotice.classList.remove("hidden");
+          return;
+        }
+      }
+      throw new Error(data.detail || res.statusText);
+    }
+    showReportVersions(sessionId, data);
+    if (!data.historical) cacheAgentCFigureCards(data.figure_cards);
+    const label = data.historical ? (data.version ? "report.past" : "report.history") : "report.current";
+    const summaryParts = [t(label), data.version ? reportDate(data.version) + " " + t("report.zone") : data.output_dir_rel];
+    const notices = [data.facts_error, data.copy_error, data.regenerate_error].filter(Boolean);
+    agentCReportNotice.textContent = notices.join(" · ");
+    agentCReportNotice.classList.toggle("hidden", !notices.length);
+    if (data.manifest_status === "partial") {
+      summaryParts.push(t("stage.partialTitle"));
+      if (data.warnings?.length) summaryParts.push(data.warnings[0]);
+    }
+    for (const [key, id] of Object.entries(downloads)) {
+      const rel = data.publication?.[key];
+      if (!rel) continue;
+      const link = document.getElementById(id);
+      link.href = workspaceFileUrl(sessionId, rel);
+      link.classList.remove("hidden");
+    }
     if (data.layout !== "manuscript" && data.insights_summary) summaryParts.push(data.insights_summary);
     const nFig = data.figure_cards?.length || (data.figures?.length || 0) + (data.existing_figures?.length || 0);
     if (nFig) summaryParts.push(t("report.figureCount", { n: nFig }));
     agentCReportSummary.textContent = summaryParts.join(" · ");
     agentCReportBody.innerHTML = "";
     agentCReportBody.appendChild(renderAgentCReportBody(sessionId, data));
-    agentCReportRegenPdfBtn?.classList.remove("hidden");
-    agentCReportRegenPdfBtn?.setAttribute("data-session-id", sessionId);
-    if (data.pdf_rel) {
-      agentCReportPdfLink.href = workspaceFileUrl(sessionId, data.pdf_rel);
-      agentCReportPdfLink.classList.remove("hidden");
+    if (!data.historical && !data.facts_error && data.snapshot_id && !isSharedView && !activeView.readOnly) {
+      showReportEdits(sessionId, data.snapshot_id, request).catch(err => {
+        if (request === reportViewRequest) agentCReportSummary.textContent += " · " + err.message;
+      });
     }
+    agentCReportRegenPdfBtn?.classList.toggle("hidden", !data.can_regenerate || activeView.readOnly || isSharedView);
+    agentCReportRegenPdfBtn?.setAttribute("data-session-id", sessionId);
+    agentCReportRegenPdfBtn.dataset.snapshot = data.snapshot_id || "";
+    agentCReportRegenPdfBtn.dataset.original = data.original_pdf_rel || "";
+    showReportPdf(sessionId, data.pdf_rel, data.original_pdf_rel);
+    agentCReportBody.scrollTop = 0;
   } catch (err) {
-    agentCReportBody.innerHTML = `<p class="status-error">${t("report.loadFailed")}: ${err.message || err}</p>`;
+    if (request !== reportViewRequest) return;
+    agentCReportBody.textContent = t("report.loadFailed") + " · " + (err.message || err);
   }
 }
 
 function closeAgentCReportViewer() {
+  reportViewRequest++;
   if (!agentCReportViewer) return;
   agentCReportViewer.classList.add("hidden");
   agentCReportViewer.setAttribute("aria-hidden", "true");
@@ -745,6 +873,111 @@ function closeAgentCReportViewer() {
 
 let sessions = [];
 let currentSessionId = null;
+let activeView = null;
+let navigation = 0;
+let listRequest = 0;
+const drafts = new Map();
+const draftFields = ["goalObjectiveInput", "goalDataDescInput", "goalLiteratureInput",
+  "welcomeServerPath", "metadataServerPath"];
+
+function sessionFetch(url, options = {}) {
+  const view = activeView;
+  const path = new URL(url, location.href).pathname;
+  if (!view || (path !== "/api/chat/stream" && path.split("/")[3] !== view.id) ||
+      (view.readOnly && options.method && options.method !== "GET")) {
+    throw new Error(t("session.unavailable"));
+  }
+  const headers = new Headers(options.headers);
+  headers.set("X-MOA-Run", encodeURIComponent(view.slug));
+  return fetch(url, { ...options, headers, cache: "no-store" });
+}
+
+function saveDraft() {
+  if (!activeView || activeView.readOnly) return;
+  const fields = draftFields.map(id => document.getElementById(id)?.value || "");
+  const papers = Array.from(document.getElementById("goalReferenceFiles").files);
+  if (pendingFiles.length || importedServerFiles.length || promptInput.value || papers.length || fields.some(Boolean)) {
+    drafts.set(activeView.key, { fields, papers, pendingFiles, importedServerFiles, text: promptInput.value });
+  } else {
+    drafts.delete(activeView.key);
+  }
+}
+
+function switchSession(session, { home = false, discard = false } = {}) {
+  if (!session?.id || !session.storage_slug) throw new Error(t("err.loadMessages"));
+  ++navigation;
+  if (discard && activeView) drafts.delete(activeView.key);
+  else saveDraft();
+  currentSessionId = session.id;
+  const key = JSON.stringify([session.id, session.storage_slug]);
+  activeView = { key, id: session.id, slug: session.storage_slug, ready: false, review: null };
+  forceStopStreamingUI();
+  for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
+  document.getElementById("scoreStyleModalCancel")?.click();
+  closeMetadataEditor();
+  for (const button of [semanticEditorSave, plotAgentEditorApply, mergeAgentEditorApply,
+    plotlyEditorSave, editorSave, agentCReportRegenPdfBtn]) {
+    if (button) button.disabled = false;
+  }
+  closeAgentCReportViewer();
+  closeImageLightbox();
+  closeSemanticEditor();
+  closeImageEditor();
+  closePlotlyEditor();
+  closePlotAgentEditor();
+  closeMergeAgentEditor();
+  clearTimeout(plotlyFontEditTimer);
+  agentCReportBody?.replaceChildren();
+  agentCReportEdits?.replaceChildren();
+  agentCFigureCardByRel.clear();
+  hasAgentCReport = false;
+  openAgentCReportBtn?.classList.add("hidden");
+  openLegacyReportBtn?.classList.add("hidden");
+  metadataPreviewInProgress = serverImportInProgress = false;
+  metadataEditorSessionId = attachmentOpen = null;
+  metadataEditorState = { columns: ["Sample", "Group"], rows: [], source: "empty", confirmed: false };
+  metadataTableBody?.replaceChildren();
+  document.getElementById("metadataSourceSelect").replaceChildren();
+  document.getElementById("metadataSourceLabel").hidden = true;
+  if (metadataEditorMeta) metadataEditorMeta.textContent = "";
+  document.getElementById("metadataValidation").textContent = "";
+  const summary = document.getElementById("metadataSummary");
+  if (summary) summary.textContent = "";
+  for (const id of ["metadataUploadInput", "metadataEditorServerPath", "metadataBatchGroup",
+    "plotAgentInstruction", "mergeAgentInstruction", "fileInput", "goalReferenceFiles"]) {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  }
+  const role = document.getElementById("metadataBatchRole");
+  if (role) role.selectedIndex = 0;
+  const draft = drafts.get(key);
+  draftFields.forEach((id, i) => {
+    const el = document.getElementById(id);
+    if (el) el.value = draft?.fields[i] || "";
+  });
+  if (draft?.papers.length) {
+    const references = new DataTransfer();
+    for (const file of draft.papers) references.items.add(file);
+    document.getElementById("goalReferenceFiles").files = references.files;
+  }
+  promptInput.value = draft?.text || "";
+  promptInput.style.height = "auto";
+  pendingFiles = draft?.pendingFiles || [];
+  importedServerFiles = draft?.importedServerFiles || [];
+  renderAttachments();
+  messagesEl.replaceChildren();
+  toggleWelcomePanel(false);
+  filesPanelHint.textContent = "";
+  paperSourceFiles = [];
+  galleryInfo.clear();
+  void loadWorkspaceFiles(null);
+  updateWorkflowStatus("WAITING_INPUT");
+  setStatus("");
+  updateBrowserUrl(home ? null : session.id);
+  renderSessionList();
+  return loadSessionView(session.id);
+}
+
 let currentWorkflowStatus = "WAITING_INPUT";
 let hasAgentCReport = false;
 let isSharedView = false;
@@ -962,6 +1195,12 @@ function collectMetadataRowsFromTable() {
 }
 
 function applyMetadataPreview(data) {
+  const select = document.getElementById("metadataSourceSelect");
+  const candidates = data.candidates || [];
+  document.getElementById("metadataSourceLabel").hidden = candidates.length < 2;
+  select.replaceChildren(...candidates.map(name => new Option(name, name)));
+  if (!data.selected) select.prepend(new Option(t("metadata.chooseTable"), ""));
+  select.value = data.selected || "";
   metadataEditorState = { ...data, columns: data.columns || ["Sample", "Group", "SampleType"],
     rows: data.rows || [], confirmed: Boolean(data.confirmed), source: data.source || "manual" };
   renderMetadataEditorTable();
@@ -969,27 +1208,36 @@ function applyMetadataPreview(data) {
 }
 
 async function refreshMetadataSummary(sessionId) {
+  const view = activeView;
+  if (sessionId && sessionId !== view?.id) return;
+  const seq = Symbol();
+  if (view) view.summaryRequest = seq;
+  if (!view || view.readOnly) return;
+  view.confirmedGroups = false;
   const summary = document.getElementById("metadataSummary");
   if (!summary || isSharedView) return;
   try {
-    const res = await fetch(`/api/sessions/${sessionId}/metadata`);
+    const res = await sessionFetch(`/api/sessions/${sessionId}/metadata`);
     const data = await res.json();
+    if (view !== activeView || view?.summaryRequest !== seq) return;
     if (!res.ok || currentSessionId !== sessionId) return;
+    activeView.confirmedGroups = data.confirmed;
     const validation = data.validation || {};
     summary.textContent = [t(data.confirmed ? "metadata.confirmed" : "metadata.notConfirmed"),
       t("metadata.roleSummary", validation.role_counts || { sample: 0, qc: 0, blank: 0 }),
       (validation.biological_groups || []).join(", ")].filter(Boolean).join(" · ");
   } catch {
+    if (view !== activeView || view?.summaryRequest !== seq) return;
     summary.textContent = t("metadata.summaryUnavailable");
   }
 }
 
 function setMetadataControls() {
-  const busy = ["PLANNING", "EXECUTING", "REPORTING"].includes(currentWorkflowStatus)
+  const busy = (workflowIsBusy() || sessionLocked())
     || isSharedView || serverImportInProgress;
   ["editMetadataBtn", "metadataQuickEditBtn", "metadataReadPathBtn", "metadataUploadBtn", "welcomeEditMetadataBtn",
     "metadataServerPath", "metadataEditorServerPath", "metadataEditorReadPathBtn", "metadataEditorUploadBtn",
-    "metadataEditorSave", "metadataInferBtn", "metadataSplitGroupBtn", "metadataApplyGroupBtn",
+    "metadataSourceSelect", "metadataEditorSave", "metadataInferBtn", "metadataSplitGroupBtn", "metadataApplyGroupBtn",
     "metadataApplyRoleBtn", "metadataBatchGroup", "metadataBatchRole"].forEach(id => {
       const control = document.getElementById(id);
       if (control) control.disabled = busy || metadataPreviewInProgress;
@@ -997,30 +1245,36 @@ function setMetadataControls() {
 }
 
 async function prepareMetadataSession() {
-  if (isSharedView || ["PLANNING", "EXECUTING", "REPORTING"].includes(currentWorkflowStatus)
+  const view = activeView;
+  if (isSharedView || (workflowIsBusy() || sessionLocked())
       || serverImportInProgress) {
     setStatus(t("metadata.busy"));
     return false;
   }
   try {
-    if (!currentSessionId) await bootSessionsAndLoad();
+    if (!activeView?.ready || activeView.readOnly) return false;
     if (pendingFiles.length) {
       await uploadPendingFiles(currentSessionId);
+      if (view !== activeView) return;
       await loadWorkspaceFiles(currentSessionId);
+      if (view !== activeView) return;
     }
     return true;
   } catch (err) {
+    if (view !== activeView) return;
     setStatus(t("metadata.loadFail", { msg: err.message }));
     return false;
   }
 }
 
 async function previewMetadataInput(file = null, serverPath = null) {
+  const view = activeView;
   if (metadataPreviewInProgress) return;
   metadataPreviewInProgress = true;
   setMetadataControls();
   try {
     if (!(await prepareMetadataSession())) return;
+    if (view !== activeView) return;
     const sessionId = currentSessionId;
     const path = serverPath ?? document.getElementById("metadataServerPath")?.value.trim();
     if (!file && !path) { setStatus(t("metadata.pathNeeded")); return; }
@@ -1028,13 +1282,14 @@ async function previewMetadataInput(file = null, serverPath = null) {
     if (file) {
       const form = new FormData();
       form.append("file", file, file.name);
-      res = await fetch(`/api/sessions/${sessionId}/metadata/preview-upload`, { method: "POST", body: form });
+      res = await sessionFetch(`/api/sessions/${sessionId}/metadata/preview-upload`, { method: "POST", body: form });
     } else {
-      res = await fetch(`/api/sessions/${sessionId}/metadata/preview`, {
+      res = await sessionFetch(`/api/sessions/${sessionId}/metadata/preview`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }),
       });
     }
     const data = await res.json();
+    if (view !== activeView) return;
     if (!res.ok) throw new Error(data.detail?.message || data.detail || t("metadata.pathNeeded"));
     if (currentSessionId !== sessionId) return;
     metadataEditorSessionId = sessionId;
@@ -1043,16 +1298,47 @@ async function previewMetadataInput(file = null, serverPath = null) {
     applyMetadataPreview(data);
     setMetadataEditorStatus(t("metadata.previewOnly"));
   } catch (err) {
+    if (view !== activeView) return;
     setStatus(t("metadata.loadFail", { msg: err.message }));
   } finally {
-    metadataPreviewInProgress = false;
-    setMetadataControls();
+    if (view === activeView) {
+      metadataPreviewInProgress = false;
+      setMetadataControls();
+    }
   }
 }
 
-async function loadMetadataEditorState(sessionId) {
-  const res = await fetch(`/api/sessions/${sessionId}/metadata`);
+document.getElementById("metadataSourceSelect").addEventListener("change", async (event) => {
+  const view = activeView;
+  const select = event.target;
+  if (!select.value || metadataPreviewInProgress || metadataEditorSessionId !== currentSessionId) {
+    select.value = metadataEditorState.selected || "";
+    return;
+  }
+  metadataPreviewInProgress = true;
+  setMetadataControls();
+  try {
+    setMetadataEditorStatus(t("files.refreshing"));
+    await loadMetadataEditorState(currentSessionId, select.value);
+    if (view === activeView) setMetadataEditorStatus("");
+  } catch (err) {
+    if (view !== activeView) return;
+    select.value = metadataEditorState.selected || "";
+    setMetadataEditorStatus(t("metadata.loadFail", { msg: err.message }), "error");
+  } finally {
+    if (view === activeView) {
+      metadataPreviewInProgress = false;
+      setMetadataControls();
+    }
+  }
+});
+
+async function loadMetadataEditorState(sessionId, selection = "") {
+  const view = activeView;
+  const query = selection ? "?selection=" + encodeURIComponent(selection) : "";
+  const res = await sessionFetch(`/api/sessions/${sessionId}/metadata${query}`);
   const data = await res.json().catch(() => ({}));
+  if (view !== activeView) return;
   if (!res.ok) throw new Error(data.detail || t("metadata.loadFail", { msg: "" }));
   if (sessionId !== currentSessionId) return;
   metadataEditorSessionId = sessionId;
@@ -1072,25 +1358,29 @@ function closeMetadataEditor() {
 }
 
 async function openMetadataEditor() {
+  const view = activeView;
   if (metadataPreviewInProgress) return;
   metadataPreviewInProgress = true;
   setMetadataControls();
   try {
     if (!(await prepareMetadataSession())) return;
+    if (view !== activeView) return;
     if (!metadataEditor || !currentSessionId || isSharedView) return;
-    metadataEditorState.confirmed = false;
-    metadataEditorState.rows = [];
-    metadataTableBody.textContent = "";
+    applyMetadataPreview({ rows: [], source: "empty" });
     setMetadataEditorStatus(t("files.refreshing"));
     metadataEditor.classList.remove("hidden");
     metadataEditor.setAttribute("aria-hidden", "false");
     await loadMetadataEditorState(currentSessionId);
+    if (view !== activeView) return;
     setMetadataEditorStatus("");
   } catch (err) {
+    if (view !== activeView) return;
     setMetadataEditorStatus(t("metadata.loadFail", { msg: err.message }), "error");
   } finally {
-    metadataPreviewInProgress = false;
-    setMetadataControls();
+    if (view === activeView) {
+      metadataPreviewInProgress = false;
+      setMetadataControls();
+    }
   }
 }
 
@@ -1119,6 +1409,7 @@ function addMetadataColumn() {
 }
 
 async function saveMetadataEditor() {
+  const view = activeView;
   const sessionId = metadataEditorSessionId;
   if (!sessionId || sessionId !== currentSessionId || isSharedView || metadataPreviewInProgress) return;
   const rows = collectMetadataRowsFromTable();
@@ -1132,45 +1423,60 @@ async function saveMetadataEditor() {
   tableControls.forEach(control => { control.disabled = true; });
   setMetadataEditorStatus("");
   try {
-    const res = await fetch(`/api/sessions/${sessionId}/metadata`, {
+    const res = await sessionFetch(`/api/sessions/${sessionId}/metadata`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ rows, align_to_inputs: true,
+      body: JSON.stringify({ rows,
         source: ["server", "upload"].includes(metadataEditorState.source) ? metadataEditorState.source : "manual",
         source_path: metadataEditorState.source_path || null }),
     });
     const data = await res.json().catch(() => ({}));
+    if (view !== activeView) return;
     if (!res.ok) throw new Error(data.detail || t("metadata.saveFail", { msg: "" }));
     if (currentSessionId !== sessionId) return;
     applyMetadataPreview(data);
     setMetadataEditorStatus(t("metadata.saveOk"), "ok");
-    if (data.workflow_status) updateWorkflowStatus(data.workflow_status);
-    await loadWorkspaceFiles(sessionId);
+    if (data.workflow_status === "AWAITING_APPROVAL") {
+      await loadSessionView(sessionId);
+    } else {
+      if (data.workflow_status) updateWorkflowStatus(data.workflow_status);
+      await loadWorkspaceFiles(sessionId);
+    }
+    if (view !== activeView) return;
   } catch (err) {
+    if (view !== activeView) return;
     setMetadataEditorStatus(t("metadata.saveFail", { msg: err.message }), "error");
   } finally {
-    metadataPreviewInProgress = false;
-    tableControls.forEach(control => { control.disabled = false; });
-    setMetadataControls();
+    if (view === activeView) {
+      metadataPreviewInProgress = false;
+      tableControls.forEach(control => { control.disabled = false; });
+      setMetadataControls();
+    }
   }
 }
 
 async function inferMetadataFromFiles() {
+  const view = activeView;
   if (!currentSessionId || isSharedView) return;
   if (!window.confirm(t("metadata.inferConfirm"))) return;
   if (metadataInferBtn) metadataInferBtn.disabled = true;
   setMetadataEditorStatus("");
   try {
-    const res = await fetch(`/api/sessions/${currentSessionId}/metadata/infer`, { method: "POST" });
+    const res = await sessionFetch(`/api/sessions/${currentSessionId}/metadata/infer`, { method: "POST" });
     const data = await res.json().catch(() => ({}));
+    if (view !== activeView) return;
     if (!res.ok) throw new Error(data.detail || t("metadata.inferFail", { msg: "" }));
     applyMetadataPreview(data);
     setMetadataEditorStatus(t("metadata.inferOk"), "ok");
     await loadWorkspaceFiles(currentSessionId);
+    if (view !== activeView) return;
   } catch (err) {
+    if (view !== activeView) return;
     setMetadataEditorStatus(t("metadata.inferFail", { msg: err.message }), "error");
   } finally {
-    if (metadataInferBtn) metadataInferBtn.disabled = false;
+    if (view === activeView) {
+      if (metadataInferBtn) metadataInferBtn.disabled = false;
+    }
   }
 }
 
@@ -1181,7 +1487,13 @@ let attachmentOpen = null;
 let isStreaming = false;
 let activeStreamAbort = null;
 const stoppingSessions = new Set();
-let lastAssistantMessageId = null;
+const resettingSessions = new Set();
+const watchingStops = new Set();
+
+function sessionLocked() {
+  return !activeView?.ready || activeView.readOnly || currentWorkflowStatus === "CANCELLING" ||
+    stoppingSessions.has(currentSessionId) || resettingSessions.has(currentSessionId);
+}
 let messagesPinToBottom = true;
 let messagesScrollLock = 0;
 let messagesFollowRaf = 0;
@@ -1196,75 +1508,8 @@ let serverLlmDefaults = {
 };
 const LLM_CONFIG_STORAGE_KEY = "massagent_llm_config_v1";
 
-/** 前端兜底预设：即使旧后端 /api/models 不返回 providers，下拉也不会空白 */
-const FALLBACK_LLM_PROVIDERS = [
-  {
-    id: "server",
-    label: "使用服务端默认 (.env)",
-    base_url: "",
-    model_hint: "",
-    models: [],
-  },
-  {
-    id: "dashscope",
-    label: "阿里云百炼 DashScope",
-    base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    model_hint: "qwen-plus",
-    models: ["qwen-plus", "qwen-turbo", "qwen-max", "qwen3-coder-plus"],
-  },
-  {
-    id: "deepseek",
-    label: "DeepSeek",
-    base_url: "https://api.deepseek.com/v1",
-    model_hint: "deepseek-chat",
-    models: ["deepseek-chat", "deepseek-reasoner"],
-  },
-  {
-    id: "openai",
-    label: "OpenAI",
-    base_url: "https://api.openai.com/v1",
-    model_hint: "gpt-4o-mini",
-    models: ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"],
-  },
-  {
-    id: "siliconflow",
-    label: "硅基流动 SiliconFlow",
-    base_url: "https://api.siliconflow.cn/v1",
-    model_hint: "Qwen/Qwen2.5-7B-Instruct",
-    models: ["Qwen/Qwen2.5-7B-Instruct", "deepseek-ai/DeepSeek-V3"],
-  },
-  {
-    id: "moonshot",
-    label: "月之暗面 Kimi",
-    base_url: "https://api.moonshot.cn/v1",
-    model_hint: "moonshot-v1-8k",
-    models: ["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k"],
-  },
-  {
-    id: "zhipu",
-    label: "智谱 GLM",
-    base_url: "https://open.bigmodel.cn/api/paas/v4",
-    model_hint: "glm-4-flash",
-    models: ["glm-4-flash", "glm-4-air", "glm-4"],
-  },
-  {
-    id: "custom",
-    label: "自定义 OpenAI 兼容接口",
-    base_url: "",
-    model_hint: "",
-    models: [],
-  },
-];
-
 function getLlmProviders() {
-  const fromServer = serverLlmDefaults.providers;
-  if (Array.isArray(fromServer) && fromServer.length) {
-    // 合并兜底里多出来的供应商（如 moonshot/zhipu）
-    const ids = new Set(fromServer.map((p) => p.id));
-    const extra = FALLBACK_LLM_PROVIDERS.filter((p) => !ids.has(p.id));
-    return [...fromServer, ...extra];
-  }
-  return FALLBACK_LLM_PROVIDERS;
+  return serverLlmDefaults.providers || [];
 }
 
 function maskApiKey(key) {
@@ -1318,19 +1563,14 @@ function loadClientLlmConfig() {
 }
 
 function saveClientLlmConfig(cfg) {
-  localStorage.setItem(
-    LLM_CONFIG_STORAGE_KEY,
-    JSON.stringify({
-      provider: cfg.provider || "server",
-      base_url: (cfg.base_url || "").trim(),
-      api_key: (cfg.api_key || "").trim(),
-      model: (cfg.model || "").trim(),
-    })
-  );
-}
-
-function clearClientLlmConfig() {
-  localStorage.removeItem(LLM_CONFIG_STORAGE_KEY);
+  try {
+    if (!cfg) localStorage.removeItem(LLM_CONFIG_STORAGE_KEY);
+    else localStorage.setItem(LLM_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+    return true;
+  } catch {
+    setLlmSettingsStatus(t("llmSettings.storageDenied"), "error");
+    return false;
+  }
 }
 
 /** 请求体里附带的自定义 LLM 字段（无自定义时为空对象） */
@@ -1366,7 +1606,7 @@ function updateLlmSettingsButton() {
       llmSettingsMode.textContent = t("llmSettings.modeCustom", {
         provider: cfg.provider,
         key: maskApiKey(cfg.api_key),
-        model: cfg.model || "-",
+        model: getEffectiveModelId() || "-",
       });
     } else {
       llmSettingsMode.textContent = t("llmSettings.modeServer", {
@@ -1470,7 +1710,7 @@ function openLlmSettingsModal() {
   }
   if (llmApiKeyToggle) llmApiKeyToggle.textContent = t("llmSettings.showKey");
   if (llmModelInput) {
-    llmModelInput.value = cfg.model || modelSelect?.value || serverLlmDefaults.model || "";
+    llmModelInput.value = modelSelect?.value || cfg.model || serverLlmDefaults.model || "";
   }
   updateLlmSettingsButton();
   setLlmSettingsStatus("");
@@ -1486,7 +1726,8 @@ function closeLlmSettingsModal() {
 }
 
 function syncModelSelectFromSettings(modelId) {
-  if (!modelSelect || !modelId) return;
+  if (!modelSelect) return;
+  if (!modelId) { modelSelect.value = ""; return; }
   const exists = [...modelSelect.options].some((o) => o.value === modelId);
   if (!exists) {
     const opt = document.createElement("option");
@@ -1566,10 +1807,11 @@ async function probeLlmSettings() {
 function saveLlmSettingsFromModal() {
   const provider = llmProviderSelect?.value || "server";
   if (provider === "server") {
-    clearClientLlmConfig();
-    if (serverLlmDefaults.model) syncModelSelectFromSettings(serverLlmDefaults.model);
+    const model = llmModelInput.value.trim() || serverLlmDefaults.model || "";
+    if (!saveClientLlmConfig({provider: "server", model})) return;
+    syncModelSelectFromSettings(model);
     updateLlmSettingsButton();
-    setLlmSettingsStatus(t("llmSettings.resetDone"), "ok");
+    setLlmSettingsStatus(t("llmSettings.saved"), "ok");
     setTimeout(closeLlmSettingsModal, 350);
     return;
   }
@@ -1578,12 +1820,12 @@ function saveLlmSettingsFromModal() {
     setLlmSettingsStatus(t("llmSettings.probeFail", { msg: checked.msg }), "error");
     return;
   }
-  saveClientLlmConfig({
+  if (!saveClientLlmConfig({
     provider: checked.provider,
     base_url: checked.baseUrl,
     api_key: checked.apiKey,
     model: checked.model,
-  });
+  })) return;
   syncModelSelectFromSettings(checked.model);
   updateLlmSettingsButton();
   setLlmSettingsStatus(t("llmSettings.saved"), "ok");
@@ -1619,8 +1861,8 @@ let semanticEditorState = {
   previewTimer: null,
   previewRequest: 0,
 };
-let workspaceOutputImages = [];
 let paperSourceFiles = [];
+const galleryInfo = new Map();
 let konvaHistory = [];
 let konvaHistoryIndex = -1;
 let plotlyHistory = [];
@@ -1639,25 +1881,11 @@ function getUrlParams() {
   return new URLSearchParams(window.location.search);
 }
 
-function buildShareUrl(sessionId) {
+function updateBrowserUrl(sessionId) {
   const url = new URL(window.location.href);
+  url.hash = "";
   url.search = "";
-  url.searchParams.set("session", sessionId);
-  url.searchParams.set("view", "shared");
-  return url.toString();
-}
-
-function updateBrowserUrl(sessionId, shared = false) {
-  const url = new URL(window.location.href);
-  if (sessionId && shared) {
-    url.searchParams.set("session", sessionId);
-    url.searchParams.set("view", "shared");
-  } else if (sessionId) {
-    url.searchParams.set("session", sessionId);
-    url.searchParams.delete("view");
-  } else {
-    url.search = "";
-  }
+  if (sessionId) url.searchParams.set("session", sessionId);
   window.history.replaceState({}, "", url.toString());
 }
 
@@ -1669,19 +1897,11 @@ function formatSize(bytes) {
   return `${(n / 1024 ** 3).toFixed(2)} GB`;
 }
 
-function nowString() {
-  const now = new Date();
-  return `${now.getHours().toString().padStart(2, "0")}:${now
-    .getMinutes()
-    .toString()
-    .padStart(2, "0")}`;
-}
-
 function displayTime(t) {
   if (!t) return "";
-  const m = String(t).match(/T(\d\d:\d\d)/);
-  if (m && m[1]) return m[1];
-  return String(t);
+  const date = new Date(t);
+  return Number.isNaN(date.getTime()) ? String(t)
+    : date.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false});
 }
 
 function setStatus(text) {
@@ -1690,6 +1910,7 @@ function setStatus(text) {
 
 function setSharedViewMode(enabled) {
   isSharedView = enabled;
+  document.body.classList.toggle("shared-view", enabled);
   sharedBanner.classList.toggle("hidden", !enabled);
   composer.classList.toggle("hidden", enabled);
   newSessionBtn.disabled = enabled;
@@ -1701,8 +1922,8 @@ function setSharedViewMode(enabled) {
   setMetadataControls();
 }
 
-function createDownloadLink(sessionId, rel, label) {
-  const url = workspaceFileUrl(sessionId, rel);
+function createDownloadLink(sessionId, rel, label, source = "output") {
+  const url = workspaceFileUrl(sessionId, rel, null, source);
   if (!url) return null;
   const link = document.createElement("a");
   link.className = "file-download-link";
@@ -1714,7 +1935,7 @@ function createDownloadLink(sessionId, rel, label) {
   return link;
 }
 
-function renderFileTree(listEl, files, emptyMsg, { sessionId = null, excludeImages = false } = {}) {
+function renderFileTree(listEl, files, emptyMsg, { sessionId = null, excludeImages = false, source = "output" } = {}) {
   listEl.innerHTML = "";
   const list = (files || []).filter((file) => !excludeImages || !isImagePath(file.name));
   if (!list.length) {
@@ -1724,72 +1945,136 @@ function renderFileTree(listEl, files, emptyMsg, { sessionId = null, excludeImag
     listEl.appendChild(li);
     return;
   }
-  list.forEach((file) => {
-    const li = document.createElement("li");
-    li.className = "file-item";
-    li.title = file.name || "";
+  let offset = 0;
+  function more() {
+    const page = list.slice(offset, offset + 100);
+    offset += page.length;
+    page.forEach((file) => {
+      const li = document.createElement("li");
+      li.className = "file-item";
+      li.title = file.name || "";
 
-    const main = document.createElement("div");
-    main.className = "file-item-main";
-    const name = document.createElement("span");
-    name.className = "file-name";
-    name.textContent = file.name;
-    const meta = document.createElement("span");
-    meta.className = "file-meta";
-    meta.textContent = formatSize(file.size || 0);
-    main.appendChild(name);
-    main.appendChild(meta);
-    li.appendChild(main);
+      const main = document.createElement("div");
+      main.className = "file-item-main";
+      const name = document.createElement("span");
+      name.className = "file-name";
+      name.textContent = file.name;
+      const meta = document.createElement("span");
+      meta.className = "file-meta";
+      meta.textContent = formatSize(file.size || 0);
+      main.appendChild(name);
+      main.appendChild(meta);
+      li.appendChild(main);
 
-    if (sessionId && !isSharedView) {
-      const download = createDownloadLink(sessionId, file.name);
-      if (download) li.appendChild(download);
+      if (sessionId && !isSharedView) {
+        const download = createDownloadLink(sessionId, file.name, null, source);
+        if (download) li.appendChild(download);
+      }
+      listEl.appendChild(li);
+    });
+    if (offset < list.length) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = t("files.more", {n: list.length - offset});
+      button.onclick = () => { button.remove(); more(); };
+      listEl.append(button);
     }
-    listEl.appendChild(li);
-  });
+  }
+  more();
+}
+
+function galleryLabels(name) {
+  const info = galleryInfo.get(name) || {};
+  const en = window.MassI18n.getLang() === "en";
+  const index = en ? 1 : 0;
+  return {
+    category: info.category_labels?.[index] || (en ? "Unclassified" : "未分类"),
+    type: info.type_labels?.[index] || (en ? "Unspecified type" : "图型待确认"),
+    title: [info.name, info.groups].filter(Boolean).join(" · "),
+  };
+}
+
+// Both views group by identifiers. The user's selected panel order is independent.
+function gallerySections(root, names, closed = new Set(), prefix = "") {
+  const categories = new Map();
+  const slots = new Map();
+  for (const name of names) {
+    const info = galleryInfo.get(name) || {};
+    const id = info.category || "";
+    if (!categories.has(id)) categories.set(id, new Map());
+    const groups = categories.get(id);
+    const type = info.type === "custom" ? "custom/" + info.name : info.type || "";
+    if (!groups.has(type)) groups.set(type, []);
+    groups.get(type).push(name);
+  }
+  const ordered = map => [...map.keys()].sort((a, b) => Number(!a) - Number(!b) || a.localeCompare(b));
+  for (const id of ordered(categories)) {
+    const groups = categories.get(id);
+    const detail = document.createElement("details");
+    detail.className = "gallery-category";
+    detail.dataset.category = prefix + id;
+    detail.open = !closed.has(detail.dataset.category);
+    const heading = document.createElement("summary");
+    detail.append(heading);
+    let count = 0;
+    for (const type of ordered(groups)) {
+      const paths = groups.get(type).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      const labels = galleryLabels(paths[0]);
+      const group = document.createElement("div");
+      group.className = "gallery-type";
+      const title = document.createElement("strong");
+      title.textContent = labels.type + " (" + paths.length + ")";
+      group.append(title);
+      detail.append(group);
+      count += paths.length;
+      heading.textContent = labels.category + " (" + count + ")";
+      for (const path of paths) slots.set(path, group);
+    }
+    root.append(detail);
+  }
+  return slots;
+}
+
+function closedCategories(root) {
+  return new Set([...root.querySelectorAll(".gallery-category:not([open])")].map(el => el.dataset.category));
 }
 
 function renderOutputImageGallery(files, sessionId) {
   if (!outputImageGallery) return;
-  outputImageGallery.innerHTML = "";
-  const available = new Set((files || []).map(file => file.name));
-  files = (files || []).filter(file => !file.gallery_source || !available.has(file.gallery_source));
-  const fileNames = new Set((files || []).map((file) => String(file.name || "")));
-  const images = dedupeOutputImagesByBasename(
-    (files || []).filter((file) => {
-      if (!isImagePath(file.name)) return false;
-      const name = String(file.name || "");
-      if (!name.toLowerCase().endsWith(".svg")) return true;
-      const pngSamePath = name.replace(/\.svg$/i, ".png");
-      if (fileNames.has(pngSamePath)) return false;
-      // 任一目录已有同名 PNG 时，不再单独展示 SVG
-      const svgBasePng = name.split("/").pop().replace(/\.svg$/i, ".png").toLowerCase();
-      return !(files || []).some((other) => {
-        const otherName = String(other.name || "");
-        return (
-          otherName.toLowerCase().endsWith(".png") &&
-          otherName.split("/").pop().toLowerCase() === svgBasePng
-        );
-      });
-    })
-  ).sort((a, b) => {
-    const aMerged = String(a.name || "").startsWith("merged_figures/");
-    const bMerged = String(b.name || "").startsWith("merged_figures/");
-    if (aMerged !== bMerged) return aMerged ? -1 : 1;
-    const aM = Date.parse(a.modified || "") || 0;
-    const bM = Date.parse(b.modified || "") || 0;
-    if (aM !== bM) return bM - aM;
-    return String(a.name || "").localeCompare(String(b.name || ""));
-  });
-  workspaceOutputImages = images;
-  paperSourceFiles = images.filter(file => !isMergedFigureRel(file.name)).map(file => file.name);
+  const closed = closedCategories(outputImageGallery);
+  outputImageGallery.replaceChildren();
+  galleryInfo.clear();
+  const fileNames = new Set((files || []).map(file => file.name));
+  const paired = new Set();
+  const images = [];
+  for (const file of files || []) {
+    if (!isImagePath(file.name)) continue;
+    galleryInfo.set(file.name, file.gallery || {});
+    if (file.vector && fileNames.has(file.vector)) paired.add(file.vector);
+    if (!file.gallery_source || !fileNames.has(file.gallery_source)) images.push(file);
+  }
+  const visible = images.filter(file => !paired.has(file.name));
+  paperSourceFiles = visible.filter(file => file.image_status === "current" && !isMergedFigureRel(file.name)).map(file => file.name);
   if (outputImageGalleryWrap) {
     outputImageGalleryWrap.classList.toggle("hidden", images.length === 0);
   }
   outputImageGallery.classList.toggle("hidden", images.length === 0);
   if (!images.length || !sessionId || isSharedView) return;
 
-  images.forEach((file) => {
+  const slots = new Map();
+  for (const state of ["current", "history", "review", "invalid", "unknown"]) {
+    const names = visible.filter(file => (file.image_status || "unknown") === state).map(file => file.name);
+    if (!names.length) continue;
+    const heading = document.createElement("strong");
+    heading.textContent = t("gallery." + state) + " (" + names.length + ")";
+    outputImageGallery.append(heading);
+    for (const [path, group] of gallerySections(outputImageGallery, names, closed, state + "/")) {
+      slots.set(path, group);
+    }
+  }
+  const visibleByName = new Map(visible.map(file => [file.name, file]));
+  slots.forEach((group, name) => {
+    const file = visibleByName.get(name);
     const version = file.modified || file.size || null;
     const url = workspaceFileUrl(sessionId, file.name, version);
     if (!url) return;
@@ -1827,13 +2112,11 @@ function renderOutputImageGallery(files, sessionId) {
     }
     const meta = document.createElement("div");
     meta.className = "output-image-meta";
-    const parentDir = outputImageParentDir(file.name);
-    meta.textContent = parentDir
-      ? `${parentDir} · ${formatSize(file.size || 0)}`
-      : formatSize(file.size || 0);
+    meta.textContent = [galleryLabels(file.name).title, outputImageParentDir(file.name),
+      formatSize(file.size || 0)].filter(Boolean).join(" · ");
     const download = createDownloadLink(sessionId, file.name, t("image.download"));
     if (download) download.classList.add("output-image-download");
-    const svgRel = String(file.name || "").replace(/\.(png|jpe?g|gif|webp)$/i, ".svg");
+    const svgRel = file.vector;
     const svgDownload = fileNames.has(svgRel)
       ? createDownloadLink(sessionId, svgRel, "SVG")
       : null;
@@ -1842,7 +2125,7 @@ function renderOutputImageGallery(files, sessionId) {
     side.appendChild(title);
     side.appendChild(meta);
 
-    const figMeta = lookupAgentCFigureCard(file.name);
+    const figMeta = file.image_status === "current" && lookupAgentCFigureCard(file.name);
     if (figMeta?.figure_id) {
       title.textContent = `${figMeta.figure_id} · ${baseName}`;
       title.title = `${figMeta.figure_id}\n${file.name}`;
@@ -1877,7 +2160,7 @@ function renderOutputImageGallery(files, sessionId) {
 
     item.appendChild(thumbBtn);
     item.appendChild(side);
-    outputImageGallery.appendChild(item);
+    group.appendChild(item);
   });
 }
 
@@ -1889,6 +2172,11 @@ function closeAllOutputImageMenus(except = null) {
     if (btn) btn.setAttribute("aria-expanded", "false");
   });
 }
+
+window.addEventListener("resize", () => closeAllOutputImageMenus());
+document.addEventListener("scroll", event => {
+  if (!event.target.closest?.(".output-image-menu-panel")) closeAllOutputImageMenus();
+}, true);
 
 function buildOutputImageActionsMenu({ sessionId, file, url, download, svgDownload, hasRecipe }) {
   const wrap = document.createElement("div");
@@ -1906,6 +2194,16 @@ function buildOutputImageActionsMenu({ sessionId, file, url, download, svgDownlo
     closeAllOutputImageMenus(wrap);
     wrap.classList.toggle("open", willOpen);
     toggle.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    if (willOpen) {
+      const rect = toggle.getBoundingClientRect();
+      panel.style.position = "fixed";
+      panel.style.right = "auto";
+      panel.style.maxHeight = Math.max(90, Math.max(rect.top, innerHeight - rect.bottom) - 12) + "px";
+      panel.style.overflowY = "auto";
+      panel.style.left = Math.max(6, Math.min(rect.right - panel.offsetWidth, innerWidth - panel.offsetWidth - 6)) + "px";
+      panel.style.top = (rect.bottom + panel.offsetHeight < innerHeight - 6 ? rect.bottom + 4
+        : Math.max(6, rect.top - panel.offsetHeight - 4)) + "px";
+    }
   });
 
   const panel = document.createElement("div");
@@ -1927,7 +2225,8 @@ function buildOutputImageActionsMenu({ sessionId, file, url, download, svgDownlo
     return btn;
   };
 
-  addItem(t("image.edit"), async () => {
+  const current = file.image_status === "current" && !isSharedView;
+  if (current) addItem(t("image.edit"), async () => {
     await openImageEditor({
       url,
       rel: file.name,
@@ -1935,7 +2234,7 @@ function buildOutputImageActionsMenu({ sessionId, file, url, download, svgDownlo
     });
   });
 
-  if (isAgentPlotEditable(file.name)) {
+  if (current && isAgentPlotEditable(file.name)) {
     addItem(t("image.agentEdit"), () => {
       openPlotAgentEditor({
         rel: file.name,
@@ -1944,14 +2243,14 @@ function buildOutputImageActionsMenu({ sessionId, file, url, download, svgDownlo
     });
   }
 
-  const composite = isMergedFigureRel(file.name) && !isSharedView;
+  const composite = current && isMergedFigureRel(file.name);
   if (composite && hasRecipe) {
     addItem(t("paper.relayout"), () => window.openPaperFigureEditor(file.name));
   }
   if (composite && /\.png$/i.test(file.name)) {
     addItem(t("paper.addWhole"), () => window.openPaperFigureEditor(file.name, { asPanel: true }));
   }
-  if (composite && hasRecipe && /\.svg$/i.test(file.name)) {
+  if (composite && hasRecipe) {
     addItem(t("image.mergeAgentEdit"), () => {
       openMergeAgentEditor({
         rel: file.name,
@@ -1985,7 +2284,7 @@ function buildOutputImageActionsMenu({ sessionId, file, url, download, svgDownlo
     });
   }
 
-  if (!isSharedView) {
+  if (current && file.deletable && !workflowIsBusy()) {
     addItem(t("image.delete"), async () => {
       await deleteWorkspaceOutputImage(sessionId, file.name);
     }, { danger: true });
@@ -1996,24 +2295,32 @@ function buildOutputImageActionsMenu({ sessionId, file, url, download, svgDownlo
 }
 
 async function deleteWorkspaceOutputImage(sessionId, rel) {
+  const view = activeView;
   if (!sessionId || !rel) return;
   const name = String(rel).split("/").pop();
   if (!window.confirm(t("image.deleteConfirm", { name }))) return;
   try {
-    const res = await fetch(
-      `/api/sessions/${sessionId}/workspace-file?rel=${encodeURIComponent(rel)}`,
+    const res = await sessionFetch(
+      `/api/sessions/${sessionId}/workspace-file?source_kind=output&rel=${encodeURIComponent(rel)}`,
       { method: "DELETE" }
     );
     const data = await res.json().catch(() => ({}));
+    if (view !== activeView) return;
     if (!res.ok) throw new Error(data.detail || t("image.deleteFail"));
     setStatus(t("image.deleteDone", { name }));
     await loadWorkspaceFiles(sessionId);
+    if (view !== activeView) return;
   } catch (err) {
+    if (view !== activeView) return;
     setStatus(t("image.deleteFailDetail", { msg: err.message || String(err) }));
   }
 }
 
 async function loadWorkspaceFiles(sessionId, token = null) {
+  const view = activeView;
+  if (sessionId && sessionId !== view?.id) return;
+  const seq = Symbol();
+  if (view) view.filesRequest = seq;
   if (!sessionId || isSharedView) {
     renderFileTree(inputFilesList, [], t("files.empty"));
     renderFileTree(outputFilesList, [], t("files.empty"));
@@ -2023,10 +2330,9 @@ async function loadWorkspaceFiles(sessionId, token = null) {
     return;
   }
   try {
-    const res = await fetch(`/api/sessions/${sessionId}/workspace-files`);
-    if (token != null && (token !== sessionViewToken || sessionId !== currentSessionId)) return;
+    const res = await sessionFetch(`/api/sessions/${sessionId}/workspace-files`);
     const data = await res.json();
-    if (token != null && (token !== sessionViewToken || sessionId !== currentSessionId)) return;
+    if (view !== activeView || view?.filesRequest !== seq || (token != null && token !== sessionViewToken)) return;
     if (!res.ok) throw new Error(data.detail || t("files.loadFail", { msg: "" }));
     filesPanelHint.textContent = t("files.count", {
       in: data.input_counts?.data ?? (data.inputs || []).length,
@@ -2035,15 +2341,17 @@ async function loadWorkspaceFiles(sessionId, token = null) {
     });
     if (inputFilesDir) inputFilesDir.textContent = "";
     if (outputFilesDir) outputFilesDir.textContent = "";
+    await Promise.all([syncAgentCReportButton(sessionId), refreshMetadataSummary(sessionId)]);
+    if (view !== activeView || view?.filesRequest !== seq || (token != null && token !== sessionViewToken)) return;
     renderOutputImageGallery(data.outputs || [], sessionId);
-    renderFileTree(inputFilesList, data.inputs, t("files.noInput"), { sessionId });
+    renderFileTree(inputFilesList, data.inputs, t("files.noInput"), { sessionId, source: "input" });
     renderFileTree(outputFilesList, data.outputs, t("files.noOutput"), {
       sessionId,
       excludeImages: true,
     });
-    await syncAgentCReportButton(sessionId);
-    await refreshMetadataSummary(sessionId);
+
   } catch (err) {
+    if (view !== activeView || view?.filesRequest !== seq || (token != null && token !== sessionViewToken)) return;
     filesPanelHint.textContent = t("files.loadFail", { msg: err.message });
   }
 }
@@ -2105,6 +2413,7 @@ function renderAttachments() {
 }
 
 function addPendingFiles(fileList) {
+  if (sessionLocked() || isSharedView) return;
   const existing = new Set(pendingFiles.map((f) => `${f.name}:${f.size}`));
   Array.from(fileList || []).forEach((file) => {
     const key = `${file.name}:${file.size}`;
@@ -2118,11 +2427,23 @@ function addPendingFiles(fileList) {
 
 function workflowIsBusy(st) {
   const s = st || currentWorkflowStatus;
-  return s === "PLANNING" || s === "EXECUTING" || s === "REPORTING";
+  return ["PLANNING", "EXECUTING", "REPORTING", "CANCELLING"].includes(s);
 }
 
 function syncStopButton() {
-  const stopping = stoppingSessions.has(currentSessionId);
+  const stopping = sessionLocked();
+  setMetadataControls();
+  for (const id of [...draftFields, "goalReferenceFiles", "welcomeUploadBtn", "welcomeServerImportBtn",
+    "importServerPathBtn", "openPaperFigure", "openRequestedPlot"]) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = stopping || isSharedView || serverImportInProgress ||
+      (id === "metadataServerPath" && (workflowIsBusy() || metadataPreviewInProgress));
+  }
+  clearSessionBtn.disabled = stopping || isSharedView || !currentSessionId;
+  for (const el of [attachBtn, promptInput, confirmPlanBtn, revisePlanBtn, resumePlanBtn, restartPlanBtn]) {
+    if (el) el.disabled = stopping || isSharedView || isStreaming;
+  }
+  if (confirmPlanBtn && !activeView?.review) confirmPlanBtn.disabled = true;
   const show = !isSharedView && !stopping && (isStreaming || workflowIsBusy());
   if (stopping) stageStopBtn?.classList.add("hidden");
   sendButton.disabled = isStreaming || stopping || isSharedView;
@@ -2132,13 +2453,6 @@ function syncStopButton() {
 
 function setStreamingState(streaming) {
   isStreaming = streaming;
-  sendButton.classList.toggle("hidden", streaming);
-  stopButton.classList.toggle("hidden", !streaming);
-  sendButton.disabled = streaming;
-  attachBtn.disabled = streaming || isSharedView;
-  promptInput.disabled = streaming || isSharedView;
-  if (confirmPlanBtn) confirmPlanBtn.disabled = streaming || isSharedView;
-  if (revisePlanBtn) revisePlanBtn.disabled = streaming || isSharedView;
   if (stageStopBtn) stageStopBtn.disabled = isSharedView;
   syncStopButton();
   if (streaming) scrollMessagesIfPinned(true);
@@ -2165,13 +2479,16 @@ function applyCompletionStatus(payload) {
     setStatus(t("status.error", { msg: payload.error }));
     return;
   }
-  if (payload?.finished !== false) {
-    statusText.className = "status-text status-ok";
-    setStatus(t("status.done"));
-    return;
-  }
   statusText.className = "status-text";
-  setStatus(t("status.complete"));
+  if (payload?.input_required === "plan") return setStatus(t("session.reviewAgain"));
+  if (payload?.finished !== true) return setStatus("");
+  if (payload.operation === "execute") {
+    return setStatus(payload.workflow_status === "COMPLETED" ? t("status.done") : "");
+  }
+  if (payload.plot_edit) return setStatus(t("status.plotEditDone"));
+  if (payload.image_merge) return setStatus(t("status.imageMergeDone"));
+  if (payload.chat_images?.length || payload.visual_results?.length) return setStatus(t("status.visualDone"));
+  setStatus("");
 }
 
 function parseUserIntake(raw) {
@@ -2278,7 +2595,7 @@ function createMessageEl(role, content, timeStr = "", messageId = null, options 
   const intake = role === "user" ? parseUserIntake(text) : null;
   if (intake) renderUserIntake(contentEl, text, intake);
   else setMessageContent(contentEl, text, {
-    markdown: role === "assistant",
+    markdown: role === "assistant" && !isSharedView,
     immediate: true,
     scroll: mount,
   });
@@ -2286,24 +2603,25 @@ function createMessageEl(role, content, timeStr = "", messageId = null, options 
   const actionsEl = document.createElement("div");
   actionsEl.className = "message-actions";
   // 仅用户提问可编辑；助手回答不可修改
-  if (!isSharedView && messageId != null && role === "user") {
+  if (!isSharedView && options?.editableGoal && !activeView?.readOnly && messageId != null && role === "user") {
     const editBtn = document.createElement("button");
     editBtn.type = "button";
     editBtn.className = "message-action-btn";
     editBtn.textContent = t("msg.edit");
     editBtn.addEventListener("click", () =>
-      openMessageEditor(div, messageId, getMessagePlainText(contentEl))
+      openMessageEditor(div, messageId, options.editableGoal)
     );
     actionsEl.appendChild(editBtn);
   }
 
   const metaEl = document.createElement("div");
   metaEl.className = "message-meta";
-  const label = role === "user" ? t("role.user") : t("role.assistant");
+  const label = role === "user" ? (options?.sharedOwner || t("role.user")) : t("role.assistant");
   metaEl.textContent = `${label} · ${displayTime(timeStr) || ""}`;
+  if (options?.editUnavailable) metaEl.textContent += " · " + t("msg.editUnavailable");
 
   div.appendChild(contentEl);
-  if (role === "assistant") {
+  if (role === "assistant" && !isSharedView) {
     const galleryEl = ensureChatImageGallery(div);
     if (images.length && currentSessionId) {
       images.forEach((entry) =>
@@ -2322,9 +2640,6 @@ function createMessageEl(role, content, timeStr = "", messageId = null, options 
     scrollMessagesIfPinned(true);
   }
 
-  if (role === "assistant" && messageId != null) {
-    lastAssistantMessageId = messageId;
-  }
   return { div, contentEl, metaEl, actionsEl };
 }
 
@@ -2345,41 +2660,13 @@ function normalizeChatImageEntry(item) {
   return null;
 }
 
-/** 同一底图若同时有原始图与 edited_plots/*_intent*，优先保留意图重绘版 */
-function preferEditedChatImageRels(rels) {
-  const list = (Array.isArray(rels) ? rels : [])
-    .map(normalizeChatImageEntry)
-    .filter(Boolean);
-  if (list.length <= 1) return list;
-
-  const baseKey = (rel) => outputGalleryBaseKey(rel);
-  const isEdited = (rel) =>
-    /(?:^|\/)edited_plots\//i.test(rel) ||
-    /_(?:intent|edited)(_[a-f0-9]+)?\./i.test(rel);
-
-  const byBase = new Map();
-  for (const entry of list) {
-    const key = baseKey(entry.file);
-    const prev = byBase.get(key);
-    if (!prev) {
-      byBase.set(key, entry);
-      continue;
-    }
-    // 有意图/编辑版时替换原始版；同为编辑版时保留后出现的（通常更新）
-    if (isEdited(entry.file) && !isEdited(prev.file)) byBase.set(key, entry);
-    else if (isEdited(entry.file) && isEdited(prev.file)) byBase.set(key, entry);
-    else if (!prev.version && entry.version) byBase.set(key, { ...prev, version: entry.version });
+function distinctChatImages(rels) {
+  const byPath = new Map();
+  for (const item of rels || []) {
+    const entry = normalizeChatImageEntry(item);
+    if (entry && (!byPath.has(entry.file) || entry.version)) byPath.set(entry.file, entry);
   }
-  // 保持首次出现顺序：先扫 list，按最终 byBase 取值去重
-  const out = [];
-  const seen = new Set();
-  for (const entry of list) {
-    const chosen = byBase.get(baseKey(entry.file));
-    if (!chosen || seen.has(chosen.file)) continue;
-    seen.add(chosen.file);
-    out.push(chosen);
-  }
-  return out;
+  return [...byPath.values()];
 }
 
 function parseChatImagesFromContent(content) {
@@ -2407,7 +2694,7 @@ function parseChatImagesFromContent(content) {
     })
     .replace(/\n{3,}/g, "\n\n")
     .trimEnd();
-  return { text, images: preferEditedChatImageRels(images) };
+  return { text, images: distinctChatImages(images) };
 }
 
 /** 聊天预览默认只展示前 N 张，其余点「展开」显示全部 */
@@ -2522,7 +2809,7 @@ function appendChatImage(galleryEl, sessionId, rel, version) {
   const caption = document.createElement("span");
   caption.className = "chat-image-caption";
   const figMeta = lookupAgentCFigureCard(fileRel);
-  caption.textContent = figMeta?.figure_id || fileRel.split("/").pop() || fileRel;
+  caption.textContent = [figMeta?.figure_id, fileRel].filter(Boolean).join(" · ");
 
   card.appendChild(img);
   card.appendChild(caption);
@@ -2545,15 +2832,6 @@ function appendChatImageToMessage(messageApi, sessionId, rel, version) {
   if (!messageApi?.div) return;
   const gallery = ensureChatImageGallery(messageApi.div);
   appendChatImage(gallery, sessionId, rel, version);
-  scrollMessagesIfPinned();
-}
-
-function appendChatImagesToMessage(messageApi, sessionId, rels) {
-  if (!messageApi?.div || !sessionId) return;
-  const list = preferEditedChatImageRels(rels);
-  if (!list.length) return;
-  const gallery = ensureChatImageGallery(messageApi.div);
-  list.forEach((entry) => appendChatImage(gallery, sessionId, entry.file, entry.version));
   scrollMessagesIfPinned();
 }
 
@@ -2615,51 +2893,11 @@ function openMessageEditor(messageDiv, messageId, currentText) {
 }
 
 async function resendFromEditedUser(messageId, content) {
-  const userEl = messagesEl.querySelector(`[data-message-id="${messageId}"]`);
-  const contentEl = userEl?.querySelector(".message-content");
-  if (contentEl) setMessageContent(contentEl, content, { markdown: false, immediate: true });
-  const idx = Array.from(messagesEl.querySelectorAll(".message")).findIndex(
-    (el) => el.dataset.messageId === String(messageId)
-  );
-  if (idx >= 0) {
-    const toRemove = [];
-    Array.from(messagesEl.querySelectorAll(".message")).forEach((el, i) => {
-      if (i > idx) toRemove.push(el);
-    });
-    toRemove.forEach((el) => el.remove());
-  }
+  if (isSharedView || sessionLocked() || isStreaming) return;
   await runAssistantStream({
     userMessage: content,
     editMessageId: messageId,
     useAgent: shouldUseAgent(content),
-  });
-}
-
-function renderToolsCatalog(categories, targetEl, compact = false) {
-  targetEl.innerHTML = "";
-  const catLabel = window.MassI18n.toolCategoryLabel;
-  const descLabel = window.MassI18n.toolDescriptionLabel;
-  categories.forEach((group) => {
-    const section = document.createElement("section");
-    section.className = compact ? "tools-group compact" : "tools-group";
-    const title = document.createElement("h3");
-    const catId = group.category_id || group.category;
-    title.textContent = catLabel(catId);
-    section.appendChild(title);
-
-    const list = document.createElement("div");
-    list.className = "tools-grid";
-    group.tools.forEach((tool) => {
-      const card = document.createElement("article");
-      card.className = "tool-card";
-      card.innerHTML = `
-        <div class="tool-name">${tool.name}</div>
-        <div class="tool-desc">${descLabel(tool.name, tool.description)}</div>
-      `;
-      list.appendChild(card);
-    });
-    section.appendChild(list);
-    targetEl.appendChild(section);
   });
 }
 
@@ -2713,7 +2951,6 @@ function resetImageEditor() {
     editorStageScaler.style.cursor = "";
   }
   if (editorTextInput) editorTextInput.value = "";
-  if (editorTitlePosition) editorTitlePosition.value = "top-center";
   updateSourceColorSwatch(null);
   if (editorRasterToleranceVal && editorRasterTolerance) {
     editorRasterToleranceVal.textContent = editorRasterTolerance.value;
@@ -2721,48 +2958,22 @@ function resetImageEditor() {
   setEditorStatus("");
 }
 
-function plotlyCompanionRel(imageRel) {
-  return String(imageRel || "").replace(/\.(png|jpe?g|gif|webp|svg)$/i, ".plotly.json");
-}
+let imageOpenRequest = 0;
 
-function editableCompanionRel(imageRel) {
-  return String(imageRel || "").replace(/\.(png|jpe?g|gif|webp|svg)$/i, ".editable.json");
-}
-
-async function fetchEditableMeta(rel) {
-  if (!currentSessionId || !rel) return null;
-  const url = workspaceFileUrl(currentSessionId, editableCompanionRel(rel));
-  if (!url) return null;
-  try {
-    const res = await fetch(url);
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
-  }
-}
-
-async function fetchPlotlyFigure(rel) {
-  if (!currentSessionId || !rel) return null;
-  const url = workspaceFileUrl(currentSessionId, plotlyCompanionRel(rel));
-  if (!url) return null;
-  try {
-    const res = await fetch(url);
-    if (!res.ok) return null;
-    const figure = await res.json();
-    if (!figure || typeof figure !== "object") return null;
-    return figure;
-  } catch {
-    return null;
-  }
+async function readEditRecord(rel) {
+  const res = await sessionFetch(`/api/sessions/${currentSessionId}/image-edit-record?rel=${encodeURIComponent(rel)}`);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.detail || t("image.loadFail"));
+  return data;
 }
 
 function isSemanticEditableRel(rel) {
-  const base = String(rel || "").split("/").pop() || "";
-  const stem = editableFileStem(base);
-  return AGENT_PLOT_STEM_PREFIXES.some(
-    (prefix) => stem === prefix || stem.startsWith(`${prefix}_`)
-  );
+  return !!galleryInfo.get(rel)?.semantic;
+}
+
+function visualStatus(message, data) {
+  const warnings = Array.isArray(data.visual_warnings) ? data.visual_warnings : [];
+  return [message, ...warnings].join(" ");
 }
 
 function setSemanticEditorStatus(text, kind = "") {
@@ -2885,13 +3096,14 @@ function populateSemanticColorBy(payload) {
   semanticColorBy.appendChild(kmeansOpt);
 
   const cluster = config.cluster;
+  semanticSetNumber(semanticClusterN, null);
   const usingKmeans =
     cluster &&
     typeof cluster === "object" &&
     String(cluster.method || "").toLowerCase().includes("kmeans");
   if (usingKmeans) {
     semanticColorBy.value = kmeansValue;
-    if (semanticClusterN) semanticClusterN.value = String(cluster.n || 3);
+    semanticSetNumber(semanticClusterN, cluster.n);
   } else {
     const colorBy = config.color_by || "Group";
     const hasOption = [...semanticColorBy.options].some((o) => o.value === colorBy);
@@ -2946,9 +3158,17 @@ function populateSemanticControls(payload) {
     semanticVolcanoThresholds.classList.toggle("hidden", !isVolcano);
   }
   if (isVolcano) {
-    const thr = config.thresholds || {};
-    semanticSetNumber(semanticThreshP, thr.p ?? 0.05);
-    semanticSetNumber(semanticThreshFc, thr.log2fc ?? 1);
+    const meta = payload.vega_spec?.usermeta || {};
+    const lines = meta.reference_lines || {};
+    semanticEditorState.originalReferences = {...config.reference_lines};
+    const key = meta.reference_metric;
+    semanticThreshP.dataset.metric = key || "";
+    semanticThreshP.closest("label").classList.toggle("hidden", !key);
+    semanticThreshFc.closest("label").classList.toggle("hidden", !meta.supports_log2fc_reference);
+    document.getElementById("semanticMetric").textContent = t(key === "padj" ? "image.semanticThreshAdj" : "image.semanticThreshP");
+    semanticSetNumber(semanticThreshP, lines[key]);
+    semanticSetNumber(semanticThreshFc, lines.log2fc);
+    for (const input of [semanticThreshP, semanticThreshFc]) input.dataset.original = input.value;
   }
   populateSemanticColorBy(payload);
   populateSemanticPalette(config, payload.color_keys, payload.plot_type);
@@ -2993,11 +3213,13 @@ function collectSemanticConfig() {
   if ((isScores || isTopology) && semanticColorBy) {
     const selected = semanticColorBy.value;
     if (isScores && selected === "__kmeans__") {
+      const n = semanticNumber(semanticClusterN);
+      if (!Number.isInteger(n) || n < 2 || n > 12) throw new Error(t("image.semanticKmeans") + " (2–12)");
       base.color_by = "Cluster";
       base.color_type = "nominal";
       base.cluster = {
         method: "kmeans",
-        n: Math.max(2, Math.min(12, semanticNumber(semanticClusterN) || 3)),
+        n,
       };
       base.palette = {};
     } else if (selected) {
@@ -3026,12 +3248,14 @@ function collectSemanticConfig() {
     }
   }
   if (semanticEditorState.plotType === "volcano") {
-    const thr = { ...(base.thresholds || {}) };
-    const p = semanticNumber(semanticThreshP);
-    const fc = semanticNumber(semanticThreshFc);
-    if (p != null) thr.p = p;
-    if (fc != null) thr.log2fc = fc;
-    base.thresholds = thr;
+    const lines = {...semanticEditorState.originalReferences};
+    for (const [input, key] of [[semanticThreshP, semanticThreshP.dataset.metric], [semanticThreshFc, "log2fc"]]) {
+      if (!key || input.closest("label").classList.contains("hidden")) continue;
+      if (!input.checkValidity() || (input.value && Number(input.value) <= 0)) throw new Error(t("image.invalidThreshold"));
+      if (input.value !== input.dataset.original) lines[key] = semanticNumber(input);
+    }
+    base.reference_lines = lines;
+    delete base.thresholds;
   }
 
   semanticPalette?.querySelectorAll("input[type=color]").forEach((input) => {
@@ -3044,23 +3268,66 @@ function collectSemanticConfig() {
 }
 
 async function renderSemanticSpec(spec) {
+  const preview = spec?.usermeta?.preview_png;
+  if (semanticChart && preview?.startsWith("data:image/png;base64,")) {
+    semanticEditorState.view?.finalize?.();
+    semanticEditorState.view = null;
+    const image = document.createElement("img");
+    image.alt = "成图预览";
+    image.style.maxWidth = "100%";
+    image.src = preview;
+    semanticChart.replaceChildren(image);
+    if (window.vegaEmbed && (spec.usermeta.score_render || spec.usermeta.score_region_layers)) {
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.textContent = t("image.scoreExplore");
+      semanticChart.prepend(toggle);
+      toggle.onclick = async () => {
+        if (image.isConnected) {
+          const target = document.createElement("div");
+          image.replaceWith(target);
+          toggle.textContent = t("image.scoreActual");
+          try {
+            const { usermeta, ...interactive } = spec;
+            const result = await window.vegaEmbed(target, interactive, {
+              renderer: "svg", actions: { export: true, source: false, compiled: false, editor: false },
+            });
+            if (target.isConnected) semanticEditorState.view = result.view;
+            else result.view.finalize();
+          } catch (err) {
+            if (!target.isConnected) return;
+            await renderSemanticSpec(spec);
+            setSemanticEditorStatus(t("image.semanticFail", { msg: err.message }), "error");
+          }
+        } else {
+          await renderSemanticSpec(spec);
+        }
+      };
+    }
+    return;
+  }
   if (!semanticChart || !window.vegaEmbed) {
     throw new Error("Vega 编辑器未加载");
   }
   if (semanticEditorState.view?.finalize) semanticEditorState.view.finalize();
-  const result = await window.vegaEmbed(semanticChart, spec, {
+  const target = document.createElement("div");
+  semanticChart.replaceChildren(target);
+  const result = await window.vegaEmbed(target, spec, {
     actions: { export: true, source: false, compiled: false, editor: false },
     renderer: "svg",
   });
+  if (!target.isConnected) { result.view.finalize(); return; }
   semanticEditorState.view = result.view;
 }
 
 async function refreshSemanticPreview() {
+  const view = activeView;
+  const instance = semanticEditorState;
   if (!currentSessionId || !semanticEditorState.sourceRel) return;
   const requestId = ++semanticEditorState.previewRequest;
   try {
     setSemanticEditorStatus(t("image.semanticPreviewing"));
-    const res = await fetch(`/api/sessions/${currentSessionId}/semantic-plot/preview`, {
+    const res = await sessionFetch(`/api/sessions/${currentSessionId}/semantic-plot/preview`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -3069,8 +3336,9 @@ async function refreshSemanticPreview() {
       }),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "preview failed");
+    if (view !== activeView || instance !== semanticEditorState) return;
     if (requestId !== semanticEditorState.previewRequest) return;
+    if (!res.ok) throw new Error(data.detail || "preview failed");
     semanticEditorState.config = data.plot_config;
     if (Array.isArray(data.metadata_columns)) {
       semanticEditorState.metadataColumns = data.metadata_columns;
@@ -3081,8 +3349,10 @@ async function refreshSemanticPreview() {
       data.plot_type || semanticEditorState.plotType
     );
     await renderSemanticSpec(data.vega_spec);
-    setSemanticEditorStatus(t("image.semanticReady"));
+    if (view !== activeView || instance !== semanticEditorState || requestId !== instance.previewRequest) return;
+    setSemanticEditorStatus(visualStatus(t("image.semanticReady"), data));
   } catch (err) {
+    if (view !== activeView || instance !== semanticEditorState) return;
     if (requestId === semanticEditorState.previewRequest) {
       setSemanticEditorStatus(t("image.semanticFail", { msg: err.message }), "error");
     }
@@ -3090,11 +3360,13 @@ async function refreshSemanticPreview() {
 }
 
 function scheduleSemanticPreview() {
+  semanticEditorState.previewRequest++;
   clearTimeout(semanticEditorState.previewTimer);
   semanticEditorState.previewTimer = setTimeout(refreshSemanticPreview, 250);
 }
 
-async function tryOpenSemanticEditor({ rel, title }) {
+async function tryOpenSemanticEditor({ rel, title }, request) {
+  const view = activeView;
   if (isScorePlotRel(rel)) {
     openPlotAgentEditor({ rel, title });
     return true;
@@ -3103,24 +3375,26 @@ async function tryOpenSemanticEditor({ rel, title }) {
     return false;
   }
   try {
-    const res = await fetch(
+    const res = await sessionFetch(
       `/api/sessions/${currentSessionId}/semantic-plot?source_rel=${encodeURIComponent(rel)}`
     );
-    const payload = await res.json().catch(() => ({}));
+    const payload = await res.json();
+    if (view !== activeView || request !== imageOpenRequest) return;
     if (!res.ok) {
       const detail = payload.detail || res.statusText || "semantic plot unavailable";
-      setStatus(t("image.semanticFail", { msg: detail }));
-      return false;
+      if (res.headers.get("X-MOA-Edit") === "unavailable") return false;
+      throw new Error(detail);
     }
+    closeSemanticEditor();
     closeImageLightbox();
     closeImageEditor();
     closePlotlyEditor();
-    semanticEditorState.sourceRel = rel;
+    semanticEditorState.sourceRel = payload.source_rel || rel;
     semanticEditorState.sourceTitle = title || rel.split("/").pop();
     semanticEditorState.plotType = payload.plot_type;
     semanticEditorState.config = payload.plot_config;
     semanticEditorState.metadataColumns = payload.metadata_columns || [];
-    semanticEditorState.previewRequest = 0;
+    const instance = semanticEditorState;
     if (semanticEditorTitle) {
       semanticEditorTitle.textContent = t("image.semanticEditorTitle", {
         name: semanticEditorState.sourceTitle,
@@ -3130,15 +3404,19 @@ async function tryOpenSemanticEditor({ rel, title }) {
     semanticEditor.classList.remove("hidden");
     semanticEditor.setAttribute("aria-hidden", "false");
     await renderSemanticSpec(payload.vega_spec);
-    setSemanticEditorStatus(t("image.semanticReady"));
+    if (instance !== semanticEditorState) return true;
+    if (view !== activeView || request !== imageOpenRequest) return;
+    setSemanticEditorStatus(visualStatus(t("image.semanticReady"), payload));
     return true;
   } catch (err) {
-    setStatus(t("image.semanticFail", { msg: err.message || String(err) }));
-    return false;
+    if (view !== activeView || request !== imageOpenRequest) return;
+    closeSemanticEditor();
+    throw err;
   }
 }
 
 function closeSemanticEditor() {
+  if (semanticEditorSave) semanticEditorSave.disabled = false;
   if (!semanticEditor) return;
   clearTimeout(semanticEditorState.previewTimer);
   if (semanticEditorState.view?.finalize) semanticEditorState.view.finalize();
@@ -3158,12 +3436,15 @@ function closeSemanticEditor() {
 }
 
 async function saveSemanticEdit() {
+  const view = activeView;
+  const instance = semanticEditorState;
+  if (semanticEditorSave?.disabled) return;
   if (!currentSessionId || !semanticEditorState.sourceRel) return;
   try {
     setSemanticEditorStatus(t("image.saving"));
     if (semanticEditorSave) semanticEditorSave.disabled = true;
     const stem = editableFileStem(semanticEditorState.sourceTitle);
-    const res = await fetch(`/api/sessions/${currentSessionId}/semantic-plot-edits`, {
+    const res = await sessionFetch(`/api/sessions/${currentSessionId}/semantic-plot-edits`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -3173,14 +3454,19 @@ async function saveSemanticEdit() {
       }),
     });
     const data = await res.json().catch(() => ({}));
+    if (view !== activeView || instance !== semanticEditorState) return;
     if (!res.ok) throw new Error(data.detail || t("image.saveFail"));
     closeSemanticEditor();
     await loadWorkspaceFiles(currentSessionId);
-    setStatus(t("image.semanticSaved", { name: data.file?.name || `${stem}_edited.png` }));
+    if (view !== activeView) return;
+    setStatus(visualStatus(t("image.semanticSaved", { name: data.file?.name || `${stem}_edited.png` }), data));
   } catch (err) {
+    if (view !== activeView || instance !== semanticEditorState) return;
     setSemanticEditorStatus(t("image.semanticFail", { msg: err.message }), "error");
   } finally {
-    if (semanticEditorSave) semanticEditorSave.disabled = false;
+    if (view === activeView && instance === semanticEditorState) {
+      if (semanticEditorSave) semanticEditorSave.disabled = false;
+    }
   }
 }
 
@@ -3208,110 +3494,14 @@ function editableFileStem(name) {
   return String(name || "image").replace(/\.[^.]+$/, "");
 }
 
-function shouldUsePlotlyEditor(rel) {
-  const base = String(rel || "").split("/").pop() || "";
-  const stem = editableFileStem(base);
-  return !KONVA_ONLY_IMAGE_STEMS.has(stem);
-}
-
 function isMergedFigureRel(rel) {
   return String(rel || "").startsWith("merged_figures/");
-}
-
-function hasMergeSidecar(rel) {
-  return isMergedFigureRel(rel);
 }
 
 function isAgentPlotEditable(rel) {
   const name = String(rel || "");
   if (!name || isMergedFigureRel(name)) return false;
-  if (!isImagePath(name)) return false;
-  if (name.toLowerCase().endsWith(".svg")) return false;
-  // 输出图库中的结果图均可 Agent 改图（语义图走 SVG 重绘，其余走通用标题/样式改图）
-  return true;
-}
-
-/** 与 image_merge_registry.py 语义一致 — 拼图编辑 */
-function shouldUseMergeFigureEdit(message) {
-  const text = (message || "").trim();
-  if (!text) return false;
-  if (
-    /改(?:一下)?拼图|调整(?:一下)?拼图|编辑拼图|修改拼图|更新拼图|拼图.{0,24}(?:标签|字号|字大小|列|间距|legend|label|font)|合并(?:后的|好的|完的)?图.{0,24}(?:标签|字号|列|间距)|merged_figures\/|merged_[\w-]+\.png|edit(?:ing)?\s+(?:the\s+)?(?:merged|composite)\s+(?:figure|image|plot)/i.test(
-      text
-    )
-  ) {
-    return true;
-  }
-  if (/拼图|合并图|merged\s+figure|composite\s+figure/i.test(text)) {
-    if (/标签|字号|字大小|列|间距|legend|label|font\s*size|gap/i.test(text)) {
-      if (
-        !/合并.{0,80}(?:和|与|、|,|\+|以及|and).{0,80}(?:\.(?:png|jpe?g)|distribution|plot|figure|图)/i.test(
-          text
-        )
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-/** 与 image_merge_registry.py 语义一致 */
-function shouldUseImageMerge(message) {
-  const text = (message || "").trim();
-  if (!text) return false;
-  if (shouldUseMergeFigureEdit(text) || /(?<!分)组图(?!谱|像)|(?:组合|拼成|拼为|合成).{0,8}大图|论文.{0,8}(?:拼图|合并|组合)|multi[- ]panel figure/i.test(text)) return true;
-  if (
-    /标题|颜色|色号|配色|#|改成|改为|改图|recolor|change\s+(?:the\s+)?title/i.test(text)
-  ) {
-    return false;
-  }
-  if (
-    /合并(?:一下)?(?:图片|图|照片|子图|结果图|分析图|figure|figures|images?)|合并.{0,120}(?:和|与|、|,|\+|以及|and).{0,120}(?:\.(?:png|jpe?g|webp|gif)|图|plot|figure|image|distribution|diagram)|合并\s+[\w./-]+\.(?:png|jpe?g|webp|gif)|拼图|拼在一起|一键合并|merge\s+(?:the\s+)?(?:images?|figures?|plots?)|merge.{0,120}(?:and|&|,).{0,120}(?:\.(?:png|jpe?g|webp)|plot|figure|image|distribution)|combine\s+(?:the\s+)?(?:images?|figures?|plots?)/i.test(
-      text
-    )
-  ) {
-    return true;
-  }
-  if (/合并/.test(text) && /(?:和|与|、|,|\+|以及|and)/.test(text)) {
-    if (/\.(?:png|jpe?g|webp|gif)\b/i.test(text)) return true;
-    if (/cosine|degree|pca|volcano|distribution|heatmap|network|plot|figure|图/i.test(text)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/** 与 plot_edit_registry.py 语义一致 */
-function shouldUsePlotEdit(message) {
-  const text = (message || "").trim();
-  if (!text) return false;
-  if (/(?:知识库|RAG|论文风|期刊风|按.{0,24}(?:那篇|这篇)|(?:文献|论文|期刊).{0,16}(?:规范|风格|配色|画法))/i.test(text)
-      && /pca|pls-?da|主成分|图|plot|figure/i.test(text)
-      && !/(?:进行|执行|跑|开始|继续).{0,12}分析/.test(text)) return true;
-  if (/(?:进行|执行|跑|开始|继续).{0,12}分析/.test(text)) {
-    if (!/标题|颜色|色号|配色|#|改成|改为|改图|字号|字体|直方图|分布图|拓扑|热图/.test(text)) {
-      return false;
-    }
-  }
-  if (
-    /改图|修改(?:一下)?图|调整(?:一下)?图|更改?图|美化图|标题改|标题改为|标题改成|标题修改为|标题为|改(?:一下)?标题|修改.*标题|更换标题|颜色|色号|配色|调色|字体|字号|图例|用\s*#|#[0-9a-fA-F]{3,8}\b|改成|改为|换成|用.{0,8}色|直方图|分布图|拓扑图|热图|气泡图|重新绘|重绘|重新作图|edit\s+(?:the\s+)?plot|change\s+(?:the\s+)?title|recolor|font\s+size|plot\s+style/i.test(
-      text
-    )
-  ) {
-    return true;
-  }
-  const hasPlotRef =
-    /pca|plsda|pls-da|主成分|火山|volcano|vip|热图|heatmap|余弦|cosine|相似度|度数|分布图|拓扑|topology|pearson|皮尔逊|fbmn|mass2motif|motif|化学类别|注释传播|kegg|气泡|pca_plot|volcano_plot|cosine_distribution|network_topology|chemical_class|[\w.-]+\.png/i.test(
-      text
-    );
-  const hasStyle =
-    /标题|字号|字体|颜色|色号|配色|图例|改成|改为|换成|用\s*#|#[0-9a-fA-F]{3,8}/i.test(text);
-  return hasPlotRef && hasStyle;
-}
-
-function echartsCompanionRel(imageRel) {
-  return String(imageRel || "").replace(/\.(png|jpe?g|gif|webp|svg)$/i, ".echarts.json");
+  return /\.png$/i.test(name);
 }
 
 function updateSourceColorSwatch(color) {
@@ -3345,7 +3535,7 @@ function captureKonvaSnapshot() {
   const { rasterCtx, rasterCanvas } = imageEditorState;
   const raster =
     rasterCtx && rasterCanvas
-      ? cloneImageData(rasterCtx.getImageData(0, 0, rasterCanvas.width, rasterCanvas.height))
+      ? rasterCtx.getImageData(0, 0, rasterCanvas.width, rasterCanvas.height)
       : null;
   return {
     raster,
@@ -3359,10 +3549,10 @@ function captureKonvaSnapshot() {
 function konvaSnapshotsEqual(a, b) {
   if (!a || !b) return false;
   if (JSON.stringify(a.objects) !== JSON.stringify(b.objects)) return false;
-  if (Boolean(a.pickedColor) !== Boolean(b.pickedColor)) return false;
+  if (JSON.stringify(a.pickedColor) !== JSON.stringify(b.pickedColor)) return false;
   if (!a.raster || !b.raster) return !a.raster && !b.raster;
   if (a.raster.data.length !== b.raster.data.length) return false;
-  for (let i = 0; i < a.raster.data.length; i += 128) {
+  for (let i = 0; i < a.raster.data.length; i++) {
     if (a.raster.data[i] !== b.raster.data[i]) return false;
   }
   return true;
@@ -3386,7 +3576,8 @@ function commitKonvaState() {
     return;
   }
   konvaHistory.push(snap);
-  if (konvaHistory.length > KONVA_UNDO_LIMIT) konvaHistory.shift();
+  const limit = Math.max(2, Math.min(KONVA_UNDO_LIMIT, Math.floor(128 * 1024 ** 2 / (snap.raster?.data.length || 1))));
+  while (konvaHistory.length > limit) konvaHistory.shift();
   konvaHistoryIndex = konvaHistory.length - 1;
   if (editorUndo) editorUndo.disabled = konvaHistoryIndex <= 0;
 }
@@ -3451,8 +3642,10 @@ function commitPlotlyState() {
 }
 
 function restorePlotlySnapshot(snap) {
+  const view = activeView;
+  const instance = plotlyEditorState;
   if (!plotlyChart || !window.Plotly || !snap) return;
-  Plotly.react(plotlyChart, snap.data || [], snap.layout || {}, {
+  Plotly.react(plotlyChart, structuredClone(snap.data || []), structuredClone(snap.layout || {}), {
     responsive: true,
     displayModeBar: false,
     editable: true,
@@ -3465,6 +3658,7 @@ function restorePlotlySnapshot(snap) {
       axisTitleText: true,
     },
   }).then(() => {
+    if (view !== activeView || instance !== plotlyEditorState) return;
     bindPlotlyLegendColorPicker();
     populatePlotlyTraceSelect(snap.data || []);
     syncPlotlyFontControlsFromLayout();
@@ -3514,6 +3708,7 @@ function syncPlotlyFontControlsFromLayout() {
 }
 
 async function applyPlotlyFontSizes({ titleSize, axisSize } = {}) {
+  const view = activeView;
   if (!plotlyChart || !window.Plotly) return;
   const relayoutPatch = {};
   if (titleSize != null) {
@@ -3530,6 +3725,7 @@ async function applyPlotlyFontSizes({ titleSize, axisSize } = {}) {
   }
   if (!Object.keys(relayoutPatch).length) return;
   await Plotly.relayout(plotlyChart, relayoutPatch);
+  if (view !== activeView) return;
   commitPlotlyState();
   syncPlotlyFontControlsFromLayout();
   setPlotlyEditorStatus(t("image.plotlyFontApplied"));
@@ -3586,9 +3782,6 @@ function setSelectedEditorNode(node) {
     const isTitle = node?.name?.() === "editable-title";
     editorFontSizeLabel.textContent = isTitle ? t("image.titleFontSize") : t("image.fontSize");
   }
-  if (editorTitlePosition && node?.name?.() === "editable-title") {
-    editorTitlePosition.value = node.getAttr("titlePosition") || "top-center";
-  }
   state.layer?.batchDraw();
 }
 
@@ -3598,7 +3791,7 @@ function bindEditableNode(node) {
     setSelectedEditorNode(node);
   });
   node.on("dragstart", () => setSelectedEditorNode(node));
-  node.on("dragend", () => commitKonvaState());
+  node.on("dragend transformend", () => commitKonvaState());
   return node;
 }
 
@@ -3684,21 +3877,13 @@ function titlePositionCoords(position, stage) {
   return { x: Math.max(36, (width - textWidth) / 2), y, width: textWidth, align: "center" };
 }
 
-function applyTitlePosition(position, node = imageEditorState.selectedNode) {
-  const state = imageEditorState;
-  if (!state.stage || !node || node.getClassName?.() !== "Text") return;
-  node.setAttrs(titlePositionCoords(position, state.stage));
-  node.setAttr("titlePosition", position);
-  state.layer?.batchDraw();
-}
-
 function addEditorText(text, options = {}) {
   const state = imageEditorState;
   if (!state.layer) return null;
   const width = state.stage?.width() || 800;
   const isTitle = options.role === "title";
   const titleAttrs = isTitle
-    ? titlePositionCoords(options.titlePosition || editorTitlePosition?.value || "top-center", state.stage)
+    ? titlePositionCoords(options.titlePosition || "top-center", state.stage)
     : {};
   const node = new Konva.Text({
     x: options.x ?? titleAttrs.x ?? Math.max(24, width * 0.08),
@@ -3706,7 +3891,7 @@ function addEditorText(text, options = {}) {
     width: options.width ?? titleAttrs.width,
     align: options.align ?? titleAttrs.align,
     text,
-    fontSize: Number(editorFontSizeInput?.value || options.fontSize || 28),
+    fontSize: Number(options.fontSize || editorFontSizeInput?.value || 28),
     fontFamily: "Arial",
     fontStyle: options.fontStyle || "normal",
     fill: options.fill || editorColorInput?.value || "#111827",
@@ -3714,7 +3899,7 @@ function addEditorText(text, options = {}) {
     draggable: true,
     padding: 4,
     name: isTitle ? "editable-title" : "editable-text",
-    titlePosition: options.titlePosition || (isTitle ? editorTitlePosition?.value || "top-center" : undefined),
+    titlePosition: options.titlePosition || (isTitle ? "top-center" : undefined),
   });
   state.layer.add(bindEditableNode(node));
   if (!options.silent) {
@@ -3777,7 +3962,7 @@ function addEditorColorBlock(options = {}) {
 function restoreEditableObject(obj, options = {}) {
   if (!obj || !imageEditorState.layer) return;
   if (obj.type === "text" || obj.type === "title") {
-    addEditorText(obj.text || "", {
+    const node = addEditorText(obj.text || "", {
       silent: true,
       role: obj.type === "title" ? "title" : "text",
       x: obj.x,
@@ -3790,6 +3975,7 @@ function restoreEditableObject(obj, options = {}) {
       rotation: obj.rotation,
       titlePosition: obj.titlePosition,
     });
+    node?.scale({x: obj.scaleX ?? 1, y: obj.scaleY ?? 1});
     return;
   }
   if (obj.type === "arrow") {
@@ -3803,6 +3989,7 @@ function restoreEditableObject(obj, options = {}) {
       strokeWidth: obj.strokeWidth || node.strokeWidth(),
       rotation: obj.rotation || 0,
     });
+    node?.scale({x: obj.scaleX ?? 1, y: obj.scaleY ?? 1});
     return;
   }
   if (obj.type === "rect") {
@@ -3817,6 +4004,7 @@ function restoreEditableObject(obj, options = {}) {
       strokeWidth: obj.strokeWidth ?? node.strokeWidth(),
       rotation: obj.rotation || 0,
     });
+    node?.scale({x: obj.scaleX ?? 1, y: obj.scaleY ?? 1});
   }
 }
 
@@ -3839,6 +4027,7 @@ function serializeEditableState() {
         fontStyle: node.fontStyle(),
         fill: node.fill(),
         rotation: node.rotation(),
+        scaleX: node.scaleX(), scaleY: node.scaleY(),
         titlePosition: node.getAttr("titlePosition"),
       });
     } else if (klass === "Arrow") {
@@ -3851,6 +4040,7 @@ function serializeEditableState() {
         stroke: node.stroke(),
         strokeWidth: node.strokeWidth(),
         rotation: node.rotation(),
+        scaleX: node.scaleX(), scaleY: node.scaleY(),
       });
     } else if (klass === "Rect") {
       objects.push({
@@ -3863,14 +4053,15 @@ function serializeEditableState() {
         stroke: node.stroke(),
         strokeWidth: node.strokeWidth(),
         rotation: node.rotation(),
+        scaleX: node.scaleX(), scaleY: node.scaleY(),
       });
     }
   });
   return {
-    version: 1,
+    version: 2,
     source_rel: state.sourceRel,
     title: state.editMeta?.title || editableFileStem(state.sourceTitle),
-    title_position: editorTitlePosition?.value || "top-center",
+    title_position: "top-center",
     width: state.stage?.width(),
     height: state.stage?.height(),
     objects,
@@ -3886,6 +4077,8 @@ function openKonvaEditor({ url, rel, title, editMeta = null }) {
   closeImageLightbox();
   closePlotlyEditor();
   resetImageEditor();
+  const instance = imageEditorState;
+  editorSave.disabled = false;
   imageEditorState.sourceRel = rel;
   imageEditorState.sourceTitle = title || rel.split("/").pop();
   imageEditorState.editMeta = editMeta;
@@ -3894,8 +4087,10 @@ function openKonvaEditor({ url, rel, title, editMeta = null }) {
   imageEditor.setAttribute("aria-hidden", "false");
   setEditorStatus(t("image.loading"));
 
+  const view = activeView;
   const img = new Image();
   img.onload = () => {
+    if (view !== activeView || instance !== imageEditorState) return;
     const natW = Math.max(1, img.naturalWidth);
     const natH = Math.max(1, img.naturalHeight);
     fitKonvaStageDisplay(natW, natH);
@@ -3940,39 +4135,35 @@ function openKonvaEditor({ url, rel, title, editMeta = null }) {
     imageEditorState.layer = layer;
     imageEditorState.transformer = transformer;
     imageEditorState.imageNode = imageNode;
-    if (editorTitlePosition && editMeta?.title_position) {
-      editorTitlePosition.value = editMeta.title_position;
-    }
     (editMeta?.objects || []).forEach(restoreEditableObject);
-    if (!editMeta?.objects?.length && editMeta?.title) {
-      addEditorText(editMeta.title, {
-        role: "title",
-        fontStyle: "bold",
-        titlePosition: editMeta.title_position || "top-center",
-      });
-    } else {
-      setSelectedEditorNode(null);
-    }
+    setSelectedEditorNode(null);
     commitKonvaState();
     setEditorStatus(t("image.ready"));
   };
-  img.onerror = () => setEditorStatus(t("image.loadFail"), "error");
-  img.src = `${url}${url.includes("?") ? "&" : "?"}edit=${Date.now()}`;
+  img.onerror = () => view === activeView && instance === imageEditorState && setEditorStatus(t("image.loadFail"), "error");
+  img.src = editMeta?.base_png || url;
 }
 
 async function openImageEditor({ url, rel, title }) {
-  if (await tryOpenSemanticEditor({ rel, title })) {
-    return;
-  }
-  if (shouldUsePlotlyEditor(rel)) {
-    const plotlyFigure = await fetchPlotlyFigure(rel);
-    if (plotlyFigure) {
-      openPlotlyEditor({ rel, title, figure: plotlyFigure });
+  const view = activeView;
+  const request = ++imageOpenRequest;
+  const current = () => view === activeView && request === imageOpenRequest;
+  try {
+    const {kind, record, managed} = await readEditRecord(rel);
+    if (!current()) return;
+    if (!managed && await tryOpenSemanticEditor({rel, title}, request)) return;
+    if (!current()) return;
+    if (kind === "plotly") {
+      if (!window.Plotly) throw new Error(t("image.editorUnavailable"));
+      openPlotlyEditor({ rel, title, figure: record });
       return;
     }
+    const editMeta = kind === "editable" && record.version === 2 ? record : null;
+    openKonvaEditor({url, rel, title, editMeta});
+    if (kind === "editable" && !editMeta && record.objects?.length) setStatus(t("image.flatVersion"));
+  } catch (err) {
+    if (current()) setStatus(t("image.editReadFail", {msg: err.message}));
   }
-  const editMeta = await fetchEditableMeta(rel);
-  openKonvaEditor({ url, rel, title, editMeta });
 }
 
 function setPlotlyEditorStatus(text, kind = "") {
@@ -3992,6 +4183,7 @@ function traceColorValue(trace) {
 }
 
 function applyPlotlyTraceColor(traceIndex, color) {
+  const view = activeView;
   if (!plotlyChart || !window.Plotly || traceIndex == null) return;
   const trace = plotlyChart.data?.[traceIndex];
   if (!trace) return;
@@ -4006,6 +4198,7 @@ function applyPlotlyTraceColor(traceIndex, color) {
     if (trace.line) update["line.color"] = color;
   }
   Plotly.restyle(plotlyChart, update, [traceIndex]).then(() => {
+    if (view !== activeView) return;
     commitPlotlyState();
     setPlotlyEditorStatus(t("image.plotlyColorApplied", { name: trace.name || traceIndex + 1 }));
   });
@@ -4097,19 +4290,6 @@ function sanitizePlotlyFigure(figure) {
   layout.autosize = true;
   layout.margin = layout.margin || { l: 60, r: 30, t: 80, b: 60 };
 
-  if (Array.isArray(layout.shapes)) {
-    layout.shapes = layout.shapes.filter(
-      (shape) =>
-        !(
-          shape?.type === "rect" &&
-          shape?.xref === "paper" &&
-          shape?.yref === "paper" &&
-          Number(shape?.x0) === 0 &&
-          Number(shape?.x1) === 1
-        )
-    );
-  }
-
   return { data, layout };
 }
 
@@ -4145,6 +4325,7 @@ function normalizePlotlyLayoutForEditing(layout = {}) {
 }
 
 function openPlotlyEditor({ rel, title, figure }) {
+  const view = activeView;
   if (!plotlyEditor || !plotlyChart || !window.Plotly) {
     openKonvaEditor({
       url: workspaceFileUrl(currentSessionId, rel),
@@ -4156,7 +4337,9 @@ function openPlotlyEditor({ rel, title, figure }) {
   closeImageLightbox();
   closeImageEditor();
   closeSemanticEditor();
-  resetPlotlyUndo();
+  closePlotlyEditor();
+  const instance = plotlyEditorState;
+  plotlyEditorSave.disabled = false;
   plotlyEditorState.sourceRel = rel;
   plotlyEditorState.sourceTitle = title || rel.split("/").pop();
   plotlyEditorState.selectedTrace = null;
@@ -4192,6 +4375,12 @@ function openPlotlyEditor({ rel, title, figure }) {
     },
     displayModeBar: false,
   }).then(() => {
+    if (view !== activeView || instance !== plotlyEditorState) return;
+    for (const event of ["plotly_relayout", "plotly_restyle"]) {
+      plotlyChart.on(event, () => {
+        if (instance === plotlyEditorState) commitPlotlyState();
+      });
+    }
     bindPlotlyLegendColorPicker();
     syncPlotlyFontControlsFromLayout();
     commitPlotlyState();
@@ -4203,6 +4392,7 @@ function openPlotlyEditor({ rel, title, figure }) {
 }
 
 function closePlotlyEditor() {
+  clearTimeout(plotlyFontEditTimer);
   if (!plotlyEditor) return;
   plotlyEditor.classList.add("hidden");
   plotlyEditor.setAttribute("aria-hidden", "true");
@@ -4213,71 +4403,6 @@ function closePlotlyEditor() {
   plotlyEditorState = { sourceRel: "", sourceTitle: "", selectedTrace: null };
   resetPlotlyUndo();
   setPlotlyEditorStatus("");
-}
-
-function clearPlotLiteratureHints() {
-  if (plotAgentLiteratureHints) plotAgentLiteratureHints.classList.add("hidden");
-  if (plotAgentLiteratureMeta) plotAgentLiteratureMeta.textContent = "";
-  if (plotAgentLiteratureList) plotAgentLiteratureList.innerHTML = "";
-}
-
-async function loadPlotLiteratureHints(sourceRel) {
-  clearPlotLiteratureHints();
-  if (!currentSessionId || !sourceRel || !plotAgentLiteratureHints) return;
-  try {
-    const params = new URLSearchParams({ source_rel: sourceRel });
-    const res = await fetch(
-      `/api/sessions/${currentSessionId}/plot-literature-hints?${params.toString()}`
-    );
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) return;
-    const hints = Array.isArray(data.hints) ? data.hints : [];
-    const matched = Array.isArray(data.matched) ? data.matched : [];
-    if (!hints.length) return;
-
-    plotAgentLiteratureHints.classList.remove("hidden");
-    if (plotAgentLiteratureMeta) {
-      const ids = matched.join(", ");
-      plotAgentLiteratureMeta.textContent = t("image.plotLiteratureMatched", { skills: ids });
-    }
-    if (!plotAgentLiteratureList) return;
-    plotAgentLiteratureList.innerHTML = "";
-    hints.forEach((hint) => {
-      const card = document.createElement("button");
-      card.type = "button";
-      card.className = "plot-literature-hint-card";
-      const title = document.createElement("span");
-      title.className = "plot-literature-hint-title";
-      title.textContent = hint.skill_id || hint.source || "skill";
-      const doi = (hint.doi || "").trim();
-      if (doi) {
-        const doiEl = document.createElement("span");
-        doiEl.className = "plot-literature-hint-doi muted";
-        doiEl.textContent = `DOI:${doi}`;
-        card.appendChild(title);
-        card.appendChild(doiEl);
-      } else {
-        card.appendChild(title);
-      }
-      const summary = document.createElement("p");
-      summary.className = "plot-literature-hint-summary muted";
-      summary.textContent = (hint.summary || "").slice(0, 160);
-      card.appendChild(summary);
-      const applyLabel = document.createElement("span");
-      applyLabel.className = "plot-literature-hint-apply";
-      applyLabel.textContent = t("image.plotLiteratureApply");
-      card.appendChild(applyLabel);
-      card.addEventListener("click", () => {
-        if (plotAgentInstruction && hint.instruction) {
-          plotAgentInstruction.value = hint.instruction;
-          plotAgentInstruction.focus();
-        }
-      });
-      plotAgentLiteratureList.appendChild(card);
-    });
-  } catch (_err) {
-    /* 文献提示为增强能力，失败时静默 */
-  }
 }
 
 function setPlotAgentEditorStatus(text, kind = "") {
@@ -4295,7 +4420,10 @@ function disposePlotAgentEcharts() {
     plotAgentState.echartsInstance.dispose();
     plotAgentState.echartsInstance = null;
   }
-  if (plotAgentEcharts) plotAgentEcharts.innerHTML = "";
+  if (plotAgentEcharts) {
+    plotAgentEcharts.replaceChildren();
+    plotAgentEcharts.classList.add("hidden");
+  }
 }
 
 function rememberModalFocus(modal) {
@@ -4333,56 +4461,84 @@ function scoreTextMentionsPcaOrPlsda(text) {
 }
 
 function isScorePlotRel(rel) {
-  const name = String(rel || "").toLowerCase();
-  if (!name) return false;
-  if (/opls[\s_-]?da/.test(name) || /(^|[^a-z0-9])opls([^a-z0-9]|$)/.test(name)) {
-    return false;
-  }
-  const base = name.split("/").pop() || name;
-  return (
-    /(^|[^a-z0-9])pca([^a-z0-9]|$)/.test(base) ||
-    /pca_plot/.test(base) ||
-    /(^|[^a-z0-9])pls[\s_-]?da([^a-z0-9]|$)/.test(base) ||
-    /主成分/.test(base)
-  );
+  return !!galleryInfo.get(rel)?.score;
 }
 
 function messageNeedsScoreStyle(text) {
-  return shouldUsePlotEdit(text) && scoreTextMentionsPcaOrPlsda(text);
+  return scoreTextMentionsPcaOrPlsda(text) && /重画|重新绘|重绘|风格|样式|redraw|style/i.test(text);
 }
 
-let plotAgentScoreStyle = "simca";
+let plotAgentScoreStyle = "";
 let plotAgentScoreStyleTouched = false;
 
 function selectScoreStyleCards(root, style) {
   if (!root) return;
   root.querySelectorAll(".score-style-card").forEach((card) => {
     card.classList.toggle("is-selected", card.dataset.scoreStyle === style);
+    card.setAttribute("aria-pressed", String(card.dataset.scoreStyle === style));
   });
 }
 
+async function previewScoreStyle(style) {
+  const view = activeView;
+  const instance = plotAgentState;
+  const request = ++instance.styleRequest;
+  instance.preview = null;
+  const current = () => view === activeView && instance === plotAgentState && request === instance.styleRequest;
+  setPlotAgentEditorStatus(t("image.semanticPreviewing"));
+  try {
+    const res = await sessionFetch(`/api/sessions/${currentSessionId}/semantic-plot/preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source_rel: instance.sourceRel, plot_config: { score_style: style } }),
+    });
+    const data = await res.json();
+    if (!current()) return;
+    const png = data.vega_spec?.usermeta?.preview_png;
+    if (!res.ok || !png?.startsWith("data:image/png;base64,")) throw new Error(data.detail || res.statusText);
+    instance.preview = {
+      preview_image: data.plot_config._preview_image,
+      preview_inputs: data.plot_config._preview_inputs,
+    };
+    plotAgentPreviewImg.src = png;
+    plotAgentPreviewImg.classList.remove("hidden");
+    plotAgentPreviewWrap.classList.remove("hidden");
+    setPlotAgentEditorStatus(t("image.stylePreview"));
+  } catch (err) {
+    if (!current()) return;
+    plotAgentScoreStyleTouched = false;
+    selectScoreStyleCards(document.getElementById("plotAgentScoreStyles"), "");
+    plotAgentPreviewImg.src = workspaceFileUrl(currentSessionId, instance.savedRel || instance.sourceRel, Date.now());
+    setPlotAgentEditorStatus(t("image.stylePreviewFail", { msg: err.message }), "error");
+  }
+}
+
 async function loadSavedScoreStyle(rel) {
+  const view = activeView;
+  const instance = plotAgentState;
   if (!currentSessionId || !rel) return;
   try {
-    const res = await fetch(
-      `/api/sessions/${currentSessionId}/semantic-plot?source_rel=${encodeURIComponent(rel)}`
+    const res = await sessionFetch(
+      `/api/sessions/${currentSessionId}/semantic-plot?include_preview=false&source_rel=${encodeURIComponent(rel)}`
     );
     const data = await res.json().catch(() => ({}));
-    if (!res.ok || plotAgentScoreStyleTouched) return;
+    if (view !== activeView || instance !== plotAgentState) return;
+    if (!res.ok || instance.styleRequest || plotAgentScoreStyleTouched) return;
     const saved = String(data?.plot_config?.data?.score_style || data?.plot_config?.score_style || data?.score_style || "");
-    plotAgentScoreStyle = saved.toLowerCase().startsWith("ggplot") ? "ggplot" : "simca";
+    plotAgentScoreStyle = saved === "ggplot2" ? "ggplot" : saved;
     selectScoreStyleCards(
       document.getElementById("plotAgentScoreStyles"),
       plotAgentScoreStyle
     );
   } catch {
-    /* 读不到已保存风格时保持默认 SIMCA，用户仍可点另一张预览 */
+    if (view !== activeView || instance !== plotAgentState) return;
+    /* 读不到记录时不预选风格，保留原图 */
   }
 }
 
 function pickScoreStyle() {
   const modal = document.getElementById("scoreStyleModal");
-  if (!modal) return Promise.resolve("simca");
+  if (!modal) return Promise.resolve(undefined);
   return new Promise((resolve) => {
     rememberModalFocus(modal);
     let settled = false;
@@ -4403,7 +4559,7 @@ function pickScoreStyle() {
       resolve(value);
     };
     const onCardClick = (event) => {
-      finish(event.currentTarget?.dataset?.scoreStyle || "simca");
+      finish(event.currentTarget?.dataset?.scoreStyle || "original");
     };
     const onCancel = () => finish(null);
     const onKeydown = (event) => {
@@ -4418,7 +4574,7 @@ function pickScoreStyle() {
     backdrop?.addEventListener("click", onCancel);
     document.addEventListener("keydown", onKeydown, true);
 
-    selectScoreStyleCards(modal, "simca");
+    selectScoreStyleCards(modal, "original");
     modal.classList.remove("hidden");
     modal.setAttribute("aria-hidden", "false");
     focusModalFirst(modal, ".score-style-card.is-selected, .score-style-card");
@@ -4439,6 +4595,8 @@ function openPlotAgentEditor({ rel, title }) {
   closeSemanticEditor();
   closePlotlyEditor();
   disposePlotAgentEcharts();
+  plotAgentState = {echartsInstance: null, vegaView: null, styleRequest: 0};
+  plotAgentEditorApply.disabled = false;
   plotAgentState.sourceRel = rel;
   plotAgentState.sourceTitle = title || rel.split("/").pop();
   if (plotAgentInstruction) plotAgentInstruction.value = "";
@@ -4446,6 +4604,7 @@ function openPlotAgentEditor({ rel, title }) {
   if (plotAgentPreviewImg) {
     plotAgentPreviewImg.classList.add("hidden");
     plotAgentPreviewImg.removeAttribute("src");
+    plotAgentPreviewImg.style.maxHeight = isScorePlotRel(rel) ? "clamp(240px, 33vh, 560px)" : "";
   }
   if (plotAgentEditorTitle) {
     plotAgentEditorTitle.textContent = t("image.plotAgentTitle", {
@@ -4453,18 +4612,21 @@ function openPlotAgentEditor({ rel, title }) {
     });
   }
   if (plotAgentEditorHint) plotAgentEditorHint.textContent = t("image.plotAgentHint");
-  plotAgentScoreStyle = "simca";
+  plotAgentScoreStyle = "";
   plotAgentScoreStyleTouched = false;
   const stylePicker = document.getElementById("plotAgentScoreStyles");
   if (stylePicker) {
+    if (!stylePicker.childElementCount) stylePicker.append(document.querySelector("#scoreStyleModal .score-style-grid").cloneNode(true));
     const show = isScorePlotRel(rel);
     stylePicker.classList.toggle("hidden", !show);
-    selectScoreStyleCards(stylePicker, "simca");
+    selectScoreStyleCards(stylePicker, plotAgentScoreStyle);
     stylePicker.querySelectorAll(".score-style-card").forEach((card) => {
       card.onclick = () => {
+        if (plotAgentEditorApply.disabled) return;
         plotAgentScoreStyleTouched = true;
-        plotAgentScoreStyle = card.dataset.scoreStyle || "simca";
+        plotAgentScoreStyle = card.dataset.scoreStyle;
         selectScoreStyleCards(stylePicker, plotAgentScoreStyle);
+        if (show) void previewScoreStyle(plotAgentScoreStyle);
       };
     });
     if (show) void loadSavedScoreStyle(rel);
@@ -4481,7 +4643,6 @@ function openPlotAgentEditor({ rel, title }) {
   plotAgentEditor.setAttribute("aria-hidden", "false");
   setPlotAgentEditorStatus("");
   focusModalFirst(plotAgentEditor, "#plotAgentInstruction");
-  void loadPlotLiteratureHints(rel);
 }
 
 function closePlotAgentEditor() {
@@ -4490,23 +4651,28 @@ function closePlotAgentEditor() {
   plotAgentEditor.setAttribute("aria-hidden", "true");
   disposePlotAgentEcharts();
   plotAgentState = { sourceRel: "", sourceTitle: "", echartsInstance: null, vegaView: null };
-  clearPlotLiteratureHints();
   setPlotAgentEditorStatus("");
   restoreModalFocus(plotAgentEditor);
 }
 
 async function renderPlotAgentPreview(result) {
+  const view = activeView;
+  const instance = plotAgentState;
   if (!plotAgentPreviewWrap) return;
   plotAgentPreviewWrap.classList.remove("hidden");
   disposePlotAgentEcharts();
 
   const fileRel = result?.file?.name;
-  if (isScorePlotRel(fileRel) && currentSessionId && plotAgentPreviewImg) {
+  // A just-saved revision is not yet in galleryInfo.
+  const score = ["pca", "plsda"].includes(result?.plot_type) || isScorePlotRel(fileRel) || isScorePlotRel(instance.sourceRel);
+  const rankedVip = result?.plot_config?.data?.heatmap_presentation === "vip_ranked_columns";
+  if ((score || rankedVip) && currentSessionId && plotAgentPreviewImg) {
+    plotAgentEcharts?.classList.add("hidden");
     const url = workspaceFileUrl(currentSessionId, fileRel, Date.now());
     if (url) {
       plotAgentPreviewImg.src = url;
       plotAgentPreviewImg.classList.remove("hidden");
-      if (plotAgentEcharts) plotAgentEcharts.innerHTML = "";
+      instance.savedRel = fileRel;
       return;
     }
   }
@@ -4518,15 +4684,21 @@ async function renderPlotAgentPreview(result) {
       const res = await fetch(url);
       if (res.ok) {
         const spec = await res.json();
-        const embedded = await window.vegaEmbed(plotAgentEcharts, spec, {
+        if (view !== activeView || instance !== plotAgentState) return;
+        const target = document.createElement("div");
+        plotAgentEcharts.classList.remove("hidden");
+        plotAgentEcharts.replaceChildren(target);
+        const embedded = await window.vegaEmbed(target, spec, {
           actions: false,
           renderer: "svg",
         });
+        if (view !== activeView || instance !== plotAgentState || !target.isConnected) { embedded.view.finalize(); return; }
         plotAgentState.vegaView = embedded.view;
         if (plotAgentPreviewImg) plotAgentPreviewImg.classList.add("hidden");
         return;
       }
     } catch {
+      if (view !== activeView || instance !== plotAgentState) return;
       /* fallback to ECharts or PNG */
     }
   }
@@ -4536,12 +4708,15 @@ async function renderPlotAgentPreview(result) {
       const res = await fetch(url);
       if (res.ok) {
         const option = await res.json();
+        if (view !== activeView || instance !== plotAgentState) return;
+        plotAgentEcharts.classList.remove("hidden");
         plotAgentState.echartsInstance = window.echarts.init(plotAgentEcharts);
         plotAgentState.echartsInstance.setOption(option, true);
         if (plotAgentPreviewImg) plotAgentPreviewImg.classList.add("hidden");
         return;
       }
     } catch {
+      if (view !== activeView || instance !== plotAgentState) return;
       /* fallback to PNG */
     }
   }
@@ -4549,6 +4724,7 @@ async function renderPlotAgentPreview(result) {
   if (fileRel && currentSessionId && plotAgentPreviewImg) {
     const url = workspaceFileUrl(currentSessionId, fileRel);
     if (url) {
+      plotAgentEcharts?.classList.add("hidden");
       plotAgentPreviewImg.src = `${url}&_=${Date.now()}`;
       plotAgentPreviewImg.classList.remove("hidden");
     }
@@ -4556,6 +4732,9 @@ async function renderPlotAgentPreview(result) {
 }
 
 async function submitPlotAgentEdit() {
+  const view = activeView;
+  const instance = plotAgentState;
+  if (plotAgentEditorApply?.disabled) return;
   if (!currentSessionId || !plotAgentState.sourceRel) return;
   const instruction = (plotAgentInstruction?.value || "").trim();
   if (!instruction) {
@@ -4563,15 +4742,17 @@ async function submitPlotAgentEdit() {
     return;
   }
   try {
+    instance.styleRequest++;
     setPlotAgentEditorStatus(t("image.plotAgentWorking"));
     if (plotAgentEditorApply) plotAgentEditorApply.disabled = true;
-    const res = await fetch(`/api/sessions/${currentSessionId}/plot-edits/agent`, {
+    const res = await sessionFetch(`/api/sessions/${currentSessionId}/plot-edits/agent`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         source_rel: plotAgentState.sourceRel,
         instruction,
         model: getEffectiveModelId(),
+        ...instance.preview,
         score_style:
           isScorePlotRel(plotAgentState.sourceRel) && plotAgentScoreStyleTouched
             ? plotAgentScoreStyle
@@ -4580,23 +4761,30 @@ async function submitPlotAgentEdit() {
       }),
     });
     const data = await res.json().catch(() => ({}));
+    if (view !== activeView || instance !== plotAgentState) return;
     if (!res.ok) throw new Error(data.detail || t("image.plotAgentFail", { msg: "request failed" }));
-    await renderPlotAgentPreview(data);
-    await loadWorkspaceFiles(currentSessionId);
-    const name = data.file?.name?.split("/").pop() || "";
-    if (Array.isArray(data.literature_skills) && data.literature_skills.length) {
-      setPlotAgentEditorStatus(
-        t("image.plotLiteratureApplied", { skills: data.literature_skills.join(", ") }),
-        "ok"
-      );
-    } else {
-      setPlotAgentEditorStatus(t("image.plotAgentDone", { name }));
+    instance.preview = null;
+    plotAgentScoreStyleTouched = false;
+    const savedStyle = data.plot_config?.data?.score_style;
+    if (isScorePlotRel(instance.sourceRel) && savedStyle) {
+      plotAgentScoreStyle = savedStyle;
+      selectScoreStyleCards(document.getElementById("plotAgentScoreStyles"), savedStyle);
     }
-    setStatus(t("image.plotAgentDone", { name }));
+    await renderPlotAgentPreview(data);
+    if (view !== activeView || instance !== plotAgentState) return;
+    await loadWorkspaceFiles(currentSessionId);
+    if (view !== activeView || instance !== plotAgentState) return;
+    const name = data.file?.name?.split("/").pop() || "";
+    const done = t("image.plotAgentDone", { name });
+    setPlotAgentEditorStatus(visualStatus(done, data));
+    setStatus(done);
   } catch (err) {
+    if (view !== activeView || instance !== plotAgentState) return;
     setPlotAgentEditorStatus(t("image.plotAgentFail", { msg: err.message }), "error");
   } finally {
-    if (plotAgentEditorApply) plotAgentEditorApply.disabled = false;
+    if (view === activeView && instance === plotAgentState) {
+      if (plotAgentEditorApply) plotAgentEditorApply.disabled = false;
+    }
   }
 }
 
@@ -4612,6 +4800,8 @@ function openMergeAgentEditor({ rel, title }) {
     setStatus(t("image.mergeAgentNeedSidecar"));
     return;
   }
+  mergeAgentState = {};
+  mergeAgentEditorApply.disabled = false;
   mergeAgentState.sourceRel = rel;
   mergeAgentState.sourceTitle = title || rel.split("/").pop();
   if (mergeAgentInstruction) mergeAgentInstruction.value = "";
@@ -4643,6 +4833,9 @@ function closeMergeAgentEditor() {
 }
 
 async function submitMergeAgentEdit() {
+  const view = activeView;
+  const instance = mergeAgentState;
+  if (mergeAgentEditorApply?.disabled) return;
   if (!currentSessionId || !mergeAgentState.sourceRel) return;
   const instruction = (mergeAgentInstruction?.value || "").trim();
   if (!instruction) {
@@ -4652,16 +4845,22 @@ async function submitMergeAgentEdit() {
   try {
     setMergeAgentEditorStatus(t("image.mergeAgentWorking"));
     if (mergeAgentEditorApply) mergeAgentEditorApply.disabled = true;
-    const res = await fetch(`/api/sessions/${currentSessionId}/image-merge/edit`, {
+    const res = await sessionFetch(`/api/sessions/${currentSessionId}/image-merge/edit`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         source_rel: mergeAgentState.sourceRel,
         instruction,
+        model: getEffectiveModelId(), ...getClientLlmPayload(),
       }),
     });
     const data = await res.json().catch(() => ({}));
+    if (view !== activeView || instance !== mergeAgentState) return;
     if (!res.ok) throw new Error(data.detail || t("image.mergeAgentFail", { msg: "request failed" }));
+    if (data.edited === false || !data.file?.name) {
+      setMergeAgentEditorStatus(visualStatus("拼图未发生变化。", data));
+      return;
+    }
     if (mergeAgentPreviewImg && data.file?.name && currentSessionId) {
       mergeAgentState.sourceRel = data.file.name;
       if (mergeAgentEditorTitle) mergeAgentEditorTitle.textContent = t("image.mergeAgentTitle", { name: data.file.name.split("/").pop() });
@@ -4669,35 +4868,40 @@ async function submitMergeAgentEdit() {
       if (url) mergeAgentPreviewImg.src = `${url}&_=${Date.now()}`;
     }
     await loadWorkspaceFiles(currentSessionId);
+    if (view !== activeView || instance !== mergeAgentState) return;
     const name = data.file?.name?.split("/").pop() || "";
-    setMergeAgentEditorStatus(t("image.mergeAgentDone", { name }));
+    setMergeAgentEditorStatus(visualStatus(t("image.mergeAgentDone", { name }), data));
     setStatus(t("image.mergeAgentDone", { name }));
   } catch (err) {
+    if (view !== activeView || instance !== mergeAgentState) return;
     setMergeAgentEditorStatus(t("image.mergeAgentFail", { msg: err.message }), "error");
   } finally {
-    if (mergeAgentEditorApply) mergeAgentEditorApply.disabled = false;
+    if (view === activeView && instance === mergeAgentState) {
+      if (mergeAgentEditorApply) mergeAgentEditorApply.disabled = false;
+    }
   }
 }
 
 async function savePlotlyEdit() {
+  const view = activeView;
+  const instance = plotlyEditorState;
+  if (plotlyEditorSave?.disabled) return;
   if (!currentSessionId || !plotlyChart || !window.Plotly || !plotlyEditorState.sourceRel) return;
   try {
     setPlotlyEditorStatus(t("image.saving"));
     if (plotlyEditorSave) plotlyEditorSave.disabled = true;
     const width = Math.max(900, plotlyChart.offsetWidth || 1100);
     const height = Math.max(540, plotlyChart.offsetHeight || 640);
-    const imageData = await Plotly.toImage(plotlyChart, {
+    const figureJson = capturePlotlySnapshot();
+    const imageData = await Plotly.toImage(structuredClone(figureJson), {
       format: "png",
       width,
       height,
       scale: 2,
     });
-    const figureJson = {
-      data: JSON.parse(JSON.stringify(plotlyChart.data || [])),
-      layout: JSON.parse(JSON.stringify(plotlyChart.layout || {})),
-    };
     const stem = editableFileStem(plotlyEditorState.sourceTitle);
-    const res = await fetch(`/api/sessions/${currentSessionId}/plotly-edits`, {
+    if (view !== activeView || instance !== plotlyEditorState) return;
+    const res = await sessionFetch(`/api/sessions/${currentSessionId}/plotly-edits`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -4708,14 +4912,19 @@ async function savePlotlyEdit() {
       }),
     });
     const data = await res.json().catch(() => ({}));
+    if (view !== activeView || instance !== plotlyEditorState) return;
     if (!res.ok) throw new Error(data.detail || t("image.saveFail"));
     closePlotlyEditor();
     await loadWorkspaceFiles(currentSessionId);
+    if (view !== activeView) return;
     setStatus(t("image.saved", { name: data.file?.name || `${stem}_edited.png` }));
   } catch (err) {
+    if (view !== activeView || instance !== plotlyEditorState) return;
     setPlotlyEditorStatus(t("image.saveFailWithMsg", { msg: err.message }), "error");
   } finally {
-    if (plotlyEditorSave) plotlyEditorSave.disabled = false;
+    if (view === activeView && instance === plotlyEditorState) {
+      if (plotlyEditorSave) plotlyEditorSave.disabled = false;
+    }
   }
 }
 
@@ -4727,6 +4936,8 @@ function closeImageEditor() {
 }
 
 async function saveImageEdit() {
+  const view = activeView;
+  if (editorSave?.disabled) return;
   const state = imageEditorState;
   if (!currentSessionId || !state.stage || !state.sourceRel) return;
   try {
@@ -4735,25 +4946,30 @@ async function saveImageEdit() {
     setSelectedEditorNode(null);
     const stem = editableFileStem(state.sourceTitle);
     const imageData = state.stage.toDataURL({ mimeType: "image/png", pixelRatio: 1 });
-    const res = await fetch(`/api/sessions/${currentSessionId}/image-edits`, {
+    const res = await sessionFetch(`/api/sessions/${currentSessionId}/image-edits`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         source_rel: state.sourceRel,
         image_data: imageData,
-        edit_state: serializeEditableState(),
+        edit_state: {...serializeEditableState(), base_png: state.rasterCanvas.toDataURL("image/png")},
         filename: `${stem}_edited.png`,
       }),
     });
     const data = await res.json().catch(() => ({}));
+    if (view !== activeView || state !== imageEditorState) return;
     if (!res.ok) throw new Error(data.detail || t("image.saveFail"));
     closeImageEditor();
     await loadWorkspaceFiles(currentSessionId);
+    if (view !== activeView) return;
     setStatus(t("image.saved", { name: data.file?.name || `${stem}_edited.png` }));
   } catch (err) {
+    if (view !== activeView || state !== imageEditorState) return;
     setEditorStatus(t("image.saveFailWithMsg", { msg: err.message }), "error");
   } finally {
-    if (editorSave) editorSave.disabled = false;
+    if (view === activeView && state === imageEditorState) {
+      if (editorSave) editorSave.disabled = false;
+    }
   }
 }
 
@@ -4954,26 +5170,6 @@ async function initRuntime() {
   }
 }
 
-async function initTools() {
-  // 暂时隐藏工具面板，跳过 /api/tools 请求
-  return;
-  try {
-    const res = await fetch("/api/tools", { signal: fetchTimeoutSignal(60000) });
-    const data = await res.json();
-    if (toolsCount) toolsCount.textContent = data.total ? `(${data.total})` : "";
-    if (toolsPanel) {
-      renderToolsCatalog(data.categories || [], toolsPanel, false);
-    }
-    if (toolsSidebar) {
-      renderToolsCatalog(data.categories || [], toolsSidebar, true);
-    }
-  } catch {
-    const failHtml = `<p class='muted'>${t("tools.loadFail")}</p>`;
-    if (toolsPanel) toolsPanel.innerHTML = failHtml;
-    if (toolsSidebar) toolsSidebar.innerHTML = failHtml;
-  }
-}
-
 async function initModels() {
   try {
     const res = await fetch("/api/models");
@@ -5008,10 +5204,12 @@ async function initModels() {
 }
 
 async function fetchSessions() {
-  const res = await fetch("/api/sessions");
+  const seq = ++listRequest;
+  const res = await fetch("/api/sessions", { cache: "no-store" });
   if (!res.ok) throw new Error(t("err.fetchSessions"));
   const data = await res.json();
-  sessions = data.sessions || [];
+  if (seq === listRequest) sessions = data.sessions || [];
+  return data.sessions || [];
 }
 
 async function createSession({ title, model, temperature } = {}) {
@@ -5030,34 +5228,102 @@ async function createSession({ title, model, temperature } = {}) {
   return data.session_id;
 }
 
-async function deleteSession(sessionId) {
-  const res = await fetch(`/api/sessions/${sessionId}`, { method: "DELETE" });
+async function deleteSession(session) {
+  const url = `/api/sessions/${session.id}?storage_slug=${encodeURIComponent(session.storage_slug)}`;
+  const res = await fetch(url, { method: "DELETE" });
   if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || t("err.deleteSession"));
+  return res.json();
 }
 
-async function renameSession(sessionId, title) {
+async function renameSession({ id: sessionId, storage_slug }, title) {
   const res = await fetch(`/api/sessions/${sessionId}`, {
     method: "PUT",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-MOA-Run": encodeURIComponent(storage_slug) },
     body: JSON.stringify({ title }),
   });
   if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || t("err.renameSession"));
 }
 
-async function enableShare(sessionId) {
-  const res = await fetch(`/api/sessions/${sessionId}/share`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ shared: true }),
-  });
-  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || t("err.enableShare"));
+let shareTarget = null;
+
+function shareNotice(text, error = false) {
+  shareFeedback.classList.toggle("is-error", error);
+  shareFeedback.textContent = text;
+}
+
+function renderShares(shares) {
+  shareList.replaceChildren();
+  if (!shares.length) shareList.textContent = t("share.empty");
+  for (const grant of shares) {
+    const row = document.createElement("div");
+    row.className = "share-row";
+    const name = document.createElement("span");
+    name.textContent = grant.recipient;
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "secondary-btn";
+    copy.textContent = t("share.copy");
+    copy.addEventListener("click", async () => {
+      const link = new URL(grant.share_path, location.origin).href;
+      const target = shareTarget;
+      try {
+        await navigator.clipboard.writeText(link);
+        if (shareTarget !== target) return;
+        shareNotice(t("toolbar.shareCopied"));
+      } catch {
+        if (shareTarget !== target) return;
+        shareLink.value = link;
+        shareLink.hidden = false;
+        shareLink.select();
+        shareNotice(t("share.manual"));
+      }
+    });
+    const revoke = document.createElement("button");
+    revoke.type = "button";
+    revoke.className = "secondary-btn";
+    revoke.textContent = t("share.revoke");
+    revoke.addEventListener("click", () => updateShares(grant.recipient, false));
+    row.append(name, copy, revoke);
+    shareList.append(row);
+  }
+}
+
+async function updateShares(recipient, shared) {
+  const target = shareTarget;
+  if (!target || target.id !== currentSessionId || isSharedView) return;
+  shareLink.hidden = true;
+  shareNotice("");
+  const controls = shareDialog.querySelectorAll("#shareForm button, #shareList button");
+  controls.forEach(button => { button.disabled = true; });
+  try {
+    const opts = recipient ? {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ recipient, shared, storage_slug: target.storage_slug }),
+    } : { cache: "no-store" };
+    const res = await sessionFetch(`/api/sessions/${target.id}/share`, opts);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || t("err.enableShare"));
+    if (target !== shareTarget || !shareDialog.open) return;
+    renderShares(data.shares);
+    const session = sessions.find(s => s.id === target.id);
+    if (session) session.is_shared = data.shares.length > 0;
+    renderSessionList();
+    if (recipient) {
+      shareRecipient.value = "";
+      shareNotice(t(shared ? "share.granted" : "share.revoked"));
+    }
+  } catch (err) {
+    if (target === shareTarget) shareNotice(err.message || t("err.enableShare"), true);
+  } finally {
+    if (target === shareTarget) controls.forEach(button => { button.disabled = false; });
+  }
 }
 
 async function uploadSingleFile(sessionId, file) {
   const formData = new FormData();
   const name = file.name || "upload.bin";
   formData.append("files", file, name);
-  const res = await fetch(`/api/sessions/${sessionId}/files`, {
+  const res = await sessionFetch(`/api/sessions/${sessionId}/files`, {
     method: "POST",
     body: formData,
   });
@@ -5070,6 +5336,7 @@ async function uploadSingleFile(sessionId, file) {
 }
 
 async function uploadPendingFiles(sessionId) {
+  const view = activeView;
   if (pendingFiles.length === 0) return [];
   const queue = pendingFiles.filter((file) => file && file.size > 0);
   if (!queue.length) {
@@ -5083,6 +5350,7 @@ async function uploadPendingFiles(sessionId) {
     const file = queue[i];
     setStatus(t("status.uploadingProgress", { current: i + 1, total: queue.length, name: file.name }));
     const batch = await uploadSingleFile(sessionId, file);
+    if (view !== activeView) return;
     saved.push(...batch);
   }
   pendingFiles = [];
@@ -5091,7 +5359,7 @@ async function uploadPendingFiles(sessionId) {
 }
 
 async function importFilesFromServerPath(sessionId, path) {
-  const res = await fetch(`/api/sessions/${sessionId}/files/from-path`, {
+  const res = await sessionFetch(`/api/sessions/${sessionId}/files/from-path`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ path }),
@@ -5104,6 +5372,7 @@ async function importFilesFromServerPath(sessionId, path) {
 }
 
 async function importServerPathFromUi(path) {
+  const view = activeView;
   const trimmed = (path || "").trim();
   if (!trimmed) {
     setStatus(t("welcome.serverPathNeed"));
@@ -5117,29 +5386,36 @@ async function importServerPathFromUi(path) {
   const disabledBefore = controls.map(control => control.disabled);
   controls.forEach(control => { control.disabled = true; });
   try {
-    if (!currentSessionId) await bootSessionsAndLoad();
+    if (!activeView?.ready || activeView.readOnly) return null;
     const sessionId = currentSessionId;
     setStatus(t("status.uploading"));
     const data = await importFilesFromServerPath(sessionId, trimmed);
+    if (view !== activeView) return;
     const files = data.files || [];
+    const pathInput = document.getElementById("welcomeServerPath");
+    if (pathInput?.value.trim() === trimmed) pathInput.value = "";
     if (currentSessionId !== sessionId) return null;
     const byPath = new Map(importedServerFiles.map(file => [file.path, file]));
     files.forEach(file => byPath.set(file.path, file));
     importedServerFiles = [...byPath.values()];
     renderAttachments();
     await loadWorkspaceFiles(sessionId);
+    if (view !== activeView) return;
     const counts = data.counts || { added: files.length, existing: 0, conflict: 0, failed: 0 };
     const message = t("welcome.serverImportOk", counts);
     setStatus(data.metadata_error
       ? `${message} · ${t("welcome.metadataFailed", { msg: data.metadata_error })}` : message);
     return files;
   } catch (err) {
+    if (view !== activeView) return;
     setStatus(t("welcome.serverImportFail", { msg: err.message || String(err) }));
     return null;
   } finally {
-    serverImportInProgress = false;
-    setMetadataControls();
-    controls.forEach((control, index) => { control.disabled = disabledBefore[index]; });
+    if (view === activeView) {
+      serverImportInProgress = false;
+      setMetadataControls();
+      controls.forEach((control, index) => { control.disabled = disabledBefore[index]; });
+    }
   }
 }
 
@@ -5161,15 +5437,6 @@ function isPlanConfirmation(text) {
   return /^(?:确认计划|confirm(?:\s+the)?\s+plan)$/i.test(raw);
 }
 
-function optimisticWorkflowForSend(message, useAgent) {
-  const st = currentWorkflowStatus || "WAITING_INPUT";
-  if (st === "AWAITING_APPROVAL") {
-    return isPlanConfirmation(message) ? "EXECUTING" : "PLANNING";
-  }
-  if (useAgent && st === "WAITING_INPUT") return "PLANNING";
-  return null;
-}
-
 function setAssistantLive(assistantEl, live) {
   if (!assistantEl?.div) return;
   assistantEl.div.classList.toggle("is-live", live);
@@ -5189,26 +5456,35 @@ function setAssistantLive(assistantEl, live) {
   }
 }
 
-function shouldUseAgent(message, hasNewUpload = false) {
+function shouldUseAgent(message) {
   const text = intentText(message);
-  if (!text) return false;
-  if (shouldUsePlotEdit(text)) return true;
-  if (shouldUseImageMerge(text)) return true;
-  void hasNewUpload;
-  return /确认计划|批准执行|按此执行|confirm(?:\s+the)?\s+plan|开始分析|执行分析|进行分析|做分析|跑一遍|运行工具|execute pipeline|run analysis|start agent|重新(?:运行|进行|分析)|峰检测|预处理|gap[\s-]?fill|补峰|XCMS|OpenMS|MZmine|MS-?DIAL|KPIC|PeakOnly|PITracer|TracMass|convert(?:ed)?_mzml|ThermoRaw|msconvert|\.raw\b|DeepMASS|deepmass|谱库注释|谱库匹配|feature[_\s-]?filter|缺失值|molecular_networking_|data_preprocessing_|写(?:一份|篇)?报告|生成报告|分析报告|final_report|按方案出图|出图|可视化|科研图表|figure\s*list|interpretation|图注|caption|统计(?:分析|作图)?|做统计|跑统计|mixOmics|mixomics|火山图|volcano|PLS-?DA|做\s*PCA|跑\s*PCA|(?<![a-z])pca(?![a-z])|主成分|组间对比|两组对比|显著性分析|差异分析|分子网(?:络|格)|molecular\s*network|GNPS|FBMN|富集分析|KEGG|Treatment\s*vs\.?\s*Control|Control\s*vs\.?\s*Treatment|(?:Treatment|Control|Group).{0,20}(?:vs|VS|对比|比较)/i.test(
-    text
-  );
+  return isPlanConfirmation(text);
 }
 
-function composeAnalysisGoalMessage(objective) {
-  const dataEl = document.getElementById("goalDataDescInput");
-  const litEl = document.getElementById("goalLiteratureInput");
-  const dataDesc = (dataEl?.value || "").trim();
-  const literature = (litEl?.value || "").trim();
+async function uploadReferences(sessionId, files) {
+  const view = activeView;
+  const ids = [];
+  for (const file of files) {
+    const body = new FormData();
+    body.append("file", file);
+    try {
+      const response = await sessionFetch(`/api/sessions/${sessionId}/references`, { method: "POST", body });
+      if (!response.ok) throw new Error("reference upload");
+      const { id } = await response.json();
+      if (view !== activeView) return;
+      ids.push(id);
+    } catch {
+      if (view !== activeView) return;
+      createMessageEl("system", t("goal.referenceSkipped", { name: file.name }), "");
+    }
+  }
+  return ids;
+}
+
+function composeAnalysisGoalMessage(objective, dataDesc) {
   const parts = [];
-  if ((objective || "").trim()) parts.push(objective.trim());
+  if (objective) parts.push(objective);
   if (dataDesc) parts.push(`【数据描述】\n${dataDesc}`);
-  if (literature) parts.push(`【参考文献/资料】\n${literature}`);
   const welcomeOpen = welcomePanel && !welcomePanel.classList.contains("hidden");
   if (welcomeOpen) {
     const summary = document.getElementById("metadataSummary");
@@ -5218,7 +5494,7 @@ function composeAnalysisGoalMessage(objective) {
       t("metadata.summaryUnavailable"),
       "",
     ]);
-    if (grouping && !unset.has(grouping)) parts.push(`【样本分组】\n${grouping}`);
+    if (activeView?.confirmedGroups && grouping && !unset.has(grouping)) parts.push(`【样本分组】\n${grouping}`);
   }
   return parts.join("\n\n");
 }
@@ -5230,6 +5506,7 @@ function clearGoalExtraFields() {
   if (objectiveEl) objectiveEl.value = "";
   if (dataEl) dataEl.value = "";
   if (litEl) litEl.value = "";
+  document.getElementById("goalReferenceFiles").value = "";
 }
 
 function syncObjectiveFromWelcome() {
@@ -5311,7 +5588,7 @@ function renderSessionList() {
       session.title = title;
       renderSessionList();
       try {
-        await renameSession(session.id, title);
+        await renameSession(session, title);
       } catch (err) {
         session.title = previous;
         renderSessionList();
@@ -5330,20 +5607,28 @@ function renderSessionList() {
         )
       )
         return;
-      await deleteSession(session.id);
-      await bootSessionsAndLoad();
+      try {
+        const result = await deleteSession(session);
+        drafts.delete(JSON.stringify([session.id, session.storage_slug]));
+        if (activeView?.id === session.id && activeView.slug === session.storage_slug) {
+          activeView.readOnly = true;
+          await openWelcomeHome();
+        } else {
+          await fetchSessions();
+          renderSessionList();
+        }
+        if (result.pending_cleanup) window.alert(t("session.cleanupPending"));
+      } catch (err) {
+        setStatus(err.message || t("err.deleteSession"));
+      }
     });
     item.appendChild(titleEl);
     actionsEl.appendChild(renameBtn);
     actionsEl.appendChild(deleteBtn);
     item.appendChild(actionsEl);
     item.addEventListener("click", () => {
-      if (session.id === currentSessionId) return;
-      forceStopStreamingUI();
-      currentSessionId = session.id;
-      updateBrowserUrl(session.id, false);
-      renderSessionList();
-      void loadSessionView(currentSessionId);
+      if (session.id === currentSessionId && session.storage_slug === activeView?.slug && activeView.ready) return;
+      void switchSession(session);
     });
     sessionListEl.appendChild(item);
   });
@@ -5417,7 +5702,7 @@ function bindWelcomePanel() {
   }
   if (welcomeServerPath) {
     welcomeServerPath.addEventListener("keydown", async (event) => {
-      if (event.key !== "Enter") return;
+      if (event.isComposing || event.key !== "Enter") return;
       event.preventDefault();
       event.stopPropagation();
       await importServerPathFromUi(welcomeServerPath.value);
@@ -5456,7 +5741,7 @@ function bindWelcomePanel() {
   const goalLiteratureInput = document.getElementById("goalLiteratureInput");
   if (goalLiteratureInput) {
     goalLiteratureInput.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter") return;
+      if (event.isComposing || event.key !== "Enter") return;
       event.preventDefault();
       event.stopPropagation();
       if (promptInput) promptInput.focus();
@@ -5465,55 +5750,81 @@ function bindWelcomePanel() {
 }
 
 async function loadMessages(sessionId, token = null) {
-  const res = await fetch(`/api/sessions/${sessionId}/messages`);
+  const res = await sessionFetch(`/api/sessions/${sessionId}/messages`);
   if (token != null && (token !== sessionViewToken || sessionId !== currentSessionId)) return;
   const data = await res.json();
   if (token != null && (token !== sessionViewToken || sessionId !== currentSessionId)) return;
   if (!res.ok) throw new Error(data.detail || t("err.loadMessages"));
   const msgs = data.messages || [];
+  const view = activeView;
+  if (!view || data.session?.id !== view.id || data.session.storage_slug !== view.slug) {
+    throw new Error(t("session.unavailable"));
+  }
+  view.readOnly = data.session.read_only;
+  const preview = data.plan_review;
+  const markdown = preview?.markdown?.trim();
+  const planned = data.session.workflow_status === "AWAITING_APPROVAL";
+  let index = -1;
+  if (markdown) {
+    const body = preview.chat_text.trim();
+    for (let i = msgs.length - 1; i >= 0; --i) {
+      if (msgs[i].role === "assistant" && msgs[i].content.trim().endsWith(body)) {
+        index = i;
+        break;
+      }
+    }
+    if (index < 0) index = msgs.push({ role: "assistant", content: markdown }) - 1;
+  }
   toggleWelcomePanel(!sessionHasConversation(msgs));
   resetMessagesSizeObserver();
   const fragment = document.createDocumentFragment();
   const mounted = [];
-  lastAssistantMessageId = null;
-  msgs.forEach((m) => {
+  msgs.forEach((m, i) => {
     if (isDefaultGreetingMessage(m)) return;
-    const el = createMessageEl(m.role, m.content, m.time || "", m.id, { mount: false });
+    const el = createMessageEl(m.role, m.content, m.time || "", m.id, {
+      mount: false, editableGoal: m.editable_goal, editUnavailable: m.edit_unavailable,
+    });
+    if (i === index) el.div.dataset.reviewedPlan = "true";
     fragment.appendChild(el.div);
     mounted.push(el.div);
   });
   messagesEl.replaceChildren(fragment);
+  view.review = messagesEl.querySelector("[data-reviewed-plan]") ? preview.identity : null;
+  view.resumeAttempt = view.review ? data.resume_attempt : null;
+  view.missingInputs = data.missing_inputs;
+  view.restoring = data.restoring_inputs;
+  view.ready = true;
+  updateWorkflowStatus(data.session.workflow_status, data.session);
+  if (data.missing_inputs) setStatus(t("session.missingInputs"));
+  if (data.review_error || (planned && !view.review)) setStatus(data.review_error || t("session.unavailable"));
+  if (view.readOnly) setStatus(t("session.historyOnly"));
   ensureMessagesSentinel();
   mounted.forEach((el) => observeMessageSize(el));
   scrollMessagesIfPinned(true);
 }
 
 let sessionViewToken = 0;
-
 async function loadSessionView(sessionId) {
+  if (sessionId !== activeView?.id) return;
   const token = ++sessionViewToken;
+  activeView.ready = false;
+  activeView.review = null;
+  syncStopButton();
   messagesEl?.classList.add("is-loading");
-  const statusPromise = fetch(`/api/sessions/${sessionId}`)
-    .then((res) => res.json())
-    .catch(() => null);
   try {
-    await Promise.all([
-      loadMessages(sessionId, token),
-      loadWorkspaceFiles(sessionId, token),
-    ]);
+    await loadMessages(sessionId, token);
+    if (token === sessionViewToken) await loadWorkspaceFiles(sessionId, token);
   } catch (err) {
     if (token === sessionViewToken) setStatus(err.message || t("err.loadMessages"));
   } finally {
     if (token === sessionViewToken) messagesEl?.classList.remove("is-loading");
   }
-  if (token !== sessionViewToken || sessionId !== currentSessionId) return;
-  const data = await statusPromise;
-  if (token !== sessionViewToken || sessionId !== currentSessionId) return;
-  updateWorkflowStatus(data?.session?.workflow_status || "WAITING_INPUT", data?.session);
 }
 
 function workflowStepIndex(status) {
   switch (status) {
+    case "CANCELLING":
+      return -1;
     case "PLANNING":
       return 1;
     case "AWAITING_APPROVAL":
@@ -5521,6 +5832,8 @@ function workflowStepIndex(status) {
     case "EXECUTING":
       return 3;
     case "REPORTING":
+      return 4;
+    case "PARTIAL":
       return 4;
     case "COMPLETED":
       return 5;
@@ -5537,35 +5850,13 @@ function shortStatusLabel(status) {
   return label && label !== key ? label : t("workflow.statusWaiting");
 }
 
-let workflowPlanLocked = false;
-
-function rememberPlanLock(status, session) {
-  if (session) {
-    if (Object.prototype.hasOwnProperty.call(session, "plan_locked_at")) {
-      workflowPlanLocked = Boolean(session.plan_locked_at);
-      return;
-    }
-    const lockValue =
-      session.plan_locked_at ?? session.plan_locked ?? session.has_locked_plan;
-    if (lockValue !== undefined && lockValue !== null) {
-      workflowPlanLocked = Boolean(lockValue);
-      return;
-    }
-  }
-  if (status === "EXECUTING" || status === "REPORTING" || status === "COMPLETED") {
-    workflowPlanLocked = true;
-  } else if (status === "WAITING_INPUT" || status === "PLANNING") {
-    workflowPlanLocked = false;
-  }
-}
-
 function renderWorkflowStepper(status) {
   const items = workflowStepper?.querySelectorAll("li") || [];
   const failed = status === "FAILED";
   const completed = status === "COMPLETED";
   const current = workflowStepIndex(status);
   const running = status === "PLANNING" || status === "EXECUTING" || status === "REPORTING";
-  const failedAt = workflowPlanLocked ? 3 : 1;
+
   items.forEach((el, index) => {
     el.classList.remove("is-current", "is-done", "is-error", "needs-action", "is-running");
     el.removeAttribute("aria-current");
@@ -5573,9 +5864,9 @@ function renderWorkflowStepper(status) {
       el.classList.add("is-done");
       return;
     }
-    if (failed) {
-      if (index < failedAt) el.classList.add("is-done");
-      else if (index === failedAt) el.classList.add("is-error");
+    if (failed) return;  // No failed stage was reported.
+    if (status === "PARTIAL" && index >= 3) {
+      el.classList.add("needs-action");
       return;
     }
     if (index < current) el.classList.add("is-done");
@@ -5605,8 +5896,7 @@ function decoratePlanMessage(status) {
     el.querySelector(".plan-review-outline")?.remove();
   });
   if (status !== "AWAITING_APPROVAL" || !messagesEl) return;
-  const messages = messagesEl.querySelectorAll(".message.assistant");
-  const last = messages[messages.length - 1];
+  const last = messagesEl.querySelector(".message.assistant[data-reviewed-plan]");
   if (!last) return;
   last.classList.add("plan-review");
   const badge = document.createElement("div");
@@ -5647,11 +5937,16 @@ function decoratePlanMessage(status) {
 }
 
 function composerPlaceholderFor(status) {
+  if (activeView?.missingInputs && !workflowIsBusy(status)) return t("session.missingInputs");
+  if (status === "WAITING_INPUT" && activeView?.restoring) return t("session.restoreInputs");
+  if (activeView?.resumeAttempt && ["AWAITING_APPROVAL", "PARTIAL", "FAILED"].includes(status)) {
+    return t("stage.resumeHint");
+  }
   if (status === "AWAITING_APPROVAL") return t("composer.placeholderApproval");
   if (status === "PLANNING" || status === "EXECUTING" || status === "REPORTING") {
     return t("composer.placeholderRunning");
   }
-  if (status === "COMPLETED") return t("composer.placeholderDone");
+  if (["COMPLETED", "PARTIAL"].includes(status)) return t("composer.placeholderDone");
   if (status === "FAILED") return t("stage.failedHint");
   return t("composer.placeholderWaiting");
 }
@@ -5669,12 +5964,14 @@ function applyWorkflowChrome(status) {
       AWAITING_APPROVAL: t("workflow.stage.confirm"),
       EXECUTING: t("workflow.stage.run"),
       REPORTING: t("workflow.stage.report"),
+      CANCELLING: t("workflow.status.CANCELLING"),
       COMPLETED: t("stage.completedTitle"),
+      PARTIAL: t("stage.partialTitle"),
       FAILED: t("stage.failedTitle"),
     }[st] || t("workflow.stage.input");
     toolbarStageBadge.classList.remove("is-confirm", "is-run", "is-done", "is-error");
     if (st === "AWAITING_APPROVAL") toolbarStageBadge.classList.add("is-confirm");
-    else if (st === "PLANNING" || st === "EXECUTING" || st === "REPORTING") {
+    else if (workflowIsBusy(st)) {
       toolbarStageBadge.classList.add("is-run");
     } else if (st === "COMPLETED") toolbarStageBadge.classList.add("is-done");
     else if (st === "FAILED") toolbarStageBadge.classList.add("is-error");
@@ -5702,9 +5999,11 @@ function applyWorkflowChrome(status) {
     syncStopButton();
     return;
   }
-  const hideBar = isSharedView || welcomeVisible || st === "WAITING_INPUT";
+  const hideBar = isSharedView || activeView?.readOnly || welcomeVisible || st === "WAITING_INPUT";
   stageActionBar.classList.toggle("hidden", hideBar);
   stageActionBar.classList.remove("is-confirm", "is-done", "is-error", "is-run");
+  resumePlanBtn?.classList.add("hidden");
+  restartPlanBtn?.classList.add("hidden");
   confirmPlanBtn?.classList.add("hidden");
   revisePlanBtn?.classList.add("hidden");
   stageStopBtn?.classList.add("hidden");
@@ -5716,7 +6015,11 @@ function applyWorkflowChrome(status) {
 
   let title = "";
   let hint = "";
-  if (st === "AWAITING_APPROVAL") {
+  if (st === "CANCELLING") {
+    title = t("workflow.status.CANCELLING");
+    hint = t("status.stopPending");
+    stageActionBar.classList.add("is-run");
+  } else if (st === "AWAITING_APPROVAL") {
     title = t("stage.confirmTitle");
     hint = t("stage.confirmHint");
     stageActionBar.classList.add("is-confirm");
@@ -5738,9 +6041,9 @@ function applyWorkflowChrome(status) {
       title = t("stage.reportingTitle");
       hint = t("stage.reportingHint");
     }
-  } else if (st === "COMPLETED") {
-    title = t("stage.completedTitle");
-    hint = t("stage.completedHint");
+  } else if (["COMPLETED", "PARTIAL"].includes(st)) {
+    title = t(st === "PARTIAL" ? "stage.partialTitle" : "stage.completedTitle");
+    hint = t(st === "PARTIAL" ? "stage.partialHint" : "stage.completedHint");
     stageActionBar.classList.add("is-done");
     if (hasAgentCReport) stageReportBtn?.classList.remove("hidden");
   } else if (st === "FAILED") {
@@ -5748,6 +6051,17 @@ function applyWorkflowChrome(status) {
     hint = t("stage.failedHint");
     stageActionBar.classList.add("is-error");
   }
+  if (activeView?.review && ["AWAITING_APPROVAL", "PARTIAL", "FAILED", "COMPLETED"].includes(st)) {
+    if (activeView.resumeAttempt) {
+      confirmPlanBtn?.classList.add("hidden");
+      resumePlanBtn?.classList.remove("hidden");
+      hint = t("stage.resumeHint");
+    }
+    if (activeView.resumeAttempt || st !== "AWAITING_APPROVAL") {
+      restartPlanBtn?.classList.remove("hidden");
+    }
+  }
+  if (activeView?.missingInputs && !workflowIsBusy(st)) hint = t("session.missingInputs");
   if (stageActionTitle) stageActionTitle.textContent = title;
   if (stageActionHint) stageActionHint.textContent = hint;
   syncStopButton();
@@ -5755,77 +6069,21 @@ function applyWorkflowChrome(status) {
 
 function updateWorkflowStatus(status, session) {
   const st = status || "WAITING_INPUT";
-  rememberPlanLock(st, session);
   if (workflowStatusEl) workflowStatusEl.textContent = shortStatusLabel(st);
   applyWorkflowChrome(st);
   setMetadataControls();
-}
-
-async function loadSharedMessages(sessionId) {
-  resetMessagesSizeObserver();
-  messagesEl.innerHTML = "";
-  const res = await fetch(`/api/public/sessions/${sessionId}/messages`);
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.detail || t("err.sharedNotFound"));
-  toggleWelcomePanel(false);
-  (data.messages || []).forEach((m) => createMessageEl(m.role, m.content, m.time || "", m.id));
-  scrollMessagesIfPinned(true);
-}
-
-async function sessionLooksEmpty(sessionId) {
-  try {
-    const res = await fetch(`/api/sessions/${sessionId}/messages`);
-    const data = await res.json();
-    if (!res.ok || sessionHasConversation(data.messages || [])) return false;
-    const filesRes = await fetch(`/api/sessions/${sessionId}/workspace-files`);
-    if (!filesRes.ok) return false;
-    const workspace = await filesRes.json();
-    return Array.isArray(workspace.inputs) && workspace.inputs.length === 0;
-  } catch {
-    return false;
+  if (st === "CANCELLING" && currentSessionId && !isSharedView && !activeView?.readOnly) {
+    void watchStop(currentSessionId);
   }
-}
-
-async function findOrCreateWelcomeSession() {
-  const waiting = sessions.filter(
-    (session) => (session.workflow_status || "WAITING_INPUT") === "WAITING_INPUT"
-  );
-  for (const session of waiting.slice(0, 8)) {
-    if (await sessionLooksEmpty(session.id)) return session.id;
-  }
-  return createSession({
-    model: getEffectiveModelId(),
-    temperature: Number(tempInput.value || 0),
-  });
 }
 
 async function bootSessionsAndLoad() {
-  await fetchSessions();
-  const urlSession = getUrlParams().get("session");
-  const urlSessionExists = Boolean(
-    urlSession && sessions.some((session) => session.id === urlSession)
-  );
-
-  if (urlSessionExists) {
-    currentSessionId = urlSession;
-  } else if (!sessions.length) {
-    currentSessionId = await createSession({
-      model: getEffectiveModelId(),
-      temperature: Number(tempInput.value || 0),
-    });
-    await fetchSessions();
-  } else {
-    currentSessionId = await findOrCreateWelcomeSession();
-    await fetchSessions();
-  }
-
-  if (!sessions.find((s) => s.id === currentSessionId) && sessions.length) {
-    currentSessionId = sessions[0].id;
-  }
-  renderSessionList();
-  await loadSessionView(currentSessionId);
-  // 直接访问根地址时始终保持首页 URL；显式选择历史会话时才保留 session 参数。
-  updateBrowserUrl(urlSessionExists ? currentSessionId : null, false);
+  const seq = ++navigation;
+  const list = await fetchSessions();
+  if (seq !== navigation) return;
+  const selected = list.find(s => s.id === getUrlParams().get("session"));
+  if (selected) return switchSession(selected);
+  return openWelcomeHome();
 }
 
 async function openWelcomeHome() {
@@ -5833,26 +6091,37 @@ async function openWelcomeHome() {
     window.location.href = "/";
     return;
   }
-  forceStopStreamingUI();
-  setStatus("");
-  await fetchSessions();
-  currentSessionId = await findOrCreateWelcomeSession();
-  await fetchSessions();
-  pendingFiles = [];
-  importedServerFiles = [];
-  clearGoalExtraFields();
-  renderAttachments();
-  renderSessionList();
-  await loadSessionView(currentSessionId);
-  updateBrowserUrl(null, false);
+  const seq = ++navigation;
+  try {
+    const id = await createSession({
+      model: getEffectiveModelId(),
+      temperature: Number(tempInput.value || 0),
+    });
+    const list = await fetchSessions();
+    if (seq === navigation) await switchSession(list.find(s => s.id === id), { home: true });
+  } catch (err) {
+    if (seq === navigation) setStatus(t("status.createSessionFailed", { msg: err.message }));
+  }
 }
 
-async function enterSharedView(sessionId) {
+async function enterSharedView(link) {
   setSharedViewMode(true);
-  currentSessionId = sessionId;
-  await loadSharedMessages(sessionId);
+  toggleWelcomePanel(false);
+  if (toolbarStageBadge) toolbarStageBadge.textContent = t("session.shared");
   renderSessionList();
-  updateBrowserUrl(sessionId, true);
+  const token = link.get("share");
+  const owner = link.get("owner");
+  messagesEl.replaceChildren();
+  if (!token || !owner) throw new Error(t("err.sharedNotFound"));
+  const res = await fetch(
+    `/api/shared/${encodeURIComponent(token)}?owner=${encodeURIComponent(owner)}`, { cache: "no-store" }
+  );
+  if (!res.ok) throw new Error(t("err.sharedNotFound"));
+  const data = await res.json();
+  if (toolbarStageBadge) toolbarStageBadge.textContent = data.title;
+  setStatus(data.messages.length ? "" : t("share.noMessages"));
+  data.messages.forEach(m => createMessageEl(m.role, m.content, m.time || "", null, { sharedOwner: data.owner }));
+  scrollMessagesIfPinned(true);
 }
 
 async function consumeSseStream(res, onDelta, onDone, onError, signal, onChatImage, onStatus) {
@@ -5912,10 +6181,11 @@ async function consumeSseStream(res, onDelta, onDone, onError, signal, onChatIma
 
 async function streamChat({
   sessionId,
+  review,
+  planningInput,
   userMessage,
   model,
   temperature,
-  useAgent,
   editMessageId,
   scoreStyle,
   signal,
@@ -5927,16 +6197,17 @@ async function streamChat({
 }) {
   let res;
   try {
-    res = await fetch("/api/chat/stream", {
+    res = await sessionFetch("/api/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal,
       body: JSON.stringify({
         session_id: sessionId,
+        plan_review: review,
         user_message: userMessage,
+        ...planningInput,
         model: model || null,
         temperature: Number(temperature || 0),
-        use_agent: Boolean(useAgent),
         score_style: scoreStyle || null,
         edit_message_id:
           editMessageId != null ? Number(editMessageId) : null,
@@ -5950,7 +6221,9 @@ async function streamChat({
   }
   if (!res.ok) {
     const detail = (await res.json().catch(() => ({}))).detail;
-    throw new Error(detail || t("err.requestFailed", { status: res.status }));
+    const error = new Error(detail || t("err.requestFailed", { status: res.status }));
+    error.refreshReview = res.headers.get("X-MOA-Review") === "refresh";
+    throw error;
   }
   try {
     await consumeSseStream(res, onDelta, onDone, onError, signal, onChatImage, onStatus);
@@ -5961,15 +6234,18 @@ async function streamChat({
 }
 
 async function runAssistantStream({
+  review = activeView?.review,
   userMessage,
+  planningInput,
   useAgent = false,
   editMessageId = null,
   scoreStyle = null,
 }) {
   const sessionId = currentSessionId;
-  if (!sessionId || stoppingSessions.has(sessionId)) return;
+  if (!sessionId || isSharedView || sessionLocked()) return;
   const ctrl = new AbortController();
-  const isCurrent = () => ctrl === activeStreamAbort && sessionId === currentSessionId;
+  const view = activeView;
+  const isCurrent = () => ctrl === activeStreamAbort && view === activeView;
   setStreamingState(true);
   activeStreamAbort = ctrl;
   scrollMessagesIfPinned(true);
@@ -5988,10 +6264,11 @@ async function runAssistantStream({
   try {
     await streamChat({
       sessionId,
+      review,
+      planningInput,
       userMessage,
       model: getEffectiveModelId(),
       temperature: Number(tempInput.value || 0),
-      useAgent,
       editMessageId,
       scoreStyle,
       signal: ctrl.signal,
@@ -6029,44 +6306,19 @@ async function runAssistantStream({
             immediate: true,
           });
         }
+        if (payload?.merge_draft && !payload.cancelled && !promptInput.value) {
+          promptInput.value = payload.merge_draft;
+          promptInput.dispatchEvent(new Event("input"));
+          saveDraft();
+        }
         const fromChat = Array.isArray(payload?.chat_images) ? payload.chat_images : [];
         const fromVisual = Array.isArray(payload?.visual_results) ? payload.visual_results : [];
-        const doneImages = preferEditedChatImageRels([...fromChat, ...fromVisual]);
-        // 若有意图重绘图，移除同底图的原始预览卡片
+        const doneImages = distinctChatImages([...fromChat, ...fromVisual]);
         const gallery = assistantEl.div?.querySelector?.(".chat-image-gallery");
-        if (gallery && doneImages.length) {
-          const keep = new Set(doneImages.map((entry) => entry.file));
-          gallery.querySelectorAll("[data-chat-image-rel]").forEach((el) => {
-            const rel = el.getAttribute("data-chat-image-rel");
-            if (rel && !keep.has(rel)) el.remove();
-          });
-          gallery.setAttribute("data-chat-images-expanded", "0");
-        }
         doneImages.forEach((entry) =>
           appendChatImageToMessage(assistantEl, currentSessionId, entry.file, entry.version)
         );
         if (gallery) syncChatImageGalleryCollapse(gallery);
-        if (payload?.finished && !payload?.cancelled) {
-          if (payload?.chat_images?.length || payload?.visual_results?.length) {
-            statusText.className = "status-text status-ok";
-            setStatus(t("status.visualDone"));
-          } else if (payload?.plot_edit) {
-            statusText.className = "status-text status-ok";
-            setStatus(t("status.plotEditDone"));
-          } else if (payload?.image_merge) {
-            statusText.className = "status-text status-ok";
-            setStatus(t("status.imageMergeDone"));
-          } else {
-            const tail = "\n\n---\n✅ **分析已完成**";
-            if (!assistantText.includes("分析已完成")) {
-              assistantText += tail;
-              setMessageContent(assistantEl.contentEl, assistantText, {
-                markdown: true,
-                immediate: true,
-              });
-            }
-          }
-        }
         scrollMessagesIfPinned();
         applyCompletionStatus(payload);
         if (payload?.agent_c_report?.view_url) {
@@ -6095,6 +6347,12 @@ async function runAssistantStream({
     await loadSessionView(currentSessionId);
   } catch (err) {
     if (!isCurrent() || ctrl.signal.aborted) return;
+    if (err.refreshReview) {
+      await loadSessionView(sessionId);
+      if (isCurrent() && activeView.review) setStatus(t("session.reviewAgain"));
+      else if (isCurrent()) setStatus(err.message);
+      return;
+    }
     statusText.className = "status-text status-error";
     setStatus(t("status.failed", { msg: err.message }));
     setMessageContent(assistantEl.contentEl, [assistantText, err.message].filter(Boolean).join("\n\n"), {
@@ -6102,7 +6360,7 @@ async function runAssistantStream({
       immediate: true,
     });
     try {
-      const res = await fetch(`/api/sessions/${sessionId}`);
+      const res = await sessionFetch(`/api/sessions/${sessionId}`);
       if (res.ok) {
         const data = await res.json();
         if (isCurrent() && data?.session?.workflow_status) {
@@ -6115,12 +6373,18 @@ async function runAssistantStream({
   } finally {
     setAssistantLive(assistantEl, false);
     if (activeStreamAbort === ctrl) forceStopStreamingUI();
+    else if (view !== activeView && view.key === activeView?.key && !isStreaming && !sessionLocked()) {
+      await loadSessionView(sessionId);
+    }
   }
 }
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (isSharedView || stoppingSessions.has(currentSessionId)) return;
+  if (isSharedView || sessionLocked() || activeView.sending || metadataPreviewInProgress) return;
+  const view = activeView;
+  const review = view.review;
+  const sessionId = view.id;
   if (isStreaming) {
     setStatus(t("status.streaming"));
     return;
@@ -6131,36 +6395,50 @@ form.addEventListener("submit", async (event) => {
     return;
   }
   const objective = promptInput.value.trim();
-  const text = composeAnalysisGoalMessage(objective);
-  if (!text && pendingFiles.length === 0 && importedServerFiles.length === 0) return;
-  const scoreStyle = await pickScoreStyleForMessage(text);
-  if (scoreStyle === null) {
-    setStatus("");
+  const dataDescription = document.getElementById("goalDataDescInput").value.trim();
+  const references = document.getElementById("goalLiteratureInput").value.trim();
+  const papers = Array.from(document.getElementById("goalReferenceFiles").files);
+  if (!objective && (dataDescription || references || papers.length)) {
+    setStatus(t("goal.objectivePlaceholder"));
+    document.getElementById("goalObjectiveInput").focus();
     return;
   }
-  if (!currentSessionId) await bootSessionsAndLoad();
-  // 一旦真正开始任务，就把会话写入 URL，刷新后仍回到本次分析。
-  updateBrowserUrl(currentSessionId, false);
-
+  const text = composeAnalysisGoalMessage(objective, dataDescription);
+  if (!text && pendingFiles.length === 0 && importedServerFiles.length === 0) return;
+  view.sending = true;
   try {
+    const scoreStyle = await pickScoreStyleForMessage(text);
+    if (view !== activeView) return;
+    if (scoreStyle === null) {
+      setStatus("");
+      return;
+    }
+    // 一旦真正开始任务，就把会话写入 URL，刷新后仍回到本次分析。
+    updateBrowserUrl(sessionId);
+
     const welcomeServerPath = document.getElementById("welcomeServerPath");
     const serverPath = welcomeServerPath ? welcomeServerPath.value.trim() : "";
     if (serverPath && importedServerFiles.length === 0 && pendingFiles.length === 0) {
       const imported = await importServerPathFromUi(serverPath);
-      if (!imported) return;
+      if (view !== activeView || !imported) return;
     }
     setStatus(pendingFiles.length ? t("status.uploading") : t("status.sending"));
-    const uploaded = [
-      ...(await uploadPendingFiles(currentSessionId)),
-      ...importedServerFiles,
-    ];
+    const local = await uploadPendingFiles(sessionId);
+    if (view !== activeView) return;
+    const uploaded = [...local, ...importedServerFiles];
     importedServerFiles = [];
     renderAttachments();
-    if (uploaded.length) await loadWorkspaceFiles(currentSessionId);
+    if (uploaded.length && !text && (view.resumeAttempt || view.missingInputs || view.restoring)) {
+      await loadSessionView(sessionId);
+      if (view === activeView) setStatus(t(view.resumeAttempt ? "stage.resumeHint" : "session.restoreInputs"));
+      return;
+    }
+    if (uploaded.length) await loadWorkspaceFiles(sessionId);
+    if (view !== activeView) return;
+    const referenceIds = await uploadReferences(sessionId, papers);
+    if (view !== activeView || sessionLocked()) return;
     const finalMessage = buildUserMessage(text, uploaded);
-    const useAgent = shouldUseAgent(finalMessage, uploaded.length > 0);
-    const nextStatus = optimisticWorkflowForSend(objective, useAgent);
-    if (nextStatus) updateWorkflowStatus(nextStatus);
+    const useAgent = shouldUseAgent(finalMessage);
 
     promptInput.value = "";
     promptInput.style.height = "auto";
@@ -6169,13 +6447,22 @@ form.addEventListener("submit", async (event) => {
     scrollMessagesIfPinned(true);
 
     await runAssistantStream({
+      review,
       userMessage: finalMessage,
+      planningInput: {
+        goal: objective,
+        data_description: dataDescription,
+        references,
+        reference_ids: referenceIds,
+      },
       useAgent,
       scoreStyle,
     });
     // 从服务端加载消息（含正确 message id，便于后续编辑）
   } catch (err) {
-    setStatus(t("status.sendFailed", { msg: err.message }));
+    if (view === activeView) setStatus(t("status.sendFailed", { msg: err.message }));
+  } finally {
+    view.sending = false;
   }
 });
 
@@ -6196,32 +6483,71 @@ function markAssistantCancelled(lastContent) {
   }
 }
 
+async function watchStop(sessionId) {
+  if (watchingStops.has(sessionId)) return;
+  watchingStops.add(sessionId);
+  try {
+    while (sessionId === currentSessionId && currentWorkflowStatus === "CANCELLING") {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (sessionId !== currentSessionId || currentWorkflowStatus !== "CANCELLING") return;
+      const version = sessionViewToken;
+      try {
+        const res = await sessionFetch(`/api/sessions/${sessionId}/activity`, {
+          cache: "no-store", signal: fetchTimeoutSignal(8000),
+        });
+        if (sessionId !== currentSessionId || version !== sessionViewToken) continue;
+        if (res.status === 401 || res.status === 404) {
+          setStatus(t("status.stopUnavailable"));
+          return;
+        }
+        if (!res.ok) throw new Error(String(res.status));
+        const state = await res.json();
+        if (sessionId !== currentSessionId || version !== sessionViewToken) continue;
+        if (state.pending !== false || state.active !== false || !state.workflow_status ||
+            workflowIsBusy(state.workflow_status)) continue;
+        await loadSessionView(sessionId);
+        if (sessionId === currentSessionId) setStatus(t("status.stopDone"));
+        return;
+      } catch (err) {
+        if (sessionId === currentSessionId && version === sessionViewToken) setStatus(t("status.stopUnknown"));
+      }
+    }
+  } finally {
+    watchingStops.delete(sessionId);
+  }
+}
+
 async function handleStopClick() {
   const sessionId = currentSessionId;
-  if (!sessionId || isSharedView || stoppingSessions.has(sessionId)) return;
+  if (!sessionId || isSharedView || sessionLocked()) return;
   stoppingSessions.add(sessionId);
-  // Invalidate any in-flight view refresh before it can restore a busy state.
-  sessionViewToken += 1;
+  const version = ++sessionViewToken;
   messagesEl?.classList.remove("is-loading");
   const ctrl = activeStreamAbort;
   const content = messagesEl.querySelector(".message.assistant.is-live .message-content");
-  forceStopStreamingUI();
+  syncStopButton();
   statusText.className = "status-text status-warn";
   setStatus(t("status.stopRequested"));
   try {
-    const pending = fetch(`/api/sessions/${sessionId}/cancel`, {
+    const res = await sessionFetch(`/api/sessions/${sessionId}/cancel`, {
       method: "POST", signal: fetchTimeoutSignal(10000),
     });
-    ctrl?.abort();
-    const res = await pending;
     const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || t("err.requestFailed", { status: res.status }));
-    if (sessionId !== currentSessionId) return;
-    if (ctrl) markAssistantCancelled(content);
-    if (data.workflow_status) updateWorkflowStatus(data.workflow_status);
-    setStatus(t(data.pending ? "status.stopPending" : "status.stopDone"));
+    if (!res.ok || !data.cancelled || typeof data.pending !== "boolean" || !data.workflow_status) {
+      throw new Error(data.detail || t("err.requestFailed", { status: res.status }));
+    }
+    if (sessionId !== currentSessionId || version !== sessionViewToken) return;
+    if (ctrl && ctrl === activeStreamAbort) {
+      forceStopStreamingUI();
+      ctrl.abort();
+      markAssistantCancelled(content);
+    }
+    const pending = data.pending || data.workflow_status === "CANCELLING";
+    updateWorkflowStatus(pending ? "CANCELLING" : data.workflow_status);
+    if (!pending) await loadSessionView(sessionId);
+    if (sessionId === currentSessionId) setStatus(t(pending ? "status.stopPending" : "status.stopDone"));
   } catch (err) {
-    if (sessionId === currentSessionId) {
+    if (sessionId === currentSessionId && version === sessionViewToken) {
       statusText.className = "status-text status-error";
       setStatus(t("status.stopFailed", { msg: err.message }));
     }
@@ -6368,7 +6694,7 @@ promptInput.addEventListener("keydown", (event) => {
     closeChatColorPicker();
     return;
   }
-  if (event.key === "Enter" && !event.shiftKey) {
+  if (!event.isComposing && event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
     form.requestSubmit();
   }
@@ -6445,12 +6771,50 @@ function focusComposerForRevision() {
   window.setTimeout(() => composer?.classList.remove("is-revise-focus"), 1200);
 }
 
+async function runReviewedAnalysis(action) {
+  const view = activeView;
+  if (sessionLocked() || !view.review || isSharedView || isStreaming || view.sending ||
+      serverImportInProgress || metadataPreviewInProgress || workflowIsBusy()) return;
+  const resume = action === "resume";
+  if (resume && !view.resumeAttempt) return;
+  if (pendingFiles.length || importedServerFiles.length) {
+    view.sending = true;
+    try {
+      await uploadPendingFiles(view.id);
+      if (view !== activeView) return;
+      importedServerFiles = [];
+      renderAttachments();
+      await loadSessionView(view.id);
+      if (view === activeView) setStatus(t(view.resumeAttempt ? "stage.resumeHint" : "session.restoreInputs"));
+    } catch (err) {
+      if (view === activeView) setStatus(t("status.sendFailed", { msg: err.message }));
+    } finally {
+      view.sending = false;
+    }
+    return;
+  }
+  if (view.missingInputs) {
+    await loadSessionView(view.id);
+    if (view === activeView && view.missingInputs) setStatus(t("session.missingInputs"));
+    return;
+  }
+  view.sending = true;
+  try {
+    await runAssistantStream({
+      review: view.review,
+      userMessage: t(action === "confirm" ? "stage.confirmPhrase" : resume ? "stage.resumeBtn" : "stage.restartBtn"),
+      planningInput: { b_action: action, resume_attempt: resume ? view.resumeAttempt : null },
+      useAgent: true,
+    });
+  } finally {
+    view.sending = false;
+  }
+}
+resumePlanBtn?.addEventListener("click", () => runReviewedAnalysis("resume"));
+restartPlanBtn?.addEventListener("click", () => runReviewedAnalysis("restart"));
+
 if (confirmPlanBtn) {
-  confirmPlanBtn.addEventListener("click", () => {
-    if (isSharedView || isStreaming) return;
-    promptInput.value = t("stage.confirmPhrase");
-    form.requestSubmit();
-  });
+  confirmPlanBtn.addEventListener("click", () => runReviewedAnalysis("confirm"));
 }
 
 if (revisePlanBtn) {
@@ -6812,24 +7176,29 @@ function mcpConstraintParts(property) {
 
 function mcpSchemaPropertyEntries(schema) {
   const properties = new Map();
-  const required = new Set();
-  const visit = (node) => {
-    if (!node || typeof node !== "object") return;
-    if (node.properties && typeof node.properties === "object") {
-      Object.entries(node.properties).forEach(([name, property]) => {
-        if (!properties.has(name)) properties.set(name, property);
-      });
+  const mentioned = new Set();
+  function visit(node) {
+    const required = new Set(Array.isArray(node?.required) ? node.required : []);
+    for (const name of required) mentioned.add(name);
+    for (const [name, value] of Object.entries(node?.properties || {})) {
+      if (!properties.has(name)) properties.set(name, value);
     }
-    if (Array.isArray(node.required)) node.required.forEach((name) => required.add(name));
-    ["anyOf", "oneOf", "allOf"].forEach((key) => {
-      if (Array.isArray(node[key])) node[key].forEach(visit);
-    });
-  };
-  visit(schema);
+    for (const part of node?.allOf || []) {
+      for (const name of visit(part)) required.add(name);
+    }
+    for (const key of ["anyOf", "oneOf"]) {
+      const alternatives = (node?.[key] || []).map(visit);
+      for (const name of alternatives[0] || []) {
+        if (alternatives.every(set => set.has(name))) required.add(name);
+      }
+    }
+    return required;
+  }
+  const required = visit(schema);
   const entries = Array.from(properties.entries()).map(([name, property]) => ({
     name,
     property: property && typeof property === "object" ? property : {},
-    required: required.has(name),
+    required: required.has(name), conditional: mentioned.has(name) && !required.has(name),
   }));
   entries.sort((left, right) => Number(right.required) - Number(left.required));
   return entries;
@@ -6880,7 +7249,8 @@ function renderMcpToolDetail(server, tool) {
   const key = tool ? mcpToolKey(server, tool) : "";
   const sameTool = mcpToolDetail.dataset.toolKey === key;
   const scrollTop = sameTool ? mcpToolDetail.scrollTop : 0;
-  const rawOpen = sameTool && Boolean(mcpToolDetail.querySelector(".mcp-raw-details")?.open);
+  const rawOpen = sameTool && Boolean(mcpToolDetail.querySelector(".mcp-raw-details:not(.mcp-option-help)")?.open);
+  const optionsOpen = sameTool && Boolean(mcpToolDetail.querySelector(".mcp-option-help")?.open);
   mcpToolDetail.dataset.toolKey = key;
   mcpToolDetail.replaceChildren();
   if (!tool) {
@@ -6899,15 +7269,17 @@ function renderMcpToolDetail(server, tool) {
   subtitle.className = "mcp-detail-subtitle muted";
   const subtitleParts = [];
   const capabilityName = mcpCapabilityName(tool);
-  if (capabilityName) subtitleParts.push(`${t("mcp.capability")}: ${capabilityName}`);
   const stageTag = tool.presentation?.tags?.find((tag) => tag.id === tool.presentation.stage_id);
+  if (capabilityName && capabilityName !== mcpTagText(stageTag)) {
+    subtitleParts.push(`${t("mcp.capability")}: ${capabilityName}`);
+  }
   if (stageTag) subtitleParts.push(`${t("mcp.stage")}: ${mcpTagText(stageTag)}`);
   subtitle.textContent = subtitleParts.join(" · ") || t("mcp.capabilityUnknown");
 
   const statusRow = document.createElement("div");
   statusRow.className = "mcp-drawer-actions";
   const loadedLabel = tool.agent_b_loaded === "loaded"
-    ? t("mcp.agentAllowed")
+    ? t("mcp.loaded")
     : tool.agent_b_loaded === "not_loaded" ? t("mcp.activeNotLoaded") : t("mcp.agentLoadedUnknown");
   const loadedState = tool.agent_b_loaded === "loaded"
     ? "ready"
@@ -7007,7 +7379,7 @@ function renderMcpToolDetail(server, tool) {
     });
     thead.appendChild(headRow);
     const tbody = document.createElement("tbody");
-    parameterEntries.forEach(({ name, property, required }) => {
+    parameterEntries.forEach(({ name, property, required, conditional }) => {
       const help = mcpParameterHelp(tool, name);
       const row = document.createElement("tr");
 
@@ -7025,7 +7397,7 @@ function renderMcpToolDetail(server, tool) {
 
       const requiredCell = document.createElement("td");
       requiredCell.className = `mcp-param-required${required ? " is-required" : ""}`;
-      requiredCell.textContent = required ? t("mcp.required") : t("mcp.optional");
+      requiredCell.textContent = required ? t("mcp.required") : t(conditional ? "mcp.conditional" : "mcp.optional");
 
       const constraintCell = document.createElement("td");
       constraintCell.className = "mcp-param-constraints";
@@ -7042,6 +7414,25 @@ function renderMcpToolDetail(server, tool) {
     table.append(thead, tbody);
     tableWrap.appendChild(table);
     parameterBody = tableWrap;
+  }
+
+  const options = mcpParameterHelp(tool, "parameters")?.options;
+  const optionHelp = document.createElement("details");
+  if (options) {
+    optionHelp.className = "mcp-option-help mcp-raw-details";
+    optionHelp.open = optionsOpen;
+    const summary = document.createElement("summary");
+    summary.textContent = "查看部分工具选项说明";
+    const list = document.createElement("dl");
+    list.className = "mcp-detail-meta";
+    for (const [key, option] of Object.entries(options)) {
+      const term = document.createElement("dt");
+      term.textContent = key;
+      const detail = document.createElement("dd");
+      detail.textContent = [option.label, option.description].filter(Boolean).join("。");
+      list.append(term, detail);
+    }
+    optionHelp.append(summary, list);
   }
 
   const rawDetails = document.createElement("details");
@@ -7070,6 +7461,7 @@ function renderMcpToolDetail(server, tool) {
     availabilitySection,
     parametersHeading,
     parameterBody,
+    ...(options ? [optionHelp] : []),
     rawDetails,
   );
   mcpToolDetail.scrollTop = scrollTop;
@@ -7129,7 +7521,7 @@ function renderMcpInventory() {
       row.appendChild(name);
 
       const capability = mcpCapabilityName(tool);
-      if (capability) {
+      if (capability && !tool.presentation?.tags?.some(tag => mcpTagText(tag) === capability)) {
         const capabilityElement = document.createElement("span");
         capabilityElement.className = "mcp-tool-capability";
         capabilityElement.textContent = capability;
@@ -7170,7 +7562,7 @@ function renderMcpInventory() {
     if (server.error) {
       const error = document.createElement("p");
       error.className = "mcp-empty-state";
-      error.textContent = server.error || t("mcp.loadError");
+      error.textContent = server.discovery === "timeout" ? t("mcp.timeout") : server.error || t("mcp.loadError");
       section.appendChild(error);
     }
     mcpServerList.appendChild(section);
@@ -7185,7 +7577,7 @@ function renderMcpInventory() {
   renderMcpToolDetail(selected?.server, selected?.tool);
 }
 
-async function refreshMcpInventory() {
+async function refreshMcpInventory(allowRetry = true) {
   if (!mcpConnectionState) return;
   mcpGeneration += 1;
   const generation = mcpGeneration;
@@ -7194,7 +7586,7 @@ async function refreshMcpInventory() {
   mcpCapabilitiesController = null;
   const controller = new AbortController();
   mcpInventoryController = controller;
-  const timer = setTimeout(() => controller.abort(), 25000);
+  const timer = setTimeout(() => controller.abort(), 100000);
   mcpInventoryLoading = true;
 
   mcpConnectionState.classList.remove("is-error");
@@ -7218,7 +7610,7 @@ async function refreshMcpInventory() {
     const snapshotId = data?.snapshot_id || "";
     setMcpCapabilityState(snapshotId ? "mcp.capabilityLoading" : "mcp.capabilityNoSnapshot");
     renderMcpInventory();
-    if (snapshotId) fetchMcpCapabilities(snapshotId, generation);
+    if (snapshotId) fetchMcpCapabilities(snapshotId, generation, allowRetry);
   } catch {
     if (generation !== mcpGeneration) return;
     mcpInventory = null;
@@ -7226,7 +7618,7 @@ async function refreshMcpInventory() {
     mcpBuildCapabilityIndex(null);
     mcpObservedDate = null;
     setMcpCapabilityState("");
-    mcpConnectionState.textContent = t("mcp.loadError");
+    mcpConnectionState.textContent = t(controller.signal.aborted ? "mcp.timeout" : "mcp.loadError");
     mcpConnectionState.classList.add("is-error");
     mcpServerList?.replaceChildren();
     mcpToolDetail?.replaceChildren();
@@ -7242,7 +7634,7 @@ async function refreshMcpInventory() {
   }
 }
 
-async function fetchMcpCapabilities(snapshotId, generation) {
+async function fetchMcpCapabilities(snapshotId, generation, allowRetry) {
   mcpCapabilitiesController?.abort();
   const controller = new AbortController();
   mcpCapabilitiesController = controller;
@@ -7255,6 +7647,7 @@ async function fetchMcpCapabilities(snapshotId, generation) {
     );
     if (generation !== mcpGeneration) return;
     if (response.status === 409) {
+      if (allowRetry) return refreshMcpInventory(false);
       setMcpCapabilityState("mcp.capabilityStale");
       renderMcpInventory();
       return;
@@ -7263,6 +7656,7 @@ async function fetchMcpCapabilities(snapshotId, generation) {
     const data = await response.json();
     if (generation !== mcpGeneration) return;
     if (!data || data.snapshot_id == null || String(data.snapshot_id) !== String(snapshotId)) {
+      if (allowRetry) return refreshMcpInventory(false);
       setMcpCapabilityState("mcp.capabilityStale");
       renderMcpInventory();
       return;
@@ -7289,7 +7683,7 @@ if (mcpToolsBtn) {
 }
 mcpDrawerClose?.addEventListener("click", () => setMcpDrawerOpen(false));
 mcpDrawerBackdrop?.addEventListener("click", () => setMcpDrawerOpen(false));
-mcpRefreshBtn?.addEventListener("click", refreshMcpInventory);
+mcpRefreshBtn?.addEventListener("click", () => refreshMcpInventory());
 mcpSearch?.addEventListener("input", renderMcpInventory);
 mcpSortSelect?.addEventListener("change", renderMcpInventory);
 document.addEventListener("keydown", (event) => {
@@ -7323,47 +7717,47 @@ if (homeBtn) {
   });
 }
 
-newSessionBtn.addEventListener("click", async () => {
-  if (isSharedView) return;
-  try {
-    forceStopStreamingUI();
-    setStatus(t("status.creatingSession"));
-    currentSessionId = await createSession({
-      model: getEffectiveModelId(),
-      temperature: Number(tempInput.value || 0),
-    });
-    pendingFiles = [];
-    importedServerFiles = [];
-    clearGoalExtraFields();
-    renderAttachments();
-    await fetchSessions();
-    renderSessionList();
-    await loadSessionView(currentSessionId);
-    updateBrowserUrl(null, false);
-    setStatus("");
-  } catch (err) {
-    setStatus(t("status.createSessionFailed", { msg: err.message }));
-  }
-});
+newSessionBtn.addEventListener("click", openWelcomeHome);
 
 clearSessionBtn.addEventListener("click", async () => {
-  if (!currentSessionId || isSharedView) return;
-  if (!confirm(t("session.clearConfirm"))) return;
-  try {
-    await fetch(`/api/sessions/${currentSessionId}/cancel`, { method: "POST" });
-  } catch {
-    /* 即使当前没有任务，也继续重置 */
+  const sessionId = currentSessionId;
+  const slug = activeView?.slug;
+  if (!sessionId || !slug || isSharedView || sessionLocked()) return;
+  if (isStreaming || workflowIsBusy()) {
+    setStatus(t("session.stopBeforeReset"));
+    return;
   }
-  const res = await fetch(`/api/sessions/${currentSessionId}/clear`, { method: "POST" });
-  if (!res.ok) throw new Error(t("err.clearSession"));
-  pendingFiles = [];
-  importedServerFiles = [];
-  clearGoalExtraFields();
-  renderAttachments();
-  await fetchSessions();
-  renderSessionList();
-  await loadSessionView(currentSessionId);
-  updateBrowserUrl(null, false);
+  if (!confirm(t("session.clearConfirm"))) return;
+  const version = sessionViewToken;
+  const sameView = () => sessionId === currentSessionId && version === sessionViewToken;
+  resettingSessions.add(sessionId);
+  syncStopButton();
+  try {
+    const base = `/api/sessions/${sessionId}`;
+    const check = await sessionFetch(base + "/activity", { cache: "no-store", signal: fetchTimeoutSignal(8000) });
+    if (!check.ok) throw new Error(t("err.clearSession"));
+    const state = await check.json();
+    if (!sameView()) return;
+    if (state.active !== false || state.pending !== false || !state.workflow_status ||
+        workflowIsBusy(state.workflow_status) || state.storage_slug !== slug) {
+      if (state.workflow_status) updateWorkflowStatus(state.workflow_status);
+      throw new Error(t("session.resetBlocked"));
+    }
+    const res = await sessionFetch(base + "/clear?storage_slug=" + encodeURIComponent(slug), { method: "POST" });
+    if (!res.ok) throw new Error((await res.json()).detail || t("err.clearSession"));
+    const result = await res.json();
+    drafts.delete(JSON.stringify([sessionId, slug]));
+    const list = await fetchSessions();
+    if (activeView?.id === sessionId && activeView.slug === slug) {
+      await switchSession(list.find(s => s.id === sessionId), { home: true, discard: true });
+    } else renderSessionList();
+    if (result.pending_cleanup) window.alert(t("session.cleanupPending"));
+  } catch (err) {
+    if (sameView()) setStatus(err.message || t("err.clearSession"));
+  } finally {
+    resettingSessions.delete(sessionId);
+    syncStopButton();
+  }
 });
 
 refreshFilesBtn.addEventListener("click", async () => {
@@ -7380,14 +7774,14 @@ document.getElementById("metadataReadPathBtn")?.addEventListener("click", () => 
 document.getElementById("metadataEditorReadPathBtn")?.addEventListener("click", () =>
   previewMetadataInput(null, document.getElementById("metadataEditorServerPath").value.trim()));
 document.getElementById("metadataEditorServerPath")?.addEventListener("keydown", event => {
-  if (event.key === "Enter") {
+  if (!event.isComposing && event.key === "Enter") {
     event.preventDefault();
     previewMetadataInput(null, event.target.value.trim());
   }
 });
 document.getElementById("metadataEditorUploadBtn")?.addEventListener("click", () => document.getElementById("metadataUploadInput").click());
 document.getElementById("metadataServerPath")?.addEventListener("keydown", event => {
-  if (event.key === "Enter") { event.preventDefault(); previewMetadataInput(); }
+  if (!event.isComposing && event.key === "Enter") { event.preventDefault(); previewMetadataInput(); }
 });
 document.getElementById("metadataUploadBtn")?.addEventListener("click", () => document.getElementById("metadataUploadInput").click());
 document.getElementById("metadataUploadInput")?.addEventListener("change", event => {
@@ -7440,6 +7834,7 @@ document.getElementById("metadataApplyRoleBtn")?.addEventListener("click", () =>
   updateMetadataEditorMeta();
   setMetadataEditorStatus("");
 });
+openLegacyReportBtn?.addEventListener("click", () => openAgentCReportViewer(currentSessionId, true));
 if (openAgentCReportBtn) {
   openAgentCReportBtn.addEventListener("click", () => {
     if (currentSessionId) openAgentCReportViewer(currentSessionId);
@@ -7448,24 +7843,25 @@ if (openAgentCReportBtn) {
 if (agentCReportRegenPdfBtn) {
   agentCReportRegenPdfBtn.addEventListener("click", async () => {
     const sessionId = agentCReportRegenPdfBtn.getAttribute("data-session-id") || currentSessionId;
-    if (!sessionId) return;
+    const request = reportViewRequest;
+    const { snapshot, original } = agentCReportRegenPdfBtn.dataset;
+    if (!sessionId || sessionId !== currentSessionId || !snapshot) return;
     agentCReportRegenPdfBtn.disabled = true;
     try {
-      const res = await fetch(`/api/sessions/${sessionId}/agent-c/regenerate-pdf`, { method: "POST" });
+      const res = await sessionFetch(`/api/sessions/${sessionId}/agent-c/regenerate-pdf?snapshot_id=${encodeURIComponent(snapshot)}`, { method: "POST" });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || res.statusText);
-      if (data.pdf_rel) {
-        agentCReportPdfLink.href = workspaceFileUrl(sessionId, data.pdf_rel);
-        agentCReportPdfLink.classList.remove("hidden");
-      }
+      if (request !== reportViewRequest) return;
+      if (data.pdf_rel) showReportPdf(sessionId, data.pdf_rel, original);
       const prev = agentCReportSummary.textContent;
       agentCReportSummary.textContent = prev
         ? `${prev} · ${t("report.regenPdfOk")}`
         : t("report.regenPdfOk");
     } catch (err) {
+      if (request !== reportViewRequest) return;
       alert(`${t("report.loadFailed")}: ${err.message || err}`);
     } finally {
-      agentCReportRegenPdfBtn.disabled = false;
+      if (request === reportViewRequest) agentCReportRegenPdfBtn.disabled = false;
     }
   });
 }
@@ -7473,13 +7869,25 @@ if (agentCReportClose) agentCReportClose.addEventListener("click", closeAgentCRe
 if (agentCReportCloseBtn) agentCReportCloseBtn.addEventListener("click", closeAgentCReportViewer);
 if (agentCReportBackdrop) agentCReportBackdrop.addEventListener("click", closeAgentCReportViewer);
 
-shareBtn.addEventListener("click", async () => {
-  if (!currentSessionId || isSharedView) return;
-  await enableShare(currentSessionId);
-  await navigator.clipboard.writeText(buildShareUrl(currentSessionId));
-  shareStatus.textContent = t("toolbar.shareCopied");
-  await fetchSessions();
-  renderSessionList();
+shareBtn.addEventListener("click", () => {
+  const session = sessions.find(s => s.id === currentSessionId);
+  if (!session || isSharedView) return;
+  if (!activeView?.ready || session.storage_slug !== activeView.slug) return;
+  shareTarget = { id: session.id, storage_slug: activeView.slug };
+  shareForm.reset();
+  shareLink.value = "";
+  shareForm.querySelectorAll("button").forEach(button => { button.disabled = false; });
+  shareList.replaceChildren();
+  shareDialog.showModal();
+  shareRecipient.focus();
+  void updateShares();
+});
+
+shareDialog.addEventListener("close", () => { shareTarget = null; });
+shareForm.addEventListener("submit", event => {
+  event.preventDefault();
+  const recipient = shareRecipient.value.trim();
+  if (recipient) void updateShares(recipient, true);
 });
 
 exitShareViewBtn.addEventListener("click", () => {
@@ -7497,7 +7905,7 @@ if (editorAddTitle) {
     addEditorText(editableFileStem(imageEditorState.sourceTitle), {
       role: "title",
       fontStyle: "bold",
-      titlePosition: editorTitlePosition?.value || "top-center",
+      titlePosition: "top-center",
     });
   });
 }
@@ -7590,12 +7998,6 @@ if (editorFontSizeInput) {
   });
   editorFontSizeInput.addEventListener("blur", commitKonvaOverlayIfDirty);
 }
-if (editorTitlePosition) {
-  editorTitlePosition.addEventListener("change", () => {
-    applyTitlePosition(editorTitlePosition.value);
-    commitKonvaState();
-  });
-}
 if (editorSave) editorSave.addEventListener("click", saveImageEdit);
 if (editorCancel) editorCancel.addEventListener("click", closeImageEditor);
 if (editorClose) editorClose.addEventListener("click", closeImageEditor);
@@ -7683,16 +8085,10 @@ if (llmSettingsCancel) llmSettingsCancel.addEventListener("click", closeLlmSetti
 if (llmSettingsBackdrop) llmSettingsBackdrop.addEventListener("click", closeLlmSettingsModal);
 if (llmSettingsSave) llmSettingsSave.addEventListener("click", saveLlmSettingsFromModal);
 if (llmSettingsProbe) llmSettingsProbe.addEventListener("click", probeLlmSettings);
-if (llmApiKeyToggle && llmApiKeyInput) {
-  llmApiKeyToggle.addEventListener("click", () => {
-    const show = llmApiKeyInput.type === "password";
-    llmApiKeyInput.type = show ? "text" : "password";
-    llmApiKeyToggle.textContent = show ? t("llmSettings.hideKey") : t("llmSettings.showKey");
-  });
-}
 if (llmSettingsReset) {
   llmSettingsReset.addEventListener("click", () => {
-    clearClientLlmConfig();
+    if (!saveClientLlmConfig(null)) return;
+    syncModelSelectFromSettings(serverLlmDefaults.model || "");
     if (llmProviderSelect) llmProviderSelect.value = "server";
     applyProviderPreset("server", { forceFields: true });
     if (llmApiKeyInput) llmApiKeyInput.value = "";
@@ -7774,6 +8170,7 @@ document.addEventListener("keydown", (event) => {
   ) {
     imageEditorState.selectedNode.destroy();
     setSelectedEditorNode(null);
+    commitKonvaState();
     return;
   }
   if (event.key === "Escape" && imageLightbox && !imageLightbox.classList.contains("hidden")) {
@@ -7782,10 +8179,10 @@ document.addEventListener("keydown", (event) => {
 });
 
 function onLanguageChanged() {
+  if (isSharedView) return;
   renderSessionList();
   if (appRuntime) renderRuntimeInfo(appRuntime);
   else renderRuntimeMessage(runtimeMessageKey || "runtime.detecting");
-  initTools();
   if (mcpInventory) renderMcpInventory();
   updateWorkflowStatus(currentWorkflowStatus);
   if (currentSessionId && !isSharedView) {
@@ -7798,22 +8195,20 @@ function onLanguageChanged() {
 (async () => {
   window.MassI18n.init();
   window.MassI18n.onLangChange(onLanguageChanged);
-  // 先加载会话，不等待工具列表（/api/tools 可能较慢）
   forceStopStreamingUI();
   const params = getUrlParams();
-  const sharedSessionId = params.get("session");
+  const link = new URLSearchParams(location.hash.slice(1));
 
-  const sideTasks = Promise.allSettled([
+  const shared = link.has("share") || params.get("view") === "shared";
+  const sideTasks = shared ? null : Promise.allSettled([
     initModels(),
-    initTools(),
     initRuntime(),
   ]);
 
   try {
-    if (sharedSessionId && params.get("view") === "shared") {
-      await enterSharedView(sharedSessionId);
+    if (shared) {
+      await enterSharedView(link);
     } else {
-      if (sharedSessionId) currentSessionId = sharedSessionId;
       await bootSessionsAndLoad();
     }
   } catch (err) {

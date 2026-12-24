@@ -11,6 +11,8 @@ import os
 import re
 import shutil
 import sys
+from datetime import datetime, timezone
+from uuid import uuid4
 from functools import lru_cache
 from pathlib import Path
 from subprocess import run as _run_metnormalizer_load_probe, run as _run_resource_probe, TimeoutExpired
@@ -25,6 +27,7 @@ class Capability:
     executable: str | None
     status: str  # available / unavailable / unknown
     reasons: tuple[str, ...] = ()
+    execution_routes: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {"tool": self.tool, "backend": self.backend,
@@ -39,14 +42,8 @@ def _binary(name: str, tool: str, backend: str) -> Capability:
 
 
 def _r_package(tool: str, package: str) -> Capability:
-    binary = shutil.which("Rscript")
-    if not binary:
-        current = Path(sys.executable).resolve().parent / "Rscript"
-        if current.is_file() and os.access(current, os.X_OK):
-            binary = str(current)
-    explicit = os.environ.get("R_B_SCRIPT", "")
-    if explicit and Path(explicit).is_file() and os.access(explicit, os.X_OK):
-        binary = explicit
+    from src.platform_utils import resolve_rscript
+    binary = resolve_rscript()
     roots = [Path(__file__).resolve().parents[1] / "rlib_B"]
     for key in ("MOA_R_LIBS", "MOA_RLIB_B", "R_LIBS_USER"):
         roots.extend(Path(p).expanduser() for p in os.environ.get(key, "").split(os.pathsep) if p)
@@ -127,18 +124,19 @@ def inspect_resources(tool: str, *, parameters: dict[str, Any] | None = None) ->
     if isinstance(nested, dict):
         parameters = {**nested, **parameters}
     if name in {"pathway_enrichment_topology", "pathway_enrichment_network"}:
+        backend = "Python/networkx reaction graph (Reactome SBML or tea KEGG KGML)"
         missing = _missing_python_modules(("networkx", "pandas"))
         if missing:
-            return Capability(name, "Python/SBML reaction graph", None, "unavailable",
+            return Capability(name, backend, None, "unavailable",
                               ("Missing Python dependencies: " + ", ".join(missing),))
         for key in ("archive_path", "manifest_path"):
             if parameters.get(key) and not Path(parameters[key]).is_file():
-                return Capability(name, "Python/SBML reaction graph", None, "unavailable",
+                return Capability(name, backend, None, "unavailable",
                                   (f"Explicit {key} does not exist: {parameters[key]}",))
         required = ("species", "pathway_id", "archive_path", "manifest_path")
         missing = [key for key in required if not parameters.get(key)]
         if missing:
-            return Capability(name, "Python/SBML reaction graph", None, "unknown",
+            return Capability(name, backend, None, "unknown",
                               ("Explicit scientific/resource parameters required before execution: " +
                                ", ".join(missing) + "; no species or pathway inferred",))
         from src.tools.pathway_enrichment._reaction_graph import validate_resource_identity
@@ -146,60 +144,17 @@ def inspect_resources(tool: str, *, parameters: dict[str, Any] | None = None) ->
         try:
             identity = validate_resource_identity(**{key: parameters[key] for key in required})
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            return Capability(name, "Python/SBML reaction graph", None, "unavailable", (str(exc),))
-        return Capability(name, "Python/SBML reaction graph", None, "unknown",
+            return Capability(name, backend, None, "unavailable", (str(exc),))
+        return Capability(name, backend, None, "unknown",
                           (f"Fixed resource identity verified: {identity['resource_id']} "
                            f"release={identity['release']}; selected model and analysis not executed",))
-    model_dependencies = {
-        "Spec2Vec": ("pandas", "gensim", "spec2vec", "matchms"),
-        "MS2DeepScore": ("pandas", "ms2deepscore", "torch", "matchms"),
-        "MS-BERT": ("pandas", "transformers", "torch"),
-        "BLINK": ("pandas", "blink", "sklearn"),
-    }
-    if name in model_dependencies:
-        missing = _missing_python_modules(model_dependencies[name])
-        if missing:
-            return Capability(name, "Python/model", None, "unavailable",
-                              ("Missing Python dependencies: " + ", ".join(missing),))
-        from src.tools.identification import _library_matching as producer
-
-        root = Path(producer._repo_root())
-        if name == "Spec2Vec":
-            candidates = [parameters.get("spec2vec_model_path"),
-                          root / "models/spec2vec/spec2vec_AllPositive_ratio05_filtered_201101_iter_15.model",
-                          root / "models/spec2vec/spec2vec_UniqueInchikeys_ratio05_filtered_iter_50.model"]
-        elif name == "MS2DeepScore":
-            candidates = [parameters.get("ms2deepscore_model_path"),
-                          root / "models/ms2deepscore/ms2deepscore_model.pt"]
-        elif name == "MS-BERT":
-            candidates = [parameters.get("msbert_model_dir"), root / "models/msbert"]
-            observed = []
-            for path in candidates:
-                if path and os.path.isdir(path):
-                    complete, reason = producer._msbert_checkpoint_complete(str(path))
-                    if complete:
-                        return Capability(name, "Python/model", None, "unknown",
-                                          (f"Local checkpoint observed: {path}; loading and inference not tested",))
-                    observed.append(f"{path}: {reason}")
-            return Capability(name, "Python/model", None, "unavailable",
-                              ("Missing complete local MS-BERT checkpoint: " + "; ".join(observed or
-                               [str(path) for path in candidates if path]),))
-        else:
-            mode = parameters.get("ion_mode", "positive")
-            mode = mode if mode in {"positive", "negative"} else "positive"
-            polarity = "pos" if mode == "positive" else "neg"
-            model = producer._resolve_blink_model(parameters.get(f"blink_{polarity}_model"),
-                       f"MOA_BLINK_{polarity.upper()}_MODEL", f"{mode}_random_forest.pickle")
-            candidates = ([model] if model else [root / directory / f"{mode}_random_forest.pickle"
-                                                 for directory in producer._BLINK_MODEL_CANDIDATES])
-        model = next((path for path in candidates if path and os.path.isfile(path)), None)
-        if model is None:
-            return Capability(name, "Python/model", None, "unavailable",
-                              ("Missing model weights; searched: " + ", ".join(
-                                  str(path) for path in candidates if path) +
-                               (f" (ion_mode={mode})" if name == "BLINK" else ""),))
-        return Capability(name, "Python/model", None, "unknown",
-                          (f"Model file observed: {model}; loading and inference not tested",))
+    if name in {
+        "Cosine", "Jaccard", "Spectral entropy", "Spec2Vec", "MS2DeepScore", "MS-BERT", "BLINK",
+        "library_match_cosine", "library_match_jaccard", "library_match_spectral_entropy",
+        "library_match_spec2vec", "library_match_ms2deepscore", "library_match_msbert", "library_match_blink",
+    }:
+        return Capability(name, "retired", None, "unavailable",
+                          ("Library matching implementation retired (已迁出)",))
     if name == "SIRIUS":
         from src.tools.identification._de_novo import _find_sirius
 
@@ -320,22 +275,167 @@ def inspect_resources(tool: str, *, parameters: dict[str, Any] | None = None) ->
     return None
 
 
-def inspect_tool(tool: str, *, mzmine_user: str | None = None,
+_OPENMS_BINARIES = ("PeakPickerHiRes", "FileConverter", "FeatureFinderMetabo",
+                    "MapAlignerPoseClustering", "FeatureLinkerUnlabeledQT", "TextExporter")
+_R_PACKAGE_LOAD_TIMEOUT_SECONDS = 10
+_XCMS_LOAD_TIMEOUT_SECONDS = 30
+_R_LIBRARY_PATHS_BEGIN = "__MOA_R_LIBRARY_PATHS_BEGIN__"
+_R_LIBRARY_PATHS_END = "__MOA_R_LIBRARY_PATHS_END__"
+
+
+def _probe(command: list[str], *, timeout: float = 5.0):
+    """Run a bounded, read-only version/help or resource-inspection command."""
+    try:
+        return _run_resource_probe(
+            command, capture_output=True, text=True, timeout=timeout,
+        ), None
+    except (OSError, TimeoutExpired) as exc:
+        return None, f"probe could not complete: {type(exc).__name__}"
+
+
+def _docker_image_capability(tool: str, image: str, *, backend: str) -> Capability:
+    docker = shutil.which("docker")
+    if not docker:
+        return Capability(tool, backend, None, "unavailable", ("docker executable not found on PATH",))
+    info, error = _probe([docker, "info", "--format", "{{.ServerVersion}}"])
+    if error or info is None or info.returncode != 0:
+        detail = error or (info.stderr or "docker daemon did not respond").strip()
+        return Capability(tool, backend, docker, "unknown", (f"Docker daemon not verified: {detail[:240]}",))
+    inspected, error = _probe([docker, "image", "inspect", image])
+    if error:
+        return Capability(tool, backend, docker, "unknown", (f"Docker image probe inconclusive: {error}",))
+    if inspected is None or inspected.returncode != 0:
+        return Capability(tool, backend, docker, "unavailable",
+                          (f"Docker daemon available; image not present: {image}; no pull attempted",))
+    return Capability(tool, backend, docker, "available",
+                      (f"Docker daemon and image observed: {image}; input-specific compatibility not tested",))
+
+
+def _msconvert_capability(tool: str, execution_mode: str | None = None) -> Capability:
+    from src.platform_utils import resolve_msconvert
+
+    local = resolve_msconvert() if execution_mode != "docker" else None
+    routes: list[dict[str, Any]] = []
+    if local:
+        result, error = _probe([local, "--help"], timeout=8.0)
+        if not error and result is not None and result.returncode == 0:
+            routes.append({"mode": "local", "status": "available", "executable": os.path.realpath(local),
+                           "reasons": ["help probe succeeded; RAW reader compatibility not tested"]})
+        else:
+            reason = error or ((result.stderr or result.stdout or "help probe returned nonzero").strip()[:240]
+                               if result is not None else "help probe did not return")
+            local_unknown = f"binary found but executable probe is inconclusive: {reason}"
+            routes.append({"mode": "local", "status": "unknown", "executable": os.path.realpath(local),
+                           "reasons": [local_unknown]})
+    else:
+        routes.append({"mode": "local", "status": "unavailable", "executable": None,
+                       "reasons": ["msconvert executable not observed"]})
+
+    docker = (_docker_image_capability(
+        tool, "chambm/pwiz-skyline-i-agree-to-the-vendor-licenses:latest",
+        backend="Docker msconvert",
+    ) if execution_mode != "local" else Capability(tool, "Docker msconvert", None, "unavailable",
+        ("Route not selected for this call",)))
+    routes.append({"mode": "docker", "status": docker.status, "executable": docker.executable,
+                   "image": "chambm/pwiz-skyline-i-agree-to-the-vendor-licenses:latest",
+                   "reasons": list(docker.reasons)})
+    import hashlib
+    import json
+    for route in routes:
+        route["route_fingerprint"] = hashlib.sha256(json.dumps(
+            {key: route.get(key) for key in ("mode", "executable", "image")},
+            sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    # The converter runs the local binary whenever present. A Docker image
+    # cannot prove that the local binary passed its launch check.
+    status = routes[0]["status"] if local or execution_mode == "local" else docker.status
+    return Capability(tool, "msconvert execution routes", None, status,
+                      tuple(reason for route in routes for reason in route["reasons"]),
+                      execution_routes=tuple(routes))
+
+
+def _openms_capability(tool: str, parameters: dict | None = None) -> Capability:
+    from src.tools.ms_preprocessing.openms import _resolve_openms_binary
+    directory = (parameters or {}).get("openms_path", "")
+    binaries = {}
+    statuses = []
+    reasons = []
+    for binary in _OPENMS_BINARIES:
+        executable = _resolve_openms_binary(binary, directory)
+        executable = shutil.which(executable) if not os.path.isabs(executable) else executable
+        if not executable or not os.path.isfile(executable):
+            statuses.append("unavailable")
+            reasons.append(f"{binary} executable not observed in the configured execution path")
+            continue
+        binaries[binary] = os.path.abspath(executable)
+        result, error = _probe([executable, "--help"], timeout=8)
+        statuses.append("available" if result is not None and result.returncode == 0 else "unknown")
+        if error:
+            reasons.append(f"{binary}: {error}")
+    status = "unavailable" if "unavailable" in statuses else "unknown" if "unknown" in statuses else "available"
+    return Capability(tool, "OpenMS native", next(iter(binaries.values()), None), status,
+        tuple(reasons) + ("Startup observation only; no input conversion performed",),
+        execution_routes=({"mode": "native", "status": status, "binaries": binaries},))
+
+
+def _probe_r_package(tool: str, package: str) -> Capability:
+    from src.tools.shared.runtime_helpers import _find_rscript, _r_libpaths_prefix, _resolve_r_libs
+    try:
+        binary = _find_rscript()
+    except FileNotFoundError as exc:
+        return Capability(tool, f"R/{package}", None, "unavailable", (str(exc),))
+    import json
+    expression = (
+        _r_libpaths_prefix()
+        + '\ncat("' + _R_LIBRARY_PATHS_BEGIN + '\\n", paste(.libPaths(), collapse="\\n"), '
+        + '"\\n' + _R_LIBRARY_PATHS_END + '\\n", sep="")'
+        + '\nif (!requireNamespace(' + json.dumps(package) + ',quietly=TRUE)) quit(status=42)'
+    )
+    timeout = _XCMS_LOAD_TIMEOUT_SECONDS if package.casefold() == "xcms" else _R_PACKAGE_LOAD_TIMEOUT_SECONDS
+    result, error = _probe([binary, "-e", expression], timeout=timeout)
+    status = ("unknown" if error or result is None else "available" if result.returncode == 0
+              else "unavailable" if result.returncode == 42 else "unknown")
+    reasons = ((error or "R package load result not available",) if result is None else
+               (f"{package} namespace load exit={result.returncode}; no analysis executed",))
+    library_paths = _resolve_r_libs()
+    if result is not None and result.stdout and _R_LIBRARY_PATHS_BEGIN in result.stdout:
+        observed_paths = result.stdout.split(_R_LIBRARY_PATHS_BEGIN, 1)[1].split(
+            _R_LIBRARY_PATHS_END, 1)[0]
+        library_paths = [path.strip() for path in observed_paths.splitlines() if path.strip()]
+    return Capability(tool, f"R/{package}", binary, status, reasons,
+        execution_routes=({"mode": "r", "executable": binary, "status": status,
+                           "library_paths": library_paths},))
+
+
+def inspect_tool(tool: str, *, mzmine_user: str | None = None, detailed: bool = False,
                  parameters: dict[str, Any] | None = None) -> Capability:
     name = _canonical_tool(tool, parameters)
-    resource = inspect_resources(tool, parameters=parameters)
+    # Extra dependency checks are opt-in for Web diagnostics. Keep planning lightweight.
+    resource_tool = {"identification_sirius": "SIRIUS", "identification_cfmid": "CFM-ID"}.get(name, tool) if detailed else tool
+    resource = inspect_resources(resource_tool, parameters=parameters)
     parameters = dict(parameters or {})
     nested = parameters.pop("parameters", None)
     if isinstance(nested, dict):
         parameters = {**nested, **parameters}
     if resource is not None:
         return resource
+    if detailed:
+        if name.startswith("R/"):
+            return _probe_r_package(name, name[2:])
+        if name in {"ms_preprocessing_xcms", "XCMS", "data_preprocessing_xcms"}:
+            return _probe_r_package(name, "xcms")
+        if name in {"ms_preprocessing_openms", "OpenMS-FeatureFinder"}:
+            return _openms_capability(name, parameters)
+        if name in {"msconvert", "ProteoWizard"}:
+            return _msconvert_capability(name, parameters.get("execution_mode"))
     if name == "ThermoRawFileParser":
         from src.platform_utils import resolve_thermo_rawfile_parser
+
         path = resolve_thermo_rawfile_parser()
+        failure = ("MOA_THERMO_RAW_FILE_PARSER_PATH 指定的启动程序不存在或不可直接执行"
+                   if os.environ.get("MOA_THERMO_RAW_FILE_PARSER_PATH", "").strip()
+                   else "ThermoRawFileParser launcher not found or not executable")
         return Capability(name, "ThermoRawFileParser launcher", path,
-                          "available" if path else "unavailable",
-                          () if path else ("ThermoRawFileParser launcher not found",))
+                          "available" if path else "unavailable", () if path else (failure,))
     if name in {"msconvert", "ProteoWizard"}:
         from src.platform_utils import resolve_msconvert
         path = resolve_msconvert()
@@ -356,16 +456,15 @@ def inspect_tool(tool: str, *, mzmine_user: str | None = None,
         launcher = launcher or shutil.which("mzmine") or shutil.which("MZmine")
         if not launcher:
             return Capability(name, "MZmine launcher", None, "unavailable", ("MZmine launcher not found",))
-        user_path = mzmine_user or os.environ.get("MZMINE_USER_FILE")
+        user_path = mzmine_user or parameters.get("mzmine_user") or os.environ.get("MZMINE_USER_FILE")
         if user_path and not os.path.isfile(user_path):
             return Capability(name, "MZmine launcher", launcher, "unavailable", ("configured mzuser file missing",))
         return Capability(name, "MZmine launcher", launcher, "unknown",
                           ("Version probe and headless batch/license acceptance require a bounded probe",))
-    if name.startswith("XCMS") or name in {"XCMS", "data_preprocessing_xcms"}:
+    if name in {"ms_preprocessing_xcms", "XCMS", "data_preprocessing_xcms"}:
         return _r_package(name, "xcms")
-    if name == "OpenMS-FeatureFinder":
-        binaries = ("PeakPickerHiRes", "FileConverter", "FeatureFinderMetabo",
-                    "MapAlignerPoseClustering", "FeatureLinkerUnlabeledQT", "TextExporter")
+    if name in {"ms_preprocessing_openms", "OpenMS-FeatureFinder"}:
+        binaries = _OPENMS_BINARIES
         directory = parameters.get("openms_path") or ""
         missing = [binary for binary in binaries
                    if not ((directory and os.access(Path(directory) / binary, os.X_OK))
@@ -379,7 +478,7 @@ def inspect_tool(tool: str, *, mzmine_user: str | None = None,
     if name == "mixOmics":
         return _r_package(name, "mixOmics")
     if name == "MetNormalizer":
-        from src.tools._shared import _find_rscript, _r_libpaths_prefix
+        from src.tools.shared.runtime_helpers import _find_rscript, _r_libpaths_prefix
         try:
             binary = _find_rscript()
         except (FileNotFoundError, RuntimeError):
@@ -387,13 +486,26 @@ def inspect_tool(tool: str, *, mzmine_user: str | None = None,
                               ("Rscript not resolved; Python fallback not probed",))
         status, reasons = _metnormalizer_loadability(binary, _r_libpaths_prefix())
         return Capability(name, "R/MetNormalizer", binary, status, reasons)
-    if name in {"scikit-learn", "kNN", "PCA", "Cosine", "FBMN"}:
-        modules = ("numpy", "pandas", "scipy") if name in {"Cosine", "FBMN"} else ("numpy", "pandas", "sklearn")
+    if (name in {"scikit-learn", "kNN", "PCA", "FBMN"}
+            or (detailed and name == "statistics_unsupervised_pca")):
+        modules = ("numpy", "pandas", "scipy") if name == "FBMN" else ("numpy", "pandas", "sklearn")
         missing = [module for module in modules if importlib.util.find_spec(module) is None]
         return Capability(name, "Python/MCP", None, "unavailable" if missing else "available",
                           ("Tool-specific runtime/asset contract is checked at execution",))
     return Capability(name, "unknown", None, "unknown", ("No runtime capability probe registered",))
 
 
-def inspect_candidates(candidates: list[str], **kwargs: Any) -> list[dict[str, Any]]:
-    return [inspect_tool(candidate, **kwargs).to_dict() for candidate in candidates]
+def inspect_runtime_candidates(candidates: list[str], **kwargs: Any) -> list[dict[str, Any]]:
+    """Detailed observations for one diagnostic request, separate from plan validation."""
+    snapshot = uuid4().hex
+    rows = []
+    for candidate in candidates:
+        result = inspect_tool(candidate, detailed=True, **kwargs)
+        rows.append({
+            **result.to_dict(),
+            "execution_routes": [dict(route) for route in result.execution_routes],
+            "runtime_snapshot_id": snapshot,
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "check_scope": "launcher/help/dependency observation; input-specific execution not performed",
+        })
+    return rows

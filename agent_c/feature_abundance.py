@@ -22,6 +22,7 @@ import pandas as pd
 from agent_c.plotting import plot_language as pl
 from agent_c.plotting.plot_fonts import configure_matplotlib_cjk
 from agent_c.plotting.plot_theme import semantic_color_map
+from src.table_contracts import normalize_feature_table, read_table, table_sha256
 
 
 def _unique_ids(frame: pd.DataFrame, column: str) -> None:
@@ -52,31 +53,44 @@ def significant_feature_ids(stats: pd.DataFrame, *, threshold: float = .05) -> l
 
 
 def receipt_abundance_inputs(root: Path, source: Path, stats: pd.DataFrame) -> tuple:
-    receipt = json.loads((root / "plan_final.json").read_text())
-    stages = json.loads((root / "adapted_plan.json").read_text())
-    manifest = json.loads((root / "artifact_manifest.json").read_text())
-    matches = [step for step in receipt["steps"] if step["execution"]["status"] == "success"
-               and Path(step["execution"]["effective_parameters"].get("output_dir") or ".").resolve() == source]
+    from agent_c.b_handoff import bind_artifacts, read_document
+
+    root = Path(root).resolve()
+    receipt = read_document(root, "plan_final.json")
+    manifest = read_document(root, "artifact_manifest.json")
+    calls = bind_artifacts(root, receipt, manifest)
+    statistics = source / "differential_feature_table.csv"
+    audit = source / "python_callable_result.json"
+    matches = [call for _, _, call, files in calls if statistics in files and audit in files]
     if len(matches) != 1:
-        raise ValueError("Abundance requires a unique successful statistics receipt")
-    step = matches[0]
-    execution = step["execution"]["effective_parameters"]
-    bindings = [stage.get("module_input_binding") or {} for stage in stages
-                if stage.get("massomics_step_number") == step["step_number"]]
-    if len(bindings) != 1 or bindings[0].get("parameter") != "table":
-        raise ValueError("Statistics receipt does not bind one matrix input")
-    uri = str(bindings[0].get("source") or "")
-    kind = {"linear": "preprocessing_linear", "scaled": "preprocessing_model"}.get(execution.get("view"))
+        raise ValueError("Abundance requires one published statistics table and its producer audit")
+    call = matches[0]
+    execution = call["effective_parameters"]
+    binding = call.get("matrix_input") or {}
+    matrix_path = (root / binding.get("path", "")).resolve()
     namespace = execution.get("feature_namespace")
-    views = [view for view in manifest.get("feature_views", []) if uri.startswith("artifact://")
-             and view.get("logical_name") == uri.removeprefix("artifact://") and kind and view.get("kind") == kind
-             and namespace and view.get("feature_namespace") == namespace]
+    views = [view for view in manifest["feature_views"] if (root / view["path"]).resolve() == matrix_path]
+    if (not any(matrix_path in files for _, _, _, files in calls)
+            or len(views) != 1 or not namespace or views[0].get("feature_namespace") != namespace
+            or not binding.get("kind") or any(views[0].get(k) != binding.get(k) for k in ("kind", "view_id"))
+            or table_sha256(matrix_path) != binding.get("sha256")):
+        raise ValueError("Missing, ambiguous or changed published input matrix")
+    producer = read_document(source, audit.name)
+    evidence = producer.get("meta") or {}
+    if (producer.get("tool") != call["tool_name"]
+            or producer["result"].get("sha256") != table_sha256(statistics)
+            or evidence.get("method") != execution.get("test_method")
+            or evidence.get("feature_namespace") != namespace
+            or evidence.get("contrast_id") != execution.get("contrast_id")
+            or evidence.get("fdr_method") != "fdr_bh"
+            or execution.get("fdr_method") != evidence["fdr_method"]
+            or evidence.get("transform_applied") not in {"none", "none (input is already-processed matrix)"}):
+        raise ValueError("Statistics audit disagrees with the published test or lacks transform evidence")
     samples, labels = execution.get("sample_ids") or [], execution.get("rows") or []
-    if len(views) != 1 or not samples or len(set(samples)) != len(samples) or len(samples) != len(labels):
-        raise ValueError("Statistics receipt does not identify exactly one matrix and sample grouping")
-    matrix_path = Path(views[0]["path"]).resolve()
-    if not matrix_path.is_relative_to(root):
-        raise ValueError("Published matrix escapes the run directory")
+    if (not samples or len(set(samples)) != len(samples) or len(samples) != len(labels)
+            or evidence.get("n_samples") != len(samples)
+            or any(receipt.get("sample_groups", {}).get(s) != label for s, label in zip(samples, labels))):
+        raise ValueError("Statistics receipt disagrees with sample grouping")
     if (not execution.get("test_method") or not execution.get("fdr_method")
             or not execution.get("contrast_id") or any(
                 key not in stats or set(stats[key]) != {execution[key]}
@@ -84,15 +98,92 @@ def receipt_abundance_inputs(root: Path, source: Path, stats: pd.DataFrame) -> t
         raise ValueError("Statistics table disagrees with its execution receipt")
     if "n" not in stats or not stats["n"].eq(len(samples)).all():
         raise ValueError("Statistics table sample count disagrees with the execution receipt")
-    matrix = pd.read_csv(matrix_path, dtype={"feature_id": str})[["feature_id", *samples]]
+    matrix, observed = normalize_feature_table(read_table(matrix_path), require_coordinates=False, sample_names=samples)
+    if observed != samples:
+        raise ValueError("Published matrix sample identities disagree with the receipt")
+    matrix = matrix[["feature_id", *samples]]
     meta = pd.DataFrame({"Sample": samples, "AnalysisGroup": labels, "Role": "sample"})
-    groups = list(dict.fromkeys(labels))
-    method = {"group_order": groups, "abundance_view": {"test_transform": execution["view"]},
+    groups = evidence.get("groups") or [evidence.get("group1"), evidence.get("group2")]
+    if set(groups) != set(labels):
+        raise ValueError("Statistics audit disagrees with observed groups")
+    method = {"group_order": groups, "abundance_view": {"test_transform": "none"},
               "differential_statistics": {"use_fdr": True, "effective_test_method": execution["test_method"],
                                           "bh_family_size": int(np.isfinite(stats.pvalue).sum()),
                                           "comparison_scope": "omnibus" if len(groups) > 2 else "pairwise"}}
     return matrix, meta, method, {"matrix": matrix_path, "execution_receipt": root / "plan_final.json",
-                                 "input_binding": root / "adapted_plan.json", "manifest": root / "artifact_manifest.json"}
+                                 "producer_audit": audit, "manifest": root / "artifact_manifest.json"}
+
+
+def read_abundance_view_audit(output_dir: str | Path) -> dict:
+    """Verify a versioned producer bundle without searching for substitute files."""
+    root = Path(output_dir).resolve()
+    audit_path = root / "method_audit.json"
+    method = json.loads(audit_path.read_text(encoding="utf-8"))
+    view = method.get("abundance_view")
+    if not isinstance(view, dict) or view.get("schema_version") != 1:
+        raise ValueError("Versioned abundance_view evidence is unavailable")
+    if view.get("producer_id") != str(root):
+        raise ValueError("Abundance producer identity mismatch")
+    paths = {}
+    for key in ("matrix", "role_metadata", "full_statistics"):
+        record = view.get(key) or {}
+        path = (root / str(record.get("path") or "")).resolve()
+        path.relative_to(root)
+        if not path.is_file() or table_sha256(path) != record.get("sha256"):
+            raise ValueError(f"Abundance source digest mismatch: {key}")
+        paths[key] = path
+    matrix = pd.read_csv(paths["matrix"], dtype={"feature_id": str})
+    stats = pd.read_csv(paths["full_statistics"], dtype={"feature_id": str})
+    metadata = pd.read_csv(paths["role_metadata"], dtype=str)
+    for frame, column in ((matrix, "feature_id"), (stats, "feature_id"), (metadata, "Sample")):
+        if (column not in frame or frame[column].isna().any()
+                or frame[column].astype(str).str.strip().eq("").any()
+                or frame[column].duplicated().any()):
+            raise ValueError(f"Invalid abundance identity: {column}")
+    family = stats.feature_id.tolist()
+    if set(family) != set(matrix.feature_id) or family != view.get("feature_ids"):
+        raise ValueError("Abundance matrix/statistics/audit feature family mismatch")
+    if not {"Role", "OriginalGroup", "AnalysisGroup"} <= set(metadata):
+        raise ValueError("Abundance role metadata lacks explicit producer roles/groups")
+    if not set(metadata.Role) <= {"sample", "qc", "blank"}:
+        raise ValueError("Invalid abundance sample role")
+    samples = metadata.Sample.tolist()
+    if set(matrix.columns) != {"feature_id", *samples, *[c for c in ("mz", "rt_med") if c in matrix]}:
+        raise ValueError("Abundance matrix sample scope differs from producer role metadata")
+    biological = metadata.loc[metadata.Role == "sample"]
+    if biological.Sample.tolist() != view.get("sample_ids"):
+        raise ValueError("Abundance biological sample identities differ from audit")
+    groups = view.get("group_order") or []
+    if (len(groups) < 2 or len(set(groups)) != len(groups)
+            or set(groups) != set(biological.AnalysisGroup)):
+        raise ValueError("Abundance analysis groups differ from producer audit")
+    mapping = view.get("group_mapping") or {}
+    expected = metadata.OriginalGroup.map(lambda group: str(mapping.get(group, group)))
+    if not expected.equals(metadata.AnalysisGroup):
+        raise ValueError("Abundance analysis group mapping differs from producer audit")
+    evidence = method.get("differential_statistics") or {}
+    if (view.get("test_method") != evidence.get("effective_test_method")
+            or view.get("test_scale") != evidence.get("test_scale", "unknown")
+            or view.get("test_transform") != (evidence.get("test_transform") or (
+                "none" if evidence.get("univariate_backend") == "r_stats"
+                else method.get("transform_method", "unknown")))
+            or view.get("transform_method") != method.get("transform_method")
+            or view.get("matrix_scale") != "untransformed source values"
+            or evidence.get("use_fdr") is not True):
+        raise ValueError("Abundance method/scale/FDR evidence mismatch")
+    if len(groups) > 2 and (evidence.get("effective_test_method") != "one_way_anova"
+                           or evidence.get("comparison_scope") != "omnibus"):
+        raise ValueError("Audited omnibus test is required for multiple groups")
+    for name in ("pvalue", "padj"):
+        values = pd.to_numeric(stats[name], errors="raise").to_numpy(dtype=float)
+        if np.isinf(values).any() or ((np.isfinite(values)) & ((values < 0) | (values > 1))).any():
+            raise ValueError(f"Invalid full-family {name}")
+    valid_p = np.isfinite(stats.pvalue.to_numpy(dtype=float))
+    if (not np.array_equal(valid_p, np.isfinite(stats.padj.to_numpy(dtype=float)))
+            or evidence.get("bh_family_size") != int(valid_p.sum())):
+        raise ValueError("Abundance finite BH family disagrees with method audit")
+    return {"method": method, "view": view, "paths": paths,
+            "matrix": matrix, "metadata": metadata, "statistics": stats}
 
 
 def prepare_abundance_view(statistics_dir, output_dir, feature_ids: list[str] | None, *,
@@ -106,7 +197,7 @@ def prepare_abundance_view(statistics_dir, output_dir, feature_ids: list[str] | 
         raise ValueError("display_transform must be none or log2p1")
     source, out = Path(statistics_dir).resolve(), Path(output_dir).resolve()
     statistics = source / "differential_feature_table.csv"
-    stats = pd.read_csv(statistics, dtype={"feature_id": str})
+    stats = pd.read_csv(statistics, dtype={"feature_id": str, "contrast_id": str, "feature_namespace": str})
     method_path = source / "method_audit.json"
     if method_path.is_file() or results_dir is None:
         method = json.loads(method_path.read_text())
@@ -131,7 +222,6 @@ def prepare_abundance_view(statistics_dir, output_dir, feature_ids: list[str] | 
         matrix = pd.read_csv(matrix_path, dtype={"feature_id": str})
         meta = pd.read_csv(metadata_path, dtype=str)
     if bundle and method_path.is_file():
-        from agent_c.compat.measurement_provenance import read_abundance_view_audit
         verified = read_abundance_view_audit(source)
         paths["matrix"] = verified["paths"]["matrix"]
         paths["metadata"] = verified["paths"]["role_metadata"]
@@ -191,7 +281,7 @@ def prepare_abundance_view(statistics_dir, output_dir, feature_ids: list[str] | 
         threshold = float(evidence.get("padj_threshold", .05))
         feature_ids = significant_feature_ids(stats, threshold=threshold)
         selection = {"selection_file": str(paths["statistics"]), "padj_threshold": threshold,
-                     "statistics_sha256": hashlib.sha256(paths["statistics"].read_bytes()).hexdigest()}
+                     "statistics_sha256": table_sha256(paths["statistics"])}
         if not feature_ids:
             return {"status": "not_applicable", "audit": selection,
                     "reason": "No significant features in the bound upstream statistics table."}
@@ -241,7 +331,7 @@ def prepare_abundance_view(statistics_dir, output_dir, feature_ids: list[str] | 
         "statistics_recomputed": False, "vip_filter_applied": False,
         "value_transform": display_transform,
         "value_label": "log2(input abundance + 1)" if display_transform == "log2p1" else "Input abundance (provided scale)",
-        "sources": {k: {"path": str(v), "sha256": hashlib.sha256(v.read_bytes()).hexdigest()}
+        "sources": {k: {"path": str(v), "sha256": table_sha256(v)}
                     for k, v in paths.items()},
         "identification": "Input feature labels; identification not re-established",
         "role_scope": "Role=sample; QC/blank excluded",

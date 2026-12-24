@@ -7,7 +7,7 @@
 - :func:`kegg_ora` → ``step14.pathway_analysis_kegg_impl``
   （clusterProfiler ``enricher``，化合物→KEGG 通路；R 核心）
 - :func:`hmdb_ora` → ``step14.pathway_analysis_hmdb_impl``（R ``enricher``）
-- :func:`reactome_ora` → ``step14.pathway_analysis_reactome_impl``（官方在线服务，失败回退离线）
+- :func:`reactome_ora` → ``step14.pathway_analysis_reactome_impl``（官方在线服务或明确选择的离线 ORA）
 - :func:`biocyc_ora` → ``step14.pathway_analysis_biocyc_impl``（R ``enricher``）
 
 统计背景：

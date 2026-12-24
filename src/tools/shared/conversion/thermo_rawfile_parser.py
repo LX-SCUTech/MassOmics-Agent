@@ -1,16 +1,7 @@
-# 数据转换
-# 涉及到的工具：“Wizard", "ThermoRawFileParser", "msconvert", "OpenMS FileConverter",
+"""ThermoRawFileParser 批量转换。"""
 
-import os  # 操作系统接口：用于创建目录、路径拼接等
+import os
 
-# ===== M15/M16: msconvert / OpenMS FileConverter / ProteoWizard 迁移至软件脚本，
-# 此处 re-export 占位保持旧导入路径可用（单一事实来源，FR-S.4）=====
-from src.tools.OpenMS import convert_raw_to_mzml_OpenMS_FileConverter_impl
-from src.tools.ProteoWizard import (
-    convert_raw_to_mzml_msconvert_impl,
-    data_transformation_proteowizard_batch_impl,
-    data_transformation_proteowizard_impl,
-)
 from src.tools.shared.conversion.proteowizard import (
     RawConversionError,
     _discover_raw_files,
@@ -55,6 +46,8 @@ def convert_raw_to_mzml_ThermoRawFileParser_impl(
 
     binary = resolve_thermo_rawfile_parser()
     if not binary:
+        if os.environ.get("MOA_THERMO_RAW_FILE_PARSER_PATH", "").strip():
+            raise FileNotFoundError("MOA_THERMO_RAW_FILE_PARSER_PATH 指定的启动程序不存在或不可直接执行")
         raise FileNotFoundError(
             "ThermoRawFileParser 不可用；请安装它或设置 MOA_THERMO_RAW_FILE_PARSER_PATH"
         )
@@ -67,6 +60,7 @@ def convert_raw_to_mzml_ThermoRawFileParser_impl(
 
     success_count = 0
     failures: list[tuple[str, str]] = []
+    converted_files = []
 
     for raw in raw_files:
         filename = raw.name
@@ -84,13 +78,14 @@ def convert_raw_to_mzml_ThermoRawFileParser_impl(
             cmd.append("--noPeakPicking")
 
         try:
-            spectra = _run_conversion_and_validate(cmd, output_path)
+            details = _run_conversion_and_validate(cmd, output_path, return_details=True)
         except RuntimeError as exc:
             print(f"     ❌ Failed: {exc}")
             failures.append((filename, str(exc)))
             continue
 
-        print(f"     ✅ Success ({spectra} spectra)")
+        print(f"     ✅ Success ({details['spectrum_count']} spectra)")
+        converted_files.append({"path": str(output_path), **details})
         success_count += 1
 
     print(f"Conversion complete:     Success: {success_count}/{len(raw_files)}")
@@ -100,60 +95,4 @@ def convert_raw_to_mzml_ThermoRawFileParser_impl(
         raise RawConversionError(
             "ThermoRawFileParser", [f"{name}: {reason}" for name, reason in failures]
         )
-
-
-
-if __name__ == "__main__":
-    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
-    raw_base = os.environ.get("MOA_RAW_INPUT_DIR", os.path.join(project_root, "inputspace", "raw"))
-    mzml_base = os.environ.get(
-        "MOA_CONVERSION_OUTPUT_DIR", os.path.join(project_root, "outputspace", "data_conversion")
-    )
-
-    # ThermoRawFileParser: 批量转换 .raw -> .mzML（Thermo 专用）
-    convert_raw_to_mzml_ThermoRawFileParser_impl(
-        input_dir=f"{raw_base}",
-        output_dir=f"{mzml_base}/mzml_thermo"
-    )
-
-    # msconvert: 批量转换 .raw -> .mzML（通用，通过 Docker 运行）
-    convert_raw_to_mzml_msconvert_impl(
-        input_dir=f"{raw_base}",
-        output_dir=f"{mzml_base}/mzml_msconvert"
-    )
-
-    # OpenMS FileConverter: 批量格式互转（需先安装 openms: conda install -c conda-forge openms）
-    convert_raw_to_mzml_OpenMS_FileConverter_impl(
-        input_dir=f"{mzml_base}/mzml_msconvert",
-        output_dir=f"{mzml_base}/mzml_openms",
-        input_format=".mzML",
-        output_format="mzXML",
-    )
-
-    # ProteoWizard 完整转换管道（峰拾取 + 过滤 + 压缩）
-    data_transformation_proteowizard_impl(
-        input_dir=f"{raw_base}",
-        output_dir=f"{mzml_base}/mzml_proteowizard",
-        input_format=".raw",
-        output_format="mzML",
-        peak_picking=True,
-        peak_picking_algorithm="vendor",
-        peak_picking_ms_level="1-",
-        ms_level="1-",
-        precision_64=True,
-    )
-
-    # ProteoWizard 批量转换多个目录
-    data_transformation_proteowizard_batch_impl(
-        input_dirs=[f"{raw_base}"],
-        output_base_dir=f"{mzml_base}/batch_converted",
-        input_format=".raw",
-        output_format="mzML",
-        peak_picking=True,
-    )
-
-    # 默认执行：msconvert 批量转换 .raw -> .mzML
-    convert_raw_to_mzml_msconvert_impl(
-        input_dir=f"{raw_base}",
-        output_dir=f"{mzml_base}/mzml_msconvert"
-    )
+    return {"converted_files": converted_files}

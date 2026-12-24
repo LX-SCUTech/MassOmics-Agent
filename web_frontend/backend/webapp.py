@@ -1,17 +1,14 @@
-import base64
-import binascii
 import hashlib
 import logging
 import os
 import json
 import re
 import sys
-import threading
 import asyncio
-import uuid
 import shutil
 import tempfile
 from functools import wraps
+from urllib.parse import unquote, urlencode
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Literal, Optional
@@ -21,21 +18,21 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from web_frontend.backend.agent_intent import (
-    classify_frontend_intent,
-    looks_like_agent_request,
-    looks_like_c_visual_request,
-)
 from web_frontend.backend.agent_jobs import (
+    JobAlreadyActive, is_current_job, job_is_cancelling, session_request, session_write_access,
     JobEvent, cancel_job, clear_job, has_active_job, is_cancelled, register_job, run_bound_executor,
 )
 from web_frontend.backend.anti_hallucination import chat_guard_messages
-from web_frontend.backend.plot_versioning import prefer_effective_among_rels
+from web_frontend.backend.plot_versioning import distinct_chat_files
+from web_frontend.backend.gallery import UnavailableImages, annotate_gallery, require_current_images
 from web_frontend.backend.session_storage import (
+    REQUESTED_PLOT_LOCK, RequestedPlotBusy, RequestedPlotLockError,
+    requested_plot_lock, requested_plot_running,
     default_session_title,
     existing_storage_slug,
+    current_workspace_dirs, bind_workspace, MissingInputs,
+    readonly_workspace,
     derive_title_from_message,
-    derive_title_from_upload,
     is_placeholder_session_title,
     session_upload_dir as storage_upload_dir,
     session_work_dir,
@@ -46,21 +43,18 @@ from web_frontend.backend.session_storage import (
     ImportConflictError,
 )
 
-from dotenv import find_dotenv, load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from web_frontend.backend.session_repository import SessionRepository
+from web_frontend.backend.session_repository import SessionRepository, message_planning_input
 from web_frontend.backend.request_models import (
     ShareSessionRequest,
-    ChatMessage,
     ChatRequest,
     CreateSessionRequest,
     ImportServerPathRequest,
     RenameSessionRequest,
     ChatStreamRequest,
     LlmProbeRequest,
-    UpdateMessageRequest,
     ImageEditSaveRequest,
     PlotlyEditSaveRequest,
     SemanticPlotSaveRequest,
@@ -69,38 +63,98 @@ from web_frontend.backend.request_models import (
     PaperFigureRequest,
     RequestedPlotRequest,
     MetadataSaveRequest,
-    AgentCParsePlanRequest,
     AgentCInventoryRequest,
     AgentCRunRequest,
     AgentCSessionRunRequest,
 )
 
 from web_frontend.backend.web_llm import WebLLMClient as LLM_Client
-from web_frontend.backend.literature_paths import resolve_literature_dirs
-from mcp.client.stdio import stdio_client
-from mcp.client.session import ClientSession
-from agent_c.compat.platform_utils import check_agent_runtime, get_runtime_summary, mcp_stdio_parameters, normalize_display_path
-from src.runtime_paths import resolve_runtime_paths
+from src.llm_security import ModelRequestError, format_llm_api_error
+from web_frontend.backend.llm_security import redact_secrets
+from src.platform_utils import check_agent_runtime, get_runtime_summary, normalize_display_path
+from src.runtime_paths import load_project_environment, resolve_runtime_paths
 
 
-load_dotenv(find_dotenv(), override=False)
+load_project_environment(_PROJECT_ROOT)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 WEB_ROOT = Path(__file__).resolve().parents[1]
 STATIC_DIR = WEB_ROOT / "static"
-RUNTIME_PATHS = resolve_runtime_paths(PROJECT_ROOT)
-DB_PATH = RUNTIME_PATHS.database
-DB_LOCK = threading.Lock()
-INPUTSPACE_ROOT = RUNTIME_PATHS.inputspace
-OUTPUTSPACE_ROOT = RUNTIME_PATHS.outputspace
-WORKSPACE_DIR = RUNTIME_PATHS.workspace
-DATABASE_FILE_DIR = PROJECT_ROOT / "database_file"
-REFERENCE_MGF_PATH = DATABASE_FILE_DIR / "spectraverse-1.0.1.mgf"
-METHOD_COMPARE_DIR = WORKSPACE_DIR / "library_matching_method_compare"
-BASE_DIR = PROJECT_ROOT
-LITERATURE_PERSIST_DIR, LITERATURE_SOURCE_DIR = resolve_literature_dirs(PROJECT_ROOT)
 
-app = FastAPI(title="MassAgent Web UI")
+
+def _current_workspace(session):
+    try:
+        _, output = current_workspace_dirs(PROJECT_ROOT, session["storage_slug"])
+    except (ValueError, OSError):
+        return None
+    return output
+
+
+def _request_workspace(request, session_id, *, writing):
+    session = db_get_session(session_id)
+    if not session:
+        raise HTTPException(404, "session not found")
+    expected = request.headers.get("X-MOA-Run")
+    expected = unquote(expected) if expected else request.query_params.get("run")
+    if (writing or expected is not None) and expected != session["storage_slug"]:
+        raise HTTPException(409, "会话运行目录已变化或未指定，请刷新后重试")
+    slug = resolve_storage_slug(session_id)
+    try:
+        shared_directory = _session_repository().has_other_session_for_directory(session_id, slug)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if shared_directory:
+        raise HTTPException(409, "多个会话关联同一目录，无法安全读取")
+    paths = resolve_runtime_paths(PROJECT_ROOT)
+    if any((root / slug).is_symlink() for root in (paths.inputspace, paths.outputspace)):
+        raise HTTPException(409, "会话目录指向其他位置，无法安全读取")
+    root = _current_workspace(session)
+    if writing and not root:
+        raise HTTPException(409, "历史分析只供查看，请新建分析")
+    return root
+
+
+async def _protect_session(request: Request):
+    session_id = request.path_params.get("session_id")
+    if not session_id:
+        yield
+        return
+    endpoint = request.scope["endpoint"]
+    exclusive = endpoint in (clear_session, delete_session, delete_workspace_file)
+    async with session_request(session_id, exclusive=exclusive):
+        # Clear, delete and share already compare the supplied run in their transaction.
+        writing = request.method not in {"GET", "HEAD"} and endpoint not in (clear_session, delete_session, share_session)
+        root = _request_workspace(request, session_id, writing=writing)
+        token = readonly_workspace.set(root is None)
+        try:
+            if root is None:
+                yield
+            else:
+                with bind_workspace(root):
+                    if writing or exclusive:
+                        with session_write_access(root, session_id=session_id, command=exclusive):
+                            yield
+                    else:
+                        yield
+        finally:
+            readonly_workspace.reset(token)
+
+
+async def _protect_chat(req: ChatStreamRequest, request: Request):
+    async with session_request(req.session_id):
+        root = _request_workspace(request, req.session_id, writing=True)
+        with bind_workspace(root), session_write_access(root, session_id=req.session_id):
+            yield
+
+
+app = FastAPI(title="MOA Web UI", dependencies=[Depends(_protect_session)])
+
+
+@app.exception_handler(JobAlreadyActive)
+async def _session_busy(request: Request, exc: JobAlreadyActive):
+    return JSONResponse({"detail": "会话正在使用或清理中，请稍后重试"}, status_code=409)
+
+
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 from web_frontend.backend.accounts import install as install_accounts
@@ -108,39 +162,6 @@ from web_frontend.backend.accounts import install as install_accounts
 install_accounts(app)
 
 _logger = logging.getLogger(__name__)
-
-
-@app.on_event("startup")
-def _warmup_literature_rag_on_startup() -> None:
-    """后台预热文献向量索引，避免首条 Agent 消息冷启动超时。"""
-
-    # Account middleware initializes the correct database after login.
-    if RUNTIME_PATHS.legacy_database:
-        _logger.warning("Using legacy Web database; configure MOA_WEB_DB_PATH after explicit migration")
-    if os.environ.get("MOA_WEB_RAG_WARMUP", "1").strip() == "0":
-        return
-
-    def _run() -> None:
-        try:
-            from web_frontend.backend.literature_rag import warmup_literature_rag
-
-            persist, source = LITERATURE_PERSIST_DIR, LITERATURE_SOURCE_DIR
-            has_index = (Path(persist) / "docstore.json").is_file()
-            has_source = Path(source).is_dir()
-            if not has_index and not has_source:
-                _logger.info("文献库与 RAG 索引均不存在，跳过预热")
-                return
-            hit = warmup_literature_rag(persist_dir=persist, source_dir=source)
-            _logger.info(
-                "文献 RAG 预热完成 mode=%s chars=%s error=%s",
-                hit.get("mode"),
-                len(hit.get("text") or ""),
-                hit.get("error"),
-            )
-        except Exception as exc:
-            _logger.warning("文献 RAG 预热失败: %s", exc)
-
-    threading.Thread(target=_run, name="literature-rag-warmup", daemon=True).start()
 
 
 try:
@@ -157,17 +178,13 @@ except Exception as exc:
     _logger.warning("语义图表导出自检失败: %s", exc)
 
 
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
 def _session_repository() -> SessionRepository:
-    from web_frontend.backend.accounts import open_conversation_db
-    return SessionRepository(Path(open_conversation_db()), PROJECT_ROOT)
-
-
-def init_db() -> None:
-    return _session_repository().init_db()
+    from web_frontend.backend.accounts import open_conversation_db, other_account_uses_directory
+    try:
+        return SessionRepository(Path(open_conversation_db()), PROJECT_ROOT,
+                                 other_owner=other_account_uses_directory)
+    except LookupError as exc:
+        raise HTTPException(503, "当前账号的会话库暂时不可用，请重新登录或核对原库") from exc
 
 
 def db_list_sessions() -> list[dict]:
@@ -176,10 +193,6 @@ def db_list_sessions() -> list[dict]:
 
 def db_get_session(session_id: str) -> Optional[dict]:
     return _session_repository().db_get_session(session_id)
-
-
-def db_set_storage_slug(session_id: str, storage_slug: str) -> None:
-    return _session_repository().db_set_storage_slug(session_id, storage_slug)
 
 
 def db_set_workflow(
@@ -200,24 +213,8 @@ def db_rename_session(session_id: str, title: str) -> None:
     return _session_repository().db_rename_session(session_id, title)
 
 
-def db_delete_session(session_id: str) -> None:
-    return _session_repository().db_delete_session(session_id)
-
-
-def db_clear_session_messages(session_id: str) -> None:
-    return _session_repository().db_clear_session_messages(session_id)
-
-
-def db_set_session_shared(session_id: str, shared: bool) -> None:
-    return _session_repository().db_set_session_shared(session_id, shared)
-
-
 def db_get_messages(session_id: str) -> list[dict]:
     return _session_repository().db_get_messages(session_id)
-
-
-def db_get_shared_messages(session_id: str) -> Optional[dict]:
-    return _session_repository().db_get_shared_messages(session_id)
 
 
 def db_append_message(session_id: str, role: str, content: str) -> str:
@@ -232,10 +229,6 @@ def maybe_update_title_from_first_user_message(session_id: str, new_title: str) 
     if not is_placeholder_session_title(current_title):
         return
     db_rename_session(session_id, new_title)
-
-
-def db_update_message(message_id: int, content: str) -> None:
-    return _session_repository().db_update_message(message_id, content)
 
 
 def db_get_message(message_id: int) -> Optional[dict]:
@@ -260,22 +253,6 @@ def _session_has_result_figures(session_id: str) -> bool:
     return session_has_result_figures(PROJECT_ROOT, slug)
 
 
-def _sync_workflow_for_existing_outputs(session_id: str, sess: dict) -> tuple[dict, bool]:
-    """若 outputspace 已有结果图，将陈旧 workflow 同步为 COMPLETED。"""
-    from web_frontend.backend.workflow import maybe_advance_workflow_for_outputs
-
-    has_figs = _session_has_result_figures(session_id)
-    new_st = maybe_advance_workflow_for_outputs(
-        sess.get("workflow_status"),
-        has_result_figures=has_figs,
-    )
-    if new_st:
-        db_set_workflow(session_id, new_st)
-        sess = dict(sess)
-        sess["workflow_status"] = new_st
-    return sess, has_figs
-
-
 def _resolve_session_chat_action(
     session_id: str,
     user_message: str,
@@ -286,6 +263,7 @@ def _resolve_session_chat_action(
     """LLM 路由 + 规则兜底；返回 (action, clarify_message, meta)。"""
     from web_frontend.backend.chat_router import resolve_chat_action
     from web_frontend.backend.workflow import session_has_locked_plan
+    from web_frontend.backend.web_llm import get_llm_override
 
     llm_client = None
     try:
@@ -293,7 +271,7 @@ def _resolve_session_chat_action(
 
         if llm_router_enabled():
             llm_client = LLM_Client(
-                model=os.getenv("MASSAGENT_ROUTER_MODEL", "").strip() or None
+                model=get_llm_override().get("model") or os.getenv("MASSAGENT_ROUTER_MODEL", "").strip() or None
             )
     except Exception:
         llm_client = None
@@ -311,72 +289,9 @@ def _resolve_session_chat_action(
     return action, clarify, meta
 
 
-def get_env_or_default_spec2vec_model_path() -> str:
-    return os.getenv(
-        "SPEC2VEC_MODEL_PATH",
-        str(BASE_DIR / "softwares" / "spec2vec-0.9.1" / "models" / "spec2vec.model"),
-    )
-
-
-def get_env_or_default_ms2deepscore_model_path() -> str:
-    return os.getenv(
-        "MS2DEEPSCORE_MODEL_PATH",
-        str(BASE_DIR / "softwares" / "ms2deepscore" / "ms2deepscore_model.pt"),
-    )
-
-
-def allowed_methods_default() -> list[dict]:
-    return [
-        {"method": "jaccard", "model_path": ""},
-        {"method": "cosine", "model_path": ""},
-        {"method": "spectral entropy", "model_path": ""},
-        {"method": "blink", "model_path": ""},
-        {"method": "spec2vec", "model_path": get_env_or_default_spec2vec_model_path()},
-        {"method": "ms2deepscore", "model_path": get_env_or_default_ms2deepscore_model_path()},
-    ]
-
-
 def safe_filename(name: str) -> str:
     # 简单防御：去掉路径分隔符，避免目录穿越
     return name.replace("/", "_").replace("\\", "_")
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def _session_metadata_paths(session_id: str) -> dict[str, str]:
@@ -395,82 +310,81 @@ def parse_models_from_env() -> List[str]:
     return values
 
 
-def _agent_c_safe_path(raw: str | None, *, required: bool = True) -> Path | None:
-    """HTTP 接口只允许项目根下的路径，避免任意读盘。"""
-    if not raw or not str(raw).strip():
-        if required:
-            raise HTTPException(status_code=400, detail="path is required")
-        return None
-    path = Path(str(raw).strip()).expanduser()
-    if not path.is_absolute():
-        path = (PROJECT_ROOT / path).resolve()
-    else:
-        path = path.resolve()
-    root = PROJECT_ROOT.resolve()
-    try:
-        path.relative_to(root)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="path must be under the project root") from exc
-    return path
+async def _agent_c_session_results(request: Request, session_id: str):
+    """Apply the same workspace guard to C endpoints without a session path parameter."""
+    from agent_c.delivery_history import active_results_root
+
+    async with session_request(session_id):
+        root = _request_workspace(request, session_id, writing=True)
+        with session_write_access(root, session_id=session_id), bind_workspace(root):
+            try:
+                run = active_results_root(root).resolve()
+            except (OSError, ValueError) as exc:
+                raise HTTPException(409, str(exc)) from exc
+            yield run
 
 
-def _agent_c_plan_source(req: AgentCParsePlanRequest | AgentCRunRequest):
-    if req.plan is not None:
-        return req.plan
-    if req.plan_text:
-        return req.plan_text
-    path = _agent_c_safe_path(req.plan_path, required=True)
-    if path is None or not path.exists():
-        raise HTTPException(status_code=404, detail=f"plan not found: {req.plan_path}")
-    return path
+def _check_agent_c_paths(run: Path, results_dir: str, output_dir: str | None = None):
+    if not results_dir or (PROJECT_ROOT / results_dir).resolve() != run:
+        raise HTTPException(400, "只能使用当前会话回执对应的结果目录")
+    if output_dir and (PROJECT_ROOT / output_dir).resolve() != run / "agent_c_output":
+        raise HTTPException(400, "会话报告只能写入本次分析的报告目录")
 
 
 # 常见 OpenAI 兼容供应商预设（前端弹窗下拉）
-LLM_PROVIDER_PRESETS: list[dict[str, str]] = [
+LLM_PROVIDER_PRESETS: list[dict] = [
     {
         "id": "server",
+        "models": [],
         "label": "使用服务端默认 (.env)",
         "base_url": "",
         "model_hint": "",
     },
     {
         "id": "dashscope",
+        "models": ["qwen-plus", "qwen-turbo", "qwen-max", "qwen3-coder-plus"],
         "label": "阿里云百炼 DashScope",
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "model_hint": "qwen-plus",
     },
     {
         "id": "deepseek",
+        "models": ["deepseek-chat", "deepseek-reasoner"],
         "label": "DeepSeek",
         "base_url": "https://api.deepseek.com/v1",
         "model_hint": "deepseek-chat",
     },
     {
         "id": "openai",
+        "models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"],
         "label": "OpenAI",
         "base_url": "https://api.openai.com/v1",
         "model_hint": "gpt-4o-mini",
     },
     {
         "id": "siliconflow",
+        "models": ["Qwen/Qwen2.5-7B-Instruct", "deepseek-ai/DeepSeek-V3"],
         "label": "硅基流动 SiliconFlow",
         "base_url": "https://api.siliconflow.cn/v1",
         "model_hint": "Qwen/Qwen2.5-7B-Instruct",
     },
     {
         "id": "moonshot",
+        "models": ["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k"],
         "label": "月之暗面 Kimi",
         "base_url": "https://api.moonshot.cn/v1",
         "model_hint": "moonshot-v1-8k",
     },
     {
         "id": "zhipu",
+        "models": ["glm-4-flash", "glm-4-air", "glm-4"],
         "label": "智谱 GLM",
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
         "model_hint": "glm-4-flash",
     },
     {
         "id": "custom",
+        "models": [],
         "label": "自定义 OpenAI 兼容接口",
         "base_url": "",
         "model_hint": "",
@@ -489,71 +403,6 @@ def _apply_request_llm_override(req: ChatStreamRequest | LlmProbeRequest):
     )
 
 
-def categorize_tool(name: str) -> str:
-    """返回稳定分类 ID，前端用 i18n 显示中英文名称。"""
-    if name in {"plot_edit", "image_merge", "merge_edit"}:
-        return "visual"
-    if (
-        name.startswith("convert_")
-        or name.startswith("mzml_")
-        or name.startswith("data_transformation_")
-    ):
-        return "convert"
-    if name.startswith("molecular_networking"):
-        return "networking"
-    if name.startswith("deepmass"):
-        return "deeplearn"
-    if name.startswith("library_match") or name == "spectral_annotation":
-        return "library"
-    if name.startswith(("peak_detection_", "peak_picking_", "feature_detection_")):
-        return "peaks"
-    if any(
-        key in name
-        for key in (
-            "filter_redundant",
-            "redundant_feature",
-            "align_retention",
-            "align_features",
-            "group_peaks",
-            "peak_group",
-            "fill_missing",
-            "identify_isotopes",
-            "isotope_analysis",
-        )
-    ):
-        return "processing"
-    if name.startswith(
-        (
-            "data_preprocessing",
-            "feature_filtering",
-            "statistical_analysis",
-            "extract_differential",
-            "kegg_compound",
-        )
-    ):
-        return "xcms"
-    if "mzmine" in name:
-        return "workflow"
-    return "other"
-
-
-def categorize_tool_legacy(name: str) -> str:
-    """兼容旧版中文分类名。"""
-    legacy = {
-        "convert": "数据转换",
-        "xcms": "XCMS 数据分析",
-        "peaks": "峰检测",
-        "processing": "峰处理与注释",
-        "library": "谱库匹配",
-        "workflow": "流程编排",
-        "other": "其他工具",
-    }
-    return legacy.get(categorize_tool(name), "其他工具")
-
-
-from web_frontend.backend.constants import ALLOWED_TOOL_NAMES
-
-
 def session_upload_dir(session_id: str) -> Path:
     slug = resolve_storage_slug(session_id)
     return storage_upload_dir(PROJECT_ROOT, slug)
@@ -562,6 +411,8 @@ def session_upload_dir(session_id: str) -> Path:
 def list_session_files(session_id: str) -> list[dict]:
     folder = session_upload_dir(session_id)
     items = []
+    if not folder.is_dir():
+        return items
     for item in sorted(folder.iterdir()):
         if item.is_file() and not item.name.startswith("."):
             items.append(
@@ -574,26 +425,28 @@ def list_session_files(session_id: str) -> list[dict]:
     return items
 
 
-def _collect_tree_files(root: Path, max_files: int = 800, *, ignore_hidden: bool = False) -> list[dict]:
+def _collect_tree_files(root: Path, *, ignore_hidden: bool = False) -> list[dict]:
     if not root.is_dir():
         return []
     files: list[dict] = []
     stack = [root]
-    while stack and len(files) < max_files:
+    while stack:
         current = stack.pop()
         try:
             entries = list(os.scandir(current))
-        except OSError:
-            continue
+        except OSError as exc:
+            raise HTTPException(503, "读取文件列表失败，请重试") from exc
         entries.sort(key=lambda entry: entry.name)
         for entry in entries:
+            if current == root and entry.name == REQUESTED_PLOT_LOCK:
+                continue
             try:
                 is_dir = entry.is_dir(follow_symlinks=False)
                 is_file = entry.is_file(follow_symlinks=False)
-            except OSError:
-                continue
+            except OSError as exc:
+                raise HTTPException(503, "无法确认文件类型，请重试") from exc
             if is_dir:
-                if current == root / "custom_figures" and entry.name.startswith(".draft-"):
+                if current in {root / "custom_figures", root / "edited_plots", root / "merged_figures"} and entry.name.startswith(".draft-"):
                     continue
                 if ignore_hidden and entry.name.startswith("."):
                     continue
@@ -607,8 +460,8 @@ def _collect_tree_files(root: Path, max_files: int = 800, *, ignore_hidden: bool
             try:
                 rel = path.relative_to(root).as_posix()
                 stat = entry.stat(follow_symlinks=False)
-            except (OSError, ValueError):
-                continue
+            except (OSError, ValueError) as exc:
+                raise HTTPException(503, "文件列表发生变化，请重试") from exc
             files.append(
                 {
                     "name": rel,
@@ -619,8 +472,7 @@ def _collect_tree_files(root: Path, max_files: int = 800, *, ignore_hidden: bool
                     ).isoformat(timespec="seconds"),
                 }
             )
-            if len(files) >= max_files:
-                break
+
     files.sort(key=lambda item: item["name"])
     return files
 
@@ -628,6 +480,7 @@ def _collect_tree_files(root: Path, max_files: int = 800, *, ignore_hidden: bool
 def _mark_publication_copies(root: Path, files: list[dict]) -> list[dict]:
     """Keep export files downloadable while linking image copies to their source."""
     root = root.resolve()
+    import filecmp
     by_name = {item["name"]: item for item in files}
     for item in files:
         name = Path(item["name"])
@@ -651,19 +504,34 @@ def _mark_publication_copies(root: Path, files: list[dict]) -> list[dict]:
                 original = source.relative_to(root).as_posix()
                 copy = by_name.get(target.relative_to(root).as_posix())
                 if copy and original in by_name and source != target and source.suffix.lower() in {".png", ".svg", ".jpg", ".jpeg", ".webp"}:
-                    copy["gallery_source"] = original
+                    if (target.is_relative_to(root / name.parent) and not source.is_relative_to(root / name.parent)
+                            and source.suffix == target.suffix and filecmp.cmp(source, target, shallow=False)):
+                        copy["gallery_source"] = original
         except (OSError, ValueError, AttributeError, TypeError):
             # An incomplete old export must not prevent opening the workspace.
             continue
     return files
 
 
-def _serialize_session_inputs(handler):
+def _serialize_session_inputs(handler=None, *, upload=False, listing=False):
+    if handler is None:
+        return lambda fn: _serialize_session_inputs(fn, upload=upload, listing=listing)
+
     @wraps(handler)
     def serialized(session_id: str, *args, **kwargs):
         if not db_get_session(session_id):
             raise HTTPException(status_code=404, detail="session not found")
-        with session_input_lock(session_upload_dir(session_id)):
+        if readonly_workspace.get():
+            return handler(session_id, *args, **kwargs)
+        folder = session_upload_dir(session_id)
+        if not folder.is_dir():
+            if listing:
+                return handler(session_id, *args, **kwargs)
+            if not upload:
+                raise HTTPException(409, "本会话的输入目录暂不可用，请先恢复或补传数据")
+            _metadata_write_allowed(session_id)
+            folder.mkdir(parents=True, exist_ok=True)
+        with session_input_lock(folder):
             return handler(session_id, *args, **kwargs)
     return serialized
 
@@ -677,7 +545,7 @@ def _input_file_kind(name: str) -> str:
     } else "auxiliary"
 
 
-@_serialize_session_inputs
+@_serialize_session_inputs(listing=True)
 def get_session_workspace_files(session_id: str) -> dict:
     slug = resolve_storage_slug(session_id)
     upload_root = storage_upload_dir(PROJECT_ROOT, slug)
@@ -685,6 +553,9 @@ def get_session_workspace_files(session_id: str) -> dict:
     inputs = _collect_tree_files(upload_root, ignore_hidden=True)
     for item in inputs:
         item["kind"] = _input_file_kind(item["name"])
+    outputs = annotate_gallery(output_root, _mark_publication_copies(output_root, _collect_tree_files(output_root)))
+    for item in outputs:
+        item["deletable"] = item.get("image_status") == "current" and _deletable_image(Path(item["name"]))
     return {
         "input_counts": {
             "data": sum(item["kind"] == "data" for item in inputs),
@@ -694,7 +565,7 @@ def get_session_workspace_files(session_id: str) -> dict:
         "inputs_dir": normalize_display_path(upload_root),
         "outputs_dir": normalize_display_path(output_root),
         "inputs": inputs,
-        "outputs": _mark_publication_copies(output_root, _collect_tree_files(output_root)),
+        "outputs": outputs,
     }
 
 
@@ -724,9 +595,8 @@ def runtime_summary():
 def app_info():
     runtime = check_agent_runtime()
     return {
-        "name": "MassAgent Web UI",
-        "share_hint": "分享给他人时，请用 uvicorn --host 0.0.0.0 启动，并将链接中的 127.0.0.1 换成本机局域网 IP。",
-        "reference": "https://github.com/hcji/DeepMASS2_GUI",
+        "name": "MOA Web UI",
+        "share_hint": "请在当前会话使用分享功能生成只读链接。",
         "runtime": runtime,
         "agent_c": "/api/agent-c/contract",
         "abc_contract": "/api/abc/contract",
@@ -751,96 +621,57 @@ def abc_contract_info():
     return doc
 
 
-@app.get("/api/agent-c/repro-recipes")
-def agent_c_repro_recipes():
-    from web_frontend.backend.agent_c import list_repro_recipes
-
-    return {"recipes": list_repro_recipes()}
-
-
-@app.get("/api/agent-c/repro-recipes/{recipe_id}")
-def agent_c_repro_recipe_detail(recipe_id: str):
-    from web_frontend.backend.agent_c import load_repro_recipe, recipe_to_canonical_plan
-
-    recipe = load_repro_recipe(recipe_id)
-    return {
-        "recipe": recipe,
-        "canonical_plan": recipe_to_canonical_plan(recipe),
-    }
-
-
-@app.post("/api/agent-c/repro-checklist")
-def agent_c_repro_checklist(req: AgentCInventoryRequest, recipe_id: str):
-    from web_frontend.backend.agent_c import checklist_inventory, inventory_results, load_repro_recipe
-
-    results_dir = _agent_c_safe_path(req.results_dir, required=True)
-    metadata = _agent_c_safe_path(req.metadata_csv, required=False)
-    recipe = load_repro_recipe(recipe_id)
-    inv = inventory_results(results_dir, metadata_csv=metadata)
-    return checklist_inventory(recipe, inv)
-
-
 @app.get("/api/agent-c/contract")
 def agent_c_contract():
-    from web_frontend.backend.agent_c import contract_document
+    from agent_c import contract_document
 
     return contract_document()
 
 
-@app.post("/api/agent-c/parse-plan")
-def agent_c_parse_plan(req: AgentCParsePlanRequest):
-    from web_frontend.backend.agent_c import parse_plan
-
-    source = _agent_c_plan_source(req)
-    return parse_plan(source)
-
-
 @app.post("/api/agent-c/inventory")
-def agent_c_inventory(req: AgentCInventoryRequest):
-    from web_frontend.backend.agent_c import inventory_results
+def agent_c_inventory(req: AgentCInventoryRequest, results_dir: Path = Depends(_agent_c_session_results)):
+    from agent_c import inventory_results
 
-    results_dir = _agent_c_safe_path(req.results_dir, required=True)
-    metadata = _agent_c_safe_path(req.metadata_csv, required=False)
-    return inventory_results(results_dir, metadata_csv=metadata)
-
-
-def _session_report_goal(session_id: str) -> str:
-    from agent_c.report_language import original_task_text
-
-    return original_task_text(db_get_messages(session_id))
+    _check_agent_c_paths(results_dir, req.results_dir)
+    return inventory_results(results_dir)
 
 
-def _session_plot_goal(session_id: str) -> str:
-    from web_frontend.backend.literature_plot_knowledge import session_goal_text
+async def _run_registered_c(session_id, run, **options):
+    event = await register_job(session_id)
+    async def stopping():
+        return event.is_set()
 
-    return session_goal_text(db_get_session(session_id), db_get_messages(session_id))
+    try:
+        cancelled, result = await run_bound_executor(
+            lambda: run(**options, cancelled=event.is_set), session_id=session_id,
+            cancel_event=event, should_stop=stopping,
+        )
+        if cancelled:
+            raise HTTPException(409, "已请求停止本次报告，后台清理完成后可继续操作")
+        return result
+    finally:
+        await _finish_stream_job(session_id, event)
 
 
 @app.post("/api/agent-c/run")
-def agent_c_run(req: AgentCRunRequest):
-    from web_frontend.backend.agent_c import run_agent_c
+async def agent_c_run(session_id: str, req: AgentCRunRequest, results_dir: Path = Depends(_agent_c_session_results)):
+    from agent_c import run_agent_c
+    from web_frontend.backend.web_llm import llm_override_context
 
-    results_dir = _agent_c_safe_path(req.results_dir, required=True)
-    plan = None
-    if not req.repro_recipe_id:
-        final = results_dir / "plan_final.json"
-        plan = final if final.is_file() else _agent_c_plan_source(req)
-    output_dir = _agent_c_safe_path(req.output_dir, required=False)
-    metadata = _agent_c_safe_path(req.metadata_csv, required=False)
+    _check_agent_c_paths(results_dir, req.results_dir, req.output_dir)
     try:
-        return run_agent_c(
-            plan=plan,
-            results_dir=results_dir,
-            output_dir=output_dir,
-            metadata_csv=metadata,
-            figure_mode=req.figure_mode or "plan",
-            language=req.language,
-            original_goal=req.original_goal,
-            user_description=req.user_description,
-            use_llm=bool(req.use_llm),
-            repro_recipe_id=req.repro_recipe_id,
-            project_root=PROJECT_ROOT,
-        )
+        with llm_override_context(model=req.model, api_key=req.llm_api_key,
+                                  base_url=req.llm_base_url):
+            return await _run_registered_c(session_id, run_agent_c,
+                results_dir=results_dir,
+                external_table_dirs=[storage_upload_dir(PROJECT_ROOT, resolve_storage_slug(session_id))],
+                language=req.language,
+                original_goal=req.original_goal,
+                user_description=req.user_description,
+                goal_text=req.goal_text,
+                report_only=req.report_only,
+                use_literature=req.use_literature,
+            )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -848,9 +679,9 @@ def agent_c_run(req: AgentCRunRequest):
 
 
 @app.get("/api/sessions/{session_id}/agent-c/report")
-def agent_c_report_view(session_id: str):
+def agent_c_report_view(session_id: str, history: bool = False, version: str = "", snapshot_id: str = ""):
     """一键查看 Agent C 报告：Markdown/HTML + 解读摘要 + 图表列表。"""
-    from web_frontend.backend.agent_c.report_view import load_report_bundle
+    from agent_c.report_view import load_report_bundle
     from web_frontend.backend.session_storage import session_work_dir
 
     sess = db_get_session(session_id)
@@ -859,117 +690,105 @@ def agent_c_report_view(session_id: str):
     slug = resolve_storage_slug(session_id)
     output_root = session_work_dir(PROJECT_ROOT, slug)
     try:
-        return load_report_bundle(session_id=session_id, results_dir=output_root)
+        data = load_report_bundle(session_id=session_id, results_dir=output_root, history=history,
+                                  version=version, snapshot_id=snapshot_id)
+        if readonly_workspace.get():
+            data["can_regenerate"] = False
+        return data
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/sessions/{session_id}/agent-c/report-options")
+def agent_c_report_options(session_id: str, snapshot_id: str = "", include_versions: bool = False):
+    from agent_c.report_view import historical_report_dir
+    from agent_c.delivery_history import active_results_root, current_delivery, list_deliveries
+    from agent_c.report_edits import edit_options
+
+    if not db_get_session(session_id):
+        raise HTTPException(status_code=404, detail="session not found")
+    root = session_work_dir(PROJECT_ROOT, resolve_storage_slug(session_id)).resolve()
+    result = {"has_history": historical_report_dir(root) is not None, "edits": []}
+    if include_versions:
+        try:
+            result["versions"] = list_deliveries(active_results_root(root) / "agent_c_output")
+        except (OSError, ValueError) as exc:
+            result["versions_error"] = str(exc)
+    if snapshot_id and not readonly_workspace.get():
+        try:
+            out = current_delivery(active_results_root(root) / "agent_c_output")
+            if out:
+                rejected = []
+                result["edits"] = edit_options(root, out, snapshot_id, rejected=rejected)
+                if rejected:
+                    result["unavailable_edits"] = rejected
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return result
 
 
 @app.post("/api/sessions/{session_id}/agent-c/regenerate-pdf")
-def agent_c_regenerate_pdf(session_id: str):
-    """从已有 final_report.md 重新导出 PDF（修复路径/字体后无需重跑 C）。"""
-    from web_frontend.backend.agent_c.pdf_export import markdown_file_to_pdf
-    from web_frontend.backend.agent_c.report_view import find_agent_c_output_dir, _rel_to_session
-    from web_frontend.backend.session_storage import session_work_dir
+def agent_c_regenerate_pdf(session_id: str, snapshot_id: str):
+    """Re-export only the open snapshot from the current session."""
+    from agent_c.delivery_history import active_results_root, regenerate_pdf
 
-    sess = db_get_session(session_id)
-    if not sess:
+    if not db_get_session(session_id):
         raise HTTPException(status_code=404, detail="session not found")
-    slug = resolve_storage_slug(session_id)
-    output_root = session_work_dir(PROJECT_ROOT, slug)
-    out_dir = find_agent_c_output_dir(output_root)
-    if not out_dir:
-        raise HTTPException(status_code=404, detail="未找到 agent_c_output/final_report.md")
-    md_path = out_dir / "final_report.md"
-    if not md_path.is_file():
-        raise HTTPException(status_code=404, detail="final_report.md 不存在")
+    root = session_work_dir(PROJECT_ROOT, resolve_storage_slug(session_id)).resolve()
     try:
-        pdf_path = markdown_file_to_pdf(md_path, results_dir=output_root)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"PDF 生成失败: {exc}") from exc
-    return {
-        "pdf_rel": _rel_to_session(output_root, pdf_path),
-        "markdown_rel": _rel_to_session(output_root, md_path),
-    }
+        pdf = regenerate_pdf(active_results_root(root), snapshot_id)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=f"PDF 生成失败：{exc}") from exc
+    return {"pdf_rel": pdf.relative_to(root).as_posix(),
+            "markdown_rel": (pdf.parent / "final_report.md").relative_to(root).as_posix()}
 
 
 @app.post("/api/sessions/{session_id}/agent-c/run")
-def agent_c_run_session(session_id: str, req: AgentCSessionRunRequest):
-    """用当前会话的 outputspace 当 B 结果，自动找 analysis_plan.*。"""
-    from web_frontend.backend.agent_c import run_agent_c
-    from web_frontend.backend.session_metadata import resolve_metadata_csv
+async def agent_c_run_session(session_id: str, req: AgentCSessionRunRequest):
+    """按 B 的运行回执定位本会话的实际结果。"""
+    from agent_c.runner import run_agent_c
+    from web_frontend.backend.agent_c.session_chat import _active_results_root
+    from web_frontend.backend.web_llm import llm_override_context
 
     sess = db_get_session(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
     slug = resolve_storage_slug(session_id)
     output_root = session_work_dir(PROJECT_ROOT, slug)
-    upload_root = storage_upload_dir(PROJECT_ROOT, slug)
-    from web_frontend.backend.agent_c.session_chat import _active_results_root
+    try:
+        results_dir = _active_results_root(output_root)
+        if req.results_dir:
+            _check_agent_c_paths(results_dir.resolve(), req.results_dir)
+        options = {}
+        if req.edit is not None:
+            from agent_c.delivery_history import current_delivery
+            from agent_c.report_edits import selected_edit
 
-    results_dir = _agent_c_safe_path(req.results_dir, required=False) or _active_results_root(output_root)
-    final_plan = Path(results_dir) / "plan_final.json"
-    if final_plan.is_file():
-        plan = final_plan
-    else:
-        raise HTTPException(status_code=400, detail="缺少新版 B 的 plan_final.json")
-    metadata = None
-    try:
-        metadata = resolve_metadata_csv(upload_root)
-    except Exception:
-        metadata = None
-    out = Path(results_dir) / "agent_c_output"
-    try:
-        return run_agent_c(
-            plan=plan,
-            results_dir=results_dir,
-            output_dir=out,
-            metadata_csv=metadata,
-            figure_mode=req.figure_mode or "plan",
-            language=req.language,
-            use_llm=bool(req.use_llm),
-            goal_text=_session_plot_goal(session_id),
-            original_goal=_session_report_goal(session_id),
-            project_root=PROJECT_ROOT,
-        )
+            if req.results_dir or not req.report_only:
+                raise ValueError("编辑图只能用于本会话当前报告的重写")
+            source = current_delivery(results_dir / "agent_c_output")
+            if not source:
+                raise ValueError("当前没有可更新的报告")
+            options["figure_edit"] = selected_edit(output_root.resolve(), source, req.edit.model_dump())
+        with llm_override_context(model=req.model, api_key=req.llm_api_key,
+                                  base_url=req.llm_base_url):
+            return await _run_registered_c(session_id, run_agent_c,
+                results_dir=results_dir,
+                **options,
+                external_table_dirs=[storage_upload_dir(PROJECT_ROOT, resolve_storage_slug(session_id))],
+                language=req.language,
+                goal_text=req.goal_text,
+                report_only=req.report_only,
+                use_literature=req.use_literature,
+            )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@app.get("/api/tools")
-async def get_tools():
-    """前端 Agent 只暴露 C 侧工具；分析 MCP 不在此列表。"""
-    from web_frontend.backend.tool_registry import LOCAL_TOOL_SPECS, tool_spec_as_mcp_like
-    from web_frontend.backend.tool_registry import ToolSpec, _schema
-
-    c_run = ToolSpec(
-        name="agent_c_run",
-        description=(
-            "按 A 的 analysis_plan 与 B 的结果目录出图并写 final_report.md。"
-            "不调用 XCMS/mixOmics 等分析工具。"
-        ),
-        input_schema=_schema(
-            {
-                "plan": {"type": "string", "description": "方案路径或会话内 analysis_plan.md"},
-                "results_dir": {"type": "string", "description": "B 的结果目录"},
-            },
-            [],
-        ),
-        runtime="local",
-        category="visual",
-    )
-    tools = [tool_spec_as_mcp_like(spec) for spec in LOCAL_TOOL_SPECS.values()]
-    tools.append(tool_spec_as_mcp_like(c_run))
-    grouped: dict[str, list[dict]] = {}
-    for tool in tools:
-        name = getattr(tool, "name", "") or ""
-        desc = (getattr(tool, "description", None) or "").strip().split("\n")[0][:160]
-        grouped.setdefault("visual", []).append({"name": name, "description": desc})
-    return {
-        "categories": [{"category": "visual", "category_id": "visual", "tools": grouped["visual"]}],
-        "total": len(tools),
-        "agent_role": "C",
-        "note": "Web Agent 只做可视化与报告；分析执行请走 Agent B。",
-    }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/mcp/inventory")
@@ -1006,13 +825,12 @@ def get_models():
 @app.post("/api/llm/probe")
 def probe_llm(req: LlmProbeRequest):
     """用当前表单配置试连一次（不落库、不写会话）。"""
-    from web_frontend.backend.llm_security import redact_secrets
     from web_frontend.backend.web_llm import WebLLMClient, reset_llm_override
 
     try:
         token = _apply_request_llm_override(req)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from None
     try:
         client = WebLLMClient(model=req.model)
         reply = client.think_complete(
@@ -1027,9 +845,9 @@ def probe_llm(req: LlmProbeRequest):
     except HTTPException:
         raise
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from None
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=redact_secrets(str(exc))) from exc
+        raise HTTPException(status_code=502, detail=format_llm_api_error(exc)) from None
     finally:
         reset_llm_override(token)
 
@@ -1043,13 +861,15 @@ def chat(req: ChatRequest):
             {"role": m.role, "content": m.content} for m in req.messages
         ]
         answer = client.think(payload, temperature=req.temperature)
-        if answer is None:
+        if not (answer or "").strip():
             raise HTTPException(status_code=500, detail="LLM returned empty response")
         return {"answer": answer}
+    except HTTPException:
+        raise
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from None
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"chat failed: {exc}") from exc
+        raise HTTPException(status_code=500, detail=format_llm_api_error(exc)) from None
 
 
 @app.get("/api/sessions")
@@ -1064,8 +884,23 @@ def create_session(req: CreateSessionRequest):
     return {"session_id": session_id}
 
 
-@app.post("/api/sessions/{session_id}/files")
+@app.post("/api/sessions/{session_id}/references")
 @_serialize_session_inputs
+def upload_reference(session_id: str, file: UploadFile = File(...)):
+    from web_frontend.backend.reference_files import store_reference
+
+    root = Path(_session_metadata_paths(session_id)["outputspace"])
+    try:
+        return {"id": store_reference(root, file)}
+    except (ValueError, OSError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="参考资料保存失败，请选择 Markdown、TXT、PDF 或 PNG/JPG",
+        ) from exc
+
+
+@app.post("/api/sessions/{session_id}/files")
+@_serialize_session_inputs(upload=True)
 def upload_session_files(
     session_id: str,
     files: List[UploadFile] = File(...),
@@ -1095,9 +930,9 @@ def upload_session_files(
 
 
 @app.post("/api/sessions/{session_id}/files/from-path")
-@_serialize_session_inputs
+@_serialize_session_inputs(upload=True)
 def import_session_files_from_path(session_id: str, req: ImportServerPathRequest):
-    """从服务器本地路径硬链接/复制数据，避免经浏览器代理上传大文件。"""
+    """从服务器导入独立副本，避免经浏览器代理上传大文件。"""
     sess = db_get_session(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
@@ -1142,9 +977,13 @@ def _import_session_inputs(
     ]
     if not saved:
         raise HTTPException(status_code=400, detail="没有可导入的文件")
-    if any(item["status"] == "added" for item in saved):
+    added = any(item["status"] == "added" for item in saved)
+    if added:
         _invalidate_metadata_plan(session_id)
-    return _finalize_session_inputs(session_id, folder, saved)
+    result = _finalize_session_inputs(session_id, folder, saved)
+    if added:
+        _offer_restored_plan(session_id, folder)
+    return result
 
 
 def _finalize_session_inputs(session_id: str, folder: Path, saved: list[dict]) -> dict:
@@ -1159,9 +998,9 @@ def _finalize_session_inputs(session_id: str, folder: Path, saved: list[dict]) -
 
         slug = resolve_storage_slug(session_id)
         paths = build_session_paths(session_id, PROJECT_ROOT, storage_slug=slug)
-        _, metadata_info = ensure_metadata_from_inputs(
-            folder, paths=paths, write_back=not (folder / "metadata.csv").is_file(),
-        )
+
+        # 推断只生成预览，正式样本表由用户上传或确认保存。
+        _, metadata_info = ensure_metadata_from_inputs(folder, paths=paths)
         metadata_info = {
             **metadata_info,
             "summary": format_metadata_report_summary(metadata_info),
@@ -1190,7 +1029,7 @@ def session_workspace_files(session_id: str):
     return get_session_workspace_files(session_id)
 
 
-def _resolve_workspace_file(session_id: str, rel: str) -> Path:
+def _resolve_workspace_file(session_id: str, rel: str, source_kind: Literal["input", "output"] | None = None) -> Path:
     rel_path = rel.strip().lstrip("/").replace("\\", "/")
     if not rel_path or ".." in rel_path.split("/"):
         raise HTTPException(status_code=400, detail="invalid file path")
@@ -1199,23 +1038,32 @@ def _resolve_workspace_file(session_id: str, rel: str) -> Path:
         storage_upload_dir(PROJECT_ROOT, slug).resolve(),
         session_work_dir(PROJECT_ROOT, slug).resolve(),
     ]
-    for root in roots:
+    matches = []
+    for kind, root in zip(("input", "output"), roots):
+        if source_kind and kind != source_kind:
+            continue
         candidate = (root / rel_path).resolve()
         try:
             candidate.relative_to(root)
         except ValueError:
             continue
+        if kind == "output" and candidate == root / REQUESTED_PLOT_LOCK:
+            continue
         if candidate.is_file():
-            return candidate
+            matches.append(candidate)
+    if len(matches) > 1:
+        raise HTTPException(409, "输入和输出都有该路径，请指定文件来源")
+    if matches:
+        return matches[0]
     raise HTTPException(status_code=404, detail="file not found")
 
 
 @app.get("/api/sessions/{session_id}/workspace-file")
-def get_workspace_file(session_id: str, rel: str):
+def get_workspace_file(session_id: str, rel: str, source_kind: Literal["input", "output"] | None = None):
     sess = db_get_session(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
-    path = _resolve_workspace_file(session_id, rel)
+    path = _resolve_workspace_file(session_id, rel, source_kind)
     media_types = {
         ".png": "image/png",
         ".jpg": "image/jpeg",
@@ -1224,6 +1072,8 @@ def get_workspace_file(session_id: str, rel: str):
         ".webp": "image/webp",
         ".svg": "image/svg+xml",
         ".json": "application/json",
+        ".pdf": "application/pdf",
+        ".zip": "application/zip",
     }
     media_type = media_types.get(path.suffix.lower())
     return FileResponse(
@@ -1239,12 +1089,17 @@ _OUTPUT_IMAGE_SIDECAR_SUFFIXES = (
     ".vl.json",
     ".echarts.json",
     ".merge.json",
-    ".svg",
 )
 
 
+def _deletable_image(relative: Path) -> bool:
+    return (len(relative.parts) >= 2 and relative.parts[0] in {"edited_plots", "merged_figures", "custom_figures"}
+            and not any(part.startswith(".") for part in relative.parts)
+            and relative.suffix.lower() in EDITABLE_IMAGE_SUFFIXES)
+
+
 @app.delete("/api/sessions/{session_id}/workspace-file")
-def delete_workspace_file(session_id: str, rel: str):
+def delete_workspace_file(session_id: str, rel: str, source_kind: Literal["output"] = "output"):
     """删除 outputspace 中的结果文件（及同名 sidecar）。仅允许 output 目录。"""
     sess = db_get_session(session_id)
     if not sess:
@@ -1259,14 +1114,22 @@ def delete_workspace_file(session_id: str, rel: str):
         target.relative_to(output_root)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="只能删除会话输出目录中的文件") from exc
-    if not target.is_file():
+    if target == output_root / REQUESTED_PLOT_LOCK or not target.is_file():
         raise HTTPException(status_code=404, detail="file not found")
 
+    if has_active_job(session_id) or sess.get("workflow_status") in {"PLANNING", "EXECUTING", "REPORTING", "CANCELLING"}:
+        raise HTTPException(409, "当前任务尚未结束，请稍后管理图件")
+    if not _deletable_image(target.relative_to(output_root)):
+        raise HTTPException(409, "仅能删除本会话的改图、拼图和按需作图副本，正式分析及历史报告保留")
+
+    _check_workspace_image(output_root, target)
     removed = [rel_path]
     target.unlink()
     stem = target.stem
     parent = target.parent
-    for suffix in _OUTPUT_IMAGE_SIDECAR_SUFFIXES:
+    # A same-stem SVG is a separate file. Never discard its shared recipe.
+    paired = any((parent / f"{stem}{ext}").is_file() for ext in EDITABLE_IMAGE_SUFFIXES)
+    for suffix in (_OUTPUT_IMAGE_SIDECAR_SUFFIXES if target.suffix.lower() in EDITABLE_IMAGE_SUFFIXES and not paired else ()):
         side = parent / f"{stem}{suffix}"
         if side.is_file():
             side.unlink()
@@ -1274,21 +1137,23 @@ def delete_workspace_file(session_id: str, rel: str):
     return {"ok": True, "removed": removed}
 
 
-IMAGE_DATA_URL_RE = re.compile(r"^data:image/png;base64,(?P<data>[A-Za-z0-9+/=\s]+)$")
 EDITABLE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
 
 
-def _resolve_edited_image_target(output_root: Path, filename: str, *, merged: bool = False) -> Path:
-    """改图产物写入 edited_plots/；拼图写入 merged_figures/。"""
-    edit_dir = merged_figures_dir(output_root) if merged else edited_plots_dir(output_root)
-    requested_name = safe_filename(filename)
-    if Path(requested_name).suffix.lower() != ".png":
-        requested_name = f"{Path(requested_name).stem}.png"
-    target = edit_dir / requested_name
-    if target.exists():
-        target = edit_dir / f"{target.stem}_{uuid.uuid4().hex[:8]}.png"
-    return target
+def _check_workspace_image(root, path):
+    try:
+        require_current_images(root, [path.relative_to(root).as_posix()])
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
+
+@app.get("/api/sessions/{session_id}/image-edit-record")
+def image_edit_record(session_id: str, rel: str):
+    from web_frontend.backend.image_edits import read_edit
+
+    root = session_work_dir(PROJECT_ROOT, resolve_storage_slug(session_id)).resolve()
+    source = _resolve_workspace_file(session_id, rel, "output")
+    return JSONResponse(read_edit(root, source), headers={"Cache-Control": "private, no-store"})
 
 @app.post("/api/sessions/{session_id}/image-edits")
 def save_image_edit(session_id: str, req: ImageEditSaveRequest):
@@ -1296,7 +1161,7 @@ def save_image_edit(session_id: str, req: ImageEditSaveRequest):
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
 
-    source = _resolve_workspace_file(session_id, req.source_rel)
+    source = _resolve_workspace_file(session_id, req.source_rel, "output")
     if source.suffix.lower() not in EDITABLE_IMAGE_SUFFIXES:
         raise HTTPException(status_code=400, detail="source file is not an editable image")
 
@@ -1307,32 +1172,13 @@ def save_image_edit(session_id: str, req: ImageEditSaveRequest):
     except ValueError:
         raise HTTPException(status_code=400, detail="only output images can be edited")
 
-    match = IMAGE_DATA_URL_RE.match(req.image_data.strip())
-    if not match:
-        raise HTTPException(status_code=400, detail="image_data must be a PNG data URL")
+    _check_workspace_image(output_root, source)
+    from web_frontend.backend.image_edits import publish_edit
 
-    try:
-        png_bytes = base64.b64decode("".join(match.group("data").split()), validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="invalid image data") from exc
-
-    if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-        raise HTTPException(status_code=400, detail="image data is not a PNG")
-    if len(png_bytes) > 50 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="edited image is too large")
-
-    requested_name = safe_filename(req.filename or f"{source.stem}_edited.png")
-    edit_state = req.edit_state if isinstance(req.edit_state, dict) else {}
-    is_merged = edit_state.get("type") == "merged_figure"
-    target = _resolve_edited_image_target(output_root, requested_name, merged=is_merged)
-
-    target.write_bytes(png_bytes)
-    edit_state.setdefault("version", 1)
-    edit_state.setdefault("source_rel", req.source_rel)
-    edit_state.setdefault("image", target.name)
-    json_suffix = ".merge.json" if is_merged else ".editable.json"
-    json_target = target.parent / f"{target.stem}{json_suffix}"
-    json_target.write_text(json.dumps(edit_state, ensure_ascii=False, indent=2), encoding="utf-8")
+    stem = Path(safe_filename(req.filename or f"{source.stem}_edited.png")).stem
+    state = req.edit_state or {}
+    target, json_target = publish_edit(output_root, edited_plots_dir(output_root), source, stem,
+                                       req.image_data, state, "editable")
     stat = target.stat()
     return {
         "file": {
@@ -1354,7 +1200,7 @@ def save_plotly_edit(session_id: str, req: PlotlyEditSaveRequest):
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
 
-    source = _resolve_workspace_file(session_id, req.source_rel)
+    source = _resolve_workspace_file(session_id, req.source_rel, "output")
     if source.suffix.lower() not in EDITABLE_IMAGE_SUFFIXES:
         raise HTTPException(status_code=400, detail="source file is not an editable image")
 
@@ -1365,29 +1211,12 @@ def save_plotly_edit(session_id: str, req: PlotlyEditSaveRequest):
     except ValueError:
         raise HTTPException(status_code=400, detail="only output images can be edited")
 
-    match = IMAGE_DATA_URL_RE.match(req.image_data.strip())
-    if not match:
-        raise HTTPException(status_code=400, detail="image_data must be a PNG data URL")
-
-    try:
-        png_bytes = base64.b64decode("".join(match.group("data").split()), validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="invalid image data") from exc
-
-    if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-        raise HTTPException(status_code=400, detail="image data is not a PNG")
-    if len(png_bytes) > 50 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="edited image is too large")
-
-    if not isinstance(req.figure_json, dict):
-        raise HTTPException(status_code=400, detail="figure_json must be an object")
+    _check_workspace_image(output_root, source)
+    from web_frontend.backend.image_edits import publish_edit
 
     stem = Path(safe_filename(req.filename or f"{source.stem}_edited.png")).stem
-    png_target = _resolve_edited_image_target(output_root, f"{stem}.png")
-    json_target = png_target.parent / f"{png_target.stem}.plotly.json"
-
-    png_target.write_bytes(png_bytes)
-    json_target.write_text(json.dumps(req.figure_json, ensure_ascii=False), encoding="utf-8")
+    png_target, json_target = publish_edit(output_root, edited_plots_dir(output_root), source,
+                                           stem, req.image_data, req.figure_json, "plotly")
     stat = png_target.stat()
     return {
         "file": {
@@ -1404,9 +1233,9 @@ def save_plotly_edit(session_id: str, req: PlotlyEditSaveRequest):
 
 
 @app.get("/api/sessions/{session_id}/semantic-plot")
-def get_semantic_plot(session_id: str, source_rel: str):
+def get_semantic_plot(session_id: str, source_rel: str, include_preview: bool = True):
     """Build an editable Vega-Lite preview from source data without writing files."""
-    from web_frontend.backend.plot_edit_service import PlotEditError, get_semantic_plot_payload
+    from web_frontend.backend.plot_edit_service import PlotEditError, SemanticUnavailable, get_semantic_plot_payload
 
     sess = db_get_session(session_id)
     if not sess:
@@ -1416,7 +1245,10 @@ def get_semantic_plot(session_id: str, source_rel: str):
             project_root=PROJECT_ROOT,
             storage_slug=resolve_storage_slug(session_id),
             source_rel=source_rel,
+            include_preview=include_preview,
         )
+    except SemanticUnavailable as exc:
+        raise HTTPException(400, str(exc), headers={"X-MOA-Edit": "unavailable"}) from exc
     except (PlotEditError, ValueError, FileNotFoundError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1465,7 +1297,6 @@ def preview_semantic_plot(session_id: str, req: SemanticPlotSaveRequest):
 def agent_plot_edit(session_id: str, req: PlotEditAgentRequest):
     """Agent 解析自然语言改图要求，并导出语义一致的 Vega-Lite/SVG/PNG。"""
     from web_frontend.backend.plot_edit_service import PlotEditError, agent_apply_plot_edit
-    from web_frontend.backend.literature_plot_knowledge import session_goal_text
 
     sess = db_get_session(session_id)
     if not sess:
@@ -1475,7 +1306,6 @@ def agent_plot_edit(session_id: str, req: PlotEditAgentRequest):
 
     slug = resolve_storage_slug(session_id)
     model = (req.model or "").strip() or (sess.get("model") or "").strip() or None
-    goal = session_goal_text(sess, db_get_messages(session_id))
     from web_frontend.backend.web_llm import llm_override_context
 
     try:
@@ -1492,9 +1322,10 @@ def agent_plot_edit(session_id: str, req: PlotEditAgentRequest):
                 instruction=req.instruction.strip(),
                 model=model,
                 filename=req.filename,
-                goal_text=goal,
+                score_style=req.score_style,
+                preview_image=req.preview_image, preview_inputs=req.preview_inputs,
             )
-    except PlotEditError as exc:
+    except (PlotEditError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1505,51 +1336,37 @@ def agent_plot_edit(session_id: str, req: PlotEditAgentRequest):
     return result
 
 
-@app.get("/api/sessions/{session_id}/plot-literature-hints")
-def plot_literature_hints(session_id: str, source_rel: str = ""):
-    """返回与当前图型匹配的文献作图建议（MassOmics skills + phase2_output）。"""
-    from web_frontend.backend.literature_plot_knowledge import match_plot_literature, session_goal_text
-
-    sess = db_get_session(session_id)
-    if not sess:
-        raise HTTPException(status_code=404, detail="session not found")
-    if not source_rel.strip():
-        raise HTTPException(status_code=400, detail="source_rel is required")
-
-    goal = session_goal_text(sess, db_get_messages(session_id))
-    payload = match_plot_literature(
-        goal_text=goal,
-        source_rel=source_rel.strip(),
-        project_root=PROJECT_ROOT,
-    )
-    return {
-        "goal_text": goal,
-        "matched": payload.get("matched") or [],
-        "hints": payload.get("hints") or [],
-        "context_preview": (payload.get("text") or "")[:800],
-    }
-
-
 @app.get("/api/sessions/{session_id}/requested-plot/table")
 def requested_plot_table(session_id: str, source_kind: Literal["input", "output"], source_rel: str):
-    from agent_c.requested_plot import read_plot_table
+    from agent_c.requested_plot import read_plot_table, table_schema
 
     if not db_get_session(session_id):
         raise HTTPException(status_code=404, detail="session not found")
     slug = resolve_storage_slug(session_id)
     root = storage_upload_dir(PROJECT_ROOT, slug) if source_kind == "input" else session_work_dir(PROJECT_ROOT, slug)
     try:
-        frame, _ = read_plot_table(root, source_rel)
+        frame, digest = read_plot_table(root, source_rel)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"rows": len(frame), "columns": [
-        {"name": name, "numeric": dtype.kind in "iuf"} for name, dtype in frame.dtypes.items()
+    return {"rows": len(frame), "sha256": digest, "columns": [
+        {"name": name, "numeric": kind != "string"} for name, kind in table_schema(frame).items()
     ]}
+
+
+@app.get("/api/sessions/{session_id}/requested-plot/status")
+def requested_plot_status(session_id: str):
+    output = session_work_dir(PROJECT_ROOT, resolve_storage_slug(session_id))
+    try:
+        running = requested_plot_running(output)
+    except RequestedPlotLockError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return JSONResponse({"running": running}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/sessions/{session_id}/requested-plot")
 def requested_plot(session_id: str, req: RequestedPlotRequest):
-    from agent_c.requested_plot import generate_requested_plot
+    from agent_c.requested_plot import TableChanged, generate_requested_plot
+    from agent_c.plotting.web_llm import _vision_model
     from web_frontend.backend.web_llm import llm_override_context
 
     sess = db_get_session(session_id)
@@ -1562,11 +1379,20 @@ def requested_plot(session_id: str, req: RequestedPlotRequest):
     source = storage_upload_dir(PROJECT_ROOT, slug) if req.source_kind == "input" else output
     model = req.model or sess.get("model")
     try:
-        with llm_override_context(api_key=req.llm_api_key, base_url=req.llm_base_url, model=model):
+        with requested_plot_lock(output), llm_override_context(
+            api_key=req.llm_api_key, base_url=req.llm_base_url, model=model
+        ):
             return generate_requested_plot(
                 table_root=source, source_rel=req.source_rel, source_kind=req.source_kind,
                 output_root=output, instruction=req.instruction.strip(), client=LLM_Client(model=model),
+                expected_sha256=req.source_sha256, vision=LLM_Client(model=_vision_model() or model),
             )
+    except RequestedPlotBusy as exc:
+        raise HTTPException(409, "此运行正在按需作图", headers={"X-MOA-Conflict": "running"}) from exc
+    except RequestedPlotLockError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except TableChanged as exc:
+        raise HTTPException(status_code=409, detail=str(exc), headers={"X-MOA-Conflict": "table"}) from exc
     except ImportError as exc:
         raise HTTPException(status_code=503, detail="请在 Web 服务环境安装项目的 web 依赖") from exc
     except ValueError as exc:
@@ -1575,35 +1401,55 @@ def requested_plot(session_id: str, req: RequestedPlotRequest):
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
+@app.get("/api/sessions/{session_id}/paper-figure/vectors")
+def paper_vectors(session_id: str):
+    from web_frontend.backend.paper_figure_service import verified_vectors
+
+    root = session_work_dir(PROJECT_ROOT, resolve_storage_slug(session_id)).resolve()
+    return JSONResponse(verified_vectors(root, {f["name"] for f in _collect_tree_files(root)}),
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/sessions/{session_id}/paper-figure")
 def paper_figure(session_id: str, req: PaperFigureRequest, save: bool = False, preview_hash: str | None = None):
-    from agent_c.paper_figure import compose_paper_figure
-    from web_frontend.backend.paper_figure_service import save_paper_figure
+    from agent_c.paper_figure import compose_with_sources, normalize_paper_options
+    from web_frontend.backend.paper_figure_service import SourceChanged, save_paper_figure
+    from web_frontend.backend.web_llm import llm_override_context
 
-    if not db_get_session(session_id):
+    sess = db_get_session(session_id)
+    if not sess:
         raise HTTPException(status_code=404, detail="session not found")
     root = session_work_dir(PROJECT_ROOT, resolve_storage_slug(session_id)).resolve()
-    options = req.model_dump(exclude={"sources", "preview_png"}, exclude_none=True)
+    options = normalize_paper_options(req.model_dump(
+        exclude={"sources", "llm_api_key", "llm_base_url", "model"}, exclude_none=True))
     try:
-        svg, coverage = compose_paper_figure(root, req.sources, options)
-        digest = hashlib.sha256(svg).hexdigest()
+        require_current_images(root, req.sources)
+        edits = []
+        svg, coverage, hashes = compose_with_sources(root, req.sources, options, panel_edits=edits)
+        preview = hashlib.sha256(svg)
+        preview.update(json.dumps(hashes, sort_keys=True).encode())
+        digest = preview.hexdigest()
         if save:
-            if preview_hash is not None and preview_hash != digest:
-                raise HTTPException(status_code=409, detail="源图已更新，请重新预览后保存")
-            png = None
-            if req.preview_png is not None:
-                match = IMAGE_DATA_URL_RE.fullmatch(req.preview_png.strip())
-                if not match:
-                    raise ValueError("保存图片必须是 PNG")
-                try:
-                    png = base64.b64decode("".join(match.group("data").split()), validate=True)
-                except (binascii.Error, ValueError) as exc:
-                    raise ValueError("保存图片编码无效") from exc
-            return save_paper_figure(root, req.sources, options, svg, coverage, png=png)
+            if preview_hash != digest:
+                raise SourceChanged("源图已更新，请重新预览后保存")
+            from agent_c.plotting.web_llm import _vision_model
+
+            with llm_override_context(api_key=req.llm_api_key, base_url=req.llm_base_url,
+                                      model=req.model or sess.get("model")):
+                return save_paper_figure(root, req.sources, options, svg, coverage, hashes=hashes, panel_edits=edits,
+                                         vision=LLM_Client(model=_vision_model() or req.model))
+    except UnavailableImages as exc:
+        raise HTTPException(409, {"message": str(exc), "unavailable": list(exc.unavailable)},
+                            headers={"X-MOA-Conflict": "sources"}) from exc
+    except SourceChanged as exc:
+        raise HTTPException(409, str(exc), headers={"X-MOA-Conflict": "preview"}) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return Response(svg, media_type="image/svg+xml", headers={
         "X-Preview-Hash": digest,
+        "X-Panel-Edits": json.dumps(edits, separators=(",", ":")),
         "X-Panel-Text": ",".join("1" if styled else "0" for styled in coverage),
         "Cache-Control": "no-store",
     })
@@ -1621,16 +1467,19 @@ def agent_image_merge_edit(session_id: str, req: ImageMergeEditRequest):
         raise HTTPException(status_code=400, detail="instruction is required")
 
     slug = resolve_storage_slug(session_id)
-    model = (sess.get("model") or "").strip() or None
+    from web_frontend.backend.web_llm import llm_override_context
+
+    model = req.model or sess.get("model")
     try:
-        result = agent_edit_merged_figure(
-            project_root=PROJECT_ROOT,
-            session_id=session_id,
-            storage_slug=slug,
-            message=req.instruction.strip(),
-            target_rel=req.source_rel,
-            model=model,
-        )
+        with llm_override_context(api_key=req.llm_api_key, base_url=req.llm_base_url, model=model):
+            result = agent_edit_merged_figure(
+                project_root=PROJECT_ROOT,
+                session_id=session_id,
+                storage_slug=slug,
+                message=req.instruction.strip(),
+                target_rel=req.source_rel,
+                model=model,
+            )
     except ImageMergeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -1642,22 +1491,57 @@ def agent_image_merge_edit(session_id: str, req: ImageMergeEditRequest):
 
 def _metadata_write_allowed(session_id: str) -> None:
     session = db_get_session(session_id) or {}
-    if has_active_job(session_id) or session.get("workflow_status") in {"PLANNING", "EXECUTING", "REPORTING"}:
+    if has_active_job(session_id) or session.get("workflow_status") in {"PLANNING", "EXECUTING", "REPORTING", "CANCELLING"}:
         raise HTTPException(status_code=409, detail="当前任务正在运行，请等待结束或终止后再修改输入和 metadata")
 
 
 def _invalidate_metadata_plan(session_id: str) -> None:
+    from web_frontend.backend.plan_lock import revoke_plan_confirmation
+
     db_set_workflow(session_id, "WAITING_INPUT", bump_plan=True)
+    revoke_plan_confirmation(session_work_dir(PROJECT_ROOT, resolve_storage_slug(session_id)))
+
+
+def _offer_restored_plan(session_id: str, folder: Path) -> None:
+    """Re-offer the saved plan for explicit review only after an identical re-upload."""
+    from web_frontend.backend.agent_b.massomics_executor import interrupted_attempt, input_snapshot
+    from web_frontend.backend.plan_lock import finish_plan_preview, validate_plan_lock
+    from web_frontend.backend.metadata_editor import analysis_metadata_state
+
+    session = db_get_session(session_id)
+    output = _current_workspace(session)
+    if not output:
+        return
+    try:
+        prior = interrupted_attempt(output)
+        if not prior:
+            return
+        plan, document = validate_plan_lock(output, require_confirmed=False)
+        record = json.loads((output / "analysis_plan.json").read_text(encoding="utf-8"))
+        if (str(plan) != prior["plan_path"] or prior["plan_sha256"] != record["plan_sha256"]
+                or input_snapshot(folder, expected=prior["inputs"]) != prior["inputs"]):
+            return
+        signature = record.get("metadata_signature")
+        analysis_metadata_state(PROJECT_ROOT, folder, output.name, document=document, signature=signature)
+        finish_plan_preview(output, session["plan_version"], signature)
+        db_set_workflow(session_id, "AWAITING_APPROVAL")
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        _logger.info("补传后尚未恢复原分析条件：%s", exc)
 
 
 @app.get("/api/sessions/{session_id}/metadata")
 @_serialize_session_inputs
-def get_session_metadata(session_id: str):
+def get_session_metadata(session_id: str, selection: str | None = None):
+    if readonly_workspace.get():
+        raise HTTPException(409, "历史分析只供查看，请从会话文件查看原分组")
     from web_frontend.backend.metadata_editor import get_metadata_editor_state
-    return get_metadata_editor_state(
-        project_root=PROJECT_ROOT, storage_slug=resolve_storage_slug(session_id),
-        paths=_session_metadata_paths(session_id),
-    )
+    try:
+        return get_metadata_editor_state(
+            project_root=PROJECT_ROOT, storage_slug=resolve_storage_slug(session_id),
+            paths=_session_metadata_paths(session_id), selection=selection,
+        )
+    except (OSError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.post("/api/sessions/{session_id}/metadata/preview")
@@ -1695,18 +1579,20 @@ def preview_uploaded_metadata(session_id: str, file: UploadFile = File(...)):
 @app.put("/api/sessions/{session_id}/metadata")
 @_serialize_session_inputs
 def put_session_metadata(session_id: str, req: MetadataSaveRequest):
-    from web_frontend.backend.metadata_editor import MetadataEditorError, save_metadata_rows
+    from web_frontend.backend.metadata_editor import save_metadata_rows
     _metadata_write_allowed(session_id)
     try:
         result = save_metadata_rows(
             project_root=PROJECT_ROOT, storage_slug=resolve_storage_slug(session_id),
             rows=req.rows, paths=_session_metadata_paths(session_id),
-            align_to_inputs=True, user_locked=True, source=req.source, source_path=req.source_path,
+            source=req.source, source_path=req.source_path,
         )
-    except MetadataEditorError as exc:
+    except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if result["changed"]:
         _invalidate_metadata_plan(session_id)
+    if (db_get_session(session_id) or {}).get("workflow_status") == "WAITING_INPUT":
+        _offer_restored_plan(session_id, session_upload_dir(session_id))
     result["workflow_status"] = (db_get_session(session_id) or {}).get("workflow_status")
     return result
 
@@ -1725,34 +1611,34 @@ def infer_session_metadata(session_id: str):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _analysis_metadata_state(session_id: str, user_message: str) -> dict | None:
-    from web_frontend.backend.metadata_editor import MetadataEditorError, require_confirmed_metadata
-    from web_frontend.backend.session_storage import session_input_lock
-    folder = session_upload_dir(session_id)
+def _analysis_metadata_state(session_id: str, user_message: str | dict | None) -> dict | None:
+    from web_frontend.backend.metadata_editor import analysis_metadata_state
+    from web_frontend.backend.plan_lock import ReviewedPlanError, validate_plan_lock
+
     paths = _session_metadata_paths(session_id)
-    # Pure format conversion and MGF-only library work do not require study groups.
-    text = user_message.split("[已上传附件]", 1)[0]
-    if re.search(r"仅转换|只转换|只转格式|convert(?:sion)? only", text, re.I):
-        return None
-    spectra = [p for base in (folder, folder / "raw") if base.is_dir()
-               for p in base.iterdir() if p.is_file() and p.suffix.lower() in {".raw", ".mzml", ".mzxml"}]
-    if not spectra:
-        return None
-    with session_input_lock(folder):
-        state = require_confirmed_metadata(
-            project_root=PROJECT_ROOT, storage_slug=resolve_storage_slug(session_id), paths=paths,
-        )
-    if re.search(r"差异|等级|比较|对比|组间|PLS|compar|differen", text, re.I):
-        if len(state["validation"]["biological_groups"]) < 2:
-            raise MetadataEditorError("当前只有一个生物样本分组，无法进行组间比较；请核对分组")
-    return state
+    folder = Path(paths["upload"])
+    signature = None
+    if isinstance(user_message, str):
+        if re.search(r"仅转换|只转换|只转格式|convert(?:sion)? only", user_message, re.I):
+            return None
+        document = None
+    else:
+        output = Path(paths["outputspace"])
+        try:
+            _, document = validate_plan_lock(output, require_confirmed=False)
+            signature = json.loads((output / "analysis_plan.json").read_text(encoding="utf-8")).get("metadata_signature")
+        except (ValueError, OSError, AttributeError) as exc:
+            raise ReviewedPlanError(str(exc)) from exc
+    return analysis_metadata_state(PROJECT_ROOT, folder, resolve_storage_slug(session_id),
+                                   document=document, signature=signature, paths=paths)
 
 
 def _check_plan_metadata(session_id: str, state: dict | None) -> None:
-    from web_frontend.backend.agent_backends import agent_b_backend
-    if agent_b_backend() == "massomics":
-        from web_frontend.backend.plan_lock import validate_plan_lock
+    from web_frontend.backend.plan_lock import ReviewedPlanError, validate_plan_lock
+    try:
         validate_plan_lock(_session_metadata_paths(session_id)["outputspace"], require_confirmed=False)
+    except ValueError as exc:
+        raise ReviewedPlanError(str(exc)) from exc
     if state is None:
         return
     path = Path(_session_metadata_paths(session_id)["outputspace"]) / "analysis_plan.json"
@@ -1760,10 +1646,11 @@ def _check_plan_metadata(session_id: str, state: dict | None) -> None:
         plan = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         plan = {}
+    from web_frontend.backend.plan_lock import session_revision
     session = db_get_session(session_id) or {}
     if (not isinstance(plan, dict) or plan.get("metadata_signature") != state["signature"]
-            or plan.get("plan_version") != session.get("plan_version")):
-        from web_frontend.backend.legacy_plan_bridge import ReviewedPlanError
+            or session_revision(plan) != session.get("plan_version")):
+        from web_frontend.backend.plan_lock import ReviewedPlanError
         raise ReviewedPlanError("分组或输入已变化，旧计划不能执行；请重新生成并确认计划")
 
 
@@ -1780,26 +1667,83 @@ def get_session(session_id: str):
     sess = db_get_session(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
-    sess, _ = _sync_workflow_for_existing_outputs(session_id, sess)
+    sess["read_only"] = _current_workspace(sess) is None
+    if job_is_cancelling(session_id):
+        sess["workflow_status"] = "CANCELLING"
     return {"session": sess}
 
 
-@app.get("/api/public/sessions/{session_id}/messages")
-def get_public_session_messages(session_id: str):
-    payload = db_get_shared_messages(session_id)
-    if not payload:
-        raise HTTPException(status_code=404, detail="session not found or not shared")
-    return payload
+@app.get("/api/sessions/{session_id}/activity")
+async def session_activity(session_id: str):
+    sess = db_get_session(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="session not found")
+    status = sess["workflow_status"]
+    if status == "CANCELLING" and not readonly_workspace.get() and not has_active_job(session_id):
+        status = _unlock_status_after_abort(session_id)
+    pending = job_is_cancelling(session_id) or status == "CANCELLING"
+    return JSONResponse({
+        "pending": pending, "active": has_active_job(session_id),
+        "workflow_status": "CANCELLING" if pending else status,
+        "storage_slug": sess["storage_slug"],
+    }, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/shared/{share_id}")
+def shared_conversation(share_id: str, owner: str):
+    from web_frontend.backend.accounts import current_username, db_path_for
+
+    viewer = current_username.get()
+    if not viewer:
+        raise HTTPException(401, "请先登录")
+    try:
+        path = db_path_for(owner)
+    except LookupError:
+        raise HTTPException(404, "分享不存在或无权查看") from None
+    if not path.is_file():
+        raise HTTPException(404, "分享不存在或无权查看")
+    data = SessionRepository(path, PROJECT_ROOT).shared_messages(share_id, viewer)
+    if data is None:
+        raise HTTPException(404, "分享不存在或无权查看")
+    data["owner"] = owner
+    return JSONResponse(data, headers={"Cache-Control": "private, no-store"})
+
+
+def _session_shares(session_id: str, req: ShareSessionRequest | None = None):
+    from web_frontend.backend.accounts import current_username, user_exists
+
+    owner = current_username.get()
+    if not owner:
+        raise HTTPException(401, "请先登录")
+    recipient = req.recipient.strip() if req else None
+    if req and (not recipient or recipient == owner or (req.shared and not user_exists(recipient))):
+        raise HTTPException(400, "请填写其他已注册账号的用户名")
+    try:
+        shares = _session_repository().session_shares(
+            session_id, recipient=recipient, expected_slug=req.storage_slug if req else None,
+            shared=req.shared if req else False,
+        )
+    except KeyError:
+        raise HTTPException(404, "session not found") from None
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    result = {"shares": []}
+    for grant in shares:
+        path = "/#" + urlencode({"share": grant["share_id"], "owner": owner})
+        result["shares"].append({"recipient": grant["recipient"], "share_path": path})
+        if recipient == grant["recipient"]:
+            result["share_path"] = path
+    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/api/sessions/{session_id}/share")
+def list_session_shares(session_id: str):
+    return _session_shares(session_id)
 
 
 @app.post("/api/sessions/{session_id}/share")
 def share_session(session_id: str, req: ShareSessionRequest):
-    try:
-        db_set_session_shared(session_id, req.shared)
-    except KeyError:
-        raise HTTPException(status_code=404, detail="session not found")
-    share_url = f"/?session={session_id}&view=shared"
-    return {"ok": True, "is_shared": req.shared, "share_path": share_url}
+    return _session_shares(session_id, req)
 
 
 @app.get("/api/sessions/{session_id}/messages")
@@ -1807,8 +1751,27 @@ def get_session_messages(session_id: str):
     sess = db_get_session(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
-    sess, _ = _sync_workflow_for_existing_outputs(session_id, sess)
-    return {"session": {"id": sess["id"], "title": sess["title"], "workflow_status": sess.get("workflow_status")}, "messages": db_get_messages(session_id)}
+    from web_frontend.backend.plan_lock import review_for_display
+
+    root = _current_workspace(sess)
+    review = None
+    review_error = None
+    if root and (sess["workflow_status"] == "AWAITING_APPROVAL" or (
+            sess["workflow_status"] in {"COMPLETED", "PARTIAL", "FAILED"} and sess.get("plan_locked_at"))):
+        try:
+            review = review_for_display(root, sess)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            _logger.warning("无法核对会话 %s 的计划预览：%s", session_id, exc)
+            review_error = "无法核对当前计划，请刷新或重新生成计划"
+    from web_frontend.backend.agent_b.massomics_executor import interrupted_attempt, resume_option
+    return JSONResponse({
+        "restoring_inputs": bool(root and sess["workflow_status"] == "WAITING_INPUT" and interrupted_attempt(root)),
+        "session": {**sess, "read_only": root is None},
+        "resume_attempt": resume_option(root, review["identity"]) if review else None,
+        "missing_inputs": bool(root and not session_upload_dir(session_id).is_dir()),
+        "messages": db_get_messages(session_id),
+        "plan_review": review, "review_error": review_error,
+    }, headers={"Cache-Control": "private, no-store"})
 
 
 @app.put("/api/sessions/{session_id}")
@@ -1825,36 +1788,27 @@ def rename_session(session_id: str, req: RenameSessionRequest):
     return {"ok": True, "storage_slug": new_slug}
 
 
-@app.put("/api/sessions/{session_id}/messages/{message_id}")
-def update_session_message(session_id: str, message_id: int, req: UpdateMessageRequest):
-    msg = db_get_message(message_id)
-    if not msg or msg["session_id"] != session_id:
-        raise HTTPException(status_code=404, detail="message not found")
+def _clear_or_delete(session_id: str, storage_slug: str, *, delete: bool):
     try:
-        db_update_message(message_id, req.content.strip())
-        if req.truncate_following:
-            db_truncate_messages_after(session_id, message_id)
+        pending = _session_repository().clear_or_delete(session_id, storage_slug, delete=delete)
     except KeyError:
-        raise HTTPException(status_code=404, detail="message not found")
-    return {"ok": True}
+        raise HTTPException(404, "session not found") from None
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except OSError as exc:
+        _logger.exception("会话目录处理失败")
+        raise HTTPException(500, "目录处理失败，请刷新查看会话状态并核对残留文件") from exc
+    return {"ok": True, "pending_cleanup": pending}
 
 
 @app.delete("/api/sessions/{session_id}")
-def delete_session(session_id: str):
-    try:
-        db_delete_session(session_id)
-    except KeyError:
-        raise HTTPException(status_code=404, detail="session not found")
-    return {"ok": True}
+def delete_session(session_id: str, storage_slug: str):
+    return _clear_or_delete(session_id, storage_slug, delete=True)
 
 
 @app.post("/api/sessions/{session_id}/clear")
-def clear_session(session_id: str):
-    try:
-        db_clear_session_messages(session_id)
-    except KeyError:
-        raise HTTPException(status_code=404, detail="session not found")
-    return {"ok": True}
+def clear_session(session_id: str, storage_slug: str):
+    return _clear_or_delete(session_id, storage_slug, delete=False)
 
 
 def _sse_pack(data: dict) -> str:
@@ -1863,11 +1817,11 @@ def _sse_pack(data: dict) -> str:
 
 
 def _append_chat_images_marker(text: str, files: list[str]) -> str:
-    """助手消息末尾写入隐藏标记；同底图只保留当前生效 intent/edited 版。"""
+    """助手消息末尾写入隐藏标记；保留本条消息中各版本的完整路径。"""
     clean = [str(f).strip() for f in files if str(f).strip()]
     if not clean:
         return text
-    ordered = prefer_effective_among_rels(clean)
+    ordered = distinct_chat_files(clean)
     marker = f"<!--massagent:chat_images:{json.dumps(ordered, ensure_ascii=False)}-->"
     body = (text or "").rstrip()
     if "<!--massagent:chat_images:" in body:
@@ -1889,14 +1843,25 @@ def _chat_file_rel(item: object) -> str:
 
 
 def _visual_chat_files(events: list) -> list[str]:
-    return prefer_effective_among_rels([rel for item in events if (rel := _chat_file_rel(item))])
+    return distinct_chat_files([rel for item in events if (rel := _chat_file_rel(item))])
 
 
-@app.post("/api/chat/stream")
+@app.post("/api/chat/stream", dependencies=[Depends(_protect_chat)])
 async def chat_stream(req: ChatStreamRequest, request: Request):
     sess = db_get_session(req.session_id)
     if not sess:
         raise HTTPException(status_code=404, detail="session not found")
+
+    if sess.get("workflow_status") == "CANCELLING" or job_is_cancelling(req.session_id):
+        raise HTTPException(409, "正在停止，请等待后台清理完成")
+    from web_frontend.backend.plan_lock import ReviewedPlanError, check_review
+
+    def verify_review():
+        current = db_get_session(req.session_id)
+        try:
+            check_review(_current_workspace(current), current, req.plan_review)
+        except ReviewedPlanError as exc:
+            raise HTTPException(409, str(exc), headers={"X-MOA-Review": "refresh"}) from exc
 
     stream_user_message = req.user_message
 
@@ -1909,25 +1874,24 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
                 detail="没有可重新生成的用户提问，请先发送一条消息",
             )
         stream_user_message = last_user["content"]
-        if history and history[-1]["role"] == "assistant":
-            db_truncate_messages_after(req.session_id, last_user["id"])
     elif req.edit_message_id is not None:
         msg = db_get_message(req.edit_message_id)
         if not msg or msg["session_id"] != req.session_id:
             raise HTTPException(status_code=404, detail="message not found")
         if msg["role"] != "user":
             raise HTTPException(status_code=400, detail="only user messages can be edited for resend")
-        db_update_message(req.edit_message_id, req.user_message.strip())
-        db_truncate_messages_after(req.session_id, req.edit_message_id)
-        stream_user_message = req.user_message.strip()
-        title_preview = derive_title_from_message(stream_user_message)
-        if title_preview:
-            maybe_update_title_from_first_user_message(req.session_id, title_preview)
-    else:
-        db_append_message(req.session_id, "user", req.user_message)
-        title_preview = derive_title_from_message(req.user_message)
-        if title_preview:
-            maybe_update_title_from_first_user_message(req.session_id, title_preview)
+        original = message_planning_input(msg["planning_input"], msg["content"])
+        if not original or original["run"] != sess["storage_slug"]:
+            raise HTTPException(409, "原消息没有可核对的分析输入，请另发新消息")
+        goal = original["goal"]
+        req.goal = req.user_message.strip()
+        if not req.goal:
+            raise HTTPException(400, "请输入分析目标")
+        req.data_description = original["data_description"]
+        req.references = original["references"]
+        req.reference_ids = original["reference_ids"]
+        req.score_style = original.get("score_style")
+        stream_user_message = req.goal + msg["content"][len(goal):]
 
     req.user_message = stream_user_message
 
@@ -1936,24 +1900,64 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
         "X-Accel-Buffering": "no",
     }
 
-    from web_frontend.backend.workflow import is_plan_confirmation
+    has_figs = False
+    if req.b_action or req.resume_attempt:
+        from web_frontend.backend.agent_b.massomics_executor import resume_option
 
-    sess, has_figs = _sync_workflow_for_existing_outputs(req.session_id, sess)
-    action, clarify_msg, router_meta = await asyncio.to_thread(
-        _resolve_session_chat_action, req.session_id, stream_user_message, sess, has_figs=has_figs
-    )
+        if req.regenerate_assistant or req.edit_message_id is not None:
+            raise HTTPException(400, "请使用当前计划的操作按钮")
+        verify_review()
+        if req.b_action == "confirm" and sess.get("workflow_status") != "AWAITING_APPROVAL":
+            raise HTTPException(409, "计划状态已变化，请刷新当前会话")
+        if req.b_action == "resume":
+            option = resume_option(_current_workspace(sess), req.plan_review.model_dump())
+            if not option or option != req.resume_attempt:
+                raise HTTPException(409, "续跑任务已变化，请刷新当前会话", headers={"X-MOA-Review": "refresh"})
+        elif req.resume_attempt:
+            raise HTTPException(400, "续跑需要明确选择原任务")
+        action, clarify_msg, router_meta = "execute", None, {}
+    else:
+        from web_frontend.backend.web_llm import llm_override_context
+
+        try:
+            from web_frontend.backend.agent_intent import looks_like_c_visual_request
+            if looks_like_c_visual_request(stream_user_message):
+                has_figs = await asyncio.to_thread(_session_has_result_figures, req.session_id)
+            with llm_override_context(api_key=req.llm_api_key, base_url=req.llm_base_url,
+                                      model=req.model or sess.get("model")):
+                action, clarify_msg, router_meta = await asyncio.to_thread(
+                    _resolve_session_chat_action, req.session_id, stream_user_message, sess,
+                    has_figs=has_figs,
+                )
+        except ValueError as exc:
+            raise HTTPException(400, redact_secrets(str(exc))) from None
+        if action == "execute":
+            if req.regenerate_assistant or req.edit_message_id is not None:
+                action, clarify_msg = "clarify", "未执行分析。如需启动，请确认当前计划。"
+            else:
+                verify_review()
     if await request.is_disconnected():
         return Response(status_code=204)
-    use_agent = (
-        req.use_agent or action not in {"chat", "clarify", "remind_confirm", "remind_rerun"}
-        or looks_like_agent_request(stream_user_message) or is_plan_confirmation(stream_user_message)
-    )
-    print(
-        f"[workflow] status={sess.get('workflow_status')} action={action} "
-        f"rule={router_meta.get('rule_action')} router={router_meta.get('router_used')} "
-        f"msg={stream_user_message[:120]!r}",
-        flush=True,
-    )
+
+    planning = None
+    if req.goal and req.user_message.startswith(req.goal):
+        planning = json.dumps(dict(goal=req.goal, data_description=req.data_description,
+                                   references=req.references, reference_ids=req.reference_ids,
+                                   run=sess["storage_slug"], score_style=req.score_style), ensure_ascii=False)
+    if req.regenerate_assistant:
+        if history and history[-1]["role"] == "assistant":
+            db_truncate_messages_after(req.session_id, last_user["id"])
+    elif req.edit_message_id is not None:
+        if not _session_repository().replace_and_truncate(msg, req.user_message, planning):
+            raise HTTPException(409, "原消息已改变，请刷新后重新编辑")
+        title_preview = derive_title_from_message(stream_user_message)
+        if title_preview:
+            maybe_update_title_from_first_user_message(req.session_id, title_preview)
+    else:
+        _session_repository().db_append_message(req.session_id, "user", req.user_message, planning)
+        title_preview = derive_title_from_message(req.user_message)
+        if title_preview:
+            maybe_update_title_from_first_user_message(req.session_id, title_preview)
 
     if action == "clarify" and clarify_msg:
         return StreamingResponse(
@@ -1990,23 +1994,7 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
             headers=headers,
         )
 
-    if action == "cancel":
-        info = await abort_session_workflow(req.session_id)
-        text = (
-            "当前任务已停止。后台计算仍在退出，稍后再启动新任务。"
-            if info.get("pending")
-            else "当前任务已停止，可修改计划或开始新分析。"
-        )
-        return StreamingResponse(_stream_plain_sse_async(req, text), media_type="text/event-stream", headers=headers)
-    if action == "interrupt_plan":
-        await abort_session_workflow(req.session_id)
-        action = "plan"
-
     if has_active_job(req.session_id):
-        if action == "plan":
-            return StreamingResponse(
-                _stream_replan_after_abort(req, request), media_type="text/event-stream", headers=headers
-            )
         return StreamingResponse(
             _stream_plain_sse_async(req, "当前任务仍在运行或退出中，请等待结束后再启动新任务。"),
             media_type="text/event-stream", headers=headers,
@@ -2024,12 +2012,12 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
             media_type="text/event-stream",
             headers=headers,
         )
-    if action == "refuse_visual_early":
+    if action == "refuse_visual_early" or (action == "visual" and not has_figs):
         return StreamingResponse(
             _stream_plain_sse_async(
                 req,
                 (
-                    "改图/拼图在分析完成并出图之后进行。"
+                    "当前没有找到可操作的结果图。"
                     "请先确认计划并执行；若要改方案，请直接说明修改意见。"
                 ),
             ),
@@ -2056,40 +2044,13 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
         )
 
     if action == "visual":
-        from web_frontend.backend.image_merge_registry import (
-            is_paper_request,
-            looks_like_merged_figure_edit_request,
-            should_route_image_merge,
-        )
-        from web_frontend.backend.plot_edit_registry import should_route_plot_edit
         from web_frontend.backend.visual_message_router import split_compound_visual_message
 
-        plot_msg, merge_msg = split_compound_visual_message(stream_user_message)
-        if not plot_msg and not (merge_msg and is_paper_request(merge_msg)) and should_route_plot_edit(stream_user_message):
-            plot_msg = stream_user_message
-        if not merge_msg and (
-            looks_like_merged_figure_edit_request(stream_user_message)
-            or should_route_image_merge(stream_user_message)
-        ):
-            merge_msg = stream_user_message
-
-        if plot_msg and merge_msg:
+        actions = split_compound_visual_message(stream_user_message)
+        if actions:
             return StreamingResponse(
-                _stream_registered_visual(req, request, plot_message=plot_msg, merge_message=merge_msg),
-                media_type="text/event-stream",
-                headers=headers,
-            )
-        if merge_msg:
-            return StreamingResponse(
-                _stream_registered_visual(req, request, merge_message=merge_msg),
-                media_type="text/event-stream",
-                headers=headers,
-            )
-        if plot_msg:
-            return StreamingResponse(
-                _stream_registered_visual(req, request, plot_message=plot_msg),
-                media_type="text/event-stream",
-                headers=headers,
+                _stream_registered_visual(req, request, actions=actions),
+                media_type="text/event-stream", headers=headers,
             )
 
     if action == "plan":
@@ -2105,34 +2066,45 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
             headers=headers,
         )
     if action == "report":
+        if sess.get("workflow_status") == "AWAITING_APPROVAL":
+            return StreamingResponse(_stream_plain_sse_async(
+                req, "当前计划仍在等待确认，未执行新分析。请先确认或修改计划，已有报告可在历史交付中查看。"),
+                media_type="text/event-stream", headers=headers)
+        from agent_c.delivery_history import active_results_root
+        try:
+            root = _current_workspace(sess)
+            run = active_results_root(root) if root else None
+            if not run or not all((run / name).is_file() for name in ("plan_final.json", "artifact_manifest.json")):
+                raise ValueError("当前会话尚无完整的 B 执行记录和产物清单。请先完成分析，当前计划已保留。")
+        except (OSError, ValueError) as exc:
+            return StreamingResponse(_stream_plain_sse_async(req, str(exc)),
+                                     media_type="text/event-stream", headers=headers)
         return StreamingResponse(
             _stream_orchestrated_sse_async(req, request, action="report"),
             media_type="text/event-stream",
             headers=headers,
         )
 
-    if use_agent and action != "chat":
+    if action != "chat":
         return StreamingResponse(
-            _stream_orchestrated_sse_async(req, request, action="plan"),
-            media_type="text/event-stream",
-            headers=headers,
+            _stream_plain_sse_async(req, "请指定需要操作的图件及修改要求。"),
+            media_type="text/event-stream", headers=headers,
         )
 
-    from web_frontend.backend.web_llm import reset_llm_override
-
-    llm_token = _apply_request_llm_override(req)
+    from web_frontend.backend.web_llm import llm_override_context
     try:
-        client = LLM_Client(model=req.model)
+        with llm_override_context(api_key=req.llm_api_key, base_url=req.llm_base_url,
+                                  model=req.model or sess.get("model")):
+            client = LLM_Client(model=req.model)
     except ValueError as exc:
-        reset_llm_override(llm_token)
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from None
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=format_llm_api_error(exc)) from None
 
     history = db_get_messages(req.session_id)
     context = [{"role": m["role"], "content": m["content"]} for m in history]
     # 纯对话模式：禁止声称已写文件 / 已跑分析（防幻觉）
-    payload = chat_guard_messages() + context + [
-        {"role": "user", "content": stream_user_message}
-    ]
+    payload = chat_guard_messages() + context
 
     async def gen_llm():
         assistant_text_parts: list[str] = []
@@ -2141,6 +2113,8 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
                 assistant_text_parts.append(delta)
                 yield _sse_pack({"delta": delta})
             assistant_text = "".join(assistant_text_parts)
+            if not assistant_text.strip():
+                raise ModelRequestError("模型没有返回有效正文。")
             assistant_time = db_append_message(req.session_id, "assistant", assistant_text)
             yield _sse_pack({"done": True, "time": assistant_time, "finished": True})
         except asyncio.CancelledError:
@@ -2153,11 +2127,9 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
                 )
             raise
         except Exception as exc:
-            err_msg = f"LLM streaming failed: {exc}"
+            err_msg = format_llm_api_error(exc)
             db_append_message(req.session_id, "assistant", err_msg)
-            yield _sse_pack({"done": True, "error": err_msg})
-        finally:
-            reset_llm_override(llm_token)
+            yield _sse_pack({"done": True, "error": err_msg, "finished": False})
 
     return StreamingResponse(gen_llm(), media_type="text/event-stream", headers=headers)
 
@@ -2187,9 +2159,23 @@ def _unlock_status_after_abort(session_id: str) -> str:
 
 
 async def _finalize_abort_after_job(session_id: str) -> None:
-    while has_active_job(session_id):
+    while job_is_cancelling(session_id):
         await asyncio.sleep(0.05)
-    _unlock_status_after_abort(session_id)
+    if not has_active_job(session_id) and (db_get_session(session_id) or {}).get("workflow_status") == "CANCELLING":
+        _unlock_status_after_abort(session_id)
+
+
+async def _finish_stream_job(session_id: str, event: asyncio.Event) -> None:
+    if not is_current_job(session_id, event):
+        return
+    try:
+        # 连接中断时可能没有收到显式的停止请求。
+        if event.is_set():
+            _unlock_status_after_abort(session_id)
+    finally:
+        await clear_job(session_id, event)
+        if event.is_set():
+            asyncio.create_task(_finalize_abort_after_job(session_id))
 
 
 async def abort_session_workflow(session_id: str) -> dict:
@@ -2206,22 +2192,6 @@ async def abort_session_workflow(session_id: str) -> dict:
         "cancelled": True,
         "workflow_status": status,
     }
-
-
-async def _stream_replan_after_abort(req: ChatStreamRequest, request: Request):
-    await abort_session_workflow(req.session_id)
-    yield _sse_pack({"delta": "正在等待旧任务退出，之后重新生成待确认计划。\n"})
-    deadline = asyncio.get_running_loop().time() + 30
-    while has_active_job(req.session_id):
-        if await request.is_disconnected():
-            return
-        if asyncio.get_running_loop().time() >= deadline:
-            async for pack in _stream_plain_sse_async(req, "旧任务仍在退出，尚未启动新规划。请稍后重新发送修改意见。"):
-                yield pack
-            return
-        await asyncio.sleep(0.2)
-    async for pack in _stream_orchestrated_sse_async(req, request, action="plan"):
-        yield pack
 
 
 async def _thread_events(iterator, *, cancel_event=None):
@@ -2266,23 +2236,21 @@ async def _thread_events(iterator, *, cancel_event=None):
             await asyncio.to_thread(close)
 
 
-async def _stream_registered_visual(req, request, *, plot_message=None, merge_message=None):
+async def _stream_registered_visual(req, request, *, actions):
     try:
         cancel_event = await register_job(req.session_id)
     except RuntimeError as exc:
         yield _sse_pack({"done": True, "finished": False, "error": str(exc)})
         return
-    if plot_message and merge_message:
-        stream = _stream_compound_visual_sse_async(
-            req, request, plot_message=plot_message, merge_message=merge_message, cancel_event=cancel_event
-        )
-    elif plot_message:
-        stream = _stream_plot_edit_sse_async(req, request, message=plot_message, cancel_event=cancel_event)
-    else:
-        stream = _stream_image_merge_sse_async(req, request, message=merge_message, cancel_event=cancel_event)
+    from web_frontend.backend.web_llm import llm_override_context
+    stream = _stream_visual_sse_async(req, request, actions=actions, cancel_event=cancel_event)
     try:
-        async for pack in stream:
-            yield pack
+        model = req.model or (db_get_session(req.session_id) or {}).get("model")
+        with llm_override_context(api_key=req.llm_api_key, base_url=req.llm_base_url, model=model):
+            async for pack in stream:
+                yield pack
+    except ValueError as exc:
+        yield _sse_pack({"done": True, "finished": False, "error": str(exc)})
     except (asyncio.CancelledError, GeneratorExit):
         await cancel_job(req.session_id, cancel_event)
         raise
@@ -2290,9 +2258,7 @@ async def _stream_registered_visual(req, request, *, plot_message=None, merge_me
         try:
             await stream.aclose()
         finally:
-            await clear_job(req.session_id, cancel_event)
-            if is_cancelled(cancel_event):
-                asyncio.create_task(_finalize_abort_after_job(req.session_id))
+            await _finish_stream_job(req.session_id, cancel_event)
 
 
 async def _stream_plain_sse_async(req: ChatStreamRequest, text: str):
@@ -2311,7 +2277,6 @@ async def _stream_plain_sse_async(req: ChatStreamRequest, text: str):
 
 async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Request, *, action: str):
     from web_frontend.backend.workflow import (
-        COMPLETED,
         EXECUTING,
         PLANNING,
         REPORTING,
@@ -2327,14 +2292,11 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
             metadata_state = None
             # Reports consume existing results and do not restart analysis.
             if action != "report":
-                metadata_goal = req.user_message
-                if action == "execute":
-                    try:
-                        plan_file = Path(_session_metadata_paths(req.session_id)["outputspace"]) / "analysis_plan.json"
-                        saved_plan = json.loads(plan_file.read_text(encoding="utf-8"))
-                        metadata_goal = saved_plan.get("objective") or metadata_goal
-                    except (OSError, ValueError, AttributeError):
-                        pass
+                metadata_goal = None
+                if action == "plan":
+                    metadata_goal = req.goal or req.user_message
+                    if req.data_description:
+                        metadata_goal += "\n" + req.data_description
                 cancelled, metadata_state = await run_bound_executor(
                     lambda: _analysis_metadata_state(req.session_id, metadata_goal),
                     session_id=req.session_id, cancel_event=cancel_event, should_stop=request.is_disconnected,
@@ -2343,8 +2305,12 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
                     return
                 if action == "execute":
                     _check_plan_metadata(req.session_id, metadata_state)
+        except MissingInputs as exc:
+            db_append_message(req.session_id, "assistant", str(exc))
+            yield _sse_pack({"delta": str(exc), "done": True, "finished": False, "input_required": "data"})
+            return
         except ValueError as exc:
-            from web_frontend.backend.legacy_plan_bridge import ReviewedPlanError
+            from web_frontend.backend.plan_lock import ReviewedPlanError
             if is_cancelled(cancel_event):
                 return
             db_set_workflow(req.session_id, "WAITING_INPUT")
@@ -2355,8 +2321,11 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
                              "workflow_status": "WAITING_INPUT"})
             return
         if action == "plan":
-            from web_frontend.backend.workflow import AWAITING_APPROVAL
-            is_plan_review = (db_get_session(req.session_id) or {}).get("workflow_status") == AWAITING_APPROVAL
+            from web_frontend.backend.workflow import AWAITING_APPROVAL, is_plan_revision
+            previous = db_get_session(req.session_id) or {}
+            is_plan_review = previous.get("workflow_status") == AWAITING_APPROVAL or (
+                bool(previous.get("plan_locked_at")) and is_plan_revision(req.user_message)
+            )
             from web_frontend.backend.plan_lock import revoke_plan_confirmation
             revoke_plan_confirmation(_session_metadata_paths(req.session_id)["outputspace"])
             db_set_workflow(req.session_id, PLANNING, bump_plan=True)
@@ -2370,8 +2339,13 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
         elif action == "execute":
             from web_frontend.backend.plan_lock import confirm_plan, validate_plan_lock
             output_root = _session_metadata_paths(req.session_id)["outputspace"]
-            confirm_plan(output_root)
-            validate_plan_lock(output_root)
+            try:
+                confirm_plan(output_root, session=db_get_session(req.session_id) or {}, expected=req.plan_review)
+                validate_plan_lock(output_root)
+            except (ValueError, OSError) as exc:
+                yield _sse_pack({"done": True, "finished": False, "error": str(exc),
+                                 "input_required": "plan"})
+                return
             db_set_workflow(req.session_id, EXECUTING, lock_plan=True)
             yield _sse_pack({"workflow_status": EXECUTING})
             async for pack in _stream_agent_sse_async(
@@ -2383,9 +2357,6 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
             yield _sse_pack({"workflow_status": REPORTING})
             async for pack in _stream_agent_c_sse_async(req, request, intent="c_report", cancel_event=cancel_event):
                 yield pack
-            sess = db_get_session(req.session_id) or {}
-            if sess.get("workflow_status") == REPORTING and not is_cancelled(cancel_event):
-                db_set_workflow(req.session_id, COMPLETED)
     except Exception as exc:
         if not is_cancelled(cancel_event):
             error = f"任务未能完成：{exc}"
@@ -2398,9 +2369,16 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
         await cancel_job(req.session_id, cancel_event)
         raise
     finally:
-        await clear_job(req.session_id, cancel_event)
-        if is_cancelled(cancel_event):
-            asyncio.create_task(_finalize_abort_after_job(req.session_id))
+        await _finish_stream_job(req.session_id, cancel_event)
+
+
+def _report_outcome(report, error, *, partial=False):
+    from web_frontend.backend.workflow import COMPLETED, PARTIAL, FAILED, report_status
+
+    status = report_status(report)
+    if error or status == FAILED or not report.get("report_rel"):
+        return FAILED, error or "本次未生成有效报告，请核对当前会话的分析结果，上一版交付已保留。"
+    return (PARTIAL if partial and status == COMPLETED else status), None
 
 
 async def _stream_agent_c_sse_async(req: ChatStreamRequest, request: Request, *, intent: str, cancel_event):
@@ -2426,8 +2404,8 @@ async def _stream_agent_c_sse_async(req: ChatStreamRequest, request: Request, *,
                 storage_slug=storage_slug,
                 user_message=req.user_message,
                 intent=intent,
-                goal_text=_session_plot_goal(req.session_id),
-                original_goal=_session_report_goal(req.session_id),
+                goal_text=req.user_message,
+                cancelled=cancel_event.is_set,
             ),
             cancel_event=cancel_event,
         ):
@@ -2453,14 +2431,12 @@ async def _stream_agent_c_sse_async(req: ChatStreamRequest, request: Request, *,
         if is_cancelled(cancel_event):
             parts.append("\n\n[已终止]")
         if not is_cancelled(cancel_event):
-            if intent == "c_report" and not agent_c_report and not final_error:
-                final_error = "本次未生成报告，请确认当前会话中有可用的分析结果文件后重试。"
-                parts.append(f"\n❌ {final_error}\n")
+            status, error = _report_outcome(agent_c_report, final_error)
+            db_set_workflow(req.session_id, status)
+            if error and not final_error:
+                parts.append(f"\n❌ {error}\n")
                 yield _sse_pack({"delta": parts[-1]})
-            if final_error:
-                db_set_workflow(req.session_id, "FAILED")
-            else:
-                db_set_workflow(req.session_id, "COMPLETED")
+            final_error = error
         text = "".join(parts) or (final_error or "Agent C 未产生输出")
         chat_files = [
             str(item.get("file") or "").strip()
@@ -2472,7 +2448,7 @@ async def _stream_agent_c_sse_async(req: ChatStreamRequest, request: Request, *,
             for item in visual_results
             if isinstance(item, dict) and str(item.get("file") or "").strip()
         ]
-        chat_files = prefer_effective_among_rels([*chat_files, *vr_files])
+        chat_files = distinct_chat_files([*chat_files, *vr_files])
         text = _append_chat_images_marker(text, chat_files)
         time_str = db_append_message(req.session_id, "assistant", text)
         done_payload = {
@@ -2521,7 +2497,7 @@ async def _stream_agent_sse_async(
     from web_frontend.backend.agent_c.session_chat import stream_session_agent_c
     from web_frontend.backend.agent_runner import stream_agent_pipeline
     from web_frontend.backend.web_llm import reset_llm_override
-    from web_frontend.backend.workflow import AWAITING_APPROVAL, COMPLETED, FAILED, REPORTING
+    from web_frontend.backend.workflow import AWAITING_APPROVAL, COMPLETED, FAILED, PARTIAL, REPORTING
 
     parts: list[str] = []
     final_error = None
@@ -2530,7 +2506,6 @@ async def _stream_agent_sse_async(
     chat_images: list = []
     agent_c_report: dict | None = None
     storage_slug = resolve_storage_slug(req.session_id)
-    recent_messages = db_get_messages(req.session_id)[-12:]
     llm_token = _apply_request_llm_override(req)
 
     async def _client_gone() -> bool:
@@ -2542,20 +2517,19 @@ async def _stream_agent_sse_async(
     try:
         yield _sse_pack({"delta": ""})
         async for event in stream_agent_pipeline(
-            user_message=req.user_message,
+            user_message=req.user_message, goal=req.goal, data_description=req.data_description,
+            references=req.references, reference_ids=req.reference_ids,
             session_id=req.session_id,
             storage_slug=storage_slug,
             project_root=PROJECT_ROOT,
-            persist_dir=LITERATURE_PERSIST_DIR,
-            source_dir=LITERATURE_SOURCE_DIR,
             model=req.model,
             temperature=req.temperature,
             llm_api_key=req.llm_api_key,
             llm_base_url=req.llm_base_url,
             cancel_event=cancel_event,
             is_disconnected=_client_gone,
-            recent_messages=recent_messages,
             mode=mode,
+            resume_attempt=req.resume_attempt,
             is_plan_review=is_plan_review,
         ):
             if is_cancelled(cancel_event):
@@ -2580,20 +2554,18 @@ async def _stream_agent_sse_async(
                 was_cancelled = True
                 break
             if event.get("plan_ready"):
-                from web_frontend.backend.agent_backends import agent_b_backend
-                if agent_b_backend() == "massomics":
-                    from web_frontend.backend.plan_lock import validate_plan_lock
-                    validate_plan_lock(_session_metadata_paths(req.session_id)["outputspace"], require_confirmed=False)
-                if input_signature:
-                    plan_path = Path(_session_metadata_paths(req.session_id)["outputspace"]) / "analysis_plan.json"
-                    document = json.loads(plan_path.read_text(encoding="utf-8"))
-                    document["metadata_signature"] = input_signature
-                    document["plan_version"] = (db_get_session(req.session_id) or {}).get("plan_version")
-                    plan_path.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
+                from web_frontend.backend.plan_lock import finish_plan_preview, validate_plan_lock
+                validate_plan_lock(_session_metadata_paths(req.session_id)["outputspace"], require_confirmed=False)
+                finish_plan_preview(
+                    _session_metadata_paths(req.session_id)["outputspace"],
+                    db_get_session(req.session_id)["plan_version"], input_signature,
+                )
                 db_set_workflow(req.session_id, AWAITING_APPROVAL)
                 yield _sse_pack({"workflow_status": AWAITING_APPROVAL})
             if event.get("execute_done") and not is_cancelled(cancel_event):
-                if event.get("had_tool_failure"):
+                partial = event.get("agent_b_status") == "partial"
+                if event.get("had_tool_failure") and not partial:
+                    final_error = "Agent B 执行失败"
                     db_set_workflow(req.session_id, FAILED)
                 elif chain_agent_c and not was_cancelled and not final_error:
                     db_set_workflow(req.session_id, REPORTING)
@@ -2605,10 +2577,11 @@ async def _stream_agent_sse_async(
                             project_root=PROJECT_ROOT,
                             session_id=req.session_id,
                             storage_slug=storage_slug,
-                            user_message=req.user_message,
+                            user_message="",
                             intent="c_report",
-                            goal_text=_session_plot_goal(req.session_id),
-                            original_goal=_session_report_goal(req.session_id),
+                            allow_report_reuse=False,
+                            cancelled=cancel_event.is_set,
+                            execution_run=event.get("run_dir"),
                         ),
                         cancel_event=cancel_event,
                     ):
@@ -2631,11 +2604,14 @@ async def _stream_agent_sse_async(
                         if cev.get("agent_c_report"):
                             agent_c_report = cev["agent_c_report"]
                     if not was_cancelled and not is_cancelled(cancel_event):
-                        db_set_workflow(
-                            req.session_id, FAILED if final_error else COMPLETED
-                        )
+                        status, error = _report_outcome(agent_c_report, final_error, partial=partial)
+                        db_set_workflow(req.session_id, status)
+                        if error and not final_error:
+                            parts.append(f"\n❌ {error}\n")
+                            yield _sse_pack({"delta": parts[-1]})
+                        final_error = error
                 elif not was_cancelled and not final_error:
-                    db_set_workflow(req.session_id, COMPLETED)
+                    db_set_workflow(req.session_id, PARTIAL if partial else COMPLETED)
 
         if is_cancelled(cancel_event) or was_cancelled:
             if not any("已终止" in p or "已执行完毕" in p for p in parts[-3:]):
@@ -2655,13 +2631,13 @@ async def _stream_agent_sse_async(
             for item in chat_images
             if isinstance(item, dict) and item.get("file")
         ]
-        # 任意分析产物：合并 visual_results → 聊天预览（同底图优先 intent）
+        # 任意分析产物：合并 visual_results → 聊天预览（仅合并相同路径）
         vr_files = [
             str(item.get("file") or "").strip()
             for item in visual_results
             if isinstance(item, dict) and str(item.get("file") or "").strip()
         ]
-        chat_files = prefer_effective_among_rels([*chat_files, *vr_files])
+        chat_files = distinct_chat_files([*chat_files, *vr_files])
         text = _append_chat_images_marker(text, chat_files)
         time_str = db_append_message(req.session_id, "assistant", text)
         done_payload = {
@@ -2670,6 +2646,7 @@ async def _stream_agent_sse_async(
             "error": final_error,
             "finished": not bool(final_error) and not was_cancelled and not is_cancelled(cancel_event),
             "cancelled": was_cancelled or is_cancelled(cancel_event),
+            "operation": mode,
         }
         if visual_results:
             done_payload["visual_results"] = visual_results
@@ -2692,408 +2669,99 @@ async def _stream_agent_sse_async(
         yield _sse_pack({"delta": f"\n❌ {err_msg}\n"})
         if parts:
             db_append_message(req.session_id, "assistant", "".join(parts))
-        yield _sse_pack({"done": True, "error": err_msg, "finished": False})
         if not is_cancelled(cancel_event):
             db_set_workflow(req.session_id, FAILED)
+        yield _sse_pack({"done": True, "error": err_msg, "finished": False,
+                         "workflow_status": (db_get_session(req.session_id) or {}).get("workflow_status")})
     finally:
         reset_llm_override(llm_token)
 
 
-async def _stream_plot_edit_sse_async(
-    req: ChatStreamRequest, request: Request, *, message: str | None = None, cancel_event=None
-):
-    """聊天内 Agent 改图，SSE 流式返回进度。"""
-    from web_frontend.backend.plot_edit_chat import stream_chat_plot_edit_deltas
-
-    parts: list[str] = []
-    final_error = None
-    plot_edit_ok = False
-    storage_slug = resolve_storage_slug(req.session_id)
-    model = (req.model or "").strip() or None
-    sess = db_get_session(req.session_id)
-    if sess and not model:
-        model = (sess.get("model") or "").strip() or None
-    user_message = (message or req.user_message or "").strip()
-
-    from web_frontend.backend.literature_plot_knowledge import effective_plot_goal_text
-
-    goal_text = effective_plot_goal_text(
-        user_message=user_message, session=sess, messages=db_get_messages(req.session_id)
-    )
-
-    try:
-        yield _sse_pack({"delta": ""})
-        chat_images: list = []
-        async for event in _thread_events(
-            stream_chat_plot_edit_deltas(
-                project_root=PROJECT_ROOT,
-                session_id=req.session_id,
-                storage_slug=storage_slug,
-                message=user_message,
-                model=model,
-                goal_text=goal_text,
-                score_style=req.score_style,
-            ),
-            cancel_event=cancel_event,
-        ):
-            if is_cancelled(cancel_event):
-                break
-            if "delta" in event:
-                parts.append(event["delta"])
-                yield _sse_pack({"delta": event["delta"]})
-            if event.get("chat_image"):
-                chat_images.append(event["chat_image"])
-                yield _sse_pack({"chat_image": event["chat_image"]})
-            if event.get("plot_edit_done"):
-                plot_edit_ok = True
-            elif "error" in event:
-                final_error = event["error"]
-
-        if is_cancelled(cancel_event):
-            parts.append("\n\n[已终止]")
-        text = "".join(parts) or (final_error or "改图未产生输出")
-        chat_files = _visual_chat_files(chat_images)
-        text = _append_chat_images_marker(text, chat_files)
-        time_str = db_append_message(req.session_id, "assistant", text)
-        yield _sse_pack(
-            {
-                "done": True,
-                "time": time_str,
-                "error": final_error,
-                "finished": plot_edit_ok and not final_error and not is_cancelled(cancel_event),
-                "cancelled": is_cancelled(cancel_event),
-                "plot_edit": True,
-                "chat_images": chat_files,
-            }
-        )
-    except Exception as exc:
-        err_msg = f"改图失败: {exc}"
-        parts.append(f"\n❌ {err_msg}\n")
-        yield _sse_pack({"delta": f"\n❌ {err_msg}\n"})
-        if parts:
-            db_append_message(req.session_id, "assistant", "".join(parts))
-        yield _sse_pack({"done": True, "error": err_msg, "finished": False, "plot_edit": True})
-
-
-async def _stream_image_merge_sse_async(
-    req: ChatStreamRequest, request: Request, *, message: str | None = None, cancel_event=None
-):
-    """聊天内 Agent 合并图片，SSE 流式返回进度。"""
-    from web_frontend.backend.image_merge_chat import stream_chat_image_merge_deltas
-
-    parts: list[str] = []
-    final_error = None
-    merge_ok = False
-    storage_slug = resolve_storage_slug(req.session_id)
-
-    model = (req.model or "").strip() or None
-    sess = db_get_session(req.session_id)
-    if sess and not model:
-        model = (sess.get("model") or "").strip() or None
-    user_message = (message or req.user_message or "").strip()
-
-    try:
-        yield _sse_pack({"delta": ""})
-        chat_images: list = []
-        async for event in _thread_events(
-            stream_chat_image_merge_deltas(
-                project_root=PROJECT_ROOT,
-                session_id=req.session_id,
-                storage_slug=storage_slug,
-                message=user_message,
-                model=model,
-            ),
-            cancel_event=cancel_event,
-        ):
-            if is_cancelled(cancel_event):
-                break
-            if "delta" in event:
-                parts.append(event["delta"])
-                yield _sse_pack({"delta": event["delta"]})
-            if event.get("chat_image"):
-                chat_images.append(event["chat_image"])
-                yield _sse_pack({"chat_image": event["chat_image"]})
-            if event.get("image_merge_done"):
-                merge_ok = True
-            elif "error" in event:
-                final_error = event["error"]
-
-        if is_cancelled(cancel_event):
-            parts.append("\n\n[已终止]")
-        text = "".join(parts) or (final_error or "拼图未产生输出")
-        chat_files = _visual_chat_files(chat_images)
-        text = _append_chat_images_marker(text, chat_files)
-        time_str = db_append_message(req.session_id, "assistant", text)
-        yield _sse_pack(
-            {
-                "done": True,
-                "time": time_str,
-                "error": final_error,
-                "finished": merge_ok and not final_error and not is_cancelled(cancel_event),
-                "cancelled": is_cancelled(cancel_event),
-                "image_merge": True,
-                "chat_images": chat_files,
-            }
-        )
-    except Exception as exc:
-        err_msg = f"拼图失败: {exc}"
-        parts.append(f"\n❌ {err_msg}\n")
-        yield _sse_pack({"delta": f"\n❌ {err_msg}\n"})
-        if parts:
-            db_append_message(req.session_id, "assistant", "".join(parts))
-        yield _sse_pack({"done": True, "error": err_msg, "finished": False, "image_merge": True})
-
-
-async def _stream_compound_visual_sse_async(
-    req: ChatStreamRequest,
-    request: Request,
-    *,
-    plot_message: str,
-    merge_message: str,
-    cancel_event=None,
-):
-    """同一条消息内先改图、再拼图。"""
+async def _stream_visual_sse_async(req, request, *, actions, cancel_event):
+    """一个会话内依次处理改图、拼图，统一记录图件和结束状态。"""
     from web_frontend.backend.image_merge_chat import stream_chat_image_merge_deltas
     from web_frontend.backend.plot_edit_chat import stream_chat_plot_edit_deltas
 
-    parts: list[str] = []
-    final_error = None
-    plot_ok = False
-    merge_ok = False
-    storage_slug = resolve_storage_slug(req.session_id)
-    model = (req.model or "").strip() or None
-    sess = db_get_session(req.session_id)
-    if sess and not model:
-        model = (sess.get("model") or "").strip() or None
-
-    from web_frontend.backend.literature_plot_knowledge import effective_plot_goal_text
-
-    goal_text = effective_plot_goal_text(
-        user_message=plot_message, session=sess, messages=db_get_messages(req.session_id)
-    )
-
+    parts, images, flags = [], [], {}
+    revisions, failures, drafts, errors = {}, set(), [], []
+    last_grid = None
+    grid_pending = False
     try:
+        session = db_get_session(req.session_id) or {}
+        options = dict(project_root=PROJECT_ROOT, session_id=req.session_id,
+                       storage_slug=resolve_storage_slug(req.session_id), model=req.model or session.get("model"))
         yield _sse_pack({"delta": ""})
-        chat_images: list = []
-        async for event in _thread_events(
-            stream_chat_plot_edit_deltas(
-                project_root=PROJECT_ROOT,
-                session_id=req.session_id,
-                storage_slug=storage_slug,
-                message=plot_message,
-                model=model,
-                goal_text=goal_text,
-                score_style=req.score_style,
-            ),
-            cancel_event=cancel_event,
-        ):
+        for index, (kind, message) in enumerate(actions, 1):
             if is_cancelled(cancel_event):
                 break
-            if "delta" in event:
-                parts.append(event["delta"])
-                yield _sse_pack({"delta": event["delta"]})
-            if event.get("chat_image"):
-                chat_images.append(event["chat_image"])
-                yield _sse_pack({"chat_image": event["chat_image"]})
-            if event.get("plot_edit_done"):
-                plot_ok = True
-            elif "error" in event:
-                final_error = event["error"]
-
-        parts.append("\n---\n\n")
-        yield _sse_pack({"delta": "\n---\n\n"})
-
-        merge_events = stream_chat_image_merge_deltas(
-            project_root=PROJECT_ROOT,
-            session_id=req.session_id,
-            storage_slug=storage_slug,
-            message=merge_message,
-            model=model,
-        ) if not is_cancelled(cancel_event) and not final_error else iter(())
-        async for event in _thread_events(merge_events, cancel_event=cancel_event):
-            if is_cancelled(cancel_event):
-                break
-            if "delta" in event:
-                parts.append(event["delta"])
-                yield _sse_pack({"delta": event["delta"]})
-            if event.get("chat_image"):
-                chat_images.append(event["chat_image"])
-                yield _sse_pack({"chat_image": event["chat_image"]})
-            if event.get("image_merge_done"):
-                merge_ok = True
-            elif "error" in event:
-                final_error = event["error"]
-
-        if is_cancelled(cancel_event):
-            parts.append("\n\n[已终止]")
-        text = "".join(parts) or (final_error or "改图/拼图未产生输出")
-        chat_files = _visual_chat_files(chat_images)
-        text = _append_chat_images_marker(text, chat_files)
-        time_str = db_append_message(req.session_id, "assistant", text)
-        yield _sse_pack(
-            {
-                "done": True,
-                "time": time_str,
-                "error": final_error,
-                "finished": plot_ok and merge_ok and not final_error and not is_cancelled(cancel_event),
-                "cancelled": is_cancelled(cancel_event),
-                "plot_edit": True,
-                "image_merge": True,
-                "chat_images": chat_files,
-            }
-        )
-    except Exception as exc:
-        err_msg = f"改图/拼图失败: {exc}"
-        parts.append(f"\n❌ {err_msg}\n")
-        yield _sse_pack({"delta": f"\n❌ {err_msg}\n"})
-        if parts:
-            db_append_message(req.session_id, "assistant", "".join(parts))
-        yield _sse_pack(
-            {
-                "done": True,
-                "error": err_msg,
-                "finished": False,
-                "plot_edit": True,
-                "image_merge": True,
-            }
-        )
-
-
-def _methods_from_form(methods_json: str | None) -> list[dict]:
-    """
-    methods_json 期望形如：
-      [{"method":"cosine","model_path":""}, ...]
-    """
-    if not methods_json:
-        return allowed_methods_default()
-    try:
-        data = json.loads(methods_json)
-        if not isinstance(data, list):
-            return allowed_methods_default()
-        normalized = []
-        for item in data:
-            if not isinstance(item, dict):
+            if len(actions) > 1:
+                operation = {"plot_edit": "改图", "image_merge": "拼图", "clarify": "待确认"}[kind]
+                parts.append(f"\n第 {index} 项　{operation}\n")
+                yield _sse_pack({"delta": parts[-1]})
+            if kind == "clarify":
+                warning = f"请说明「{message}」对应哪一项图件操作。"
+                errors.append(warning)
+                parts.append(warning)
+                yield _sse_pack({"delta": warning})
                 continue
-            normalized.append(
-                {
-                    "method": str(item.get("method") or "").strip(),
-                    "model_path": str(item.get("model_path") or "").strip(),
-                }
-            )
-        normalized = [x for x in normalized if x["method"]]
-        return normalized or allowed_methods_default()
-    except Exception:
-        return allowed_methods_default()
-
-
-@app.post("/api/analyze/mgf/stream")
-async def analyze_mgf_stream(
-    session_id: str = Form(...),
-    file: UploadFile = File(...),
-    methods_json: str | None = Form(None),
-):
-    sess = db_get_session(session_id)
-    if not sess:
-        raise HTTPException(status_code=404, detail="session not found")
-
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="empty filename")
-
-    filename = safe_filename(file.filename)
-    suffix = Path(filename).suffix.lower()
-    if suffix != ".mgf":
-        # MVP 先限定 mgf：后续再扩展 raw/mzML 上传
-        raise HTTPException(status_code=400, detail="只支持上传 .mgf 查询文件（MVP）")
-
-    INPUTSPACE_ROOT.mkdir(parents=True, exist_ok=True)
-    job_id = uuid.uuid4().hex
-    job_dir = INPUTSPACE_ROOT / "_mgf_jobs" / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-    query_mgf_path = str(job_dir / filename)
-
-    # 保存上传文件
-    contents = await file.read()
-    with open(query_mgf_path, "wb") as f:
-        f.write(contents)
-
-    if not os.path.exists(str(REFERENCE_MGF_PATH)):
-        raise HTTPException(status_code=500, detail="reference_mgf_path 不存在，请检查 database_file 目录")
-    METHOD_COMPARE_DIR.mkdir(parents=True, exist_ok=True)
-
-    methods = _methods_from_form(methods_json)
-
-    # 记录用户上传动作（用于会话标题更新等）
-    base = Path(filename).stem[:22] or "MGF分析"
-    db_append_message(session_id, "user", f"上传文件：{filename}")
-    maybe_update_title_from_first_user_message(session_id, base)
-
-    async def gen():
-        all_log_lines: list[str] = []
-        assistant_text = ""
-        assistant_time = None
-        try:
-            # 工具链（尤其是 library_match_*）对 matchms 有强依赖；
-            # 提前在主进程做一次预检，给出可操作的错误提示。
-            try:
-                import matchms  # noqa: F401
-            except ModuleNotFoundError:
-                err_msg = (
-                    "分析依赖缺失：需要安装 Python 包 `matchms` 才能解析 MGF 并计算相似度。\n"
-                    "建议在当前环境执行：pip install matchms==0.32.0\n"
-                    "（你的环境是 Python 3.13，0.27 在此版本通常不可用）"
+            flags[kind] = True
+            if kind == "plot_edit":
+                events = stream_chat_plot_edit_deltas(**options, message=message, score_style=req.score_style)
+            else:
+                events = stream_chat_image_merge_deltas(
+                    **options, message=message, revisions=revisions, failures=failures,
+                    last_grid=last_grid, grid_pending=grid_pending,
                 )
-                yield _sse_pack({"done": True, "error": err_msg})
-                try:
-                    db_append_message(session_id, "assistant", err_msg)
-                except Exception:
-                    pass
-                return
-
-            params = mcp_stdio_parameters()
-            async with stdio_client(params) as (read, write):
-                async with ClientSession(read, write) as mcp_session:
-                    await mcp_session.initialize()
-
-                    yield _sse_pack({"delta": "开始库匹配分析（MGF 配对）...\n"})
-                    all_log_lines.append("开始库匹配分析（MGF 配对）...")
-
-                    tool_name = "library_match_pair_from_mgf"
-
-                    for idx, item in enumerate(methods, start=1):
-                        method = item["method"]
-                        model_path = item.get("model_path") or ""
-                        yield _sse_pack({"delta": f"[{idx}/{len(methods)}] method={method} ...\n"})
-                        all_log_lines.append(f"[{idx}/{len(methods)}] method={method} ...")
-
-                        tool_args = {
-                            "method": method,
-                            "query_mgf_path": query_mgf_path,
-                            "reference_mgf_path": str(REFERENCE_MGF_PATH),
-                            "query_spectrum_index": 0,
-                            "reference_spectrum_index": 0,
-                            "mz_tolerance": 0.01,
-                            "bin_size": 0.1,
-                            "model_path": model_path,
-                            "output_dir": str(METHOD_COMPARE_DIR),
-                        }
-                        result = await mcp_session.call_tool(tool_name, tool_args)
-                        result_str = str(result)
-                        yield _sse_pack({"delta": result_str + "\n"})
-                        all_log_lines.append(result_str)
-
-                    assistant_text = "\n".join(all_log_lines)
-                    assistant_time = db_append_message(session_id, "assistant", assistant_text)
-                    yield _sse_pack({"done": True, "time": assistant_time})
-        except Exception as exc:
-            err_msg = f"分析失败：{exc}"
-            yield _sse_pack({"done": True, "error": err_msg})
+            completed = False
+            failure = None
             try:
-                db_append_message(session_id, "assistant", err_msg)
-            except Exception:
-                pass
-
-    headers = {
-        "Cache-Control": "no-cache",
-        "X-Accel-Buffering": "no",
-    }
-    return StreamingResponse(gen(), media_type="text/event-stream", headers=headers)
+                async for event in _thread_events(events, cancel_event=cancel_event):
+                    if is_cancelled(cancel_event):
+                        break
+                    if event.get("delta"):
+                        parts.append(event["delta"])
+                        yield _sse_pack({"delta": parts[-1]})
+                    if event.get("chat_image"):
+                        images.append(event["chat_image"])
+                        yield _sse_pack({"chat_image": images[-1]})
+                    if event.get("merge_draft"):
+                        drafts.append(event["merge_draft"])
+                        grid_pending = True
+                        completed = True
+                    if event.get("plot_edit_done"):
+                        saved = event.get("revisions", {})
+                        revisions.update(saved)
+                        failures.difference_update(saved)
+                        failures.update(event.get("failed_images") or [])
+                    if event.get("image_merge_done") and event.get("result"):
+                        last_grid = event["result"]["file"]["name"]
+                        grid_pending = False
+                    completed |= bool(event.get(kind + "_done"))
+                    failure = event.get("error") or failure
+            except Exception as exc:
+                failure = f"图件处理失败：{exc}"
+            if not completed and not is_cancelled(cancel_event):
+                failure = failure or "未收到图件处理完成记录，请核对目标图片及本次要求。"
+            if failure:
+                if kind == "image_merge":
+                    grid_pending = True
+                elif not completed:
+                    failures.add(message)
+                errors.append(failure)
+                parts.append(f"\n第 {index} 项未完成，{failure}\n")
+                yield _sse_pack({"delta": parts[-1]})
+    except Exception as exc:
+        errors.append(f"图件处理失败：{exc}")
+        parts.append(errors[-1])
+        yield _sse_pack({"delta": parts[-1]})
+    if drafts:
+        flags["merge_draft"] = "\n".join(drafts)
+    cancelled = is_cancelled(cancel_event)
+    error = "；".join(errors) or None
+    if cancelled:
+        parts.append("\n\n[已终止]")
+    files = _visual_chat_files(images)
+    text = _append_chat_images_marker("".join(parts) or "图件处理已结束", files)
+    time_str = db_append_message(req.session_id, "assistant", text)
+    yield _sse_pack({"done": True, "time": time_str, "error": error, "finished": not error and not cancelled and not flags.get("merge_draft"),
+                     "cancelled": cancelled, "chat_images": files, **flags})

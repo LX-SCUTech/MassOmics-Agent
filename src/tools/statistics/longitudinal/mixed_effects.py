@@ -24,9 +24,9 @@ def run_mixed_effects(
 ) -> tuple[pd.DataFrame, dict]:
     """Fit ``outcome ~ factor_a * factor_b + covariates`` with random subject intercepts.
 
-    Factors are categorical; covariates must be finite numeric columns. Every
-    subject must have at least two observations and there must be at least three
-    subjects. The function rejects missing/non-finite inputs and rank-deficient
+    Factors are categorical; covariates must be finite numeric columns. At least
+    three subjects and some repeated observations are required. Single-observation
+    subjects are retained. The function rejects missing/non-finite inputs and rank-deficient
     fixed-effect designs. It raises when the fitted optimizer does not converge.
     No transformation, imputation, row dropping, or alternative backend is used.
     """
@@ -45,8 +45,8 @@ def run_mixed_effects(
     if info["n_subjects"] < 3:
         raise ValueError("随机截距混合模型至少需要三个 subject")
     counts = frame.groupby(subject, observed=True).size()
-    if not counts.ge(2).all():
-        raise ValueError("混合效应模型要求每个 subject 至少有两条观测")
+    if not counts.ge(2).any():
+        raise ValueError("随机截距无法与残差区分，需有受试者至少有两条观测")
 
     formula = fixed_formula(outcome, factor_a, factor_b, covariates)
     import statsmodels.formula.api as smf
@@ -54,12 +54,17 @@ def run_mixed_effects(
     model = smf.mixedlm(formula, data=frame, groups=frame[subject], re_formula="1")
     if int(np.linalg.matrix_rank(model.exog)) < int(model.exog.shape[1]):
         raise ValueError("混合效应模型固定效应设计矩阵秩不足；因素或协变量存在完全共线")
+    if len(frame) <= model.exog.shape[1]:
+        raise ValueError("混合效应模型残差自由度不足，无法估计方差")
     # BFGS avoids a known L-BFGS singular-Hessian failure on identifiable
     # random-intercept designs while retaining gradient-based optimization.
     fitted = model.fit(reml=reml, method="bfgs", maxiter=500, disp=False)
     if not bool(fitted.converged):
         raise RuntimeError("statsmodels MixedLM 未收敛；没有返回可解释的模型结果")
 
+    variances = [float(fitted.cov_re.iloc[0, 0]), float(fitted.scale)]
+    if not np.isfinite(variances).all() or variances[0] < 0 or variances[1] <= 0:
+        raise RuntimeError("MixedLM 返回无效的随机截距方差或残差方差")
     ci = fitted.conf_int()
     table = pd.DataFrame({
         "term": fitted.fe_params.index.astype(str),
@@ -88,7 +93,7 @@ def run_mixed_effects(
         "test_distribution": "asymptotic normal z test",
         "converged": True,
         "n_subjects_by_observation": {str(key): int(value) for key, value in counts.items()},
-        "random_intercept_variance": float(fitted.cov_re.iloc[0, 0]),
-        "residual_variance": float(fitted.scale),
+        "random_intercept_variance": variances[0],
+        "residual_variance": variances[1],
     })
     return table, info

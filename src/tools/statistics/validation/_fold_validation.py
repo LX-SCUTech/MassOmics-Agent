@@ -11,7 +11,7 @@ is fitted here.
 
 Hard boundaries (not silently downgraded)
 -----------------------------------------
-- Preprocessing helpers come from the step6 owner
+- Preprocessing helpers come from the shared imputation module
   (``fit_feature_preprocessor`` / ``transform_feature_preprocessor``).  If they
   are missing this module raises: it never copies a second kNN and never falls
   back to ``fixed_matrix``.
@@ -78,10 +78,13 @@ space" from "VIP not computable": a missing feature is never turned into 0.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import os
+import signal
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -97,33 +100,30 @@ _FOLD_RUNS_SUBDIR = "_plsda_fold_runs"
 _FOLD_INPUTS_SUBDIR = "_plsda_fold_inputs"
 _R_WORKER_SUBDIR = "_r_worker"
 
-_SCOPES = {"fixed_matrix", "fold_preprocessing"}
-
 # Line protocol between Python and the long-lived R worker.  The tokens contain
 # no "@@" so they cannot be confused with the "unresolved template token" check.
 _WORKER_READY_TOKEN = "PLSDARUNNER_READY"
-_BATCH_BEGIN_TOKEN = "PLSDARUNNER_BATCH_BEGIN"
 _BATCH_END_TOKEN = "PLSDARUNNER_BATCH_END"
 
-# The one-shot legacy backend had no timeout; the persistent worker keeps the
-# same blocking semantics but a bounded per-batch wait so a dead worker cannot
-# hang a 5200-permutation validation forever.
+# Bound startup and per-batch waits so a dead worker cannot hang validation.
 _R_WORKER_STARTUP_TIMEOUT_SECONDS = 900.0
 _R_BATCH_TIMEOUT_SECONDS = 3600.0
 _DEAD_WORKER_DRAIN_SECONDS = 0.2
 
 
 # ---------------------------------------------------------------------------
-# dependency resolution (step6 fit/transform, T1 state loader, real R runner)
+# dependency resolution (shared preprocessing fit/transform, T1 state loader, real R runner)
 # ---------------------------------------------------------------------------
 
 def _resolve_preprocessor(fit=None, transform=None):
-    """Resolve the pure step6 fit/transform helpers or fail loudly."""
+    """Resolve the pure shared preprocessing fit/transform helpers or fail loudly."""
     if fit is None or transform is None:
-        from src.tools import step6_missing_value_imputation as s6
+        from src.tools.shared.preprocessing import imputation
 
-        fit = fit or getattr(s6, "fit_feature_preprocessor", None)
-        transform = transform or getattr(s6, "transform_feature_preprocessor", None)
+        if fit is None:
+            fit = getattr(imputation, "fit_feature_preprocessor", None)
+        if transform is None:
+            transform = getattr(imputation, "transform_feature_preprocessor", None)
     missing = [
         name
         for name, fn in (
@@ -134,7 +134,7 @@ def _resolve_preprocessor(fit=None, transform=None):
     ]
     if missing:
         raise RuntimeError(
-            "fold_preprocessing 不可用：step6 缺少纯计算 fit/transform helper "
+            "fold_preprocessing 不可用：共享预处理缺少纯计算 fit/transform helper "
             f"{missing}；拒绝静默降级为 fixed_matrix，也不在本模块复制另一套 kNN。"
         )
     return fit, transform
@@ -159,53 +159,89 @@ def _resolve_state_loader(loader=None):
     return loader
 
 
-def resolve_preprocessing_input(input_dir: str, explicit: str | None) -> str:
-    """Resolve the pre-imputation matrix path.
+def resolve_preprocessing_input(input_dir: str | None, explicit: str | None) -> str:
+    """Resolve the unfiltered matrix from this producer only, never a nearby run."""
+    from src.measurement_provenance import STATE_FILE, load_table_views, verified_view_path
+    from src.table_contracts import table_sha256
 
-    An explicit ``preprocessing_input_dir`` wins.  Otherwise the path is taken
-    from an adjacent ``_provenance/processing_audit.json``
-    (``pre_imputation_view`` / ``pre_imputation_matrix``).  The final kNN table is
-    never reverse-engineered into original values, so a missing pre-imputation
-    view is a hard error.
-    """
-    if explicit:
-        if not os.path.exists(explicit):
-            raise FileNotFoundError(f"preprocessing_input_dir 不存在: {explicit}")
-        return explicit
-    probe_dirs = [input_dir]
-    parent = os.path.dirname(os.path.abspath(input_dir))
-    if parent and parent not in probe_dirs:
-        probe_dirs.append(parent)
-    for base in probe_dirs:
-        audit_path = os.path.join(base, "_provenance", "processing_audit.json")
-        if not os.path.isfile(audit_path):
-            continue
+    provided = Path(explicit).resolve() if explicit else None
+    if provided and not provided.exists():
+        raise FileNotFoundError(f"preprocessing_input_dir 不存在: {provided}")
+    root = Path(input_dir or explicit or ".").resolve()
+    if root.is_file():
+        root = root.parent
+    if (root / "pre_statistics").is_dir():
+        root = root / "pre_statistics"
+    if provided and not (root / "_provenance" / "processing_audit.json").is_file():
+        if (root / "feature_table_pre_imputation.csv").exists():
+            raise ValueError(f"02 折内验证缺少处理记录: {root}")
+        root = provided.parent if provided.is_file() else provided
+        if (root / "pre_statistics").is_dir():
+            root = root / "pre_statistics"
+    audit_path = root / "_provenance" / "processing_audit.json"
+    audit = {}
+    if audit_path.is_file():
         try:
-            with open(audit_path, encoding="utf-8") as handle:
-                audit = json.load(handle)
-        except (OSError, json.JSONDecodeError):
-            continue
-        for key in ("pre_imputation_view", "pre_imputation_matrix", "pre_imputation_path"):
-            candidate = audit.get(key)
-            if isinstance(candidate, dict):
-                candidate = candidate.get("path")
-            if not candidate:
-                continue
-            path = str(candidate)
-            if not os.path.isabs(path):
-                path = os.path.join(os.path.dirname(audit_path), path)
-            if os.path.exists(path):
-                return path
-    raise ValueError(
-        "fold_preprocessing 需要 preprocessing_input_dir，或 input_dir 附近 "
-        "_provenance/processing_audit.json 中的 pre_imputation_view；"
-        "不能从最终 kNN 表逆推原值。"
-    )
+            audit = json.loads(audit_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"折内验证的处理记录损坏: {audit_path}") from exc
+        if not isinstance(audit, dict):
+            raise ValueError(f"折内验证的处理记录格式错误: {audit_path}")
+    if audit.get("tool") != "pre_statistics":
+        # Standalone callers may supply raw CSVs without an 02 run.
+        if provided and provided.is_file():
+            views = load_table_views(provided)
+            if (not any(v["kind"].startswith("preprocessing_") for v in views)
+                    and not any(v.get("post_knn_matrix") for v in views)
+                    and provided.name not in {"feature_table_post_impute.csv", "feature_table_model.csv",
+                                              "feature_table_linear.csv",
+                                              "feature_table_filtered_imputed.csv",
+                                              "feature_table_filtered_preimputation.csv"}):
+                return str(provided)
+        raise ValueError(f"折内验证缺少可核验的 pre_imputation_view: {audit_path}")
+
+    entries = audit.get("feature_views")
+    if not isinstance(entries, list) or not all(isinstance(v, dict) for v in entries):
+        raise ValueError("02 处理记录中的数据表声明损坏")
+    records = [v for v in entries if v.get("kind") == "statistics_input"]
+    if len(records) != 1 or audit.get("status") != "success":
+        raise ValueError("02 未发布唯一的折内验证输入")
+    record = records[0]
+    if (record.get("step") != 0 or record.get("pre_imputation") is not True
+            or record.get("post_knn_matrix") is not False or not record.get("sha256")
+            or not record.get("processing_audit_path") or not record.get("path")
+            or record.get("path") != audit.get("pre_imputation_view")):
+        raise ValueError("折内验证必须使用特征过滤、KNN 填补前的真实输入")
+    # A materialized supervised input carries the original producer audit.
+    producer = Path(record["processing_audit_path"]).resolve().parent.parent
+    if producer != root:
+        selected = load_table_views(root)
+        sources = {Path(v["source_path"]).resolve().parent for v in selected if v.get("source_path")}
+        if sources != {producer} or (producer / "_provenance" / "processing_audit.json").read_bytes() != audit_path.read_bytes():
+            raise ValueError("折内验证的临时输入与原始生产者不一致")
+    if Path(record["processing_audit_path"]).resolve() != producer / "_provenance" / "processing_audit.json":
+        raise ValueError("折内验证处理记录位置不一致")
+    if record not in load_table_views(producer, require_preprocessing=True):
+        raise ValueError("折内验证数据表与来源记录不一致")
+    path = verified_view_path(record, producer)
+    if provided and provided not in {path, producer, producer.parent}:
+        raise ValueError("指定输入与本次折内验证的填补前表不一致")
+    state = producer / "_provenance" / STATE_FILE
+    if (record.get("measurement_state_sha256") or "") != (table_sha256(state) if state.is_file() else ""):
+        raise ValueError("折内验证的原始测量状态缺失或已改变")
+    return str(path)
 
 
-# ---------------------------------------------------------------------------
-# generic helpers
-# ---------------------------------------------------------------------------
+def _check_fold_identity(path, frame, samples, roles):
+    from src.measurement_provenance import load_table_views
+
+    for view in load_table_views(path):
+        if view.get("pre_imputation") and Path(view["path"]).resolve() == Path(path).resolve():
+            if (view["feature_ids"] != frame.feature_id.astype(str).tolist()
+                    or view["sample_ids"] != samples
+                    or view.get("sample_roles") != {s: roles[s] for s in samples}):
+                raise ValueError("折内验证的特征、样本或样本角色与原始输入不一致")
+
 
 def _onehot(labels, levels: list[str]) -> np.ndarray:
     labels = np.asarray(labels, dtype=object)
@@ -216,7 +252,7 @@ def _onehot(labels, levels: list[str]) -> np.ndarray:
 
 
 def _stratified_folds(groups, n_folds: int, seed: int) -> np.ndarray:
-    from src.tools.ropls_plsda import _stratified_folds as impl
+    from src.tools.statistics.supervised._ropls import _stratified_folds as impl
 
     return impl(groups, n_folds, seed)
 
@@ -224,7 +260,7 @@ def _stratified_folds(groups, n_folds: int, seed: int) -> np.ndarray:
 def _folds_for_samples(ctx: _PlanContext, samples, labels, n_folds: int) -> np.ndarray:
     if ctx.subject_of_sample is None:
         return _stratified_folds(labels, n_folds, ctx.seed)
-    from src.tools.ropls_plsda import _subject_folds
+    from src.tools.statistics.supervised._ropls import _subject_folds
     subjects = [ctx.subject_of_sample[str(sample)] for sample in samples]
     return _subject_folds(labels, subjects, n_folds, ctx.seed)
 
@@ -291,7 +327,7 @@ def _read_backend_csv(path: str, columns: list[str]) -> pd.DataFrame:
     if not os.path.isfile(path) or os.path.getsize(path) == 0:
         return pd.DataFrame(columns=columns)
     try:
-        frame = pd.read_csv(path, dtype=str)
+        frame = pd.read_csv(path, dtype=str, keep_default_na=False)
     except pd.errors.EmptyDataError:
         return pd.DataFrame(columns=columns)
     for column in columns:
@@ -392,7 +428,7 @@ writeLines(c(
   paste0("libPaths=", paste(.libPaths(), collapse = "|"))
 ), file.path(outdir, "ropls_fold_runtime_info.txt"))
 
-manifest <- read.csv(manifest_csv, check.names = FALSE, stringsAsFactors = FALSE,
+manifest <- read.csv(manifest_csv, check.names = FALSE, stringsAsFactors = FALSE, na.strings = NULL,
                      colClasses = c(request_id = "character", train_csv = "character",
                                     train_meta_csv = "character", test_ids = "character",
                                     test_csvs = "character"))
@@ -413,9 +449,9 @@ for (i in seq_len(nrow(manifest))) {
   rid <- manifest$request_id[i]
   h <- as.integer(manifest$h[i])
   tryCatch({
-    train_df <- read.csv(manifest$train_csv[i], check.names = FALSE,
+    train_df <- read.csv(manifest$train_csv[i], check.names = FALSE, na.strings = NULL,
                          colClasses = c(feature_id = "character"), stringsAsFactors = FALSE)
-    meta_df <- read.csv(manifest$train_meta_csv[i], check.names = FALSE, stringsAsFactors = FALSE,
+    meta_df <- read.csv(manifest$train_meta_csv[i], check.names = FALSE, na.strings = NULL, stringsAsFactors = FALSE,
                         colClasses = c(Sample = "character", Group = "character"))
     sample_cols <- setdiff(colnames(train_df), c("feature_id", "mz", "rt_med"))
     if (length(sample_cols) < 2) stop("train fold has fewer than two samples")
@@ -473,7 +509,7 @@ for (i in seq_len(nrow(manifest))) {
       if (length(ids) != length(paths)) stop("test ids and test files are not aligned")
       common <- colnames(fit$Xtr2)
       for (j in seq_along(paths)) {
-        tdf <- read.csv(paths[j], check.names = FALSE,
+        tdf <- read.csv(paths[j], check.names = FALSE, na.strings = NULL,
                         colClasses = c(feature_id = "character"), stringsAsFactors = FALSE)
         tcols <- setdiff(colnames(tdf), c("feature_id", "mz", "rt_med"))
         if (!all(common %in% as.character(tdf$feature_id))) {
@@ -524,7 +560,7 @@ _PERSISTENT_ROPLS_GUARD = (
 # leak between label realisations.  Only the batch script path is ever sent over
 # stdin; arbitrary code is never evaluated.
 _R_WORKER_TEMPLATE = r'''# =============================================================================
-# Persistent ropls worker for src/tools/plsda_validation.py.  Started once per
+# Persistent ropls worker for src/tools/statistics/validation/_fold_validation.py.  Started once per
 # fold validation, ropls loaded once, then one coordinator-rendered batch script
 # per line on stdin.  A batch is sourced in a fresh child of globalenv, so its
 # fits/state are discarded when the batch returns.
@@ -580,7 +616,7 @@ close(stdin_con)
 
 
 def _render_worker_script(worker_dir: str) -> str:
-    from src.tools.ropls_plsda import _r_libpaths_prefix
+    from src.tools.statistics.supervised._ropls import _r_libpaths_prefix
 
     script = _R_WORKER_TEMPLATE.replace("@@LIBPATHS@@", _r_libpaths_prefix())
     script = script.replace("@@WORKER_DIR@@", _r_str(worker_dir))
@@ -593,7 +629,7 @@ def _render_worker_script(worker_dir: str) -> str:
 def _render_fold_script(manifest_path: str, outdir: str, scale_code: str,
                         levels_y: list[str], *, seed: int = 1,
                         persistent: bool = False) -> str:
-    from src.tools.ropls_plsda import _R_FIT_PREDICT_HELPERS, _r_libpaths_prefix
+    from src.tools.statistics.supervised._ropls import _R_FIT_PREDICT_HELPERS, _r_libpaths_prefix
 
     replacements = {
         "@@LIBPATHS@@": _r_libpaths_prefix(),
@@ -667,13 +703,13 @@ def _load_fold_backend_outputs(work_dir: str) -> dict[str, Any]:
 
 def _run_ropls_fold_backend(requests: list[dict], work_dir: str, scale_code: str,
                             levels_y: list[str], *, seed: int = 1):
-    """Legacy one-shot backend: one fresh real R/ropls process per call.
+    """Reference backend: one fresh real R/ropls process per batch.
 
     Kept as the reference implementation and as an injectable backend.  The
     persistent worker must match it numerically; ``seed`` pins the ropls-internal
     cross-validation RNG so both paths start every batch from the same state.
     """
-    from src.tools._shared import _get_rscript
+    from src.tools.shared.runtime_helpers import _get_rscript
 
     os.makedirs(work_dir, exist_ok=True)
     if not requests:
@@ -695,19 +731,45 @@ def _run_ropls_fold_backend(requests: list[dict], work_dir: str, scale_code: str
             "fold_preprocessing 后端不可用：未找到 Rscript；拒绝回退 Python/sklearn。"
             f"原始错误: {exc}"
         ) from exc
-    proc = subprocess.run([rscript, script_path], capture_output=True, text=True)
+    try:
+        timeout = float(os.environ.get("MOA_FOLD_ROPLS_TIMEOUT_SECONDS", "3600"))
+    except ValueError as exc:
+        raise ValueError("MOA_FOLD_ROPLS_TIMEOUT_SECONDS must be a positive finite number") from exc
+    if not np.isfinite(timeout) or timeout <= 0:
+        raise ValueError("MOA_FOLD_ROPLS_TIMEOUT_SECONDS must be a positive finite number")
+    proc = subprocess.Popen(
+        [rscript, script_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", start_new_session=True,
+    )
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate()
     log_path = os.path.join(work_dir, "ropls_fold.log")
     with open(log_path, "w", encoding="utf-8") as handle:
         handle.write(f"$ {rscript} {script_path}\n")
-        handle.write(f"# exit_code={proc.returncode}\n## stdout\n{proc.stdout or ''}"
-                     f"\n## stderr\n{proc.stderr or ''}\n")
+        if timed_out:
+            handle.write(f"# timeout={timeout}s; SIGKILL process_group={proc.pid}; returncode={proc.returncode}\n")
+        else:
+            handle.write(f"# exit_code={proc.returncode}\n")
+        handle.write(f"## stdout\n{stdout or ''}\n## stderr\n{stderr or ''}\n")
+    if timed_out:
+        raise RuntimeError(
+            f"ropls fold R 脚本超时 ({timeout}s)，已清理进程组；日志: {log_path}"
+        )
     if proc.returncode == 20:
         raise RuntimeError(
             "fold_preprocessing 后端不可用：R 包 ropls 未安装（exit 20）；拒绝 Python 回退。"
             f"日志: {log_path}"
         )
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
+        detail = (stderr or stdout or "").strip()
         raise RuntimeError(
             f"ropls fold R 脚本执行失败 (exit={proc.returncode})；日志: {log_path}；"
             f"末尾输出: {detail[-1500:]}"
@@ -943,7 +1005,7 @@ class _PersistentRRunner:
         os.makedirs(self._worker_dir, exist_ok=True)
         rscript = self._rscript
         if rscript is None:
-            from src.tools._shared import _get_rscript
+            from src.tools.shared.runtime_helpers import _get_rscript
             try:
                 rscript = _get_rscript()
             except FileNotFoundError as exc:
@@ -1108,8 +1170,6 @@ def _values_for(frame: pd.DataFrame, feature_ids: list[str], samples: list[str],
 def _prepare_split(ctx: _PlanContext, train_samples: list[str],
                    test_samples: list[str], group_of: dict[str, str]) -> dict[str, Any]:
     """Fit preprocessing on train only, freeze it, transform train and test."""
-    from src.tools import step8_statistical_analysis as s8
-
     meta_frame = ctx.meta["role_frame"]
     train_meta = (meta_frame.set_index("Sample").reindex(train_samples).reset_index()
                   .loc[:, ["Sample", "Group", "Role"]])
@@ -1149,8 +1209,11 @@ def _prepare_split(ctx: _PlanContext, train_samples: list[str],
     test_values = _values_for(test_out, feature_ids, test_samples, "test transform")
 
     if not ctx.transform_applied:
-        train_values = s8._apply_transform(train_values, ctx.transform_method)
-        test_values = s8._apply_transform(test_values, ctx.transform_method)
+        if ctx.transform_method == "log2p1":
+            train_values = np.log2(train_values + 1.0)
+            test_values = np.log2(test_values + 1.0)
+        elif ctx.transform_method != "none":
+            raise ValueError("transform_method must be 'log2p1' or 'none'")
     if not np.isfinite(train_values).all() or not np.isfinite(test_values).all():
         raise ValueError("预处理后矩阵含非有限值；拒绝静默填补")
 
@@ -1231,7 +1294,13 @@ def _run_plan(ctx: _PlanContext, labels, tag: str) -> dict[str, Any]:
         if ctx.component_selection != "cv":
             continue
         train_labels = np.array([group_of[s] for s in train], dtype=object)
-        inner_folds = _folds_for_samples(ctx, train, train_labels, ctx.inner_folds)
+        try:
+            inner_folds = _folds_for_samples(ctx, train, train_labels, ctx.inner_folds)
+        except ValueError as exc:
+            failures.append({"stage": "inner_split", "outer_fold": fold_id,
+                             "reason": f"外层训练集无法形成有效内层折: {exc}"})
+            inner_splits[fold_id] = []
+            continue
         prepared: list[tuple[int, dict[str, Any], list[int]]] = []
         for inner_id in range(1, ctx.inner_folds + 1):
             inner_train = [train[i] for i in np.flatnonzero(inner_folds != inner_id)]
@@ -1275,7 +1344,7 @@ def _run_plan(ctx: _PlanContext, labels, tag: str) -> dict[str, Any]:
     inner_curve_rows: list[dict[str, Any]] = []
     inner_prediction_rows: list[dict[str, Any]] = []
     for fold_id, prepared in inner_splits.items():
-        if not prepared:
+        if len(prepared) != ctx.inner_folds:
             chosen_h[fold_id] = None
             continue
         common: set[int] | None = None
@@ -1406,6 +1475,14 @@ def _run_plan(ctx: _PlanContext, labels, tag: str) -> dict[str, Any]:
             "n_features": len(split["feature_ids"]),
             "rank_limit": split["rank_limit"],
             "n_neighbors": split["n_neighbors"],
+            **{
+                f"{side}_{key}": audit[key]
+                for side in ("train", "test")
+                for audit in [split[f"{side}_audit"]]
+                if isinstance(audit, dict)
+                for key in ("all_na_policy", "all_na_samples", "knn_imputed_cells", "zero_filled_cells")
+                if key in audit
+            },
             "press": press,
             "sst_fold_global": sst_fold,
             "q2_global": (1.0 - press / sst_fold) if sst_fold > 0 else float("nan"),
@@ -1437,8 +1514,11 @@ def _run_plan(ctx: _PlanContext, labels, tag: str) -> dict[str, Any]:
         "group_of": group_of,
         "fold_metrics": pd.DataFrame(fold_rows),
         "outer_predictions": pd.DataFrame(prediction_rows),
-        "inner_curves": pd.DataFrame(inner_curve_rows),
-        "inner_predictions": pd.DataFrame(inner_prediction_rows),
+        "inner_curves": pd.DataFrame(inner_curve_rows, columns=[
+            "outer_fold", "component", "Q2", "n_test", "chosen"]),
+        "inner_predictions": pd.DataFrame(inner_prediction_rows, columns=[
+            "outer_fold", "component", "sample", "group", "predicted_group",
+            *(f"pred_{level}" for level in ctx.levels_y)]),
         "chosen_h": chosen_h,
         "outer_h": outer_h,
         "vip_by_request": outer_result["vip_by_request"],
@@ -1534,6 +1614,45 @@ def _vip_stability(ctx: _PlanContext, plan: dict[str, Any]) -> tuple[pd.DataFram
 # public entry point
 # ---------------------------------------------------------------------------
 
+def _validate_run_parameters(
+    *, pred_components, component_selection, max_components, cv_folds,
+    inner_folds, seed, n_permutations, vip_threshold, vip_strict,
+    preprocessor_applies_transform, preprocessor_applies_scale,
+    subject_permutation_exchangeable,
+) -> None:
+    integer_values = {
+        "pred_components": (pred_components, 1, None),
+        "cv_folds": (cv_folds, 2, None),
+        "inner_folds": (inner_folds, 2, None),
+        "n_permutations": (n_permutations, 0, None),
+        "seed": (seed, 0, 2**31 - 1),
+    }
+    if max_components is not None:
+        integer_values["max_components"] = (max_components, 1, None)
+    for name, (value, minimum, maximum) in integer_values.items():
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+            raise TypeError(f"{name} must be an integer (booleans are not accepted)")
+        if value < minimum or (maximum is not None and value > maximum):
+            bound = f"{minimum}..{maximum}" if maximum is not None else f">= {minimum}"
+            raise ValueError(f"{name} must be {bound}")
+    for name, value in {
+        "vip_strict": vip_strict,
+        "preprocessor_applies_transform": preprocessor_applies_transform,
+        "preprocessor_applies_scale": preprocessor_applies_scale,
+        "subject_permutation_exchangeable": subject_permutation_exchangeable,
+    }.items():
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be a bool")
+    if isinstance(vip_threshold, (bool, np.bool_)) or not isinstance(
+        vip_threshold, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError("vip_threshold must be a finite real number")
+    if not 0 <= vip_threshold <= np.finfo(float).max:
+        raise ValueError("vip_threshold must be finite and >= 0")
+    if not isinstance(component_selection, str) or component_selection not in {"fixed", "cv"}:
+        raise ValueError("component_selection must be 'fixed' or 'cv'")
+
+
 def run_fold_preprocessing_validation(
     output_dir: str,
     *,
@@ -1564,22 +1683,22 @@ def run_fold_preprocessing_validation(
 ) -> dict[str, Any]:
     """Run the ``fold_preprocessing`` matrix-level validation.
 
-    All stateful learning is re-fit per split through the step6 helpers; the
+    All stateful learning is re-fit per split through the shared preprocessing helpers; the
     real R/ropls backend performs every fit/predict/VIP call.  The returned dict
     summarises the observed outer estimate, the nested selection, permutations
     and VIP stability.
     """
-    from src.tools import step8_statistical_analysis as s8
-    from src.tools.ropls_plsda import _scale_to_ropls
+    from src.tools.statistics.supervised._ropls import _scale_to_ropls
 
-    if component_selection not in {"fixed", "cv"}:
-        raise ValueError("component_selection must be 'fixed' or 'cv'")
-    if int(cv_folds) < 2:
-        raise ValueError("cv_folds must be >= 2")
-    if int(inner_folds) < 2:
-        raise ValueError("inner_folds must be >= 2")
-    if int(n_permutations) < 0:
-        raise ValueError("n_permutations must be >= 0")
+    _validate_run_parameters(
+        pred_components=pred_components, component_selection=component_selection,
+        max_components=max_components, cv_folds=cv_folds, inner_folds=inner_folds,
+        seed=seed, n_permutations=n_permutations, vip_threshold=vip_threshold,
+        vip_strict=vip_strict,
+        preprocessor_applies_transform=preprocessor_applies_transform,
+        preprocessor_applies_scale=preprocessor_applies_scale,
+        subject_permutation_exchangeable=subject_permutation_exchangeable,
+    )
     if component_selection == "fixed" and max_components is not None:
         raise ValueError("max_components is only meaningful with component_selection='cv'")
 
@@ -1605,7 +1724,9 @@ def run_fold_preprocessing_validation(
         input_dir or os.path.dirname(os.path.abspath(preprocessing_input_dir)), preprocessing_input_dir)
     frame, sample_cols = _load_preimputation_frame(resolved_input)
 
-    role_frame, _role_present = s8._load_metadata_roles(metadata_csv)
+    from src.metadata_roles import statistical_metadata
+    from src.tool_capabilities import parse_group_mapping
+    role_frame, _role_present = statistical_metadata(metadata_csv)
     role_frame = role_frame.copy()
     role_frame["Sample"] = role_frame["Sample"].astype(str)
     if role_frame["Sample"].duplicated().any():
@@ -1615,6 +1736,7 @@ def run_fold_preprocessing_validation(
         raise ValueError(f"metadata 未覆盖插补前矩阵样本: {missing[:20]}")
 
     role_by_sample = dict(zip(role_frame["Sample"], role_frame["Role"]))
+    _check_fold_identity(resolved_input, frame, sample_cols, role_by_sample)
     group_by_sample = dict(zip(role_frame["Sample"], role_frame["Group"]))
     bio_samples = [s for s in sample_cols if role_by_sample.get(s) == "sample"]
     if not bio_samples:
@@ -1622,11 +1744,11 @@ def run_fold_preprocessing_validation(
 
     subject_of_sample = None
     if subject_column is not None:
-        from src.tools.ropls_plsda import _read_subject_map
+        from src.tools.statistics.supervised._ropls import _read_subject_map
         subject_of_sample = _read_subject_map(metadata_csv, subject_column, bio_samples)
 
     original_groups = np.array([group_by_sample[s] for s in bio_samples], dtype=object)
-    group_map = s8._parse_group_mapping(group_mapping, original_groups)
+    group_map = parse_group_mapping(group_mapping, np.unique(original_groups))
     labels = np.array([group_map[str(g)] for g in original_groups], dtype=object)
     permutation_eligibility = (
         _subject_permutation_eligibility(labels, bio_samples, subject_of_sample,
@@ -1653,8 +1775,10 @@ def run_fold_preprocessing_validation(
     os.makedirs(inputs_dir, exist_ok=True)
 
     # Transformation is applied below and scaling belongs to the R training
-    # model. The step6 fit contract accepts only its own filter/imputation keys.
-    config = dict(preprocessing_config or {})
+    # model. The shared preprocessing fit contract accepts only its own filter/imputation keys.
+    if preprocessing_config is not None and not isinstance(preprocessing_config, Mapping):
+        raise ValueError("preprocessing_config 必须是 Mapping")
+    config = {} if preprocessing_config is None else dict(preprocessing_config)
     ctx = _PlanContext(
         frame=frame,
         feature_ids_all=[str(f) for f in frame["feature_id"].astype(str)],
@@ -1735,7 +1859,7 @@ def run_fold_preprocessing_validation(
                 )
                 permutation_rows.append({"permutation": index, "Q2_global": np.nan,
                                          "status": "unavailable", "reason": reasons})
-        permutation_frame = pd.DataFrame(permutation_rows)
+        permutation_frame = pd.DataFrame(permutation_rows, columns=["permutation", "Q2_global", "status", "reason"])
         observed_q2 = observed["aggregate"]["q2_outer_global"]
         permutation_complete = (int(n_permutations) > 0
                                 and len(permutation_stats) == int(n_permutations))
@@ -1772,9 +1896,13 @@ def run_fold_preprocessing_validation(
 
 
 def _load_preimputation_frame(path: str):
-    from src.tools import step8_statistical_analysis as s8
+    from src.table_contracts import normalize_feature_table, read_table
+    from src.tools.shared.artifact_resolve import resolve_feature_table_csv
 
-    frame = s8._load_feature_table(path)
+    source = path if os.path.isfile(path) else resolve_feature_table_csv(path)
+    frame, sample_cols = normalize_feature_table(read_table(source))
+    frame.attrs["source_path"] = str(source)
+    frame.attrs["sample_columns"] = sample_cols
     sample_cols = [str(s) for s in frame.attrs["sample_columns"]]
     if not sample_cols:
         raise ValueError("插补前矩阵未找到样本列")
@@ -1850,7 +1978,7 @@ def _write_fold_outputs(ctx: _PlanContext, observed: dict[str, Any],
          "backend_process=caller-injected backend (the default per-validation R worker was not started)"),
         "backend_rng=every batch starts from set.seed(ctx.seed) so the reusable worker and "
         "the legacy one-shot backend share the same ropls-internal RNG state",
-        "preprocessing=step6 fit/transform helper; every inner/outer split re-fits on train only",
+        "preprocessing=shared preprocessing fit/transform helper; every inner/outer split re-fits on train only",
         "fit_frame=restricted to the training sample columns, so held-out values are structurally unavailable at fit time",
         "test_isolation=transform has no label argument; fitted train_samples and donor_samples checked disjoint from test",
         "feature_capacity=min(real n_train-1, real n_features_train); no K-1 or 4 component cap",

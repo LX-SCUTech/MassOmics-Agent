@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,8 +22,8 @@ TOOL_ENV_ALLOWLIST = (
     "MOA_THERMO_RAW_FILE_PARSER_PATH", "MOA_SIRIUS_WORKSPACE",
     "MOA_CFMID_BACKEND", "MOA_CFMID_BIN", "MOA_CFMID_MODEL_DIR",
     "DEEPMASS_MODEL_DIR", "DEEPMASS_DATA_DIR", "SIRIUS_BIN", "SIRIUS_EXE",
-    "MZMINE_PATH", "MZMINE_USER_FILE", "MSDIAL_CONSOLE",
-    "CSUMS2_HOME", "CSUMS2_REPO", "ABC_MAX_ID_SPECTRA", "DEEPMASS_IMAGE",
+    "MZMINE_PATH", "MZMINE_USER_FILE",
+    "CSUMS2_HOME", "CSUMS2_REPO", "DEEPMASS_IMAGE",
     "MOA_BLINK_POS_MODEL", "MOA_BLINK_NEG_MODEL",
     "JAVA_HOME", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "R_LIBS",
     "MPLCONFIGDIR", "MPLBACKEND", "PYTHONDONTWRITEBYTECODE",
@@ -95,24 +96,69 @@ def mcp_stdio_parameters(agent_label: str = "", debug: bool = False) -> dict[str
     }
 
 
-def resolve_rscript() -> str | None:
-    """返回 Rscript 可执行文件路径，找不到时返回 None。
+def _find_rscript():
+    """Find the Rscript binary on the system.
 
-    顺序：conda env、PATH、/usr/local/bin、/usr/bin。
+    Searches the configured/current Python environment and system PATH.
+    Raises FileNotFoundError if no Rscript is found.
     """
-    if (conda_prefix := os.getenv("CONDA_PREFIX")):
-        conda_r = Path(conda_prefix) / "bin" / "Rscript"
-        if conda_r.is_file():
-            return str(conda_r)
+    configured = os.environ.get("R_B_SCRIPT", "").strip()
+    if configured:
+        configured = os.path.expanduser(configured)
+        if os.path.isfile(configured) and os.access(configured, os.X_OK):
+            return configured
+        raise FileNotFoundError(f"R_B_SCRIPT is not an executable file: {configured}")
 
-    if found := shutil.which("Rscript"):
+    executable_prefix = Path(sys.executable).resolve().parent.parent
+    for prefix in dict.fromkeys((sys.prefix, str(executable_prefix), os.environ.get("CONDA_PREFIX"))):
+        if not prefix:
+            continue
+        binary = Path(prefix) / "bin" / "Rscript"
+        if binary.is_file() and os.access(binary, os.X_OK):
+            return str(binary)
+
+    found = shutil.which("Rscript")
+    if found:
         return found
 
-    for fallback in ["/usr/local/bin/Rscript", "/usr/bin/Rscript"]:
-        if Path(fallback).is_file():
-            return fallback
+    raise FileNotFoundError(
+        "Rscript not found. Please install R and required packages: "
+        "conda install -c conda-forge r-base r-clusterprofiler r-dose r-pathview r-ggplot2"
+    )
 
-    return None
+
+def resolve_rscript() -> str | None:
+    """Use the tool launcher search order without importing plotting libraries."""
+    try:
+        return _find_rscript()
+    except FileNotFoundError:
+        return None
+
+
+def get_runtime_summary() -> dict[str, Any]:
+    """Web process facts and program locations, without execution probes.
+
+    ``detected`` proves location only, never R package loading, Docker daemon
+    access, or analysis readiness.
+    """
+    def locate(resolver):
+        try:
+            executable = resolver()
+        except OSError:
+            return {"status": "unknown", "executable": None}
+        return {"status": "detected" if executable else "not_detected", "executable": executable}
+
+    return {
+        "scope": "web_server",
+        "platform": platform_label(),
+        "python": {
+            "version": ".".join(map(str, sys.version_info[:3])),
+            "executable": normalize_display_path(sys.executable),
+        },
+        "rscript": locate(resolve_rscript),
+        "docker_cli": locate(resolve_docker),
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 def resolve_docker() -> str | None:
@@ -148,120 +194,89 @@ def docker_daemon_accessible() -> bool:
 
 
 def resolve_thermo_rawfile_parser() -> str | None:
-    """返回 ThermoRawFileParser 可执行文件路径，找不到时返回 None。
-
-    与测试目录相同：先看 PATH 和 MOA_THERMO_RAW_FILE_PARSER_PATH，
-    再看当前解释器所在 bin 与 CONDA_PREFIX。Linux 上的文件名不带 .exe。
-    """
+    """Return a directly runnable launcher. An explicit override is authoritative."""
+    override = os.environ.get("MOA_THERMO_RAW_FILE_PARSER_PATH", "").strip()
+    if override:
+        path = str(Path(override).expanduser().absolute())
+        return path if is_thermo_rawfile_parser_runnable(path) else None
     names = ("ThermoRawFileParser", "ThermoRawFileParser.exe")
-    override = os.environ.get("MOA_THERMO_RAW_FILE_PARSER_PATH") or ""
-    if override and Path(override).is_file():
-        return override
     for name in names:
         found = shutil.which(name)
-        if found:
+        if found and is_thermo_rawfile_parser_runnable(found):
             return found
     directories = [Path(sys.executable).resolve().parent]
-    prefix = os.environ.get("CONDA_PREFIX") or ""
+    prefix = os.environ.get("CONDA_PREFIX")
     if prefix:
-        directories.append(Path(prefix) / "bin")
-        directories.append(Path(prefix) / "Scripts")
+        directories.extend([Path(prefix) / "bin", Path(prefix) / "Scripts"])
     if is_windows():
         directories.append(PROJECT_ROOT / "bin")
-    seen: set[str] = set()
-    for directory in directories:
-        key = str(directory)
-        if key in seen:
-            continue
-        seen.add(key)
+    for directory in dict.fromkeys(directories):
         for name in names:
-            candidate = directory / name
-            if candidate.is_file():
-                return str(candidate)
+            candidate = str(directory / name)
+            if is_thermo_rawfile_parser_runnable(candidate):
+                return candidate
     return None
 
 
-def preferred_raw_converter() -> dict[str, str | None]:
-    """按平台选择 .raw → mzML 的推荐工具名。
-
-    Windows 用 Docker msconvert。Linux 已安装 ThermoRawFileParser 时优先用它。
-    """
+def is_thermo_rawfile_parser_runnable(parser: str | None = None) -> bool:
+    """Check launch requirements only. RAW readability is determined during conversion."""
+    if parser is None:
+        return resolve_thermo_rawfile_parser() is not None
+    path = Path(parser)
+    if not parser or not path.is_file():
+        return False
     if is_windows():
-        return {
-            "tool": "convert_raw_to_mzml_msconvert",
-            "reason": "Windows 推荐使用 Docker msconvert（需 Docker Desktop 运行中）",
-            "fallback": None,
-        }
-    if resolve_thermo_rawfile_parser():
-        fallback = "convert_raw_to_mzml_msconvert" if docker_daemon_accessible() or resolve_docker() else None
-        return {
-            "tool": "convert_raw_to_mzml_ThermoRawFileParser",
-            "reason": "Linux 已检测到 ThermoRawFileParser",
-            "fallback": fallback,
-        }
-    if resolve_msconvert():
-        return {
-            "tool": "convert_raw_to_mzml_msconvert",
-            "reason": "已检测到原生 msconvert；厂商格式支持以实际转换验证为准",
-            "fallback": None,
-        }
-    if docker_daemon_accessible():
-        return {
-            "tool": "convert_raw_to_mzml_msconvert",
-            "reason": "未检测到 ThermoRawFileParser，使用 Docker msconvert",
-            "fallback": None,
-        }
+        return path.suffix.lower() in {".exe", ".com", ".cmd", ".bat"}
+    return path.suffix.lower() != ".exe" and os.access(path, os.X_OK)
+
+
+def _converter_observations():
+    from plan.runtime_capabilities import inspect_runtime_candidates
+
+    return inspect_runtime_candidates(["ThermoRawFileParser", "msconvert"])
+
+
+def preferred_raw_converter(observations=None) -> dict[str, str | None]:
+    """Prefer observed launchers. A recommendation never changes the approved plan."""
+    rows = _converter_observations() if observations is None else observations
+    choices = [row for status in ("available", "unknown") for row in rows if row["status"] == status]
+    if not choices:
+        return {"tool": None, "reason": "未检测到可用或待核验的 RAW 转换工具", "fallback": None}
+    selected = choices[0]
+    name = selected["tool"]
+    reason = "启动条件待核验" if selected["status"] == "unknown" else "已检测到启动条件，仍需实际验证输入格式"
     return {
-        "tool": "convert_raw_to_mzml_msconvert",
-        "reason": "未检测到 ThermoRawFileParser；Docker 未安装或 daemon 不可访问",
-        "fallback": None,
+        "tool": f"convert_raw_to_mzml_{name}",
+        "reason": f"{name} {reason}",
+        "fallback": f"convert_raw_to_mzml_{choices[1]['tool']}" if len(choices) > 1 else None,
     }
 
 
 def check_agent_runtime() -> dict[str, Any]:
-    """检查 Agent 运行环境：R、Docker、ThermoRawFileParser 等。
-
-    返回字典包含：
-    - platform: 平台标识
-    - r_available: R 是否可用
-    - docker_available: Docker 是否可用
-    - thermo_rawfile_parser: ThermoRawFileParser 路径（若有）
-    - preferred_raw_converter: 首选 .raw 转换工具
-    - agent_ready: 是否具备基本运行条件
-    - issues: 问题列表
-    - hints: 提示信息
-    """
+    """Report independent observations. Each step determines the runtime it needs."""
     issues = []
     hints = []
-
     r_ok = resolve_rscript() is not None
     if not r_ok:
-        issues.append("未检测到 Rscript；统计分析 / CAMERA / mixOmics 等需要 R")
-        hints.append("安装 R >= 4.0 并确保 Rscript 在 PATH 中")
-
-    docker_path = resolve_docker()
-    docker_ok = docker_path is not None
-    if not docker_ok:
-        hints.append("未检测到 docker 命令；Windows 下 .raw 转换需 Docker Desktop")
-
-    parser = resolve_thermo_rawfile_parser()
-    converter = str(preferred_raw_converter()["tool"])
-
-    if is_windows() and not docker_ok:
-        issues.append("Windows 下 convert_raw_to_mzml_msconvert 需要 Docker Desktop")
-
-    agent_ready = r_ok and (docker_ok or is_linux() or parser is not None)
-
+        issues.append("未检测到 Rscript，仅影响需要 R 的工具")
+        hints.append("请核对当前环境的 Rscript 或 R_B_SCRIPT 配置")
+    raw_converters = _converter_observations()
+    preferred = preferred_raw_converter(raw_converters)
+    if preferred["tool"] is None:
+        issues.append("没有可用或待核验的 RAW 转换工具，仅影响需要转换的输入")
+    thermo = next(row for row in raw_converters if row["tool"] == "ThermoRawFileParser")
     return {
         "platform": platform_label(),
         "sys_platform": sys.platform,
         "python": normalize_display_path(sys.executable),
         "project_root": normalize_display_path(PROJECT_ROOT),
         "r_available": r_ok,
-        "docker_available": docker_ok,
-        "thermo_rawfile_parser": parser,
-        "preferred_raw_converter": converter,
-        "agent_ready": agent_ready,
+        "docker_available": resolve_docker() is not None,
+        "preferred_raw_converter": preferred,
+        "thermo_rawfile_parser": thermo["executable"],
+        "thermo_rawfile_parser_runnable": thermo["status"] == "available",
+        "raw_converters": raw_converters,
+        "raw_conversion_available": any(row["status"] == "available" for row in raw_converters),
         "issues": issues,
         "hints": hints,
     }

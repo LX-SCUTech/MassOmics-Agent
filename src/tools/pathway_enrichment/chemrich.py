@@ -1,26 +1,12 @@
-"""ChemRICH（化学相似性富集）独立方法入口。
+"""ChemRICH 风格的非公开独立入口，直接导出 _enrichment 中的实现。
 
-:func:`chemrich` 是 ``src.tools.pathway_enrichment._enrichment.enrichment_analysis_chemrich_impl``
-的**同一函数对象**（薄导出）。
+本地 Python 变体使用簇级单样本 KS 检验和 BH 校正。未运行官方 R 脚本，
+也未实现官方结构相似性分组，不能视为与官方 ChemRICH 完全等价。
 
-真实算法身份（Barupal & Fiehn, Sci Rep 2017；官方仓库为 R 脚本分发，无 ``ChemRICH::ChemRICH()``
-函数）：生产者以 Python 忠实实现官方脚本口径，辅助函数
-``_chemrich_set_assignment`` / ``_chemrich_ks_enrich``：
-
-- 一个化合物只属于一个集合（non-overlapping）；集合来源：输入表化学类别列优先，
-  否则本地 KEGG 中最特异的通路。
-- 集合大小 < ``min_cluster_size``（官方 ≥3）忽略；集合内无成员 raw p < ``pvalue_cutoff`` 时
-  簇 p = 1。
-- 簇级统计量 = 单样本 KS 检验 ``kstest(p, 'uniform', alternative='greater')``；
-  p = 0 截为 2.2e-20；``padj`` = BH。
-
-显式前置条件（生产者既有语义，本模块不改变）：
-
-- 输入表需 ``pvalue`` 列；无 p 值时抛 ``ValueError``。
-- 无化学类别列且无本地 KEGG 映射时，``database_file/compound_pathway.tsv`` 缺失抛
-  ``FileNotFoundError``，映射为空抛 ``ValueError``；不会用演示集合替代。
-- 官方化学类别 = MeSH 本体 + PubChem 指纹相似性映射；本机没有该资源，故类别直接取自
-  输入表的类别列，这一差异写入生产者摘要。
+输入必须提供有效的 pvalue。有可用类别列时直接按类别分组，无需读取 KEGG。
+缺少可用类别时才依赖本地 KEGG 映射，选择成员最少的匹配通路。
+有明确化合物标识列时在集合内按化合物去重，否则按特征编号计数。
+摘要记录实际分组来源和计数单位。
 """
 
 from src.tools.pathway_enrichment._enrichment import (

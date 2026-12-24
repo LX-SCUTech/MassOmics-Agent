@@ -10,6 +10,8 @@ explicit palette and explained-variance numbers come from the caller.
 """
 from __future__ import annotations
 
+from agent_c.plotting import plot_language as pl
+
 import math
 import re
 from pathlib import Path
@@ -29,49 +31,16 @@ from agent_c.plotting.paper_plot_helpers import (  # noqa: E402
     ellipse_enabled,
     save_figure_png_svg,
     show_grid_enabled,
-    variance_fraction,
 )
 from agent_c.plotting.plot_fonts import cjk_fontproperties, configure_matplotlib_cjk  # noqa: E402
 
 configure_matplotlib_cjk()
 
-# SIMCA class colours in class order, taken from SIMCA exports.
-SIMCA_CLASS_COLORS = (
-    "#2E9E3A",
-    "#3A4FC0",
-    "#A31F24",
-    "#F5D21B",
-    "#1F86E0",
-    "#F28C1E",
-    "#17BECF",
-    "#C2379B",
-    "#8C564B",
-    "#7F7F7F",
-)
 SIMCA_GRID = "#D9D9D9"
 SIMCA_FRAME = "#7F7F7F"
 SIMCA_ELLIPSE = "#9A9A9A"
 SIMCA_FIGSIZE = (6.6, 4.4)
 SIMCA_STYLE = "simca"
-
-_DEFAULT_TITLES = {
-    "",
-    "pca",
-    "pca plot",
-    "pca score plot",
-    "pca scores plot",
-    "pls-da",
-    "plsda",
-    "pls-da score plot",
-    "pls-da scores plot",
-    "plsda score plot",
-    "plsda scores plot",
-    "主成分分析（pca）得分图",
-    "主成分分析(pca)得分图",
-    "偏最小二乘判别分析（pls-da）得分图",
-    "偏最小二乘判别分析(pls-da)得分图",
-    "figure",
-}
 
 
 def _font(size: float, *, bold: bool = False):
@@ -79,17 +48,9 @@ def _font(size: float, *, bold: bool = False):
 
 
 def simca_group_colors(groups: list[str], palette: dict[str, str] | None) -> dict[str, str]:
-    """Explicit palette colours win in full; unset groups fall back to SIMCA colours.
+    from agent_c.plotting.plot_theme import semantic_color_map
 
-    The explicit colour is used even when its value equals a colour from a
-    preset palette: the origin of a colour is not guessed from its value.
-    """
-    palette = palette or {}
-    out: dict[str, str] = {}
-    for i, group in enumerate(groups):
-        explicit = str(palette.get(group) or "").strip()
-        out[group] = explicit or SIMCA_CLASS_COLORS[i % len(SIMCA_CLASS_COLORS)]
-    return out
+    return semantic_color_map(groups, palette=palette)
 
 
 def _darken(color: str, factor: float) -> tuple[float, float, float]:
@@ -142,7 +103,7 @@ def component_axis_label(index: int, plot_type: str) -> str:
 
 
 def model_tag(plot_type: str) -> str:
-    return "PLS-DA" if plot_type == "plsda" else "PCA-X"
+    return {"plsda": "PLS-DA", "oplsda": "OPLS-DA"}.get(plot_type, "PCA-X")
 
 
 def simca_title_lines(plot_config: dict[str, Any], plot_type: str, legend_title: str) -> tuple[str, str]:
@@ -150,17 +111,18 @@ def simca_title_lines(plot_config: dict[str, Any], plot_type: str, legend_title:
     title = str(plot_config.get("title") or "").strip()
     model = str(plot_config.get("model_name") or "M1").strip() or "M1"
     tag = model_tag(plot_type)
-    if title.casefold() in _DEFAULT_TITLES:
+    if not title or title.casefold() == "figure" or pl.generic_title(plot_type, title):
         line1 = f"{model} ({tag})"
-    elif re.search(r"\((?:PCA-X|PLS-DA|OPLS-DA)\)\s*$", title, re.I):
+    else:
         line1 = title
-    else:
-        line1 = f"{title} ({tag})"
+    if plot_config.get("ungrouped"):
+        return line1, ""
     color_by = str(legend_title or "").strip()
-    if color_by.casefold() in {"", "group", "class", "classes"}:
-        line2 = f"Colored according to classes in {model}"
+    zh = pl.language_of(plot_config) == "zh"
+    if color_by.casefold() in {"", "group", "class", "classes", "分组"}:
+        line2 = f"按 {model} 的分组着色" if zh else f"Colored according to classes in {model}"
     else:
-        line2 = f"Colored according to {color_by}"
+        line2 = f"按 {color_by} 着色" if zh else f"Colored according to {color_by}"
     return line1, line2
 
 
@@ -469,6 +431,57 @@ def _labels_enabled(plot_config: dict[str, Any]) -> bool:
     return bool(plot_config.get("show_sample_labels", True))
 
 
+SIMCA_SUBTITLE_SIZE = 9.5
+
+
+def _score_axes(fig, plot_config, plot_type, legend_title):
+    """Measure both lines before placing the axes and sample labels."""
+    from agent_c.plotting.plot_theme import DEFAULT_FONT_SIZES
+
+    title, subtitle = simca_title_lines(plot_config, plot_type, legend_title)
+    title_size = (plot_config.get("font_size") or {}).get("title", DEFAULT_FONT_SIZES["title"])
+    renderer = fig.canvas.get_renderer()
+    width = fig.bbox.width * 0.90
+
+    def wrap(text, font):
+        lines = []
+        for paragraph in text.splitlines():
+            while paragraph:
+                lo, hi = 1, len(paragraph)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if renderer.get_text_width_height_descent(paragraph[:mid], font, False)[0] <= width:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                split = paragraph.rfind(" ", 0, lo + 1) if lo < len(paragraph) else lo
+                end = split if split > 0 else lo
+                lines.append(paragraph[:end])
+                paragraph = paragraph[end:].lstrip()
+        return "\n".join(lines)
+
+    blocks = []
+    for index, (text, size) in enumerate(((title, title_size), (subtitle, SIMCA_SUBTITLE_SIZE))):
+        if text:
+            font = _font(size)
+            artist = fig.text(0.49, 1, wrap(text, font), ha="center", va="top",
+                              fontproperties=font, parse_math=False)
+            artist.set_gid(f"paper-panel-title-{index}")
+            blocks.append((artist, artist.get_window_extent(renderer).height / fig.dpi))
+    gap = 8 / 72
+    header = sum(height + gap for _, height in blocks) + gap
+    height = fig.get_figheight()
+    # Keep the original minimum plot area for a long or large title.
+    bottom = height * 0.24
+    height = max(height, bottom + height * 0.56 + header)
+    fig.set_figheight(height)
+    offset = gap
+    for artist, block_height in blocks:
+        artist.set_y(1 - offset / height)
+        offset += block_height + gap
+    return fig.add_axes((0.14, bottom / height, 0.70, 1 - (header + bottom) / height))
+
+
 def render_simca_score_png(
     *,
     scores: np.ndarray,
@@ -488,16 +501,14 @@ def render_simca_score_png(
     del axis_names  # the SIMCA layout uses t[1]/t[2] or the explicit axis titles
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    comps = plot_config.get("components") or [1, 2]
-    ncol = scores.shape[1]
-    x_idx = min(max(0, int(comps[0]) - 1), ncol - 1)
-    y_idx = min(max(0, int(comps[1]) - 1), ncol - 1)
-    if x_idx == y_idx and ncol >= 2:
-        y_idx = 1 if x_idx != 1 else 0
+    from agent_c.plotting.plot_renderer import score_component_indices
+    x_idx, y_idx = score_component_indices(scores, plot_config)
+
+    from agent_c.plotting.plot_theme import semantic_color_map
 
     names = [re.sub(r"\.(mzml|mzxml)$", "", str(s), flags=re.I) for s in sample_names]
     fig = plt.figure(figsize=plot_config.get("figure_size") or SIMCA_FIGSIZE, facecolor="white")
-    ax = fig.add_axes((0.14, 0.24, 0.70, 0.59))
+    ax = _score_axes(fig, plot_config, plot_type, legend_title)
     ellipse_on = ellipse_enabled(plot_config)
     info = draw_simca_scores(
         ax,
@@ -506,7 +517,7 @@ def render_simca_score_png(
         [str(g) for g in groups],
         names,
         plot_type=plot_type,
-        palette=plot_config.get("palette") or {},
+        palette=semantic_color_map(groups, palette=plot_config.get("palette"), roles=plot_config.get("_score_roles")),
         x_index=x_idx,
         y_index=y_idx,
         show_labels=_labels_enabled(plot_config),
@@ -518,19 +529,13 @@ def render_simca_score_png(
         legend_title=legend_title,
     )
 
-    line1, line2 = simca_title_lines(plot_config, plot_type, legend_title)
     box = ax.get_position()
-    center_x = box.x0 + box.width / 2.0
-    # The 4-inch PDF had a 1.64 pt title/subtitle overlap; retain >3 pt clearance.
-    fig.text(center_x, 0.905 + 5.0 / (72.0 * fig.get_figheight()), line1,
-             ha="center", va="bottom", fontproperties=_font(10))
-    fig.text(center_x, 0.852, line2, ha="center", va="bottom", fontproperties=_font(9.5))
-
+    zh = pl.language_of(plot_config) == "zh"
     ratios = list(ratios or [])
     footer_y = 0.035
     r2x: list[tuple[int, int, float]] = []
     for slot, idx in ((1, x_idx), (2, y_idx)):
-        frac = variance_fraction(ratios[idx]) if idx < len(ratios) else None
+        frac = ratios[idx] if idx < len(ratios) else None
         if frac is not None:
             r2x.append((slot, idx, frac))
     positions = (box.x0 - 0.075, box.x0 + 0.30)
@@ -544,10 +549,12 @@ def render_simca_score_png(
             fontproperties=_font(8),
         )
     if info.get("ellipse"):
+        if "_drawn_regions" in plot_config:
+            plot_config["_drawn_regions"].append(dict(group=None, method="hotelling", level=.95))
         fig.text(
             0.985,
             footer_y,
-            "Ellipse: Hotelling's T2 (95%)",
+            "椭圆：Hotelling T2（95%）" if zh else "Ellipse: Hotelling's T2 (95%)",
             ha="right",
             va="bottom",
             fontproperties=_font(8),
@@ -557,29 +564,28 @@ def render_simca_score_png(
         fig.text(
             0.985,
             footer_y,
-            "Ellipse: not drawn (insufficient or degenerate scores)",
+            "得分数据不足或退化，未绘制椭圆" if zh else "Ellipse: not drawn (insufficient or degenerate scores)",
             ha="right",
             va="bottom",
             fontproperties=_font(8),
         )
 
-    save_figure_png_svg(
-        fig,
-        out,
-        dpi=600,
-        write_svg=bool(write_svg) or svg_path is not None,
-    )
-    if svg_path is not None and Path(svg_path) != out.with_suffix(".svg"):
-        source = out.with_suffix(".svg")
-        if source.is_file():
+    try:
+        source = save_figure_png_svg(
+            fig,
+            out,
+            dpi=600,
+            write_svg=bool(write_svg) or svg_path is not None,
+        )
+        if svg_path is not None and source is not None and Path(svg_path) != source:
             Path(svg_path).parent.mkdir(parents=True, exist_ok=True)
             Path(svg_path).write_bytes(source.read_bytes())
-    plt.close(fig)
+    finally:
+        plt.close(fig)
     return out
 
 
 __all__ = [
-    "SIMCA_CLASS_COLORS",
     "SIMCA_ELLIPSE",
     "SIMCA_FIGSIZE",
     "SIMCA_FRAME",
@@ -593,5 +599,4 @@ __all__ = [
     "render_simca_score_png",
     "simca_group_colors",
     "simca_title_lines",
-    "variance_fraction",
 ]

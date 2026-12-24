@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from matplotlib import font_manager
+from matplotlib.ft2font import FT2Font
 from matplotlib.font_manager import FontProperties
 
 logger = logging.getLogger(__name__)
@@ -50,15 +51,28 @@ def _is_cjk_font_file(path: str) -> bool:
     )
 
 
+def _usable_font(path: Path) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        font = FT2Font(str(path))
+        if all(font.get_char_index(ord(char)) for char in "中文分组图"):
+            return True
+        logger.warning("字体缺少常用汉字，跳过 %s", path)
+    except (RuntimeError, OSError, ValueError) as exc:
+        logger.warning("字体不可读取，跳过 %s，%s", path, exc)
+    return False
+
+
 def _pick_bold_pair(regular: Path) -> Path | None:
     name = regular.name.lower()
     if "regular" in name:
         bold_name = regular.name.replace("Regular", "Bold").replace("regular", "bold")
         bold_path = regular.with_name(bold_name)
-        if bold_path.is_file():
+        if bold_path != regular and _usable_font(bold_path):
             return bold_path
     bold_candidate = regular.parent / "NotoSansCJK-Bold.ttc"
-    if bold_candidate.is_file():
+    if _usable_font(bold_candidate):
         return bold_candidate
     return None
 
@@ -68,7 +82,7 @@ def _resolve_cjk_font_files() -> tuple[str, str | None]:
     """返回 (regular_path, bold_path|None)。"""
     for candidate in _KNOWN_CJK_FONT_FILES:
         path = Path(candidate)
-        if path.is_file():
+        if _usable_font(path):
             bold = _pick_bold_pair(path)
             return str(path), str(bold) if bold else None
 
@@ -80,7 +94,7 @@ def _resolve_cjk_font_files() -> tuple[str, str | None]:
         if not path or "dejavu" in path.lower():
             continue
         regular = Path(path)
-        if regular.is_file():
+        if _usable_font(regular):
             bold = _pick_bold_pair(regular)
             return str(regular), str(bold) if bold else None
 
@@ -88,7 +102,7 @@ def _resolve_cjk_font_files() -> tuple[str, str | None]:
         if not _is_cjk_font_file(path_str):
             continue
         regular = Path(path_str)
-        if "bold" in regular.name.lower():
+        if "bold" in regular.name.lower() or not _usable_font(regular):
             continue
         bold = _pick_bold_pair(regular)
         return str(regular), str(bold) if bold else None
@@ -121,12 +135,11 @@ def configure_matplotlib_cjk() -> str:
 
     try:
         font_manager.fontManager.addfont(regular)
-    except Exception:
-        pass
-
-    family = FontProperties(fname=regular).get_name()
+        family = FontProperties(fname=regular).get_name()
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.warning("无法注册中文字体 %s，%s", regular, exc)
+        return "DejaVu Sans"
     current = list(plt.rcParams.get("font.sans-serif", []))
     plt.rcParams["font.sans-serif"] = [family, *[f for f in current if f != family]]
     plt.rcParams["axes.unicode_minus"] = False
-    #logger.info("matplotlib CJK font file: %s (family=%s)", regular, family)
     return family

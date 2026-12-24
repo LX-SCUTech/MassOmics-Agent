@@ -1,12 +1,8 @@
-# XCMS 软件平台族：XCMS centWave 预处理 / obiwarp RT 对齐 / loess-peakgroups RT 对齐 / 特征表 loess 对齐
+# XCMS 软件平台族：XCMS centWave 预处理及结果整理
 #
-# 自 step2_peak_detection.py（data_preprocessing_xcms_impl）与
-# step5_peak_alignment.py（peak_alignment_xcms_loess_impl 及私有 helper）迁出（M15.5）。
-# 仅迁移实现代码，注册名 / 参数签名 / 工具描述 / 类别映射 / 输出目录规范一律不变（D-11）。
-#
-# P03：本文件是 XCMS 实现的唯一来源；``src.tools.XCMS`` 保留为指向本模块的
-# 兼容别名（同一模块对象），算法、签名、默认值与输出行为未改动。
-import glob
+# `data_preprocessing_xcms_impl` 是当前正式 XCMS 入口。旧 step5 对齐实现已迁出，
+# 不再作为正式工具注册，也不在此文件保留兼容算法。
+# 正式入口为 data_preprocessing_xcms_impl。
 import json
 import math
 import numbers
@@ -18,7 +14,7 @@ import tempfile
 import pandas as pd
 
 from src.table_contracts import normalize_feature_table, read_table, sample_name
-from src.tools._shared import _get_rscript, _r_libpaths_prefix
+from src.tools.shared.runtime_helpers import _get_rscript
 
 
 _DEFAULT_XCMS_FILE_PATTERN = r"\.mzML$"
@@ -48,10 +44,7 @@ _GROUPING_SCOPE_POOLED = "pooled"
 _GROUPING_SCOPE_METADATA = "metadata_groups"
 _VALID_GROUPING_SCOPES = (_GROUPING_SCOPE_POOLED, _GROUPING_SCOPE_METADATA)
 
-_METADATA_SAMPLE_ID_CANDIDATES = ("Sample", "SampleID", "Sample_ID", "sample_id", "sample")
 _METADATA_GROUP_CANDIDATES = ("Group", "BiologicalGroup", "biological_group", "group")
-_METADATA_ROLE_CANDIDATES = ("SampleType", "Role", "sample_type", "role")
-_METADATA_ROLE_VALUES = ("sample", "qc", "blank")
 
 
 def _normalize_sample_id(value) -> str:
@@ -110,7 +103,7 @@ def _discover_metadata_input_files(input_dir: str, file_pattern: str):
             f"identify input files before R runs: {r_pattern!r}") from exc
     names = [
         name for name in sorted(os.listdir(input_dir))
-        if os.path.isfile(os.path.join(input_dir, name)) and regex.search(name)
+        if not name.startswith(".") and os.path.isfile(os.path.join(input_dir, name)) and regex.search(name)
     ]
     if not names:
         raise FileNotFoundError(
@@ -132,14 +125,11 @@ def _build_metadata_grouping(metadata_csv: str, input_files):
     path = os.path.abspath(metadata_csv)
     if not os.path.isfile(path):
         raise FileNotFoundError(f"metadata_csv not found: {metadata_csv}")
-    frame = pd.read_csv(path, dtype=str)
-    if frame.empty:
-        raise ValueError(f"metadata_csv has no data rows: {path}")
-    sample_col = _resolve_metadata_column(
-        frame.columns, _METADATA_SAMPLE_ID_CANDIDATES, "sample id")
+    from src.metadata_roles import read_sample_sheet, resolve_metadata_roles
+
+    frame, _ = read_sample_sheet(path)
+    roles, sample_col, role_col = resolve_metadata_roles(frame)
     group_col = _resolve_metadata_column(frame.columns, _METADATA_GROUP_CANDIDATES, "Group")
-    role_col = _resolve_metadata_column(
-        frame.columns, _METADATA_ROLE_CANDIDATES, "SampleType/Role", required=False)
 
     mapping: dict = {}
     order = []
@@ -160,12 +150,9 @@ def _build_metadata_grouping(metadata_csv: str, input_files):
         if not group:
             raise ValueError(
                 f"metadata_csv Group is missing/null for sample {raw_id!r} (line {line_no})")
-        role = _clean_metadata_cell(row[role_col]) if role_col is not None else ""
-        role = role.lower() or None
-        if role is not None and role not in _METADATA_ROLE_VALUES:
-            raise ValueError(
-                f"unsupported SampleType/Role {role!r} for sample {raw_id!r}; expected one "
-                f"of {list(_METADATA_ROLE_VALUES)}")
+        role = (roles or {}).get(sample_name(raw_id))
+        if role is None and role_col and _clean_metadata_cell(row[role_col]):
+            raise ValueError(f"unsupported SampleType/Role {row[role_col]!r} for sample {raw_id!r}")
         mapping[key] = {"sample_id": raw_id, "group": group, "role": role}
         order.append(key)
 
@@ -441,7 +428,8 @@ def _render_grouping_r(grouping) -> str:
         "# normalized sample identity; no group or role is inferred from names or subject types.",
         "normalize_sample_id <- function(x) {",
         "    x <- trimws(basename(as.character(x)))",
-        "    x <- tools::file_path_sans_ext(x)",
+        "    stripped <- sub('[.](mzml|mzxml)[.]gz$', '', x, ignore.case = TRUE)",
+        "    x <- ifelse(x == stripped, tools::file_path_sans_ext(x), stripped)",
         "    tolower(x)",
         "}",
         f"metadata_ids <- c({_r_character_vector(ids)})",
@@ -747,10 +735,11 @@ write_measurement_state <- function(xdata, output_dir, sample_ids) {
             FALSE
         } else {
             sample_of_peak <- cp[, "sample"]
-            is_filled <- if ("is_filled" %in% colnames(cpd)) {
+            has_fill_flag <- "is_filled" %in% colnames(cpd)
+            is_filled <- if (has_fill_flag) {
                 as.logical(cpd[, "is_filled"])
             } else {
-                rep(FALSE, nrow(cpd))
+                rep(NA, nrow(cpd))
             }
             event_rows <- vector("list", sum(lengths(peakidx)))
             event_count <- 0L
@@ -768,7 +757,7 @@ write_measurement_state <- function(xdata, output_dir, sample_ids) {
                         event_rows[[event_count]] <- c(
                             namespace, feature_ids[[i]], sid,
                             "xcms_fillChromPeaks", "fillChromPeaks", "missing", "")
-                    } else {
+                    } else if (has_fill_flag && identical(is_filled[[p]], FALSE)) {
                         state[i, sid] <- "detected"
                     }
                 }
@@ -861,7 +850,7 @@ write_feature_group_mass_audit <- function(xdata, output_dir, group_bin_size, gr
     is_filled <- if (!is.null(cpd) && "is_filled" %in% colnames(cpd)) {
         as.logical(cpd[, "is_filled"])
     } else {
-        rep(FALSE, nrow(cp))
+        rep(NA, nrow(cp))
     }
     peak_mz <- if (nrow(cp) > 0) as.numeric(cp[, "mz"]) else numeric(0)
     n_members <- rep(0L, length(feature_ids))
@@ -876,7 +865,7 @@ write_feature_group_mass_audit <- function(xdata, output_dir, group_bin_size, gr
         idx <- idx[!is.na(idx) & idx >= 1 & idx <= length(peak_mz)]
         if (length(idx) == 0) next
         n_members[i] <- length(idx)
-        detected_idx <- idx[!(is_filled[idx] %in% TRUE)]
+        detected_idx <- idx[is_filled[idx] %in% FALSE]
         mz_detected <- peak_mz[detected_idx]
         mz_detected <- mz_detected[is.finite(mz_detected)]
         n_detected[i] <- length(mz_detected)
@@ -939,7 +928,6 @@ def data_preprocessing_xcms_impl(
     grouping_scope: str = "pooled",
     group_bin_size: float | None = None,
     group_ppm: float | None = None,
-    _subprocess_run=None,
 ):
     """
     Parameters
@@ -1185,7 +1173,7 @@ if (nrow(cp_mat) > 0) {{
     low_files <- which(file_counts < 0.3 * med_count)
     if (length(low_files) > 0) {{
         qs_lines <- c(qs_lines, sprintf(
-            "WARNING: unusually low peak count in file(s): %s (median=%d)",
+            "WARNING: unusually low peak count in file(s): %s (median=%g)",
             paste(basename(mzml_files[low_files]), collapse = ", "), med_count))
     }}
 
@@ -1251,7 +1239,7 @@ write_feature_group_mass_audit(xdata, output_dir, groupBinSize, groupPpm)
 # ============================= gap-filling QC =============================
 cpd <- chromPeakData(xdata)
 if (nrow(cpd) > 0) {{
-    filled <- sum(cpd$is_filled %in% TRUE)
+    filled <- if ("is_filled" %in% colnames(cpd)) sum(cpd$is_filled %in% TRUE, na.rm = TRUE) else 0L
     qs_lines <- c(qs_lines, sprintf(
         "Gap-filling: %d/%d peaks filled (%.1f%%)",
         filled, nrow(cpd), 100 * filled / nrow(cpd)))
@@ -1362,145 +1350,21 @@ write.csv(data.frame(
 
 if (extract_ms2) {{
 
-if (FALSE) {{
-    # Legacy global MS2 matching retained only as a migration reference.
-
-cat("Extracting MS2 spectra...\n")
-
-# Robust extraction: avoid spectra(ms2_data), which may fail if featureData
-# lacks required columns such as fileIdx, spIdx, acquisitionNum, etc.
-ms2_spectra <- vector("list", length(ms2_data))
-
-for (i in seq_len(length(ms2_data))) {{
-    sp <- tryCatch(
-        ms2_data[[i]],
-        error = function(e) NULL
-    )
-    ms2_spectra[[i]] <- sp
-}}
-
-# Remove invalid spectra
-valid_idx <- vapply(
-    ms2_spectra,
-    function(sp) {{
-        !is.null(sp) &&
-        length(mz(sp)) > 0 &&
-        length(intensity(sp)) > 0
-    }},
-    logical(1)
-)
-
-ms2_spectra <- ms2_spectra[valid_idx]
-
-if (length(ms2_spectra) == 0) {{
-    stop("No valid MS2 spectra found")
-}}
-
-cat("Valid MS2 spectra:", length(ms2_spectra), "\n")
-
-# Extract retention time and precursor m/z
-ms2_rt <- vapply(
-    ms2_spectra,
-    function(sp) {{
-        rt <- rtime(sp)
-        if (length(rt) == 0 || is.na(rt[1])) {{
-            NA_real_
-        }} else {{
-            rt[1]
-        }}
-    }},
-    numeric(1)
-)
-
-ms2_premz <- vapply(
-    ms2_spectra,
-    function(sp) {{
-        pmz <- precursorMz(sp)
-        if (length(pmz) == 0 || is.na(pmz[1])) {{
-            NA_real_
-        }} else {{
-            pmz[1]
-        }}
-    }},
-    numeric(1)
-)
-
-# Keep only spectra with valid precursor metadata
-valid_meta <- !is.na(ms2_rt) & !is.na(ms2_premz)
-
-ms2_spectra <- ms2_spectra[valid_meta]
-ms2_rt <- ms2_rt[valid_meta]
-ms2_premz <- ms2_premz[valid_meta]
-
-if (length(ms2_spectra) == 0) {{
-    stop("No MS2 spectra with valid precursor metadata found")
-}}
-
-cat("MS2 spectra with valid precursor metadata:",
-    length(ms2_spectra), "\n")
-
-
-match_ms2 <- function(
-    mz,
-    rt,
-    ms2_rt,
-    ms2_premz,
-    ms2_sp,
-    ppm,
-    rt_win
-) {{
-    mz_err <- (ppm / 1e6) * mz
-
-    rt_ok <- ms2_rt >= (rt - rt_win) &
-             ms2_rt <= (rt + rt_win)
-
-    if (!any(rt_ok)) {{
-        return(NULL)
-    }}
-
-    premz_ok <- !is.na(ms2_premz) &
-                ms2_premz >= (mz - mz_err) &
-                ms2_premz <= (mz + mz_err)
-
-    idx <- which(rt_ok & premz_ok)
-
-    if (length(idx) == 0) {{
-        return(NULL)
-    }}
-
-    # If multiple spectra match, choose the closest in RT
-    if (length(idx) > 1) {{
-        idx <- idx[which.min(abs(ms2_rt[idx] - rt))]
-    }}
-
-    sp <- ms2_sp[[idx]]
-
-    keep <- intensity(sp) > 0
-
-    if (sum(keep) == 0) {{
-        return(NULL)
-    }}
-
-    list(
-        mz = mz(sp)[keep],
-        int = intensity(sp)[keep]
-    )
-}}
-
-
-# End of legacy global MS2 matching block.
-}}
-
-# ============================= Features retained after blank filtering =============================
-feat_sub <- feature_def[selected_ids, , drop = FALSE]
-feat_list <- split(feat_sub, seq_len(nrow(feat_sub)))
-
-
 # ============================= Feature-aware MS2 association =============================
 # featureSpectra(..., features=selected_ids) scans the complete on-disk data once per
 # feature in xcms 4.4.  Use the same precursor/RT criteria with a sorted precursor
 # index, then load only the selected spectra in one batch.
 ms2_scan_idx <- which(msLevel(xdata) == 2L)
+# Match only the biological sample files retained after blank filtering.  The
+# feature table and the MGF must not acquire spectra from blank inputs merely
+# because they are present in the same mzML directory.
+source_file_idx <- as.integer(fromFile(xdata))
+if (length(source_file_idx) != length(msLevel(xdata)) || anyNA(source_file_idx)) {{
+    stop("XCMS MS2 source-file identities are unavailable or incomplete")
+}}
+if (length(source_file_idx) == length(msLevel(xdata))) {{
+    ms2_scan_idx <- ms2_scan_idx[source_file_idx[ms2_scan_idx] %in% sample_idx]
+}}
 ms2_rt <- rtime(xdata)[ms2_scan_idx]
 ms2_premz <- precursorMz(xdata)[ms2_scan_idx]
 valid_ms2 <- is.finite(ms2_rt) & is.finite(ms2_premz)
@@ -1527,15 +1391,15 @@ selected_scan_idx <- vapply(seq_along(selected_ids), function(i) {{
 }}, integer(1))
 
 matched_scan_idx <- unique(selected_scan_idx[!is.na(selected_scan_idx)])
-matched_source_names <- featureNames(xdata)[matched_scan_idx]
-selected_spectra <- xdata[matched_scan_idx]
+matched_source_names <- if (length(matched_scan_idx)) featureNames(xdata)[matched_scan_idx] else character(0)
+selected_spectra <- if (length(matched_scan_idx)) xdata[matched_scan_idx] else NULL
 
 # xcms/MSnbase may return the subset in its own acquisition order, so the
 # requested scan positions cannot be reused as positions into the returned
 # object. Bind the requested stable spectrum identities to the identities
 # actually returned; duplicate/missing identities are rejected with context
 # instead of silently writing the wrong spectrum into the MGF.
-ms2_payload <- resolve_ms2_spectra(
+ms2_payload <- if (!length(matched_scan_idx)) list() else resolve_ms2_spectra(
     requested_names = matched_source_names,
     returned_names = featureNames(selected_spectra),
     returned_mz = mz(selected_spectra),
@@ -1586,11 +1450,18 @@ results <- lapply(seq_along(selected_ids), function(i) {{
     if (!any(keep)) return(NULL)
 
     charge <- tryCatch(as.integer(spectrum$charge), error = function(e) NA_integer_)
-    if (length(charge) != 1L || is.na(charge) || charge == 0L) charge <- 1L
-    pol <- tryCatch(as.integer(spectrum$polarity), error = function(e) 1L)
-    if (length(pol) != 1L || is.na(pol)) pol <- 1L
-    # MSnbase uses 0 for negative and 1 for positive polarity.
-    charge_sign <- if (pol == 0L || pol < 0L) "-" else "+"
+    if (length(charge) != 1L || is.na(charge) || charge == 0L) charge <- NA_integer_
+    pol <- tryCatch(as.integer(spectrum$polarity), error = function(e) NA_integer_)
+    if (length(pol) != 1L || is.na(pol)) pol <- NA_integer_
+    # MSnbase uses 0 for negative and 1 for positive polarity.  Unknown
+    # polarity or charge stays unknown.  Do not silently publish CHARGE=1+.
+    charge_line <- character(0)
+    if (!is.na(charge)) {{
+        if (!is.na(pol)) {{
+            charge_sign <- if (pol == 0L || pol < 0L) "-" else "+"
+            charge_line <- sprintf("CHARGE=%d%s", abs(charge), charge_sign)
+        }}
+    }}
 
     peak_str <- paste(
         paste(sp_mz[keep], sp_int[keep], sep = " "),
@@ -1601,7 +1472,7 @@ results <- lapply(seq_along(selected_ids), function(i) {{
         paste0("TITLE=", feature_id),
         sprintf("PEPMASS=%f", feature_def[feature_id, "mzmed"]),
         sprintf("RTINSECONDS=%f", feature_def[feature_id, "rtmed"]),
-        sprintf("CHARGE=%d%s", abs(charge), charge_sign),
+        charge_line,
         peak_str,
         "END IONS"
     )
@@ -1758,7 +1629,7 @@ cat("Quality summary written:", quality_summary_path, "\\n")
 
     # 运行 R 脚本
     try:
-        run_subprocess = _subprocess_run or subprocess.run
+        run_subprocess = subprocess.run
         result = run_subprocess(
             [_get_rscript(), r_file],
             capture_output=True,
@@ -1780,1063 +1651,28 @@ cat("Quality summary written:", quality_summary_path, "\\n")
     _finalize_xcms_provenance(output_dir, namespace)
 
 
-# ============================ peak_alignment_xcms_obiwarp（mzML 级 obiwarp RT 对齐）============================
-def peak_alignment_xcms_obiwarp_impl(
-    input_dir: str,
-    output_dir: str,
-    file_pattern: str = "*.mzML",
-    blank_pattern: str = "Blank",
-    n_cores: int | None = None,
-    ppm: float = 10,
-    peakwidth: tuple = (5, 20),
-    snthresh: float = 10,
-    prefilter: tuple = (3, 100),
-    bin_size: float = 1.0,
-    center_sample: int | None = None,
-    dist_fun: str = "cor_opt",
-    local_alignment: bool = False,
-    rtime_difference_threshold: float = 5.0,
-    bw: float = 5,
-    min_fraction: float = 0.5,
-    min_samples: int = 2,
-    metadata_csv: str | None = None,
-    grouping_scope: str = "pooled",
-    group_bin_size: float | None = None,
-    group_ppm: float | None = None,
-):
-    """XCMS 保留时间对齐（ObiwarpParam 曲线法，mzML 级）。
-
-    mzML → CentWave 峰检测 → Obiwarp RT 对齐 → 峰分组 → 补峰 →
-    feature_table.csv + peak_alignment_xcms_obiwarp_quality_summary.txt。
-
-    Parameters
-    ----------
-    input_dir : str
-        Directory containing mzML files.
-    output_dir : str
-        Output directory for feature table and quality summary.
-    file_pattern : str, default="*.mzML"
-        Pattern to match mzML files in the input directory.
-    blank_pattern : str, default="Blank"
-        Case-insensitive filename pattern used to exclude blank samples from
-        correspondence grouping.
-    n_cores : int or None, default=None
-        Number of CPU cores for parallel processing. If None, uses all
-        available cores minus one.
-    ppm : float, default=10
-        Mass accuracy (ppm) for XCMS peak detection.
-    peakwidth : tuple, default=(5, 20)
-        Expected chromatographic peak width range in seconds.
-    snthresh : float, default=10
-        Signal-to-noise ratio threshold for peak detection.
-    prefilter : tuple, default=(3, 100)
-        Prefilter settings for CentWave: minimum number of scans and
-        minimum intensity.
-    bin_size : float, default=1.0
-        Bin size for the obiwarp alignment.
-    center_sample : int or None, default=None
-        Index of the reference sample for alignment. None lets xcms pick
-        the sample closest to the median automatically.
-    dist_fun : str, default="cor_opt"
-        Distance function used by obiwarp.
-    local_alignment : bool, default=False
-        Whether local alignment is enabled.
-    rtime_difference_threshold : float, default=5.0
-        Maximum acceptable RT difference (seconds) between samples.
-    bw : float, default=5
-        Bandwidth for peak grouping.
-    min_fraction : float, default=0.5
-        Minimum fraction of samples in which a feature must be present.
-    min_samples : int, default=2
-        Minimum number of samples in which a feature must be present.
-    metadata_csv : str or None, default=None
-        Optional metadata CSV used only when ``grouping_scope='metadata_groups'``
-        (sample identity + ``Group`` columns, optional ``SampleType``/``Role``).
-    grouping_scope : str, default="pooled"
-        ``"pooled"`` keeps the legacy single-group grouping. ``"metadata_groups"``
-        binds each R-discovered mzML file to its metadata-declared Group by normalized
-        sample identity; ``blank`` role samples are excluded, ``qc`` samples keep their
-        declared group, and invalid/missing metadata raises before any R subprocess.
-    group_bin_size : float or None, default=None
-        Absolute m/z bin size for every ``PeakDensityParam`` in this pipeline. ``None``
-        (default) derives the bin inside R from the smallest actually detected positive
-        m/z times the effective ppm; an explicit strictly positive value is used as
-        given. Boolean, zero, negative and non-finite values raise before R. ``bin_size``
-        (the Obiwarp alignment parameter) is separate and is never reused here.
-    group_ppm : float or None, default=None
-        m/z-dependent mass accuracy (ppm) for every ``PeakDensityParam``. ``None``
-        (default) inherits the actual centWave ``ppm`` requested for this run; explicit
-        ``0`` disables the ppm term and, with no ``group_bin_size``, selects the legacy
-        0.25 Da bin. Negative, non-finite and boolean values raise before R.
-    """
-
-    print("\nProcessing XCMS obiwarp RT alignment...")
-
-    os.makedirs(output_dir, exist_ok=True)
-
-    output_csv = os.path.join(output_dir, "feature_table.csv")
-    quality_summary_path = os.path.join(
-        output_dir, "peak_alignment_xcms_obiwarp_quality_summary.txt")
-
-    namespace = "xcms:obiwarp"
-
-    if n_cores is None:
-        n_cores = max(1, os.cpu_count() - 1)  # type: ignore[operator]
-
-    r_file_pattern = _xcms_file_pattern(file_pattern)
-
-    grouping = _resolve_xcms_grouping(
-        metadata_csv, grouping_scope, input_dir, file_pattern, blank_pattern,
-        min_fraction, min_samples, ppm=ppm, group_ppm=group_ppm,
-        group_bin_size=group_bin_size)
-    grouping_r_code = _render_grouping_r(grouping)
-    group_mass_r_code = _render_group_mass_r(grouping["mass"])
-    _write_grouping_audit(output_dir, grouping["audit"])
-
-    # centerSample 为 None 时不传该参数, 让 R 取官方默认 auto
-    # （自动选最接近样本数中位数的样本作为参考）。
-    center_sample_assignment = (
-        ""
-        if center_sample is None
-        else f"obiwarp_args$centerSample <- as.integer({center_sample})"
-    )
-
-    r_script = f"""
-# ============================= packages =============================
-library(xcms)
-library(MSnbase)
-library(BiocParallel)
-
-{_XCMS_STATE_R_HELPERS}
-
-{_GROUP_MASS_R_HELPERS}
-
-# ============================= parameters =============================
-input_dir <- "{input_dir.replace(os.sep, '/')}"
-output_dir <- "{output_dir.replace(os.sep, '/')}"
-output_csv <- "{output_csv.replace(os.sep, '/')}"
-quality_summary_path <- "{quality_summary_path.replace(os.sep, '/')}"
-
-file_pattern <- {_r_string(r_file_pattern)}
-blank_pattern <- {_r_string(blank_pattern)}
-n_cores <- {n_cores}
-
-ppm <- {ppm}
-peakwidth <- c({peakwidth[0]}, {peakwidth[1]})
-snthresh <- {snthresh}
-prefilter <- c({prefilter[0]}, {prefilter[1]})
-
-binSize <- {bin_size}
-distFun <- "{dist_fun}"
-localAlignment <- {"TRUE" if local_alignment else "FALSE"}
-rtimeDifferenceThreshold <- {rtime_difference_threshold}
-
-bw <- {bw}
-minFraction <- {min_fraction}
-minSamples <- {min_samples}
-
-
-# ============================= read data =============================
-mzml_files <- list.files(path = input_dir, pattern = file_pattern, full.names = TRUE)
-
-if (length(mzml_files) == 0) {{
-    stop("No .mzML files found in input_dir")
-}}
-
-{grouping_r_code}
-
-raw_data <- readMSData(mzml_files, msLevel. = 1, mode = "onDisk", verbose = FALSE)
-
-
-# ============================= peak detection =============================
-ms1_data <- filterMsLevel(raw_data, 1)
-
-# Register multicore backend — findChromPeaks uses bpparam() at call time.
-register(MulticoreParam(workers = n_cores))
-cwp <- CentWaveParam(
-    ppm = ppm,
-    peakwidth = peakwidth,
-    snthresh = snthresh,
-    prefilter = prefilter,
-    mzCenterFun = "wMean",
-    integrate = 1
-)
-xdata <- findChromPeaks(ms1_data, param = cwp)
-
-
-# ============================= peak detection QC stats =============================
-cp_mat <- chromPeaks(xdata)
-qs_lines <- c(
-    "XCMS obiwarp RT alignment quality summary",
-    "==========================================",
-    sprintf("Input files: %d", length(mzml_files)),
-    sprintf("Total detected peaks: %d", nrow(cp_mat))
-)
-
-if (nrow(cp_mat) > 0) {{
-    pw <- cp_mat[, "rtmax"] - cp_mat[, "rtmin"]
-    pw_q <- quantile(pw, probs = c(0, 0.25, 0.5, 0.75, 1))
-    qs_lines <- c(qs_lines, sprintf(
-        "Peak width (rtmax-rtmin, s) quantiles: 0%%=%.2f 25%%=%.2f 50%%=%.2f 75%%=%.2f 100%%=%.2f",
-        pw_q[1], pw_q[2], pw_q[3], pw_q[4], pw_q[5]))
-
-    # per-file peak count + median width. Iterate files explicitly so that a
-    # file with zero detected peaks is reported as peaks=0 instead of being
-    # silently dropped by split.data.frame on the (sparse) sample index.
-    for (i in seq_along(mzml_files)) {{
-        idx <- which(cp_mat[, "sample"] == i)
-        if (length(idx) == 0) {{
-            qs_lines <- c(qs_lines, sprintf("  %s: peaks=0", basename(mzml_files[i])))
-        }} else {{
-            w_i <- pw[idx]
-            qs_lines <- c(qs_lines, sprintf(
-                "  %s: peaks=%d median_width=%.2fs",
-                basename(mzml_files[i]), length(idx), median(w_i)))
-        }}
-    }}
-
-    # warnings: per-file peak count outliers vs median
-    file_counts <- vapply(seq_along(mzml_files), function(i) sum(cp_mat[, "sample"] == i), integer(1))
-    med_count <- median(file_counts)
-    low_files <- which(file_counts < 0.3 * med_count)
-    if (length(low_files) > 0) {{
-        qs_lines <- c(qs_lines, sprintf(
-            "WARNING: unusually low peak count in file(s): %s (median=%d)",
-            paste(basename(mzml_files[low_files]), collapse = ", "), med_count))
-    }}
-
-    # warnings: median peak width outside the configured peakwidth range
-    if (pw_q[3] < peakwidth[1] || pw_q[3] > peakwidth[2]) {{
-        qs_lines <- c(qs_lines, sprintf(
-            "WARNING: median peak width %.2fs outside configured peakwidth c(%g, %g)s",
-            pw_q[3], peakwidth[1], peakwidth[2]))
-    }}
-}}
-
-# Pre-adjustment (raw) peak RT, captured before adjustRtime rewrites the
-# peak "rt" column with aligned values. xcms 4.x has no rawChromPeaks()
-# accessor, so this is the only reliable way to quantify the RT correction.
-raw_peak_rt <- if (nrow(cp_mat) > 0) cp_mat[, "rt"] else numeric(0)
-
-{group_mass_r_code}
-
-
-# ============================= RT alignment (obiwarp) =============================
-# 官方 ObiwarpParam 参数: binSize / centerSample / distFun / localAlignment /
-# rtimeDifferenceThreshold; gapInit/gapExtend 等其余参数取官方默认。
-obiwarp_args <- list(
-    binSize = binSize,
-    distFun = distFun,
-    localAlignment = localAlignment,
-    rtimeDifferenceThreshold = rtimeDifferenceThreshold
-)
-{center_sample_assignment}
-xdata <- adjustRtime(xdata, param = do.call(ObiwarpParam, obiwarp_args))
-
-
-# ============================= alignment QC stats =============================
-if (length(raw_peak_rt) > 0 && nrow(chromPeaks(xdata)) == length(raw_peak_rt)) {{
-    adj_rt <- chromPeaks(xdata)[, "rt"]
-    rt_shift <- abs(adj_rt - raw_peak_rt)
-    qs_lines <- c(qs_lines, sprintf(
-        "RT correction: median abs shift = %.3fs, max = %.3fs (n=%d)",
-        median(rt_shift), max(rt_shift), length(rt_shift)))
-}}
-
-
-# ============================= Peak grouping =============================
-pdp <- PeakDensityParam(
-    sampleGroups = sample_groups,
-    bw = bw,
-    minFraction = minFraction,
-    minSamples = minSamples,
-    binSize = groupBinSize,
-    ppm = groupPpm
-)
-xdata <- groupChromPeaks(xdata, param = pdp)
-
-
-# ============================= Gap filling =============================
-xdata <- fillChromPeaks(xdata, param = ChromPeakAreaParam())
-
-# Final actual correspondence: audit the effective m/z tolerance against the
-# actually detected group members (gap-filled cells are excluded).
-write_feature_group_mass_audit(xdata, output_dir, groupBinSize, groupPpm)
-
-
-# ============================= gap-filling QC =============================
-cpd <- chromPeakData(xdata)
-if (nrow(cpd) > 0) {{
-    filled <- sum(cpd$is_filled %in% TRUE)
-    qs_lines <- c(qs_lines, sprintf(
-        "Gap-filling: %d/%d peaks filled (%.1f%%)",
-        filled, nrow(cpd), 100 * filled / nrow(cpd)))
-}}
-
-
-# ============================= Feature matrix and definitions =============================
-feature_matrix <- featureValues(xdata, value = "into")
-feature_def <- featureDefinitions(xdata)
-write_measurement_state(xdata, output_dir, colnames(feature_matrix))
-
-saveRDS(xdata, file.path(output_dir, "xcms_object.rds"))
-feature_def_export <- as.data.frame(lapply(feature_def, function(column) {{
-    if (is.list(column))
-        vapply(column, function(value) paste(value, collapse = ";"), "")
-    else column
-}}), check.names = FALSE)
-write.csv(
-    cbind(feature_id = rownames(feature_def), feature_def_export),
-    file.path(output_dir, "feature_definitions.csv"),
-    row.names = FALSE
-)
-write.csv(
-    data.frame(feature_id = rownames(feature_matrix), feature_matrix,
-               check.names = FALSE),
-    file.path(output_dir, "feature_values_into.csv"),
-    row.names = FALSE
-)
-writeLines(
-    capture.output(processHistory(xdata)),
-    file.path(output_dir, "xcms_process_history.txt")
-)
-
-qs_lines <- c(qs_lines, sprintf("Features: %d", nrow(feature_def)))
-
-
-# ============================= final feature table =============================
-final_tab <- data.frame(
-    feature_id = rownames(feature_matrix),
-    mz = feature_def[, "mzmed"],
-    rt_med = feature_def[, "rtmed"],
-    feature_matrix,
-    stringsAsFactors = FALSE,
-    check.names = FALSE
-)
-write.csv(final_tab, file = output_csv, row.names = FALSE)
-
-cat("CSV written:", output_csv, "\\n")
-cat(paste("Final CSV rows:", nrow(final_tab)), "\\n")
-
-
-# ============================= write quality summary =============================
-writeLines(qs_lines, quality_summary_path)
-for (line in qs_lines) cat(line, "\\n")
-cat("Quality summary written:", quality_summary_path, "\\n")
-"""
-
-    # 写入临时 R 脚本
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.R', delete=False) as f:
-        f.write(r_script)
-        r_file = f.name
-
-    # 运行 R 脚本
-    try:
-        result = subprocess.run(
-            [_get_rscript(), r_file],
-            capture_output=True,
-            encoding='utf-8',
-            env={**os.environ, "MOA_MEASUREMENT_NAMESPACE": f"{namespace}:{os.path.realpath(output_dir)}"},
-        )
-        if result.returncode != 0:
-            print(f"\n[R ERROR] XCMS obiwarp alignment failed (exit code {result.returncode}):")
-            print(result.stderr)
-            print(result.stdout)
-            # 把 R 侧 stderr 尾部带入异常消息, 供调用方 (error.txt / MCP) 直接呈现具体报错
-            stderr = result.stderr[-3000:] if result.stderr else ""
-            raise RuntimeError(
-                f"Rscript (XCMS obiwarp) 执行失败，退出码 {result.returncode}:\n{stderr}"
-            )
-    finally:
-        os.unlink(r_file)
-    _finalize_xcms_provenance(output_dir, namespace)
-
-
-# ======================== peak_alignment_xcms_loess_peakgroups（mzML 级 PeakGroups RT 对齐）========================
-def peak_alignment_xcms_loess_peakgroups_impl(
-    input_dir: str,
-    output_dir: str,
-    file_pattern: str = "*.mzML",
-    blank_pattern: str = "Blank",
-    n_cores: int | None = None,
-    ppm: float = 10,
-    peakwidth: tuple = (5, 20),
-    snthresh: float = 10,
-    prefilter: tuple = (3, 100),
-    span: float = 0.2,
-    peakgroups_min_fraction: float = 0.9,
-    extra_peaks: float = 1,
-    family: str = "gaussian",
-    bw: float = 5,
-    min_fraction: float = 0.5,
-    min_samples: int = 2,
-    metadata_csv: str | None = None,
-    grouping_scope: str = "pooled",
-    group_bin_size: float | None = None,
-    group_ppm: float | None = None,
-):
-    """XCMS 保留时间对齐（PeakGroupsParam LOESS 法，mzML 级）。
-
-    mzML → CentWave 峰检测 → 初始分组（hook peaks）→ PeakGroups LOESS RT 对齐
-    → 最终再分组 → 补峰 → feature_table.csv +
-    peak_alignment_xcms_loess_peakgroups_quality_summary.txt。
-
-    Parameters
-    ----------
-    input_dir : str
-        Directory containing mzML files.
-    output_dir : str
-        Output directory for feature table and quality summary.
-    file_pattern : str, default="*.mzML"
-        Pattern to match mzML files in the input directory.
-    blank_pattern : str, default="Blank"
-        Case-insensitive filename pattern used to exclude blank samples from
-        correspondence grouping.
-    n_cores : int or None, default=None
-        Number of CPU cores for parallel processing. If None, uses all
-        available cores minus one.
-    ppm : float, default=10
-        Mass accuracy (ppm) for XCMS peak detection.
-    peakwidth : tuple, default=(5, 20)
-        Expected chromatographic peak width range in seconds.
-    snthresh : float, default=10
-        Signal-to-noise ratio threshold for peak detection.
-    prefilter : tuple, default=(3, 100)
-        Prefilter settings for CentWave: minimum number of scans and
-        minimum intensity.
-    span : float, default=0.2
-        LOESS 平滑参数 span（PeakGroupsParam）。
-    peakgroups_min_fraction : float, default=0.9
-        初始分组（hook peaks）所需的最小样本比例，供 PeakGroupsParam 定义参考峰群。
-    extra_peaks : float, default=1
-        每个参考峰群额外允许的峰数（PeakGroupsParam extraPeaks）。
-    family : str, default="gaussian"
-        LOESS 拟合使用的分布族（"gaussian" 或 "symmetric"）。
-    bw : float, default=5
-        Bandwidth for peak grouping.
-    min_fraction : float, default=0.5
-        Minimum fraction of samples in which a feature must be present.
-    min_samples : int, default=2
-        Minimum number of samples in which a feature must be present.
-    metadata_csv : str or None, default=None
-        Optional metadata CSV used only when ``grouping_scope='metadata_groups'``
-        (sample identity + ``Group`` columns, optional ``SampleType``/``Role``).
-    grouping_scope : str, default="pooled"
-        ``"pooled"`` keeps the legacy single-group grouping. ``"metadata_groups"``
-        binds each R-discovered mzML file to its metadata-declared Group by normalized
-        sample identity; ``blank`` role samples are excluded, ``qc`` samples keep their
-        declared group, and invalid/missing metadata raises before any R subprocess.
-    group_bin_size : float or None, default=None
-        Absolute m/z bin size for every ``PeakDensityParam`` in this pipeline. ``None``
-        (default) derives the bin inside R from the smallest actually detected positive
-        m/z times the effective ppm; an explicit strictly positive value is used as
-        given. Boolean, zero, negative and non-finite values raise before R. ``bin_size``
-        (the Obiwarp alignment parameter) is separate and is never reused here.
-    group_ppm : float or None, default=None
-        m/z-dependent mass accuracy (ppm) for every ``PeakDensityParam``. ``None``
-        (default) inherits the actual centWave ``ppm`` requested for this run; explicit
-        ``0`` disables the ppm term and, with no ``group_bin_size``, selects the legacy
-        0.25 Da bin. Negative, non-finite and boolean values raise before R.
-    """
-
-    print("\nProcessing XCMS loess peakgroups RT alignment...")
-
-    os.makedirs(output_dir, exist_ok=True)
-
-    output_csv = os.path.join(output_dir, "feature_table.csv")
-    quality_summary_path = os.path.join(
-        output_dir, "peak_alignment_xcms_loess_peakgroups_quality_summary.txt")
-
-    namespace = "xcms:loess_peakgroups"
-
-    if n_cores is None:
-        n_cores = max(1, os.cpu_count() - 1)  # type: ignore[operator]
-
-    r_file_pattern = _xcms_file_pattern(file_pattern)
-
-    grouping = _resolve_xcms_grouping(
-        metadata_csv, grouping_scope, input_dir, file_pattern, blank_pattern,
-        min_fraction, min_samples, ppm=ppm, group_ppm=group_ppm,
-        group_bin_size=group_bin_size)
-    grouping_r_code = _render_grouping_r(grouping)
-    group_mass_r_code = _render_group_mass_r(grouping["mass"])
-    _write_grouping_audit(output_dir, grouping["audit"])
-
-    r_script = f"""
-# ============================= packages =============================
-library(xcms)
-library(MSnbase)
-library(BiocParallel)
-
-{_XCMS_STATE_R_HELPERS}
-
-{_GROUP_MASS_R_HELPERS}
-
-# ============================= parameters =============================
-input_dir <- "{input_dir.replace(os.sep, '/')}"
-output_dir <- "{output_dir.replace(os.sep, '/')}"
-output_csv <- "{output_csv.replace(os.sep, '/')}"
-quality_summary_path <- "{quality_summary_path.replace(os.sep, '/')}"
-
-file_pattern <- {_r_string(r_file_pattern)}
-blank_pattern <- {_r_string(blank_pattern)}
-n_cores <- {n_cores}
-
-ppm <- {ppm}
-peakwidth <- c({peakwidth[0]}, {peakwidth[1]})
-snthresh <- {snthresh}
-prefilter <- c({prefilter[0]}, {prefilter[1]})
-
-span <- {span}
-peakgroupsMinFraction <- {peakgroups_min_fraction}
-extraPeaks <- {extra_peaks}
-smoothFamily <- "{family}"
-
-bw <- {bw}
-minFraction <- {min_fraction}
-minSamples <- {min_samples}
-
-
-# ============================= read data =============================
-mzml_files <- list.files(path = input_dir, pattern = file_pattern, full.names = TRUE)
-
-if (length(mzml_files) == 0) {{
-    stop("No .mzML files found in input_dir")
-}}
-
-{grouping_r_code}
-
-raw_data <- readMSData(mzml_files, msLevel. = 1, mode = "onDisk", verbose = FALSE)
-
-
-# ============================= peak detection =============================
-ms1_data <- filterMsLevel(raw_data, 1)
-
-# Register multicore backend — findChromPeaks uses bpparam() at call time.
-register(MulticoreParam(workers = n_cores))
-cwp <- CentWaveParam(
-    ppm = ppm,
-    peakwidth = peakwidth,
-    snthresh = snthresh,
-    prefilter = prefilter,
-    mzCenterFun = "wMean",
-    integrate = 1
-)
-xdata <- findChromPeaks(ms1_data, param = cwp)
-
-
-# ============================= peak detection QC stats =============================
-cp_mat <- chromPeaks(xdata)
-qs_lines <- c(
-    "XCMS loess peakgroups RT alignment quality summary",
-    "===================================================",
-    sprintf("Input files: %d", length(mzml_files)),
-    sprintf("Total detected peaks: %d", nrow(cp_mat))
-)
-
-if (nrow(cp_mat) > 0) {{
-    pw <- cp_mat[, "rtmax"] - cp_mat[, "rtmin"]
-    pw_q <- quantile(pw, probs = c(0, 0.25, 0.5, 0.75, 1))
-    qs_lines <- c(qs_lines, sprintf(
-        "Peak width (rtmax-rtmin, s) quantiles: 0%%=%.2f 25%%=%.2f 50%%=%.2f 75%%=%.2f 100%%=%.2f",
-        pw_q[1], pw_q[2], pw_q[3], pw_q[4], pw_q[5]))
-
-    # per-file peak count + median width. Iterate files explicitly so that a
-    # file with zero detected peaks is reported as peaks=0 instead of being
-    # silently dropped by split.data.frame on the (sparse) sample index.
-    for (i in seq_along(mzml_files)) {{
-        idx <- which(cp_mat[, "sample"] == i)
-        if (length(idx) == 0) {{
-            qs_lines <- c(qs_lines, sprintf("  %s: peaks=0", basename(mzml_files[i])))
-        }} else {{
-            w_i <- pw[idx]
-            qs_lines <- c(qs_lines, sprintf(
-                "  %s: peaks=%d median_width=%.2fs",
-                basename(mzml_files[i]), length(idx), median(w_i)))
-        }}
-    }}
-
-    # warnings: per-file peak count outliers vs median
-    file_counts <- vapply(seq_along(mzml_files), function(i) sum(cp_mat[, "sample"] == i), integer(1))
-    med_count <- median(file_counts)
-    low_files <- which(file_counts < 0.3 * med_count)
-    if (length(low_files) > 0) {{
-        qs_lines <- c(qs_lines, sprintf(
-            "WARNING: unusually low peak count in file(s): %s (median=%d)",
-            paste(basename(mzml_files[low_files]), collapse = ", "), med_count))
-    }}
-
-    # warnings: median peak width outside the configured peakwidth range
-    if (pw_q[3] < peakwidth[1] || pw_q[3] > peakwidth[2]) {{
-        qs_lines <- c(qs_lines, sprintf(
-            "WARNING: median peak width %.2fs outside configured peakwidth c(%g, %g)s",
-            pw_q[3], peakwidth[1], peakwidth[2]))
-    }}
-}}
-
-# Pre-adjustment (raw) peak RT, captured before adjustRtime rewrites the
-# peak "rt" column with aligned values. xcms 4.x has no rawChromPeaks()
-# accessor, so this is the only reliable way to quantify the RT correction.
-raw_peak_rt <- if (nrow(cp_mat) > 0) cp_mat[, "rt"] else numeric(0)
-
-{group_mass_r_code}
-
-
-# ============================= initial grouping (hook peaks) =============================
-# 官方 PeakGroups 工作流: 必须先做一次初始分组定义 hook peaks 供
-# PeakGroupsParam 使用; adjustRtime 会清除 correspondence 结果,
-# 因此对齐后需要再做最终分组得到特征。
-pdp_hook <- PeakDensityParam(
-    sampleGroups = sample_groups,
-    bw = bw,
-    minFraction = peakgroupsMinFraction,
-    minSamples = 1,
-    binSize = groupBinSize,
-    ppm = groupPpm
-)
-xdata <- groupChromPeaks(xdata, param = pdp_hook)
-
-
-# ============================= RT alignment (loess peakgroups) =============================
-# xcms 4.4 cannot fit PeakGroupsParam when all samples have exactly the same
-# RT coordinate (the internal deviation range is zero). Detect that valid
-# no-op case before dispatching to the official fitter.
-cp_rt <- chromPeaks(xdata)
-sample_rt_medians <- tapply(cp_rt[, "rt"], cp_rt[, "sample"], median, na.rm = TRUE)
-finite_sample_rt <- sample_rt_medians[is.finite(sample_rt_medians)]
-peakgroups_alignment_applied <- FALSE
-if (length(finite_sample_rt) >= 2 && diff(range(finite_sample_rt)) > 1e-8) {{
-    xdata <- adjustRtime(
-        xdata,
-        param = PeakGroupsParam(
-            smooth = "loess",
-            span = span,
-            minFraction = peakgroupsMinFraction,
-            extraPeaks = extraPeaks,
-            family = smoothFamily
-        )
-    )
-    peakgroups_alignment_applied <- TRUE
-}} else {{
-    qs_lines <- c(qs_lines, "PeakGroups RT correction skipped: no inter-sample RT variation")
-}}
-
-
-# ============================= hook peak groups used (RT alignment QC) =============================
-# 只读 processHistory: 对齐后 PeakGroupsParam@peakGroupsMatrix 为实际用于 RT 校正的
-# 参考峰组矩阵, 行数即官方 message "using N peak groups" 的 N —— 纳入质量摘要便于诊断。
-pg_groups_n <- NA_integer_
-proc_hist <- processHistory(xdata)
-if (length(proc_hist) > 0) {{
-    for (ph in rev(proc_hist)) {{
-        if (is(ph@param, "PeakGroupsParam")) {{
-            pg_mat <- ph@param@peakGroupsMatrix
-            if (is.matrix(pg_mat) && nrow(pg_mat) > 0) {{
-                pg_groups_n <- nrow(pg_mat)
-            }}
-            break
-        }}
-    }}
-}}
-if (!is.na(pg_groups_n)) {{
-    qs_lines <- c(qs_lines, sprintf("Peak groups used: %d", pg_groups_n))
-}}
-
-
-# ============================= alignment QC stats =============================
-if (length(raw_peak_rt) > 0 && nrow(chromPeaks(xdata)) == length(raw_peak_rt)) {{
-    adj_rt <- chromPeaks(xdata)[, "rt"]
-    rt_shift <- abs(adj_rt - raw_peak_rt)
-    qs_lines <- c(qs_lines, sprintf(
-        "RT correction: median abs shift = %.3fs, max = %.3fs (n=%d)",
-        median(rt_shift), max(rt_shift), length(rt_shift)))
-}}
-
-
-# ============================= final peak grouping =============================
-pdp_final <- PeakDensityParam(
-    sampleGroups = sample_groups,
-    bw = bw,
-    minFraction = minFraction,
-    minSamples = minSamples,
-    binSize = groupBinSize,
-    ppm = groupPpm
-)
-xdata <- groupChromPeaks(xdata, param = pdp_final)
-
-
-# ============================= Gap filling =============================
-xdata <- fillChromPeaks(xdata, param = ChromPeakAreaParam())
-
-# Final actual correspondence: audit the effective m/z tolerance against the
-# actually detected group members (gap-filled cells are excluded).
-write_feature_group_mass_audit(xdata, output_dir, groupBinSize, groupPpm)
-
-
-# ============================= gap-filling QC =============================
-cpd <- chromPeakData(xdata)
-if (nrow(cpd) > 0) {{
-    filled <- sum(cpd$is_filled %in% TRUE)
-    qs_lines <- c(qs_lines, sprintf(
-        "Gap-filling: %d/%d peaks filled (%.1f%%)",
-        filled, nrow(cpd), 100 * filled / nrow(cpd)))
-}}
-
-
-# ============================= Feature matrix and definitions =============================
-feature_matrix <- featureValues(xdata, value = "into")
-feature_def <- featureDefinitions(xdata)
-write_measurement_state(xdata, output_dir, colnames(feature_matrix))
-
-saveRDS(xdata, file.path(output_dir, "xcms_object.rds"))
-feature_def_export <- as.data.frame(lapply(feature_def, function(column) {{
-    if (is.list(column))
-        vapply(column, function(value) paste(value, collapse = ";"), "")
-    else column
-}}), check.names = FALSE)
-write.csv(
-    cbind(feature_id = rownames(feature_def), feature_def_export),
-    file.path(output_dir, "feature_definitions.csv"),
-    row.names = FALSE
-)
-write.csv(
-    data.frame(feature_id = rownames(feature_matrix), feature_matrix,
-               check.names = FALSE),
-    file.path(output_dir, "feature_values_into.csv"),
-    row.names = FALSE
-)
-writeLines(
-    capture.output(processHistory(xdata)),
-    file.path(output_dir, "xcms_process_history.txt")
-)
-
-qs_lines <- c(qs_lines, sprintf("Features: %d", nrow(feature_def)))
-
-
-# ============================= final feature table =============================
-final_tab <- data.frame(
-    feature_id = rownames(feature_matrix),
-    mz = feature_def[, "mzmed"],
-    rt_med = feature_def[, "rtmed"],
-    feature_matrix,
-    stringsAsFactors = FALSE,
-    check.names = FALSE
-)
-write.csv(final_tab, file = output_csv, row.names = FALSE)
-
-cat("CSV written:", output_csv, "\\n")
-cat(paste("Final CSV rows:", nrow(final_tab)), "\\n")
-
-
-# ============================= write quality summary =============================
-writeLines(qs_lines, quality_summary_path)
-for (line in qs_lines) cat(line, "\\n")
-cat("Quality summary written:", quality_summary_path, "\\n")
-"""
-
-    # 写入临时 R 脚本
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.R', delete=False) as f:
-        f.write(r_script)
-        r_file = f.name
-
-    # 运行 R 脚本
-    try:
-        result = subprocess.run(
-            [_get_rscript(), r_file],
-            capture_output=True,
-            encoding='utf-8',
-            env={**os.environ, "MOA_MEASUREMENT_NAMESPACE": f"{namespace}:{os.path.realpath(output_dir)}"},
-        )
-        if result.returncode != 0:
-            print(f"\n[R ERROR] XCMS loess peakgroups alignment failed (exit code {result.returncode}):")
-            print(result.stderr)
-            print(result.stdout)
-            # 把 R 侧 stderr 尾部带入异常消息, 供调用方 (error.txt / MCP) 直接呈现具体报错
-            stderr = result.stderr[-3000:] if result.stderr else ""
-            raise RuntimeError(
-                f"Rscript (XCMS loess peakgroups) 执行失败，退出码 {result.returncode}:\n{stderr}"
-            )
-    finally:
-        os.unlink(r_file)
-    _finalize_xcms_provenance(output_dir, namespace)
-
-
-# ============================= peak_alignment_xcms_loess（跨运行 RT 校正）=============================
-
-def _discover_feature_tables(input_dir: str):
-    """发现 input_dir 中的运行级特征表 CSV（多文件对齐的输入约定）。
-
-    约定（按优先级）:
-      1. input_dir 根目录下直接放置 ≥2 个 *.csv（Layout A: 多个运行表）
-      2. input_dir 下唯一子目录内的所有 *.csv（Layout B: 一个子目录含多个运行表）
-      3. input_dir 根目录下仅 1 个 *.csv（合并表，退化为单表直通）
-
-    返回按文件名排序的 CSV 绝对路径列表；未找到抛 FileNotFoundError。
-    """
-    input_abs = os.path.abspath(input_dir)
-    if not os.path.isdir(input_abs):
-        raise FileNotFoundError(f"input_dir 不存在: {input_abs}")
-
-    top_csv = sorted(glob.glob(os.path.join(input_abs, "*.csv")))
-    if len(top_csv) >= 2:
-        return top_csv
-
-    subdirs = [
-        os.path.join(input_abs, d)
-        for d in sorted(os.listdir(input_abs))
-        if os.path.isdir(os.path.join(input_abs, d))
-        and d not in {"companions", "_canonical_inputs", "_abc_handoff"}
-    ]
-    if len(subdirs) == 1:
-        sub_csv = sorted(glob.glob(os.path.join(subdirs[0], "*.csv")))
-        if sub_csv:
-            return sub_csv
-
-    if len(top_csv) == 1:
-        return top_csv
-
-    raise FileNotFoundError(
-        f"在 {input_abs} 中未找到特征表 CSV。已尝试: 根目录 *.csv、唯一子目录 *.csv。"
-    )
-
-def _read_feature_table(path: str):
-    """读取并校验单个运行级特征表 CSV。
-
-    期望列格式: feature_id,mz,rt_med,<sample1>,<sample2>,...
-    缺少 feature_id/mz/rt_med 或没有样本列时抛 ValueError（附列候选清单）。
-    """
-    return normalize_feature_table(read_table(path))
-
-def _load_all_tables(table_paths):
-    """读取所有特征表，返回 [{path, df, sample_cols}]。"""
-    return [
-        {"path": p, "df": df, "sample_cols": sc}
-        for p in table_paths
-        for df, sc in [_read_feature_table(p)]
-    ]
-
-def _pick_reference(loaded, reference_file=None):
-    """选择参考表：显式指定，否则取特征行数最多者。"""
-    if reference_file is not None:
-        ref_abs = os.path.abspath(reference_file)
-        for item in loaded:
-            if os.path.abspath(item["path"]) == ref_abs:
-                return item
-        raise ValueError(
-            f"参考表 {ref_abs} 不在输入文件列表中: {[i['path'] for i in loaded]}"
-        )
-    return max(loaded, key=lambda it: len(it["df"]))
-
-def _write_degenerate_result(output_abs, tool_name, df, source_path):
-    """单表（合并表）退化路径：rt_corrected = rt_med，直通输出。"""
-    df = df.copy()
-    df["rt_corrected"] = df["rt_med"]
-    result_path = os.path.join(output_abs, f"{tool_name}_result.csv")
-    df.to_csv(result_path, index=False)
-    report_path = os.path.join(output_abs, f"{tool_name}_report.txt")
-    with open(report_path, "w") as f:
-        f.write(
-            f"{tool_name} 对齐报告\n"
-            f"==================\n"
-            f"输入: 仅一张表（合并表），退化为按原 RT 直通校正。\n"
-            f"文件: {source_path}\n"
-            f"行数: {len(df)}\n"
-        )
-    return result_path
-
-
-def peak_alignment_xcms_loess_impl(
-    input_dir: str,
-    output_dir: str,
-    mz_tol: float = 0.01,
-    span: float = 0.6,
-    min_matches: int = 10,
-    rt_outlier_k: float = 3.0,
-    reference_file: str | None = None,
-) -> None:
-    """
-    基于 R stats::loess 的自定义 CSV 级保留时间校正（不等价于
-    xcms::adjustRtime(PeakGroupsParam)）。
-
-    对每个非参考运行表，在 m/z 容差内将特征与参考表匹配，
-    拟合 m/z 依赖的 RT 偏差 dev = rt_ref - rt_query 的 loess 曲线，
-    用该曲线校正所有特征 RT 并合并对齐。匹配对数不足时退化为中位常数偏移。
-
-    需要 R（stats::loess 为基础包，无需新装任何 R 包）；Rscript 由
-    src/tools/_shared.py 的 _get_rscript() 定位。
-
-    输入约定见 _discover_feature_tables docstring。
-
-    Parameters
-    ----------
-    input_dir : str
-        输入目录，含多个运行级特征表 CSV（feature_id,mz,rt_med,<sample>...）。
-    output_dir : str
-        输出目录。核心结果 peak_alignment_xcms_loess_result.csv + 每运行校正表 + 报告 txt。
-    mz_tol : float, default=0.01
-        跨运行特征匹配的 m/z 容差（Da）。
-    span : float, default=0.6
-        stats::loess 平滑参数 span（0–1）。
-    min_matches : int, default=10
-        拟合所需的最小匹配对数；低于此值退化为中位常数偏移校正。
-    rt_outlier_k : float, default=3.0
-        RT 合理性护栏强度（MAD 倍数）。先拟合 loess, 剔除残差超过
-        rt_outlier_k×MAD(residuals) 的异常匹配对（m/z 容差过松产生的跨特征
-        伪匹配 / 离群点）后重新拟合, 防止荒谬校正；设 0 关闭护栏。
-    reference_file : str, optional
-        显式指定参考表文件；默认取特征行数最多者。
-    """
-    print("\n[xcms-loess] 开始跨运行保留时间校正...")
-    os.makedirs(output_dir, exist_ok=True)
-    output_abs = os.path.abspath(output_dir)
-
-    table_paths = _discover_feature_tables(input_dir)
-    loaded = _load_all_tables(table_paths)
-    ref = _pick_reference(loaded, reference_file)
-
-    if len(loaded) == 1:
-        result_path = _write_degenerate_result(
-            output_abs, "peak_alignment_xcms_loess", ref["df"], ref["path"])
-        print(f"  单表退化路径完成: {result_path}")
-        return
-
-    # R reads separate canonical views; producer CSVs remain byte-for-byte unchanged.
-    canonical_dir = os.path.join(output_abs, "_canonical_inputs")
-    os.makedirs(canonical_dir, exist_ok=True)
-    canonical_paths = {}
-    for item in loaded:
-        view_path = os.path.join(canonical_dir, os.path.basename(item["path"]))
-        if view_path in canonical_paths.values():
-            raise ValueError("不同输入文件具有相同名称，无法唯一标识运行")
-        item["df"].to_csv(view_path, index=False)
-        canonical_paths[item["path"]] = view_path
-    ref_path = canonical_paths[ref["path"]]
-    query_paths = [canonical_paths[t["path"]] for t in loaded if t is not ref]
-
-    r_script = _r_libpaths_prefix() + "\n" + r"""# -*- encoding: utf-8 -*-
-
-args <- commandArgs(trailingOnly = TRUE)
-ref_file     <- args[1]
-query_files  <- unlist(strsplit(args[2], "|", fixed = TRUE))
-out_dir      <- args[3]
-mz_tol       <- as.numeric(args[4])
-span         <- as.numeric(args[5])
-min_matches  <- as.integer(args[6])
-rt_outlier_k <- as.numeric(args[7])
-
-read_tbl <- function(f) {
-  d <- read.csv(f, check.names = FALSE, stringsAsFactors = FALSE, colClasses = c(feature_id = "character"))
-  d$mz     <- as.numeric(d$mz)
-  d$rt_med <- as.numeric(d$rt_med)
-  d
-}
-
-ref <- read_tbl(ref_file)
-ref <- ref[order(ref$mz), , drop = FALSE]
-
-report <- c(
-  "xcms-loess 自定义 CSV 对齐报告（非官方 PeakGroupsParam）",
-  "==================",
-  sprintf("参考表: %s (特征数 %d)", basename(ref_file), nrow(ref))
-)
-
-# 参考表自身按原 RT 直通纳入
-ref$rt_corrected <- ref$rt_med
-ref$run_id <- basename(ref_file)
-write.csv(
-  ref,
-  file.path(out_dir, paste0(sub("\\.csv$", "", basename(ref_file)), "_rt_corrected.csv")),
-  row.names = FALSE
-)
-
-for (f in query_files) {
-  q <- read_tbl(f)
-  # m/z 最近邻匹配（容差内，逐 query 行取最近 ref 行）
-  ridx <- rep(NA_integer_, nrow(q))
-  ii <- findInterval(q$mz, ref$mz)
-  for (i in seq_len(nrow(q))) {
-    cand <- integer(0)
-    if (ii[i] >= 1 && ii[i] <= nrow(ref)) cand <- c(cand, ii[i])
-    if (ii[i] + 1 <= nrow(ref))           cand <- c(cand, ii[i] + 1)
-    if (length(cand) == 0) next
-    best <- cand[which.min(abs(ref$mz[cand] - q$mz[i]))]
-    if (abs(ref$mz[best] - q$mz[i]) <= mz_tol) ridx[i] <- best
-  }
-  matched <- which(!is.na(ridx))
-  matched_dev <- ref$rt_med[ridx[matched]] - q$rt_med[matched]
-
-  fit <- NULL
-  n_drop <- 0L
-  if (length(matched_dev) >= min_matches) {
-    fit_df <- data.frame(mz = q$mz[matched], dev = matched_dev)
-    fit <- tryCatch(loess(dev ~ mz, data = fit_df, span = span), error = function(e) NULL)
-    # RT 合理性护栏: 剔除残差 > rt_outlier_k × MAD 的异常匹配对 (m/z 容差过松产生的
-    # 跨特征伪匹配 / 离群点) 后重新拟合, 防止其扭曲 loess 曲线导致荒谬校正。
-    if (!is.null(fit) && rt_outlier_k > 0) {
-      resid <- fit$residuals
-      keep <- !is.na(resid) & abs(resid) <= rt_outlier_k * stats::mad(resid, na.rm = TRUE)
-      n_drop <- sum(!keep)
-      if (n_drop > 0 && sum(keep) >= min_matches) {
-        fit <- tryCatch(loess(dev ~ mz, data = fit_df[keep, , drop = FALSE], span = span),
-                        error = function(e) NULL)
-      }
-    }
-  }
-  if (!is.null(fit)) {
-    q$rt_corrected <- q$rt_med + predict(fit, newdata = q)
-    # 剔除伪匹配后重拟合的 loess 在极端 m/z 处可能无可估邻域 (predict NA) →
-    # 回落为中位常数偏移, 保证输出完整 (不产出 NA 校正)。
-    na_pred <- is.na(q$rt_corrected)
-    if (any(na_pred)) {
-      q$rt_corrected[na_pred] <- q$rt_med[na_pred] + median(matched_dev)
-    }
-  } else if (length(matched_dev) > 0) {
-    q$rt_corrected <- q$rt_med + median(matched_dev)
-  } else {
-    q$rt_corrected <- q$rt_med
-  }
-
-  correction <- q$rt_corrected - q$rt_med
-  med_raw  <- if (length(matched_dev) > 0) median(abs(matched_dev)) else NA
-  med_post <- if (length(matched_dev) > 0) median(abs(matched_dev - correction[matched])) else NA
-  report <- c(report,
-    sprintf("表 %s: 匹配 %d 对, 校正前中位|RT偏差|=%.4g, 校正后中位|RT偏差|=%.4g%s",
-            basename(f), length(matched_dev), med_raw, med_post,
-            if (n_drop > 0) sprintf(", 剔除异常对 %d", n_drop) else ""))
-
-  q$run_id <- basename(f)
-  write.csv(
-    q,
-    file.path(out_dir, paste0(sub("\\.csv$", "", basename(f)), "_rt_corrected.csv")),
-    row.names = FALSE
-  )
-}
-
-writeLines(report, file.path(out_dir, "peak_alignment_xcms_loess_report.txt"))
-"""
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.R', delete=False, encoding='utf-8') as f:
-        f.write(r_script)
-        r_file = f.name
-
-    try:
-        result = subprocess.run(
-            [_get_rscript(), r_file, ref_path, "|".join(query_paths), output_abs,
-             str(mz_tol), str(span), str(min_matches), str(rt_outlier_k)],
-            capture_output=True, text=True,
-        )
-        if result.returncode != 0:
-            stderr = result.stderr[-3000:] if result.stderr else ""
-            raise RuntimeError(
-                f"Rscript (xcms-loess) 执行失败，退出码 {result.returncode}:\n{stderr}"
-            )
-    finally:
-        os.unlink(r_file)
-
-    corrected_files = sorted(glob.glob(os.path.join(output_abs, "*_rt_corrected.csv")))
-    if not corrected_files:
-        raise RuntimeError("R 未生成 *_rt_corrected.csv，对齐失败")
-    frames = [read_table(cf) for cf in corrected_files]
-    combined = pd.concat(frames, ignore_index=True, sort=False)
-    result_path = os.path.join(output_abs, "peak_alignment_xcms_loess_result.csv")
-    combined.to_csv(result_path, index=False)
-    print(f"  ✅ xcms-loess 对齐完成: {result_path} ({len(combined)} 行)")
+def collect_output_metrics(output_dir):
+    """从本次实际产物提取指标，缺少可选记录时不推断。"""
+    metrics = {}
+    from pathlib import Path
+    import pandas as pd
+
+    parameters_path = Path(output_dir) / "group_mass_parameters.csv"
+    grouping_path = Path(output_dir) / "feature_group_mass_audit.csv"
+    if parameters_path.exists() or grouping_path.exists():
+        frame = pd.read_csv(parameters_path)
+        parameters = frame.astype(object).where(frame.notna(), None).to_dict(orient="records")
+        groups = pd.read_csv(grouping_path)
+        spans = pd.to_numeric(groups["mz_span_ppm_detected"], errors="raise").dropna()
+        metrics["mass_grouping"] = {
+            "status": "observed", "source": [str(parameters_path), str(grouping_path)],
+            "method": "actual XCMS group parameters and detected peakidx member mass spans",
+            "unit": "Da floor, ppm term and member span ppm",
+            "scope": "all final feature groups before blank filtering; filled peaks excluded",
+            "value": {"parameters": parameters, "groups": len(groups),
+                      "member_span_ppm": {"count": len(spans),
+                                          "median": float(spans.median()) if len(spans) else None,
+                                          "max": float(spans.max()) if len(spans) else None}},
+            "reason": "Parameters combine a Da floor and ppm term; neither is a hard member-span bound",
+        }
+    return metrics

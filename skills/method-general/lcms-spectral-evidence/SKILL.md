@@ -1,9 +1,9 @@
 ---
 name: lcms-spectral-evidence
-description: LC-MS/MS 谱库匹配与分子网络的身份、参数和候选证据组织
+kind: workflow_reference
+description: 区分经典分子网络、特征分子网络和谱库检索对谱图、峰表及身份关联的要求。
 metadata:
-  source_type: tool_reference
-  method_relation: direct_method
+  source_type: method_general
   keywords:
     - 谱库
     - 分子网络
@@ -11,21 +11,12 @@ metadata:
     - MGF
 ---
 
-# LC-MS/MS 谱图与候选证据
+# LC-MS/MS 谱库检索与分子网络
 
-## 适用与边界
+按研究目的判断需要哪些证据。MOA 的 `identification_gnps` 提供以下本地分析能力，具体操作和配置由 B 结合上游产物确定。
 
-需要同一有效上游的 feature table、MS2 spectra 和链接。没有 MS2 时不伪造谱库/网络步骤；原始采集与库模式必须核查。
+- **经典分子网络**用于探索谱图间的相似关系。已有可用的 MS2 谱图（MGF）时可考虑构网，无需先生成定量峰表。
+- **特征分子网络（FBMN）**用于把谱图关系与色谱特征联系起来。需有可对应的 MGF 和峰表。用特征标识核对谱图关联，结合前体质荷比和保留时间检查歧义，避免按行号配对。
+- **谱库检索**用于获得候选注释。当前本地入口需要同一批差异特征的谱图和特征表，二者放在同一输入目录中。核对离子模式、可用谱库与版本，区分搜库和构网的证据。
 
-## 决策流程
-
-1. 校验 feature ID 与 MGF SCANS、precursor、RT 和样本定量的连接。
-2. 根据实际精度和碎片条件选择前体/碎片容差、匹配峰与相似度要求；同一数值不同单位或算法不可互换。
-3. 库匹配与构网分别配置；记录实际库来源/版本、local FBMN 与远程服务的对应差异。
-4. 保留歧义候选和unknown。谱库匹配不是标准品确证；网络相似边不是反应或因果边。
-5. 丰度及方向来自当前样本矩阵。分别报告feature数、candidate rows和unique compound数。
-
-## 证据与验证
-
-引用 `MOA:spectral_workflow`、`RESOURCE:library_matching`、`RESOURCE:annotation_evidence`、`MOA:network_figure`。
-检查当前库命中、节点/边与参数回执；有用输出不等于新实验结论已确证。
+保留未匹配特征和多候选情况，分别统计特征数、候选记录数与按明确标识去重后的化合物数。谱库命中本身不足以确证结构，网络连边也不能证明反应关系或因果。丰度及变化方向需要可追溯的样本定量数据。

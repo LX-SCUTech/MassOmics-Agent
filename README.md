@@ -1,20 +1,18 @@
 # MOA Complete
 
-MOA Complete 将三个智能体放在同一仓库：
+MOA Complete 在同一仓库中运行三个智能体。
 
-- **A 分析规划智能体**：`plan/`，生成带工具合同、证据引用和 `PlotSpec` 的 `PlanDocument`。
-- **B 分析执行智能体**：`src/`、`agent_b/`，按 B 的工具目录执行分析，登记产物并写运行摘要。
-- **C 可视化与报告智能体**：`agent_c/`，独立消费计划和 B 结果，生成图、图注、Markdown/PDF 报告。
+- **A 分析规划智能体** 在 `plan/` 中规划分析步骤、依赖、候选工具和比较范围，保留用户的原始画图要求。
+- **B 分析执行智能体** 在 `src/`、`agent_b/` 中依据实际输入选择参数并执行工具，登记执行记录与产物。
+- **C 可视化与报告智能体** 在 `agent_c/` 中核对 B 的执行记录与产物清单，生成图、图注和 Markdown/PDF 报告。
 
-Agent A 的 `plan/agents/` 包含知识检索、核心规划、独立科学审查及图表报告四个角色，
-由 `plan/orchestrator.py` 统一编排。修订使用 `plan/patch.py` 原子补丁，
-`plan/citations.py` 管理保存到计划与日志的文献引用。默认规划模型为
-`deepseek-reasoner`，输出上限 `32768` tokens、参考资料预算 `120000` 字符；
-分角色配置和兼容模式见 [plan/README.md](plan/README.md)。
+Agent A 通过 `plan/orchestrator.py` 协调可选的知识检索和核心规划。
+CLI 和网页共用 `Planner`。修订时从当前计划读回用户约束和知识摘要，
+重新生成完整路线，通过校验后交给用户确认。详见 [规划说明](plan/README.md)。
 
 ## Python Environment
 
-本机使用独立 Conda 环境 `moa`（`/public/home/luxiang/.conda/envs/moa`）。
+本机使用独立 Conda 环境 `moa`（`<conda_env>/moa`）。
 环境定义在根目录 `environment.yml`，包含 Python 3.11、R 4.4、常用分析 R 包与项目 Python 依赖。
 从项目根目录创建及使用：
 
@@ -28,33 +26,48 @@ python run_web.py
 
 本机 Conda 命令位于 `/public/software/anaconda3/bin/conda`；如尚未启用 shell 函数，
 先执行 `source /public/software/anaconda3/etc/profile.d/conda.sh`。
-模型凭据仍从本机 `.env` 加载。谱库另行下载，不随 Conda 环境或 Git 仓库分发。
+模型凭据仍从本机 `.env` 加载。若使用本机 DeepSeek Harness，
+`data/planning_model_config.json` 会引用 `~/.dsh/settings.yaml` 和
+`~/.dsh/.credentials.yaml`，规划请求通过 OpenCode Go 的 OpenAI 兼容接口发送；该文件仅作本机配置，已加入忽略列表。
+谱库另行下载，不随 Conda 环境或 Git 仓库分发。
 `environment.yml`、`.codex/TASK.md` 分别记录环境定义与本次配置任务；`.codex/README.md` 说明任务目录用途。
 
 要求 Python >= 3.10。依赖统一声明在 `pyproject.toml`；在专用虚拟环境中从项目根目录安装：
 
 ```bash
-python -m pip install -e '.[web,test]'
+python -m pip install -e '.[web,test,quality-gates]'
 python -m pip check
 python run_web.py --check
 ```
 
-基础安装为 `python -m pip install -e .`；`web` 提供 Web 附加依赖，`test` 提供 pytest/httpx，
-`dev` 提供 Ruff/mypy。仅在使用旧 LlamaIndex 检索时安装 `legacy-rag`；使用其 HuggingFace
-本地嵌入时再增加 `legacy-rag-local`，不作为普通导入的必需依赖。
+Agent C 正式出图需要 `quality-gates` 提供的 PyMuPDF 来检查 PDF 排版碰撞。
+仅安装基础包 `python -m pip install -e .` 不包含这项依赖。
+`web` 提供网页依赖，`test` 提供 pytest/httpx，`dev` 提供 Ruff/mypy。
 以上采用源码检出的 editable 安装，不承诺脱离资源目录的 wheel 部署。
 不要直接升级共享研究环境；依赖检查和基础预检不代表完整分析验收。
 当前环境验证结果及限制见 [测试说明](docs/testing/README.md)。
 
 ## Entry Points
 
-### Scientific feedback planning
+### 计划确认与执行
 
-CLI 与 MassOmics Web 规划默认使用 `generic_only`：历史 Memory 隔离，应用论文、复现配方及无法确认来源的知识不进入规划；通用工具知识与公共谱库继续可用。显式设置 `MOA_KNOWLEDGE_POLICY=legacy` 可保留旧知识策略，不能用于盲测。
+CLI 和网页共用运行知识索引与证据账本。A 可选读流程参考，B 按注册工具名读取官方手册。两者都核对正文指纹。文献 RAG 使用已审核的来源，缺失时正常规划。网页 B 启动时把 A 的知识记录交接到执行目录。
 
-带 `execution_strategy="staged_autonomous_replanning"` 的计划由共享 `ActAgent` 分阶段执行：B 从当前产物生成科学诊断，A 在计划预算内自动修订后续步骤，C 汇总全部有效结果。原始 metadata 分组默认保持不变。无阶段字段的旧计划继续一次性执行。
+命令行和网页共用 B 的执行入口。用户确认后，运行目录保存完整的 `plan_confirmed.json` 和单独的版本及内容指纹记录 `plan_confirmation.json`。网页执行前还会核对会话当前确认的版本。B 在内存中准备执行步骤，确认文件保持原样。
 
-运行目录保留 `original_plan.json`、版本化 `revised_plan_v*.json`、`scientific_diagnostic*.json`、`replan_trace.json`、`knowledge_policy.json` 和 CLI `planning_prompt_audit.json`。`steps/` 中各步骤/尝试独立保存，`artifact_manifest.json` 指向当前有效产物；上游条件变化时后续依赖失效，旧尝试只作审计。API/工具失败与无显著科学差异分别记录，报告生成不代表分析成功。2026-09-25 两次软件全流程均通过，论文实验复现未完整通过；见 [验收与独立比较](docs/testing/20260925-scientific-feedback-acceptance.md) 和 [执行记录](temporary_script/fullflow_logs/README.md)。
+独立入口接受包含 `goal` 和 `steps` 的新版 JSON，每步须有 `step_number`、`stage` 和 `tools`，科学参数可留空。新的外部计划会分配时间戳目录。Markdown、旧分阶段计划和历史非时间戳目录仅供查看。
+
+续跑请指定原目录中的 `plan_confirmed.json`、原数据、样本分组和对应的 `--outputspace` 根目录。旧版 `plan_initial.json` 和 `plan_execution.json` 只供查看，即使目录带时间戳也不能据此续跑或重跑 C。B 分别核验已完成步骤和监督分析的各组比较，仅复用有效成果。回执与总结同时记录全程步骤数及本次执行、复用和工具调用数。
+
+成功调用的代码版本保存在 `plan_final.json` 的 `runtime_version` 中。续跑时，历史代码版本不同或缺失只会提示，并在本次 `execution_receipt.json` 的 `resume_warnings` 中记录。B 继续核对确认计划、输入、参数和产物，复用时保留原版本记录。单次执行期间仍要求 B 与工具进程版本一致。
+
+监督分析部分续跑时，B 根据已核验组的参数、结果指标和待执行组决定是否重跑部分已完成组，并把理由记入 `plan_final.json` 的 `resume_decisions`。全部有效时直接复用。换工具经执行器接受后立即记录，再执行新工具。被拒绝的请求仅在模型动作日志中保留，不改变已确认路线。
+
+`run_summary.json` 按最终路线列出步骤，插步、重排和换工具另记在 `route_changes`。本次实际调用的工具列在 `statistics.tools_used`。`tool_usage` 保留各步的调用次数、复用标记和指标，监督分析按 `by_contrast` 分组，质检记录按 `qc_by_contrast` 分组。完整复用沿用已保存的质检记录，旧回执缺失的文件数显示为 `null`。重算使用新的尝试目录，失败产物隔离到 `_invalidated/`，旧产物保留。
+
+不同成功步骤中同名且取值冲突的指标只保留在工具明细里，不写入全局 `key_results`。续跑需要重新执行步骤时，旧摘要先移入本次运行的 `_invalidated/`。若执行中断，以 `execution_receipt.json` 的状态和 `plan_final.json` 的逐项记录为准。
+
+正式回执写入 `execution_receipt.json`，`--receipt` 可在运行目录之外另存副本。C 继续使用同目录的 `plan_final.json` 和 `artifact_manifest.json`，用户作图要求随确认计划原样传递。
 
 以下命令从项目根目录执行。日常使用以本节入口为准，不需要重跑集成或修补脚本。
 
@@ -63,12 +76,14 @@ python main.py                         # 交互式 A -> B -> C
 python run_web.py                      # Web 服务，默认端口 8888
 python run_web.py --host 127.0.0.1 --port 8001
 python run_web.py --check              # 仅基础依赖预检，不启动服务
-python agent_a.py                      # A 规划后自动接 B/C
+python agent_a.py                      # 与 main.py 相同的交互流程
 python run_executor.py --plan PLAN \
   --data INPUT_DIR --metadata METADATA.csv
-python -m agent_c --plan PLAN \
-  --results-dir RUN_DIR --metadata-csv METADATA.csv
+python -m agent_c --results-dir RUN_DIR
 ```
+
+命令行显示计划后，输入 `ok` 或 `确认` 启动执行。直接回车或输入结束会取消本次计划。
+CLI 将规划失败诊断与本次运行的知识索引保存在同一目录，B 执行结束后写入全流程回执。
 
 统一入口只使用当前仓库代码。B 的具体工具通过当前仓库的 MCP stdio 服务运行，不调用相邻仓库脚本。
 
@@ -101,28 +116,19 @@ OPLS 通过 `statistical_analysis_simca(model_type="oplsda", comparison_groups=[
 `planning_attempts.jsonl`，终端显示诊断路径；这些文件不代表成功计划或已完成分析。
 无真实用户来源记录的旧计划保持原显式路线；直接调用统计工具仍只拟合指定的单个模型。
 
-### Public multi-library search
+### 本地谱库检索
 
-`python main.py` 的规划器会列出已安装且文件齐全的 `database_file/*.json` 谱库清单，
-由智能体按离子模式、目标、文献及用户选择设置 `library_match_cosine.reference_path`。
-本机公开联合谱库清单为 `database_file/public_gnps_massbank_positive.json`、
-`public_gnps_massbank_negative.json` 和 `public_gnps_massbank_any.json`，
-包括 GNPS NIH Round 2 正/负离子谱库及 MassBank 2026.11。
-下载来源、文件校验值和实际谱图数量记录在 `database_file/download_provenance.json`。
-需要明确指定时，可在分析要求中提供相应离子模式的清单路径；已有单个 MSP/MGF 用法仍可用。
+使用公开工具 `identification_gnps` 的 `library_search` 操作进行本地谱库检索。
+该操作由本地 R 程序执行，所需运行环境和谱库需另外准备。谱库匹配提供候选注释，
+不能据此宣称已经过标准品确证。
 
-清单模式执行严格模式过滤和完全重复谱去重，`top_k` 为联合库全局候选数。
-结果仍为 `library_match_cosine_result.csv`，附 `ref_library/ref_accession/ref_sources`；
-`reference_library_audit.json` 与 `reference_provenance.csv` 记录实际来源、版本哈希及去重情况。
-缺文件或哈希不符会失败，不静默回退演示库。新下载/换版本后须核实来源并更新清单哈希。
-相同化合物的不同谱图、同分异构候选仍可能并存；候选注释不等于标准品确证，未计算target-decoy FDR。
+`library_paths`、`ion_mode` 和 `offline` 是此操作专用的顶层选项。
+`library_paths` 指定本地 MSP 谱库，`ion_mode` 可选 `positive` 或 `negative`。
+启用离线模式时须明确提供谱库路径，程序会关闭 KEGG 查询。
+具体输入输出见[正式工具清单](src/tool_catalog.json)。
 
-清单格式及资源路径见 [谱库说明](database_file/README.md)。
-
-非必需的旧启动包装统一放在 `scripts/compat/`：`run_agent.py` 委托 `main.py`，
-`run_web_port8001.py`（默认 8001）和 `run_web_simple.py`（默认 8000，含启动检查）
-均委托 `run_web.py`。需要使用这些包装时，命令改为 `python scripts/compat/<文件名>.py`；
-原根目录包装路径不再保留，常用的 `python main.py` 和 `python run_web.py` 不变。
+命令行入口为 `python main.py`，网页入口为 `python run_web.py`。
+`scripts/compat/` 仍保留两个旧网页入口，端口和预检行为见[脚本说明](scripts/README.md)。
 Web 默认监听 `0.0.0.0`；只需本机访问时显式指定 `--host 127.0.0.1`。
 基础预检不导入完整 Web 应用，不等于实际启动验收，见 [Web 入口与资源说明](web_frontend/README.md)。
 
@@ -134,29 +140,30 @@ Web 默认监听 `0.0.0.0`；只需本机访问时显式指定 `--host 127.0.0.1
 | `src/`、`agent_b/` | B 的执行、工具实现、预检和产物衔接 |
 | `agent_c/` | C 的可视化与报告 |
 | `web_frontend/` | Web 应用；页面使用 `static/` 下的 JS/CSS |
-| `tools/` | 独立分析脚本，区别于 `src/tools/` 的注册工具实现 |
-| `tests/`、`agent_c/tests/`、`web_frontend/backend/` | pytest 正式发现范围；[测试分类与命令](docs/testing/README.md) |
-| `scripts/` | `compat/` 兼容入口及常量、`diagnostics/` 版本诊断、`setup/` 安装；见 [脚本说明](scripts/README.md) |
-| `temporary_script/` | 专项实验、诊断、迁移与离线资源脚本，见 [用途索引](temporary_script/README.md) |
+| `tests/`、`web_frontend/backend/` | pytest 正式发现范围，见[测试分类与命令](docs/testing/README.md) |
+| `scripts/` | 网页兼容入口和安装脚本，见[脚本说明](scripts/README.md) |
 | `docs/` | [文档导航](docs/README.md)，包括使用说明、设计和维护记录 |
-| `skills/`、`evaluation/` | 方法知识与评估资源，不是待清理的零散文档 |
+| `skills/` | 方法知识和技能参考。离线检索评估资料已移出运行仓库 |
 | `inputspace/`、`outputspace/`、`data/` | 输入、运行结果与资源；不随源码整理搬动 |
 
-本轮外围归类及待处理文件见 [整理报告](docs/maintenance/organization-report.md)。
-测试、Web 入口和绘图共享的后续评估见 [运行边界整理](docs/maintenance/runtime-organization.md)。
-`doc/02/version_matrix.md` 仍由 `scripts/diagnostics/run_version_check.py` 读写，保留原位。
-该诊断脚本不参与 MOA 启动。`scripts/compat/paper_method_extractor_V4.py` 仅供旧测试兼容导入。
+网页环境和工具检查由网页后端提供。旧版离线诊断已归档。
 根目录 `conftest.py` 是覆盖所有正式测试目录的 pytest 配置，也应保留原位。
 
 ## Runtime Resources
 
-新建 `outputspace` 一级目录统一使用 **北京时间 `YYYYMMDD_HHMMSS_ffffff`**，
-例如 `20260921_153025_123456/`。名称只包含时间戳，不含类型、模型、任务名或 UUID。
-分配器通过原子建目录避免并发覆盖；同一微秒冲突时递增微秒部分。
-CLI 的计划、回执、运行摘要与结果归入同一目录；Web 新会话采用相同格式，修改标题不改目录。
-工具目录和数据文件名保持原约定。读取入口兼容旧格式目录，启动时不自动迁移。
-2026-09-21 已按用户授权显式迁移现有 118 个一级目录并修复引用与软链接，
-见 [迁移清单与核验](temporary_script/output_timestamp_migration_20260921/README.md)。
+新会话和新运行使用北京时间时间戳 `YYYYMMDD_HHMMSS_ffffff`。分配器直接创建目录，
+遇到重名时递增一微秒再试。历史目录可只读查看，启动时不会自动改名或迁移。
+
+| 入口 | B 运行目录 | 计划和回执 |
+|---|---|---|
+| 命令行 A 启动 B | `<输出根>/<运行时间戳>/` | A 分配目录，B 在同一目录保存确认计划和执行回执 |
+| 网页 | `<输出根>/<会话时间戳>/<B执行时间戳>/` | 会话层保存 `analysis_plan.json` 和 `agent_b_receipt.json`，回执的 `run_dir` 指向 B 运行目录 |
+
+网页修改会话标题时保留原目录。两种入口都把 `plan_confirmed.json`、`execution_receipt.json`、
+`plan_final.json` 和 `artifact_manifest.json` 放在 B 运行目录。C 从这里读取交接文件，
+默认在其下的 `agent_c_output/<交付时间戳>/` 保存每次交付。
+B 正常结束或部分完成时，C 核对最终计划、产物总清单及实际文件。至少有一份可核验的成功产物才开始报告。
+有真实结果文件的零命中可以交接。全部步骤因科学条件不足跳过时，B 保留跳过原因，命令行全流程记为部分完成，退出码为 3。
 
 外部 Agent 需要创建独立实验/归档目录时，在项目根使用：
 
@@ -165,28 +172,23 @@ python -m src.run_directories
 python -m src.run_directories --root /path/to/outputspace
 ```
 
-命令只创建目录并输出绝对路径；正式 MOA 入口会自行分配，无需先调用。
-历史清理脚本按用户要求放在 `outputspace/cleanup_old_records.py`，默认预览，
-`--apply` 将北京时间前天之前（不含前天）的一级时间戳目录移入 `/data2/luxiang/trash/`；
-用法见 [清理说明](outputspace/cleanup_old_records.README.md)。
-开发约束见 [AGENTS.md](AGENTS.md)。显式设置 `MOA_PLANS_DIR` 时仍可另外保存计划副本；
-默认计划随运行保存，不在输出根创建共享 `plans/`。
+命令只创建目录并输出绝对路径。正式 MOA 入口会自行分配，无需先调用。
+开发约束见 [AGENTS.md](AGENTS.md)。正式工具清单为 `src/tool_catalog.json`。
 
-CLI/Web 的输入、输出、工作目录及 Web 数据库由同一解析器管理，可用 `MOA_RUNTIME_ROOT`
-指定独立运行根，分项环境变量优先。服务不再在导入或读取会话时迁移文件；修改会话标题保持
-存储标识不变。新数据库默认在 `runtime/web/`，旧库存在且没有显式配置时兼容使用并警告。
-参见 [配置与显式迁移](docs/maintenance/runtime-migration.md)；用户改为直接移动后，outputspace、
-workspace 和会话库已移入 `/data2/luxiang/MOA_resources/MOA_complete_runtime`，inputspace 原位保留。
-原位置保留兼容软链接，因此不需要修改 `.env`，旧路径仍有效；不要删除这些链接。
-11 个旧文件已归档，见 [存量文件清单](docs/maintenance/legacy-files.md)。
+命令行 A 和网页优先读取进程环境变量，其次读取项目根目录的 `.env`。输入、输出和工作目录
+默认位于项目根下。显式设置 `MOA_RUNTIME_ROOT` 后，三者默认位于该运行根下。
+`MOA_INPUTSPACE`、`MOA_OUTPUTSPACE` 和 `MOA_WORKSPACE` 可分别覆盖对应位置。
 
-2026-09-21 将三组资源移入本项目：`rlib_B/` 为实际 R 包库，
-`database_file/GNPS/` 为 GNPS 谱库，`docs/references/` 为参考资料。
-原 `MOA_test/rlib_B`、`MOA_old/database_file/GNPS`、`MOA_test/参考资料` 均保留
-指向新位置的兼容软链接；共享使用者可继续访问旧路径。资源不纳入 Git。
-迁移记录见 [资源迁移说明](temporary_script/resource_relocation_20260921/README.md)。
-外部运行根、`MassOmics-Agent/data/chroma_v2_2/`、工作区的 Python 补充包目录
-`temporary_script/moa_complete_contract_overlay_20260910/` 保持原位，Python/Conda 环境未迁移。
+单独启动 `run_executor.py` 时，省略 `--outputspace` 会使用项目下的 `outputspace/`。
+使用自定义输出根时请显式传入该参数。`python -m src.run_directories` 优先使用
+`--root`，省略时按进程环境变量和项目 `.env` 解析输出位置。
+
+网页账号库位于 `web_frontend/data/accounts.sqlite3`，各账号的会话库位于
+`web_frontend/data/userdbs/<账号目录>/sessions.sqlite3`。导入网页应用会初始化数据库，
+还可能处理旧单库。单独设置运行根无法隔离网页数据。
+
+备份运行数据时，请停止相关写入，另行保留账号库、全部个人会话库和尚未处理的历史库。
+详见[网页数据与验证说明](web_frontend/README.md#验证与数据边界)。
 
 复制 `.env.example` 为本机 `.env`，通过环境变量提供 API 和外部资源配置。`.env`、虚拟环境、数据库、模型、R 库、输入和运行输出均不进入仓库。大型领域 RAG 索引应在仓库外构建，并用 `MOA_CURATED_CHROMA_PATH` 或 `MOA_RESOURCE_ROOT` 指向。
 
@@ -209,23 +211,11 @@ inputspace/
 
 ## Literature RAG
 
-RAG 由 A 和 C 只读使用；B 的工具执行、QC 和产物衔接不依赖 RAG。A 检索流程、
-方法和参数证据，C 检索作图规范和解释边界。RAG 不可用时，A 回退内置模板，C 回退
-发表级基础样式和事实报告。
+A 可通过文献检索和技能获取流程参考，C 可检索作图规范和解释边界。正式规划不读取旧版 JSON 工作流模板。
 
-## Paper Reproduction Benchmarks
+网页绘图建议按原图所属运行的知识索引和证据账本核对图注及绘图说明。查看建议只读，交互改图可按本次运行的知识配置补充检索。无可核验资料时仍可绘图。
 
-论文复现是可选的外部评测，不是 MOA 的内置分析目标。论文专用方法知识可以作为
-`skills/` 中的 Skill 供 A 参考；论文结果目标、验收阈值和复现配方必须放在仓库外的临时
-测试模块。若需要通过 C 加载外部复现配方，显式配置目录：
-
-```bash
-export MOA_REPRO_RECIPES_DIR=/path/to/temporary/repro_recipes
-python -m agent_c --repro-recipe-id example --results-dir RUN_DIR
-```
-
-目标约束是：未设置 `MOA_REPRO_RECIPES_DIR` 时，C 不加载任何内置论文配方。
-该约束已接入独立 C 和 Web 配方加载；存量配方文件保留，只有显式配置目录后才加载。
+新版 C 正式出图只读取本次 B 运行的最终执行记录和产物总清单。已取消论文复现模式、配方接口和相关环境变量。文献资料仍可用于检索与引用。
 
 `MOA_test/softwares_database_RAG` 是旧版 LlamaIndex 索引，不能直接复制给当前 Chroma
 检索器。应从原始知识文本重新构建版本化索引。以下路径均由使用者配置，不写入代码：
@@ -241,7 +231,6 @@ python -m plan.build_curated_rag \
   --index-version rag-v2.2.0
 
 export MOA_CURATED_CHROMA_PATH="$MOA_RESOURCE_ROOT/chroma_v2_2"
-python temporary_script/rag_evaluate.py --top-k 5
 ```
 
 构建器纳入工具/指南、`paper_workflows`、`repro_recipes` 和清洗工作流，排除聚合重复
@@ -250,44 +239,37 @@ python temporary_script/rag_evaluate.py --top-k 5
 
 ## Scientific Figures
 
-`python main.py` 的正式 C 阶段默认启用新版科研绘图：PCA/PLS-DA 的标签引线与描述性区域、ID 热图与完整候选分页、紧凑网络与类别图。C 补齐缺省展示配置，显式的关闭、选集、配色、尺寸等仍优先，不要求 A 生成特定样式开关。
+命令行和网页均从 B 的最终执行记录与产物总清单读取结果。C 根据用户要求和实际数据选图，分别审核单图及自主组图。缺少科学依据的要求需记录理由和证据。模型随正文撰写和修订图注，最多五轮。
 
-本次图件自动汇总至 `outputspace/<本次运行>/agent_c_output/publication/`：`index.html`、`Scientific_figures.pdf`、`publication_figures.zip`、`publication_manifest.json`。图册包含本次完整分页、ID表、绘图配置与审计；组合页只在唯一、匹配的数据和样本范围具备时生成，缺项/歧义有明确原因。VIP参考线取实际声明阈值，未知则不画；不借用旧运行或再次执行分析。CLI结束时打印上述入口，图册导出失败会传回报告失败状态。实现及验证边界见 [main.py科研图默认接入](docs/design/20260923-main-publication-integration.md)。
+每次生成或仅重写报告都会分配 `<B运行目录>/agent_c_output/<C版本>/`，保存科学事实、图件、审核、报告和清单。`publication/` 下提供 `index.html`、`Scientific_figures.pdf`、`publication_figures.zip` 和 `publication_manifest.json`。`--output-dir` 可指定版本父目录。旧平铺报告保留只读查看。
 
-A 从实际读取的参考资料提取本任务适用的作图需求，另保留缺数据和范围外项目；不内置特定论文的图件数量、组名或结果阈值。C 使用 `figure_requirements` 与既有 `visualizations`/`plot_specs` 共同核对覆盖，完成清单按实际渲染结果计算。
-
-有明确图注时逐面板核对，正文截断后仍保留后部图注；未评估面板会补评或明确报错，图号以原文为准。规划修订保留模型选择的配置和适用性，不把不同图号的同类图混为一项。谱库匹配误接网络产物时，仅在谱图来源类型兼容且唯一的情况下修复连接并记录原因。
-适用图另经观测值依据复核：绘图能力不能替代独立实测数据。确认缺测的要求保留为限制，不能通过换图型或指向统计步骤解除；新输入任务会重新评估。
-
-通用科学视图包括 `hca_dendrogram`、`annotated_heatmap`、`annotated_network`、`chemical_class_bar`，无需论文配方环境开关。C 在 `agent_c_output/scientific_data/` 保存只读派生数据和审计：HCA 使用实际得分聚类；热图连接原选集、候选注释与校正丰度，不重新筛选；网络结构来自真实候选SMILES。分类默认使用已有类别，明确选择 `classification_method=heuristic` 才复用现有名称/SMILES规则，来源和Unknown保留。置换图只显示实际数据支持的表达，不冒充SIMCA截距。
-
-实现与验收见[科研作图修复](docs/plans/20260920-fix-scientific-figures.md)。RDKit绘图加载适配只使用安装包自身依赖，不修改共享环境；不可用或缺结构时如实报告不完整。
+`current.json` 的 `version` 指向最近可用版本，`last_ok` 保留最近完整版本。`ok` 表示完整交付，`partial` 表示报告和有效图片可用但仍有缺项。报告失败或没有有效图片记为 `failed`，不会替换当前版本。仅重写报告会检查 B 的交接记录、原图、双审和旧图册，使用原图及最新定稿重新导出。
 
 ## Artifact Contract
 
-B 新运行的每个工具输出到：
+B 按步骤编号和工具关键词分开保存结果。
 
 ```text
-<run_dir>/<工具名称>/结果/
+<B运行目录>/steps/step_N/attempt_M/<工具关键词>/结果/
 ```
 
-`artifact_manifest.json` 登记逻辑产物和实际文件。峰表、MGF、差异表解析顺序为显式参数、manifest、受控候选文件名；缺失或同优先级歧义会显式失败。C 优先读取 A 的 `plot_specs`，兼容旧 `visualizations`。
+`N` 是计划步骤编号，`M` 是执行器分配的编号，单步重试时可能沿用原编号。
+部分多组比较在 `结果/` 下按 `contrast_id` 分开保存。
+`artifact_manifest.json` 登记逻辑产物和实际文件。C 使用它和 `plan_final.json` 核对结果，
+并从最终计划的 `user_figure_intent` 和 `figure_hints` 读取用户作图要求。
 
 MZmine 原生特征表保留 `feature_table_<suffix>_<list>[_quant_full].csv` 文件名。
-当旧计划的 QC 点名 `feature_table.csv` 而该文件不存在时，仅对 MZmine 工具，
-从本次报告的产物中识别唯一且包含 m/z、RT 的原生特征表，继续执行行数、列和缺失值检查；
-缺失或多份候选仍判失败。执行器保留最后一次失败的输出，供诊断使用。
+质检要求 `feature_table.csv` 时，从本次登记的 MZmine 结果中识别包含 m/z、RT 的原生表。
+完整表与对应的 MS2 配对表同时存在时，通用质检选择完整表。仍有多份候选时报告歧义。
 
-重试前的失败输出保存在 `<outputspace>/<独立时间戳>/_failed_attempts/<run_id>/`；
-该归档根的 `failed_attempt.json` 记录来源和目标位置。
-不删除失败证据，也不放入当前运行目录，以免报告扫描将旧失败产物当成有效结果。
+工具报错、质检未通过或产物登记被拒绝时，执行器将本次调用的失败文件移至
+`_invalidated/retry_K/<原相对路径>/`，包括最后一次尝试。只隔离本次运行内的独立输出，
+跳过软链接和与已成功结果重叠的目录。比较子任务分别处理。
+`attempt.json` 记录来源和目标，遇到同名文件时为记录加编号，保留原文件。
+判断执行是否成功应核对执行记录和产物清单，不能仅凭文件存在。
 
-mixOmics 全量统计表为 `differential_feature_table.csv`，多组联合筛选子集为
-`statistical_analysis_mixomics_differential.csv`；筛选结果为零是合法科学结果。
-差异热图使用 `heatmap_differential_matrix.csv` 的真实入选特征与 log2(x+1) 强度；
-零命中有配套统计证据时显示说明面板，报告不借用 Top VIP 数量。
-2026-09-18 已完成两次真实 `python main.py` 规划、执行、生图和报告验收，详见
-[修复与验收记录](docs/plans/20260917-fix-mixomics-qc-and-statistics.md)。
+全量统计表和已筛选的差异特征表应分别使用。筛选结果为零时，报告应依据实际统计证据说明，
+不得拿其他指标的入选数量替代差异特征数量。
 
 带 QC/空白的输入应在 metadata 中明确 `SampleType`（`sample`、`qc`、`blank`）和
 `is_qc`。MetNormalizer 要求至少 3 个 QC、完整样本标注及有限强度；执行预检按实际矩阵检查，
@@ -295,21 +277,20 @@ mixOmics 全量统计表为 `differential_feature_table.csv`，多组联合筛�
 背景比值、检出率、强度过滤和填补；`fixed_background_qc` 模式按明确配置执行固定背景扣除、
 负值截零和 QC 零比例过滤，保留逐特征原因，不执行填补。普通 kNN 模式仍保留既有默认过滤。
 PCA 可独立纳入 QC；监督比较与 FBMN 组间比较排除 QC/blank。没有实测进样序时不支持以进样序为自变量的校正。
-Cosine 默认检索全部谱图并启用 0.02 Da 母离子容差；谱库候选仍不等于确证鉴定。
-网络的最大前体质量差由 `max_precursor_shift` 单独控制；modified cosine 联合直接与位移候选。
-Skill 参数仅补缺省/工具默认值，保留已有明确选择；能力缺口和方法偏差进入计划及 C 报告，
-执行完成与论文结果可比性分别报告。见 [LC-MS 交接修复](docs/plans/20260918-fix-lcms-skill-execution-handoff.md)。
-本轮修复、限制及验收见 [main.py 全流程记录](docs/plans/20260916-fix-main-full-chain.md)。
+工具手册和默认参数供 B 参考。B 在执行当前步骤时决定具体参数，可明确接受适用的参考值。
+执行完成与论文结果可比性分别报告。
 
 CSV/TSV 交接使用 `src/table_contracts.py` 的独立规范视图：峰表采用
 `feature_id,mz,rt_med`（RT 为秒）并显式识别样本列。MZmine 多指标列每个样本只选一种共同定量指标；
 原生导出保留，填补、校正和统计不读取过期原始强度或把注释字段当作样本。
+B 先核对当前矩阵、分组表和已有的上游样本记录，再按角色和指定比较筛选。样本顺序以矩阵为准。
+成功回执的 `matrix_input` 记录矩阵样本、交给工具的样本和排除原因。
 R 的规范输入放在工具输出的 `_canonical_inputs/`；OpenMS 从 featureXML/consensusXML
 生成额外标准 CSV，原生 TextExporter 输出保留。
 
 全量统计、显著子集、重要度和化合物注释按不同角色解析。已知显著子集不能作为 GSEA/mummichog
 的全量统计背景；MetaboAnalyst ORA 保留显著查询集用法。缺少真正的样本矩阵、统计值或目标数据库 ID
-会明确失败，不能通过改表头补造。详见 [修复设计与验证记录](docs/plans/20260914-fix-csv-tool-contracts.md)。
+会明确失败，不能通过改表头补造。
 
 ## Verification
 
@@ -321,23 +302,25 @@ python -m pytest -m integration        # 单独准备依赖和测试资源后运
 
 无参数 `python -m pytest` 仍运行全部正式测试，不默认隐藏集成测试。
 外部集成测试按现有能力检查决定是否跳过；缺失 Python 依赖仍可能导致错误，不能视为通过。
-测试不加载本机 `.env`，需要的配置用测试 fixture 注入。专项真实数据实验不纳入默认发现范围。
+根目录 `conftest.py` 在 pytest 进程中拦截常规的 `.env` 文件读取和 dotenv 加载，保留已导出的环境变量。
+测试配置用 fixture 注入。启动子进程时请显式传入测试所需的环境变量，避免默认继承本机配置。
+独立启动的 Python 进程不会自动应用上述读取限制。专项真实数据实验不纳入默认发现范围。
 
-详细范围与决策见 `docs/prd/`、`docs/adr/`、`docs/design/` 和 `docs/plans/`。
+测试范围及外部依赖见[测试说明](docs/testing/README.md)。
 
-外部子 Agent 的 MOA 产物目录约定见 [outputspace/EXTERNAL_AGENTS_README.md](outputspace/EXTERNAL_AGENTS_README.md)。
+外部 Agent 的运行目录约定见 [AGENTS.md](AGENTS.md)。
 
 ## Autonomous tool selection knowledge
 
 默认通用知识由 `data/knowledge_config.json` 选择 `data/paper_method_knowledge_20261014_v3/`，包含28份正文/56个hash准入片段和5个通用Skill。原6个专家文档保留在v2/expert_methods，另6个补核文档位于data/paper_expert_methods_20261014_v2，共12个按真实范围注册、默认不启用；都匀及新增SI应用参考均保留应用论文身份。CLI/Web规划与报告使用同一任务知识快照；环境变量可显式覆盖索引与审核清单。旧发布包保留。应用论文卡片仍需核对原文，未知来源在 `generic_only` 下拒绝准入；本轮合同和检索验证不代表科学复现或独立迁移通过。
 
-2026-10-09 自主选择代码收尾：[完整验收报告](docs/testing/20261009-autonomous-tool-selection-completion.md)。受影响合同411通过，最后数据/依赖65通过，退出码0；完整RAW与论文查验未执行。
+2026-10-09 自主选择代码历史验收记录为受影响合同 411 通过、最后数据与依赖 65 通过，退出码 0。当时未执行完整 RAW 与论文查验。
 
 第三批用户原文补核另发布 `data/paper_expert_methods_20261014_v3/` 9份有范围专家文档，共21注册且默认不启用；旧12保留。DeepMASS2026独立来源，新增审核范围/当前缺口以验收记录第三批为准，通用28正文/56片段索引未改。
 
 ## Web/C compatibility update (2026-11-16)
 
-The updated Web UI uses the existing account authentication and per-account databases. Agent C is shared by CLI and Web. `agent_c/compat/` contains C-only data/knowledge contract compatibility; existing A/B implementation, config.py and deployment configuration remain unchanged. Target `nature_distill` journal export and authentication assets are retained.
+The updated Web UI uses the existing account authentication and per-account databases. Agent C is shared by CLI and Web. Agent C and Web reuse the shared modules in `src/` and `plan/` and the knowledge settings in `config.py`. Journal export is provided by `agent_c/plotting/journal_export.py`.
 
 ### Native msconvert in the local moa environment
 

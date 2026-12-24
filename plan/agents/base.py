@@ -6,6 +6,7 @@ import json
 from copy import deepcopy
 
 import config as cfg
+from src.llm_security import model_request_errors
 
 JSON_OUTPUT_CONTRACT = ('Return exactly one JSON object per reply. Never output multiple JSON values, '
                         'prose before or after the JSON, or markdown code fences.')
@@ -44,6 +45,18 @@ def invoke_completion(completion, messages, **options):
               if variadic or (key in signature.parameters and signature.parameters[key].kind
                               in {inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD})}
     return completion(messages, **kwargs)
+
+
+def request_role_completion(client, **request):
+    """命令行 A 和 B 都保留结束原因，让 ask 识别语法完整但已截断的 JSON。"""
+    with model_request_errors():
+        response = client.chat.completions.create(**request)
+        choice = response.choices[0]
+        usage = getattr(response, 'usage', None)
+        return {'content': choice.message.content or '',
+                'finish_reason': getattr(choice, 'finish_reason', None),
+                'model': getattr(response, 'model', request['model']),
+                'usage': usage.model_dump() if hasattr(usage, 'model_dump') else usage}
 
 
 def unpack_response(response):
@@ -104,10 +117,10 @@ class BasePlanningAgent:
             try:
                 response = invoke_completion(self.completion, messages, max_tokens=settings['max_tokens'],
                                              temperature=settings['temperature'], model=settings['model'], role=self.role)
+                content, metadata = unpack_response(response)
             except Exception as exc:
                 record.update(status='request_failed', error_type=type(exc).__name__)
                 raise
-            content, metadata = unpack_response(response)
             row.update(metadata)
             truncated = metadata.get('finish_reason') == 'length'
             row['truncation_detected'] = truncated
@@ -116,7 +129,7 @@ class BasePlanningAgent:
                 record['status'] = 'truncated'
                 if attempt == 2:
                     raise PlanningOutputTruncatedError(f'{self.role}: output truncated after 3 attempts')
-                last = 'Previous output was truncated. Reduce patch operation count and prose; return a complete smaller JSON object.'
+                last = 'Previous output was truncated. Shorten the prose and return one complete JSON object.'
                 continue
             try:
                 cleaned = content.strip()

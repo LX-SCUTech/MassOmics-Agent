@@ -1,79 +1,19 @@
 ---
 name: wuyi-rock-tea-lcms-2026
-description: 武夷岩茶晴雨加工LC-MS方法边界；正确官方SI局部方法/表格已核，完整主文Methods仍缺。仅明确专家参考，不自动注入作者参数。
+kind: workflow_reference
+description: 比较晴天与雨天采收原料在岩茶各加工阶段的 LC-MS 非挥发性成分变化。
 metadata:
   source_type: application_paper
-  method_relation: related_method
-  source_check: partial_si_checked_methods_pending
-  contract_check: unverified
-  reference_execution: unverified
-  transfer_evaluation: unverified
   doi: 10.1016/j.foodchem.2026.150150
-  review_scope: 正确论文身份、官方PII附件局部逐内容核查；mmc1.docx TableS1/S5; FigS3–S4; mmc2.xlsx；主文Methods/缺失设置仍待核
-  source_locator: mmc1.docx TableS1/S5; FigS3–S4; mmc2.xlsx
-  aliases:
-  - wuyi-rock-tea-lcms-untargeted-2026
 ---
 
+# 武夷岩茶晴雨原料与加工过程
 
+先核对采收条件、加工阶段、原料批次和独立加工重复。区分在制叶、茶汤及叶底。不能仅凭晴雨标签排除采收批次的影响。
 
+1. 核对每个阶段实际有哪些样本，单列混合质控。对样本简称与元数据不一致的列，先核实身份再纳入对应比较。
+2. 同一阶段比较晴雨原料，在相同采收条件下跟踪加工变化。若同一加工批次连续取样，保留批次内关联。设计允许时再评估不同采收条件下加工变化是否一致。
+3. 正负离子模式分别检查质量和重复注释。区分全部特征、进入检验的特征、差异特征与具备结构证据的候选物，逐项说明筛选范围。
+4. 如有独立 GC-MS 数据，可按匹配的样本和阶段关联挥发物。非挥发物响应变化本身不能证明香气形成机制。
 
-# 武夷岩茶晴雨加工LC-MS方法边界
-
-## 当前执行接口与历史备份
-
-本卡中标为“Python 备份（未注册 MCP）”的旧接口仅保留算法/软件参数说明，不能加入当前 MCP tools 或直接调用。旧签名、历史行号和默认值不证明当前注册、完整生产后端或资源可用；未实现/受限状态继续保留。独立转换、旧统计组合、填补/校正、通用匹配器等没有自动替代授权。
-
-- 当前完整 MZmine 流程入口为 `ms_preprocessing_mzmine`：顶层 input_dir/output_dir，workflow/export_ms2/gap_filling 等生产者设置放在 parameters；部分算法与版本兼容能力仍须按真实生产者核查。
-- 当前同类完整 XCMS 流程入口为 `ms_preprocessing_xcms`：顶层 input_dir/output_dir，检测与分组设置放在 parameters；AutoTuner、Credentialing 与独立 Obiwarp 参数不因此获得支持。
-- 当前同一局部 FBMN 生产者通过 `identification_gnps` 的 operation=fbmn 调用；顶层 input_mgf/input_feature_table/output_dir，构网阈值放在 parameters。需要 CSV 与 MGF 的 feature ID 对应；这是本地 GNPS-derived 方法，无远程提交声明。
-- 旧 SIMCA 包装器保留为未注册 Python 备份，不能机械改为当前 PLS-DA/OPLS-DA。当前 03 方法需另行选择与验证 view、metadata、样本/特征身份及后端；开源算法不证明商业 SIMCA 项目复现。
-
-## 当前来源覆盖
-
-官方SI已取得，核查定位：mmc1.docx TableS1/S5; FigS3–S4; mmc2.xlsx。身份核对：正确PII S0308814626023095，S1晴雨加工缩写与目标一致；无题名页，PII+内容核验。 仍缺：SI未提供LC采集/提峰/注释阈值/私有库/验证算法；主文仍缺，mmc2近空表缺实际条目。本卡source_check限定上述局部范围，不代表全文方法已核。
-
-
-## 适用与准入
-
-仅供明确启用的expert任务参考；不进入generic_only，benchmark_blind不得读取。当前已完成身份/摘要与下列官方SI范围的实质核查，完整主文Methods仍缺；**没有完成全部论文方法学习**。外部摘要不能支持完整方法或数值配置；第二轮取得的SI可支持下方明确范围，不能外推为全流程完成。
-
-- 前置输入：当前晴/雨处理与加工阶段metadata、feature矩阵、MS2注释证据和QC；GC-MS挥发性数据单独处理。
-- 排除条件：数据模态/极性/实验设计不匹配、无可追溯注释或需要本地未实现湿实验/商业软件时，先报告能力缺口。论文结果数量与趋势不定义新任务成功。
-
-## 已核作者事实及定位
-
-官方摘要确认Sun-exposed/Rain-soaked采样设计、GC-MS/LC-MS非靶向结合、53非挥发差异物(Level2,Q<0.05)。53和趋势只为作者结果，不是验收条件。
-
-来源：DOI `10.1016/j.foodchem.2026.150150`；Crossref题名/DOI、Europe PMC core摘要及正确官方PII附件；SI定位：mmc1.docx TableS1/S5; FigS3–S4; mmc2.xlsx。第一轮正文/SI未取得；第二轮已取得局部SI，下方新增审核范围给出实际支持，正文Methods仍缺。具体URL、HTTP状态、hash、定位及历史卡快照见 `temporary_script/paper_method_knowledge/continuation/application_review.json`；旧卡快照只留作审计，不能消费为方法证据。
-
-## 决策步骤与解释边界
-
-1. 核对当前输入阶段、样本角色、重复/批次、单位、采集模式与研究问题；不按作者结果预分组。
-2. 已核SI范围：S1共18角色，晴雨各7加工阶段加茶汤/叶底，不能只认14样本或强行要求新任务18角色。S5是全feature差异计数，终茶1207不等于摘要53个Level2已注释差异物；必须区分feature/注释与筛选口径，不要求复现数量。mmc2.xlsx实际仅Sheet1单元A1=id，无数据，下载成功不等于有可用代谢物表。OPLS性能表N6/A1+1+0仅作者模型结果，不作为每阶段全模型或本次配置。
-
-   仍缺：SI未提供LC采集/提峰/注释阈值/私有库/验证算法；主文仍缺，mmc2近空表缺实际条目。
-3. 按当前MCP实际合同选择可执行子步骤，在`method_requirements`保留来源、算法/单位映射与未报告项；不由相似工具名推定等价。选择替代时记录`alternative_method`及本地后端，不覆盖用户已选参数。
-4. 未知参数以`not_reported`或`pending_source`保留，不用工具默认冒充作者值。工具默认属于`tool_default`，A依据本任务诊断提出值属于`inferred`，两者需独立写入`parameter_evidence`及实际tool_parameters。
-5. 分别输出当前观察、作者文献事实和派生解释，记录不适用/替代/缺口；不要以更像论文的分组、显著数或趋势择优。
-
-## 本地工具能力（软件事实）
-
-现有入口与后端以`src/mcp_server/server.py`对应签名为准，不能承诺原论文软件全链已实现。LC-MS可评估 `ms_preprocessing_mzmine` / `ms_preprocessing_xcms` 的适用完整流程（生产者参数置于 parameters）与 `identification_gnps` 的 operation=fbmn（顶层 input_mgf/input_feature_table/output_dir，网络参数置于 parameters）；旧 SIMCA 组合入口仅作未注册 Python 备份，当前统计方法必须另行选择并核对科学输入与后端。FBMN需可对应的feature ID与MGF；不能从只有靶向浓度表生成不存在的MS2网络。靶向MRM积分、标准曲线/LOD/LOQ、测序、湿实验、对接及私有库能力未由这些入口证明。
-
-## 参数证据与尚缺资料
-
-本卡不含可自动注入的数值块。上述未核参数均为未知，SI已核范围可逐字段整理，其余待正确正文/缺失附件后再整理为`literature_example`或`protocol_start`；仅概念参考为`related_method`，本地替代为`alternative_method`，不会自动注入当前工具。官方SI已取得并按本卡限定范围审核，不能将已取得的附件写成缺失。其余原文Methods/软件版本/代码及表单位缺口见本卡；仅有实质审核的片段可另注册hash绑定方法包，默认不启用。
-
-`source_check=partial_si_checked_methods_pending`；`contract_check`、`reference_execution`、`transfer_evaluation`均为`unverified`。本阶段不运行真实LC-MS、论文复现或迁移。
-
-
-## 第二轮：已取得SI的实际证据范围
-
-2026-10-14合法取得正确PII下官方CDN附件并校验为有效DOCX/XLSX；来源字节hash和定位见 `temporary_script/paper_method_knowledge/round2/application_review.json`。
-
-身份：正确PII S0308814626023095，S1晴雨加工缩写与目标一致；无题名页，PII+内容核验。
-
-已核正文片段：S1共18角色，晴雨各7加工阶段加茶汤/叶底，不能只认14样本或强行要求新任务18角色。S5是全feature差异计数，终茶1207不等于摘要53个Level2已注释差异物；必须区分feature/注释与筛选口径，不要求复现数量。mmc2.xlsx实际仅Sheet1单元A1=id，无数据，下载成功不等于有可用代谢物表。OPLS性能表N6/A1+1+0仅作者模型结果，不作为每阶段全模型或本次配置。
-
-仍缺：SI未提供LC采集/提峰/注释阈值/私有库/验证算法；主文仍缺，mmc2近空表缺实际条目。以上为来源局部核查；参数不自动注入，author result不作为新任务目标。完整主文仍未读；SI已核内容与尚缺Methods明确分开，不批准完整论文方法。
+论文 DOI 10.1016/j.foodchem.2026.150150。[证据与待核事项](evidence.md)

@@ -1,36 +1,30 @@
 ---
 name: c-figure-planning
-description: Plan Agent C figures from the research question and current-run evidence; choose registered charts, evidence-linked panels, or a validated custom chart specification.
+description: Optional guidance for choosing figures and combining approved panels from current-run evidence.
 ---
 
-# Agent C Figure Planning
+# Agent C figure planning
 
-## Purpose
+## Choose individual views
 
-Plan figures that answer the user's scientific question using only current-run evidence. A paper with a similar objective is a candidate reference, not proof that the user requested reproduction or that its results exist in this run.
+1. Address the user's active requests first, respecting revisions and exclusions. For each additional view, identify the question it answers and the distinct evidence it adds.
+2. Trace each required input to its published table ID and producing step. A panel can use several tables. Check that their feature identifiers, samples, comparison scope and units correspond where they are joined. Keep independent model comparisons separate.
+3. Choose a suitable built-in renderer when available. For an isolated Python plot, specify the intended design and required table IDs. Follow the input rules of the selected renderer.
+4. Explain each unsupported request using actual evidence from this run. Avoid substitutions that answer a different question. Leave execution status and final approval to the later rendering and review stages.
 
-## Workflow
+## Visual references
 
-1. State the Results-level question and the candidate figure's one-sentence claim.
-2. Bind every proposed quantitative panel to one current, valid producer and its actual result file, fields, sample scope, units and statistical facts.
-3. Select the smallest set of panels that supplies distinct evidence roles. Use setup, primary comparison, control/validation, decomposition or boundary panels only when the available evidence supports them.
-4. Route a supported chart to a registered renderer. If the requested view is not registered, propose a declarative chart specification using only bound data and supported marks; the host validates and compiles it.
-5. Mark missing measurements, unsupported chart semantics, ambiguous sources or unavailable methods as blocked. Do not substitute a visually similar chart and imply it answers the same question.
-6. Record the candidate, evidence references, renderer route, result status and reason in the run's figure plan.
+When the literature tool is offered, proactively look for a comparable published chart or panel layout when it can clarify the question, even without an explicit style request. Prefer a named user example. Keep the requested DOI and figure number in the query. Use a specific chart topic such as PCA, heatmap, volcano plot or multi-panel figure. Respect offline and no-reference requests.
+
+For an image review, consider panel order, visual hierarchy, accessible contrast, consistent color meanings, label density and legend placement. Caption-only evidence cannot establish unseen styling. Record the source ID, the relevant design choice and why it fits in the figure design if used. Do not copy a figure or force a layout unsuitable for the current number of groups, samples or panels.
+ Treat retrieved material as optional design guidance. Keep group colors consistent across panels, use available sample identities, and place legends and labels where they remain legible. Preserve the user's explicit choices. Never copy a paper's groups, measurements or thresholds.
 
 ## Evidence boundaries
 
-- Planned observations are not results.
-- A plot or literature figure cannot create missing measurements or statistics.
-- A correlation or feature network does not establish causation or biochemical mechanism.
-- Candidate annotations are not structure confirmation.
-- Do not invent sample size, p values, thresholds, identities, units, or error bars.
-- Do not describe a target paper as identified unless a source record supports that identity; record uncertainty when retrieval is ambiguous.
+- Use recorded measurements and statistics. A planned observation or a similar paper cannot supply missing results or establish a request to reproduce a study.
+- Distinguish candidate annotations from confirmed structures. Avoid causal claims from correlation or network proximity.
+- Never invent sample sizes, p values, thresholds, identities, units or error bars.
 
-## Custom charts
+## Compose approved panels
 
-Custom figures use the host's constrained chart specification and approved chart primitives. Do not emit unrestricted executable source. Input paths must resolve under the current results root; output paths must remain under the current Agent C figure output. Unsupported transformations or statistics are rejected, not guessed.
-
-## Final review
-
-Check that each panel contributes a necessary inference, labels and units match data, sample/statistical definitions are available, the caption explains the display, and the rendered asset passed its checks. A failed or unavailable check remains visible in the delivery status.
+Use only approved figure IDs. Respect requested order and exclusions. Combine complementary panels when they answer a common question and their scopes are clear. Choose columns and reading order that keep labels legible at print size. Keep panels separate if grouping would obscure important differences in samples, units or methods. Preserve the original evidence and avoid adding claims to labels.

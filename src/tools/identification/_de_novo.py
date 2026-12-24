@@ -1,6 +1,6 @@
-# step11 从头鉴定：DeepMASS2 / SIRIUS / CFM-ID / 受限论文模型
+# 从头鉴定：DeepMASS2 / SIRIUS / CFM-ID / 受限论文模型
 #
-# 本脚本实现从头（de novo）鉴定工具（T9.11.1~T9.11.10）：
+# 本模块实现从头（de novo）鉴定工具：
 #   - DeepMASS2   ：深度学习语义相似度搜索（docker 调用，已有）
 #   - SIRIUS      ：独立 Java 软件，子进程调用（T9.11.3，FR-T2）
 #   - CFM-ID      ：论文模型（T9.11.5，FR-T3）：官方 Docker 镜像 wishartlab/cfmid
@@ -9,19 +9,17 @@
 #                   `_cfmid_runtime.resolve_runtime` 统一解析。论文（NAR 2022,
 #                   doi:10.1093/nar/gkac383；Anal. Chem. 2021,
 #                   doi:10.1021/acs.analchem.1c01465）
-#   - CSU-MS2     ：论文模型，有公开实现但依赖外部安装（T9.11.6，FR-T3）：官方用法为 Python
-#                   API（search_library.py / search_user_defined_library.py），无 CLI；检索库
-#                   经 HuggingFace CSU-MS2-DB；依赖 torch/RDKit/PyTorch Geometric/matchms
-#   - MetDNA      ：论文模型，受限未实现（T9.11.7，FR-T3）
-#   - E-SGMN      ：论文模型，受限未实现（T9.11.8，FR-T3）：官方仓库 WangXinxin-2025/ESGMN
+#   - CSU-MS2     ：论文模型，有公开实现但依赖外部安装；本模块的外部 CLI 调用约定尚未核验
+#   - MetDNA      ：论文模型，受限未实现
+#   - E-SGMN      ：论文模型，受限未实现：官方仓库 WangXinxin-2025/ESGMN
 #                   仅含 README，无代码与预训练权重
 #   - NEIMS       ：论文模型，受限未实现（T9.11.9，FR-T3）：Wei J.N. et al., ACS Cent. Sci.
 #                   2019, 5(4):700–708, doi:10.1021/acscentsci.9b00085
-#   - MS-Finder   ：不开发（T9.11.4，D18）：仅 Windows 可运行，Linux 环境受限，
+#   - MS-Finder   ：不提供实现：仅 Windows 可运行，Linux 环境受限，
 #                   功能由 SIRIUS 承担；无实现函数，原因见 `_RESTRICTED_TOOLS`。
 #
 # 受限工具（FR-T3 / FR-7.5）在 `_RESTRICTED_TOOLS` 注册表显式记录缺失原因，
-# 运行总结通过 `get_restricted_tool_reasons()` 获取，不得静默跳过（T9.11.10）。
+# 运行总结通过 `get_restricted_tool_reasons()` 获取，不得静默跳过。
 import csv
 import glob
 import logging
@@ -71,13 +69,13 @@ _RESTRICTED_TOOLS: dict[str, dict[str, str]] = {
                   "其从头鉴定功能由 SIRIUS 承担，本脚本不提供实现函数。",
     },
     "csu_ms2": {
-        "status": "有公开实现，依赖外部安装",
+        "status": "有公开实现，但本模块外部 CLI 调用未核验",
         "reason": "论文 Xie T. et al., Anal. Chem. 2025, 97(25):13350–13360, "
                   "doi:10.1021/acs.analchem.5c01594；公开代码 tingxiecsu/CSU-MS2 的库检索为 Python API"
                   "（search_library.py / search_user_defined_library.py），无 --input/--output CLI，"
-                  "需包装脚本接入；依赖 torch/RDKit/PyTorch Geometric/matchms；检索库与权重经 HuggingFace"
-                  "（CSU-MS2-DB 数据集 / CSU-MS2 web server）获取；代码已提供子进程调用链，"
-                  "仓库、权重与检索库就位后自动启用。",
+                  "当前仓库未验证兼容的 --input/--output 包装脚本；依赖 torch/RDKit/PyTorch Geometric/matchms，"
+                  "检索库与权重经 HuggingFace（CSU-MS2-DB 数据集 / CSU-MS2 web server）获取；"
+                  "核实并接通调用契约前保持受限。",
     },
     "metdna": {
         "status": "受限未实现",
@@ -532,54 +530,18 @@ def _parse_mgf(mgf_path: str) -> list[dict[str, Any]]:
         ``ACTIVATIONENERGY=``，大小写不敏感）的原始值字符串，无则 None；
         ``peaks`` 为 ``[(mz, intensity), ...]`` 列表。
     """
-    spectra: list[dict[str, Any]] = []
-    cur: dict[str, Any] | None = None
-    with open(mgf_path, encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            if line.upper() == "BEGIN IONS":
-                cur = {
-                    "title": None,
-                    "feature_id": None,
-                    "scans": None,
-                    "precursor_mz": None,
-                    "charge": None,
-                    "energy": None,
-                    "peaks": [],
-                }
-            elif line.upper() == "END IONS":
-                if cur is not None:
-                    spectra.append(cur)
-                    cur = None
-            elif cur is not None:
-                if line.upper().startswith("TITLE="):
-                    cur["title"] = line.split("=", 1)[1].strip()
-                elif line.upper().startswith("FEATURE_ID="):
-                    cur["feature_id"] = line.split("=", 1)[1].strip()
-                elif line.upper().startswith("SCANS="):
-                    cur["scans"] = line.split("=", 1)[1].strip()
-                elif line.upper().startswith("PEPMASS="):
-                    try:
-                        cur["precursor_mz"] = float(line.split("=", 1)[1].split()[0])
-                    except ValueError:
-                        cur["precursor_mz"] = None
-                elif line.upper().startswith("CHARGE="):
-                    cur["charge"] = line.split("=", 1)[1].strip()
-                elif line.upper().startswith("CE="):
-                    cur["energy"] = line.split("=", 1)[1].strip()
-                elif line.upper().startswith("ACTIVATION ENERGY=") or line.upper().startswith(
-                    "ACTIVATIONENERGY="
-                ):
-                    cur["energy"] = line.split("=", 1)[1].strip()
-                else:
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        try:
-                            cur["peaks"].append((float(parts[0]), float(parts[1])))
-                        except ValueError:
-                            pass
+    from src.tools.shared.mgf import read_spectra
+
+    spectra = []
+    for spectrum in read_spectra(mgf_path):
+        headers = spectrum.headers
+        spectra.append({
+            "title": headers.get("TITLE"), "scans": headers.get("SCANS"),
+            "feature_id": spectrum.feature_id, "explicit_feature_id": bool(headers.get("FEATURE_ID")),
+            "precursor_mz": spectrum.precursor_mz, "charge": headers.get("CHARGE"),
+            "energy": headers.get("CE") or headers.get("ACTIVATION ENERGY") or headers.get("ACTIVATIONENERGY"),
+            "peaks": spectrum.peaks,
+        })
     return spectra
 
 
@@ -943,8 +905,10 @@ def _parse_sirius_summaries(
     （formula_identifications）；每个特征取 rank=1 候选。无注释文件时
     写出仅含说明行的占位结果，不静默失败。
 
-    列口径（5.7.2 实测）：排名分列为 ``SiriusScore``（官方排名依据 =
-    TreeScore + IsotopeScore，无 ``score`` 列）；``id`` 列为 SIRIUS compound
+    结构候选的 ``Score`` 优先取 ``CSI:FingerIDScore``；只有该列缺失时才读取
+    ``SiriusScore``、``score`` 或 ``Score``。结构检索分数与分子式阶段的
+    ``SiriusScore`` 不保证同一口径，输出 ``Score_Source`` 标记实际来源。
+    ``id`` 列为 SIRIUS compound
     id（形如 ``1_<输入文件名>_<TITLE>``），与特征表 Feature_ID 非同标识，
     需按输入顺序/TITLE 对齐；InChIKey/SMILES 仅存在于 structure 结果文件
     （formula 结果无；缺登录未产出时为空属预期）。
@@ -985,23 +949,20 @@ def _parse_sirius_summaries(
     feature_ids = []
     if os.path.isfile(feat_csv):
         with open(feat_csv, newline="", encoding="utf-8-sig") as fh:
-            feature_ids = [row["Feature_ID"] for row in csv.DictReader(fh)
-                           if row.get("Feature_ID")]
+            feature_ids = [fid for row in csv.DictReader(fh)
+                           if (fid := row.get("feature_id") or row.get("Feature_ID"))]
 
     header = [
         "Feature_ID", "Rank", "Score", "MolecularFormula", "Adduct",
         "PrecursorFormula", "TreeScore", "IsotopeScore", "NumExplainedPeaks",
-        "IonMass", "InChIKey", "SMILES", "SIRIUS_raw",
+        "IonMass", "InChIKey", "SMILES", "Score_Source", "SIRIUS_raw",
     ]
 
     if summary_file is None:
-        with open(result_path, "w", newline="") as fh:
-            writer = csv.writer(fh)
-            writer.writerow(header)
-            writer.writerow(["(no summaries)", "", "", "", "", "", "", "", "", "",
-                             "", "",
-                             "SIRIUS 运行成功但未生成注释汇总，请检查登录/网络与数据质量"])
-        return result_path
+        raise RuntimeError(
+            "SIRIUS 已完成调用但没有生成可解析的注释汇总文件。"
+            "这不是零候选结果，请检查登录、网络、write-summaries 输出和输入谱图后重试。"
+        )
 
     rows_by_feature: dict[str, list[list[str]]] = {}
     for row in summary_rows:
@@ -1015,7 +976,12 @@ def _parse_sirius_summaries(
         if not fid:
             continue
         rank = row.get("rank") or row.get("Rank") or row.get("structurePerIdRank") or row.get("structureRank") or row.get("formulaRank") or ""
-        score = row.get("SiriusScore") or row.get("score") or row.get("Score") or ""
+        score_source = next(
+            (key for key in ("CSI:FingerIDScore", "SiriusScore", "score", "Score")
+             if row.get(key) not in (None, "")),
+            "",
+        )
+        score = row.get(score_source, "") if score_source else ""
         formula = row.get("molecularFormula") or row.get("precursorFormula") or row.get("Formula") or ""
         adduct = row.get("adduct") or row.get("Adduct") or ""
         precursor_formula = row.get("precursorFormula") or row.get("PrecursorFormula") or ""
@@ -1028,7 +994,7 @@ def _parse_sirius_summaries(
         rows_by_feature.setdefault(fid, []).append(
             [fid, rank, score, formula, adduct, precursor_formula,
              tree_score, isotope_score, num_explained, ion_mass,
-             inchikey, smiles, _row_to_raw(row)]
+             inchikey, smiles, score_source, _row_to_raw(row)]
         )
 
     # 每个特征取 rank=1（若 rank 缺失则按出现顺序第一条）
@@ -1037,7 +1003,7 @@ def _parse_sirius_summaries(
         feature_rows = rows_by_feature[fid]
         feature_rows.sort(key=lambda r: _rank_key(r[1]))
         top = feature_rows[0]
-        output_rows.append(top[:13])
+        output_rows.append(top[:14])
 
     with open(result_path, "w", newline="") as fh:
         writer = csv.writer(fh)
@@ -1046,7 +1012,7 @@ def _parse_sirius_summaries(
     with open(os.path.join(output_abs, "sirius_annotation_candidates.csv"), "w", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(header)
-        writer.writerows(row[:13] for rows in rows_by_feature.values() for row in rows)
+        writer.writerows(row[:14] for rows in rows_by_feature.values() for row in rows)
     return result_path
 
 
@@ -1364,30 +1330,36 @@ def _load_candidates(
     """
     candidates_map: dict[str, list[tuple[str, str]]] = {}
 
-    sources: list[str] = []
-    if candidate_csv:
-        sources.append(os.path.abspath(candidate_csv))
     auto_csv = os.path.join(input_abs, "cfmid_candidates.csv")
-    if os.path.isfile(auto_csv):
-        sources.append(auto_csv)
-
-    for src in sources:
-        if not os.path.isfile(src):
-            raise FileNotFoundError(f"CFM-ID 候选文件不存在: {src}")
-        with open(src, newline="", encoding="utf-8") as fh:
+    candidate_source = (
+        os.path.abspath(candidate_csv) if candidate_csv
+        else auto_csv if os.path.isfile(auto_csv)
+        else None
+    )
+    if candidate_source:
+        if not os.path.isfile(candidate_source):
+            raise FileNotFoundError(f"CFM-ID 候选文件不存在: {candidate_source}")
+        seen: dict[str, set[tuple[str, str]]] = {}
+        with open(candidate_source, newline="", encoding="utf-8") as fh:
             reader = csv.DictReader(fh)
             for row in reader:
                 fid = row.get("Feature_ID") or row.get("feature_id") or row.get("ID")
                 smi = row.get("SMILES") or row.get("Smiles") or row.get("smiles")
                 if not fid or not smi:
                     continue
-                cid = row.get("Candidate_ID") or str(len(candidates_map.get(fid, [])) + 1)
+                provided_cid = row.get("Candidate_ID") or ""
+                duplicate_key = (provided_cid, smi)
+                feature_seen = seen.setdefault(fid, set())
+                if duplicate_key in feature_seen:
+                    continue
+                feature_seen.add(duplicate_key)
+                cid = provided_cid or str(len(candidates_map.get(fid, [])) + 1)
                 candidates_map.setdefault(fid, []).append((cid, smi))
-    if candidates_map:
         return candidates_map
 
     # 回退：从特征表 SMILES 类列取候选
     if os.path.isfile(feat_csv):
+        seen_feature_smiles: set[tuple[str, str]] = set()
         with open(feat_csv, newline="", encoding="utf-8") as fh:
             reader = csv.DictReader(fh)
             for row in reader:
@@ -1397,7 +1369,8 @@ def _load_candidates(
                     if value and "smiles" in key.lower():
                         smi = value
                         break
-                if fid and smi:
+                if fid and smi and (fid, smi) not in seen_feature_smiles:
+                    seen_feature_smiles.add((fid, smi))
                     candidates_map.setdefault(fid, []).append(("", smi))
     return candidates_map
 
@@ -1531,10 +1504,12 @@ def cfm_id_annotation_impl(
     显式后端不会静默改用其它后端；无法解析时抛出 ``CFMIDResolveError``
     （含每项观测到的缺失原因）。
 
-    候选结构来源（优先级从高到低）：
-      1) ``candidate_csv`` 参数指定的 CSV（列：Feature_ID, SMILES [, Candidate_ID]）
-      2) ``input_dir`` 下 ``cfmid_candidates.csv``
-      3) ``differential_feature_table.csv`` 中含 SMILES/smiles 的列
+    候选结构来源按优先级选择且不合并：
+      1) 指定 ``candidate_csv`` 时只读取该文件
+      2) 否则，若存在 ``input_dir/cfmid_candidates.csv``，只读取该文件
+      3) 前两项均未选中时，读取 ``differential_feature_table.csv`` 中含 SMILES/smiles 的列
+    同一特征内重复的 ``(Candidate_ID, SMILES)`` 行只保留首次出现；未提供
+    ``Candidate_ID`` 时，相同 SMILES 的重复行也只保留首次出现。
 
     无候选结构的特征被跳过并在结果中记录（``cfm-id`` 需要候选集进行评分）。
 
@@ -1599,24 +1574,13 @@ def cfm_id_annotation_impl(
             "未找到任何候选结构。请提供候选文件（Feature_ID, SMILES）于 "
             "cfmid_candidates.csv，或通过参数 candidate_csv 指定。"
         )
-    identities = []
-    identity_sources = []
+    identities = [spec["feature_id"] for spec in spectra]
+    explicit = {}
     for spec in spectra:
-        if spec.get("feature_id"):
-            identities.append(spec["feature_id"])
-            identity_sources.append("FEATURE_ID")
-        elif spec.get("scans"):
-            identities.append(spec["scans"])
-            identity_sources.append("SCANS")
-        else:
-            identities.append(spec.get("title"))
-            identity_sources.append("TITLE")
-    if any(not identity for identity in identities):
-        raise ValueError("CFM-ID requires explicit FEATURE_ID, SCANS or TITLE identities")
-    for identity in set(identities):
-        duplicates = [index for index, value in enumerate(identities) if value == identity]
-        if len(duplicates) > 1 and any(identity_sources[index] != "FEATURE_ID" for index in duplicates):
+        identity = spec["feature_id"]
+        if identity in explicit and not (explicit[identity] and spec["explicit_feature_id"]):
             raise ValueError(f"CFM-ID has ambiguous repeated scan/title identity: {identity}")
+        explicit[identity] = spec["explicit_feature_id"]
     if not any(identity in candidates_map for identity in identities):
         raise ValueError("CFM-ID query feature identities have no intersection with candidate structures")
 
@@ -1640,6 +1604,9 @@ def cfm_id_annotation_impl(
 
         spec_file = os.path.join(workdir, f"spec_{idx}.txt")
         cand_file = os.path.join(workdir, f"cand_{idx}.txt")
+        out_path = os.path.join(workdir, f"out_{idx}.txt")
+        if os.path.exists(out_path):
+            os.remove(out_path)
         _write_cfmid_spec(spec_file, spec)
         _write_cfmid_candidates(cand_file, cands)
 
@@ -1667,7 +1634,6 @@ def cfm_id_annotation_impl(
             continue
 
         text = ""
-        out_path = os.path.join(workdir, f"out_{idx}.txt")
         if os.path.isfile(out_path):
             with open(out_path, encoding="utf-8") as fh:
                 text = fh.read()
@@ -1689,10 +1655,16 @@ def cfm_id_annotation_impl(
         writer.writerow(["Feature_ID", "Candidate_Rank", "Score", "Candidate_ID", "SMILES", "CFM_ID_raw"])
         writer.writerows(result_rows)
 
-    print(f"  Result → {result_path} ({len(result_rows)} rows)")
+    ranked_rows = [row for row in result_rows if row[1]]
+    print(f"  Result → {result_path} ({len(result_rows)} rows; ranked={len(ranked_rows)})")
+    logger.info("CFM-ID completed, result CSV: %s", result_path)
+    if not ranked_rows:
+        raise RuntimeError(
+            "CFM-ID 没有产生任何可解析的排名结果。"
+            "结果文件已保留逐谱诊断，请交由 B 判断是否重试、修改候选来源或更换方法。"
+        )
     from src.tools.identification.consensus import publish_pathway_candidates
     publish_pathway_candidates(input_dir, output_abs, result_path, tool="CFM-ID")
-    logger.info("CFM-ID completed, result CSV: %s", result_path)
 
 
 # ===================== CSU-MS2（T9.11.6，FR-T3） =====================
@@ -1709,10 +1681,9 @@ def csu_ms2_annotation_impl(
     97(25):13350–13360, doi:10.1021/acs.analchem.5c01594，跨模态对比学习
     检索）。官方用法为 Python API（``ModelInference`` 等，见仓库 README），
     无 ``--input/--output`` CLI，需包装脚本接入。
-    本函数提供子进程调用链：当主 Agent 完成 ``git clone`` + 预训练权重 +
-    检索库（HuggingFace ``CSU-MS2-DB``，库规模以论文为准）下载并设置环境
-    变量 ``CSUMS2_HOME`` 后自动启用；否则按 FR-T3/FR-7.5 显式报受限，
-    不静默跳过（T9.11.10）。
+    当前子进程调用约定尚未与公开仓库入口核验，不应因为设置
+    ``CSUMS2_HOME`` 就视为已可用。缺少仓库或入口时显式报受限；即使发现
+    同名脚本，实际 ``--input/--output`` 参数兼容性仍需后续核实。
 
     Parameters
     ----------

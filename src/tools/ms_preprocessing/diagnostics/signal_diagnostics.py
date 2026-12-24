@@ -137,7 +137,10 @@ def _decode_binary_array(text: str, precision: str | None, compression: str | No
     else:
         raise UnsupportedMzMLEncoding(f"unsupported binary compression accession: {compression!r}")
     try:
-        raw = base64.b64decode(text)
+        # XML permits whitespace in base64Binary text. Ignore only that formatting
+        # whitespace, then reject every other non-alphabet character.
+        normalized = re.sub(r"[ \t\r\n]+", "", text)
+        raw = base64.b64decode(normalized, validate=True)
         if compression == _ZLIB:
             raw = zlib.decompress(raw)
     except (binascii.Error, zlib.error, ValueError, TypeError) as exc:
@@ -161,10 +164,10 @@ def _decode_spectrum_array(elem: ET.Element) -> tuple[str, np.ndarray] | None:
         if tag == "cvParam":
             accession = node.get("accession")
             name = (node.get("name") or "").casefold()
-            if accession == _MZ_ARRAY:
-                role = "mz"
-            elif accession == _INTENSITY_ARRAY:
-                role = "intensity"
+            if accession in (_MZ_ARRAY, _INTENSITY_ARRAY):
+                if role is not None:
+                    raise InvalidMeasurementError("multiple array roles in one binaryDataArray")
+                role = "mz" if accession == _MZ_ARRAY else "intensity"
             elif accession in _PRECISION_DTYPE or "float" in name or "integer" in name:
                 precision = accession
             elif accession in (_ZLIB, _NO_COMPRESSION) or "compression" in name:
@@ -173,8 +176,10 @@ def _decode_spectrum_array(elem: ET.Element) -> tuple[str, np.ndarray] | None:
                 other.append(accession)
         elif tag == "binary":
             text = node.text or ""
-    if role is None or text is None:
+    if role is None:
         return None
+    if text is None:
+        raise InvalidMeasurementError(f"missing binary element for {role} array")
     # Preserve an unrecognized precision/compression accession so the unsupported
     # encoding is named explicitly instead of decaying into a silent None.
     if precision is None and other:
@@ -195,10 +200,13 @@ def _rt_seconds(value: str | None, unit_accession: str | None,
         return None, False
     accession = (unit_accession or "").strip()
     name = (unit_name or "").strip().casefold()
+    if not math.isfinite(numeric) or numeric < 0:
+        return None, False
     if accession == _UO_SECOND or name in {"second", "seconds", "sec", "s"}:
         return numeric, True
     if accession == _UO_MINUTE or name in {"minute", "minutes", "min", "m"}:
-        return numeric * 60.0, True
+        seconds = numeric * 60.0
+        return (seconds, True) if math.isfinite(seconds) else (None, False)
     return None, False
 
 
@@ -248,7 +256,11 @@ def _iter_spectra(path: Path, want_rt: Callable[[float], bool]) -> Iterable[dict
                     if _local(node.tag) == "binaryDataArray":
                         decoded = _decode_spectrum_array(node)
                         if decoded is not None:
-                            arrays[decoded[0]] = decoded[1]
+                            role, values = decoded
+                            if role in arrays:
+                                raise InvalidMeasurementError(
+                                    f"spectrum {record['id']!r} has duplicate {role} arrays")
+                            arrays[role] = values
                 record["mz"] = arrays.get("mz")
                 record["intensity"] = arrays.get("intensity")
             elem.clear()
@@ -262,7 +274,7 @@ def _read_run_start(path: Path) -> str | None:
             for _, elem in ET.iterparse(stream, events=("start",)):
                 if _local(elem.tag) == "run":
                     return elem.get("startTimeStamp")
-    except (OSError, ET.ParseError):
+    except (OSError, EOFError, zlib.error, ET.ParseError):
         return None
     return None
 
@@ -315,7 +327,7 @@ def _read_metadata(path: Path | None) -> tuple[dict[str, dict[str, Any]], str]:
         with open(path, encoding="utf-8-sig", newline="") as stream:
             rows = [{str(k).strip(): str(v).strip() for k, v in row.items()}
                     for row in csv.DictReader(stream)]
-    except (OSError, csv.Error) as exc:
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
         return {}, f"metadata unreadable: {type(exc).__name__}: {exc}"
     if not rows:
         return {}, "metadata has no rows"
@@ -341,7 +353,10 @@ def _read_metadata(path: Path | None) -> tuple[dict[str, dict[str, Any]], str]:
         if order is None and order_col:
             try:
                 order = float(row.get(order_col, ""))
-                basis = "metadata_injection_order"
+                if math.isfinite(order):
+                    basis = "metadata_injection_order"
+                else:
+                    order = None
             except (TypeError, ValueError):
                 order = None
         if key in index:
@@ -355,15 +370,26 @@ def _read_metadata(path: Path | None) -> tuple[dict[str, dict[str, Any]], str]:
     return index, ""
 
 
-def _selection_sort_key(record: dict[str, Any]) -> tuple[Any, ...]:
-    order = record.get("order")
-    return (order is None, order if order is not None else 0.0, record["sample_id"])
+def _ordered_samples(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """Only rank samples in time when all observations share a comparable scale."""
+    orders = [r.get("order") for r in records]
+    scales = {"timestamp" if r.get("order_basis") in
+              ("metadata_acquisition_time", "mzml_run_startTimeStamp")
+              else r.get("order_basis") for r in records}
+    reliable = (scales in ({"timestamp"}, {"metadata_injection_order"})
+                and all(x is not None and math.isfinite(x) for x in orders)
+                and len(set(orders)) == len(records))
+    key = "order" if reliable else "sample_id"
+    return sorted(records, key=lambda r: r[key]), reliable
 
 
 def _ordered_triple(ordered: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
     if not ordered:
         return []
-    picks = [(0, "qc_early"), (len(ordered) // 2, "qc_mid"), (len(ordered) - 1, "qc_late")]
+    picks = [(0, "qc_early")]
+    if len(ordered) > 2:
+        picks.append((len(ordered) // 2, "qc_mid"))
+    picks.append((len(ordered) - 1, "qc_late"))
     seen: set[int] = set()
     result: list[tuple[str, dict[str, Any]]] = []
     for index, label in picks:
@@ -375,7 +401,8 @@ def _ordered_triple(ordered: list[dict[str, Any]]) -> list[tuple[str, dict[str, 
 
 
 def _select_samples(records: list[dict[str, Any]],
-                    max_samples: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+                    max_samples: int, *, prefer_roles: bool = False
+                    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Pick bounded representative samples without inventing any role."""
     selected: list[dict[str, Any]] = []
     notes: list[str] = []
@@ -387,18 +414,18 @@ def _select_samples(records: list[dict[str, Any]],
                          "role": record.get("role"), "group": record.get("group"),
                          "order_basis": record.get("order_basis"), "selection_reason": reason})
 
-    qc = sorted([r for r in records if r.get("role") == "qc"], key=_selection_sort_key)
+    qc, ordered_qc = _ordered_samples([r for r in records if r.get("role") == "qc"])
     if qc:
-        if any(r.get("order") is not None for r in qc):
+        if ordered_qc and len(qc) > 1:
             for label, record in _ordered_triple(qc):
                 add(record, label, "role=qc ordered by real acquisition order")
         else:
-            add(qc[0], "qc", "role=qc; acquisition order unavailable, only one QC selected")
-            notes.append("qc_early_mid_late_unavailable: no acquisition order evidence")
+            add(qc[0], "qc", "role=qc, timing not established")
+            notes.append("qc_early_mid_late_unavailable: insufficient comparable acquisition order evidence")
     elif any(r.get("role") is not None for r in records):
         notes.append("no QC role observed in metadata; QC not fabricated")
 
-    blanks = sorted([r for r in records if r.get("role") == "blank"], key=_selection_sort_key)
+    blanks, _ = _ordered_samples([r for r in records if r.get("role") == "blank"])
     if blanks:
         add(blanks[0], "blank", "sequence blank observed in metadata")
 
@@ -407,14 +434,24 @@ def _select_samples(records: list[dict[str, Any]],
         if record.get("group") and record.get("role") not in ("qc", "blank"):
             groups.setdefault(record["group"], []).append(record)
     for group_name in sorted(groups):
-        ordered = sorted(groups[group_name], key=_selection_sort_key)
+        ordered, _ = _ordered_samples(groups[group_name])
         add(ordered[0], f"group:{group_name}", "one representative per metadata Group")
 
+    ungrouped, _ = _ordered_samples([r for r in records if r.get("role") == "sample"
+                                     and not r.get("group")])
+    for record in ungrouped:
+        add(record, "sample", "explicit sample role without a group")
+
     if not selected:
-        for record in sorted(records, key=_selection_sort_key):
+        for record in _ordered_samples(records)[0]:
             add(record, "unassigned", "no role/group metadata; sample selected without role claim")
         notes.append("no_role_or_group_metadata")
 
+    if prefer_roles:
+        # Give each observed role a slot before spending the budget on extra QCs.
+        first = [next((item for item in selected if item["role"] == role), None)
+                 for role in ("qc", "sample", "blank")]
+        selected = [item for item in first if item] + [item for item in selected if item not in first]
     truncated = len(selected) > max_samples
     selection = selected[:max_samples]
     audit = {
@@ -423,6 +460,8 @@ def _select_samples(records: list[dict[str, Any]],
         "max_samples": max_samples,
         "truncated": truncated,
         "dropped_count": max(0, len(selected) - max_samples),
+        "dropped": [{"sample_id": entry["sample_id"], "reason": "max_samples"}
+                    for entry in selected[max_samples:]],
         "notes": notes,
         "roles_present": sorted({r["role"] for r in records if r.get("role")}),
         "groups_present": sorted(groups),
@@ -566,7 +605,8 @@ def _collect_file(path: Path, features: list[dict[str, Any]], samples: list[str]
             intensity = record["intensity"]
             if mz is None or intensity is None:
                 counters["scans_without_arrays"] += 1
-                continue
+                raise InvalidMeasurementError(
+                    f"spectrum {record['id']!r} lacks m/z or intensity arrays")
             # Validate the decoded measurement before any polarity filter so a corrupt
             # spectrum fails the whole file instead of being silently dropped or clipped.
             _validate_array_pair(record, mz, intensity)
@@ -590,7 +630,10 @@ def _collect_file(path: Path, features: list[dict[str, Any]], samples: list[str]
     except MzMLDecodeError as exc:
         error = {"status": "undecodable_binary_array", "error_type": type(exc).__name__,
                  "reason": str(exc)}
-    return staged, counters, polarities, error
+    except (OSError, EOFError, zlib.error, ET.ParseError) as exc:
+        error = {"status": "unreadable_source_file", "error_type": type(exc).__name__,
+                 "reason": str(exc)}
+    return staged if error is None else {}, counters, polarities, error
 
 
 def _crossing(rt: np.ndarray, intensity: np.ndarray, apex: int,
@@ -647,7 +690,11 @@ def _diagnose(trace: list[dict[str, Any]]) -> dict[str, Any]:
     if left is None or right is None:
         result["reason"] = "half_maximum_crossing_not_found"
         return result
-    result["fwhm_seconds"] = right - left
+    width = right - left
+    if not math.isfinite(width) or width <= 0:
+        result["reason"] = "invalid_fwhm_width"
+        return result
+    result["fwhm_seconds"] = width
     result["fwhm_status"] = "available"
     result["evaluable"] = True
     result["reason"] = "ok"
@@ -678,6 +725,8 @@ def collect_lcms_signal_diagnostics(
     mz_tol_ppm: float = 10.0,
     rt_half_window_seconds: float = 30.0,
     ion_mode: str | None = None,
+    mzml_files: Iterable[str | Path] | None = None,
+    *, sample_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Read bounded real MS1 EIC evidence for a feature x sample subset.
 
@@ -708,6 +757,12 @@ def collect_lcms_signal_diagnostics(
     ion_mode:
         ``"positive"``/``"negative"`` to restrict to scans with that actual polarity, or
         ``None`` to use every scan (with the observed polarity recorded).
+    mzml_files:
+        Optional explicit list of current-run mzML files.  When supplied, only these
+        files are inspected.  This prevents a diagnostic call from silently widening
+        its input to unrelated files in input_dir.
+    sample_ids:
+        Explicit normalized sample IDs in the caller's order. Skip automatic selection.
 
     Returns
     -------
@@ -753,19 +808,29 @@ def collect_lcms_signal_diagnostics(
         lowered = name.casefold()
         return lowered.endswith(".mzml") or lowered.endswith(".mzml.gz")
 
-    mzml_files = sorted(
-        p for p in input_path.iterdir()
-        if p.is_file() and _is_mzml_file(p.name)
-    ) if input_path.is_dir() else []
+    if mzml_files is None:
+        selected_mzml_files = sorted(
+            p for p in input_path.iterdir()
+            if p.is_file() and _is_mzml_file(p.name)
+        ) if input_path.is_dir() else []
+    else:
+        selected_mzml_files = []
+        for value in mzml_files:
+            path = Path(value)
+            if not path.is_absolute():
+                path = input_path / path
+            if not path.is_file() or not _is_mzml_file(path.name):
+                raise ValueError(f"mzml_files contains a non-existent or non-mzML file: {value}")
+            selected_mzml_files.append(path)
+        selected_mzml_files = sorted(selected_mzml_files)
+    mzml_files = selected_mzml_files
 
-    file_by_sample: dict[str, Path] = {}
-    duplicate_file_samples: list[str] = []
+    candidates: dict[str, list[Path]] = {}
     for path in mzml_files:
-        key = _file_sample_key(path.name)
-        if key in file_by_sample:
-            duplicate_file_samples.append(key)
-            continue
-        file_by_sample[key] = path
+        candidates.setdefault(_file_sample_key(path.name), []).append(path)
+    file_by_sample = {key: paths[0] for key, paths in candidates.items() if len(paths) == 1}
+    conflicts = {key: [str(path) for path in paths]
+                 for key, paths in candidates.items() if len(paths) > 1}
     run_start_by_sample = {key: _read_run_start(path) for key, path in file_by_sample.items()}
 
     metadata, metadata_error = _read_metadata(metadata_path)
@@ -782,7 +847,18 @@ def collect_lcms_signal_diagnostics(
         records.append({"sample_id": key, "role": info.get("role"), "group": info.get("group"),
                         "order": order, "order_basis": basis})
 
-    sample_selection, sample_audit = _select_samples(records, max_samples)
+    if sample_ids is None:
+        sample_selection, sample_audit = _select_samples(records, max_samples)
+    else:
+        by_id = {r["sample_id"]: r for r in records}
+        if (not sample_ids or len(sample_ids) > max_samples or len(set(sample_ids)) != len(sample_ids)
+                or not set(sample_ids).issubset(by_id)):
+            raise ValueError("sample_ids must be unique feature-table samples within max_samples")
+        sample_selection = [{**by_id[key], "label": "explicit", "selection_reason": "caller selection"}
+                            for key in sample_ids]
+        sample_audit = {"selected": sample_selection, "selected_count": len(sample_ids),
+                        "max_samples": max_samples, "truncated": False, "dropped_count": 0,
+                        "dropped": [], "notes": ["explicit_sample_ids"]}
     selected_samples = [entry["sample_id"] for entry in sample_selection]
 
     selected_feature_ids, feature_audit = _select_features(frame, samples, feature_ids, max_features)
@@ -803,7 +879,8 @@ def collect_lcms_signal_diagnostics(
 
     traces: dict[tuple[str, str], list[dict[str, Any]]] = {}
     file_records: list[dict[str, Any]] = []
-    sample_file_status: dict[str, str] = {sample: "missing_file" for sample in selected_samples}
+    sample_file_status = {sample: "duplicate_file_identity" if sample in conflicts else "missing_file"
+                          for sample in selected_samples}
     for path in mzml_files:
         file_sample = _file_sample_key(path.name)
         samples_here = [s for s in selected_samples if file_by_sample.get(s) == path]
@@ -863,6 +940,8 @@ def collect_lcms_signal_diagnostics(
                     "undecodable_binary_array": "source_file_undecodable_binary_array",
                     "no_ms1_scans": "no_ms1_scans_in_source_file",
                     "missing_file": "source_file_not_found",
+                    "duplicate_file_identity": "duplicate_source_file_identity",
+                    "unreadable_source_file": "source_file_unreadable",
                 }.get(status, "no_ms1_points_in_rt_window")
             source = file_by_sample.get(sample)
             diagnostic_rows.append([
@@ -914,7 +993,9 @@ def collect_lcms_signal_diagnostics(
                 "finite values, m/z > 0, intensity >= 0; violations fail the file"),
         },
         "files": file_records,
-        "duplicate_file_samples": duplicate_file_samples,
+        "duplicate_file_samples": sorted(conflicts),
+        "conflicting_files": conflicts,
+        "sample_file_status": sample_file_status,
         "metadata": {"status": "observed" if metadata else "unavailable",
                      "reason": metadata_error, "sample_count": len(metadata)},
         "sample_selection": sample_audit,
@@ -924,6 +1005,7 @@ def collect_lcms_signal_diagnostics(
         "counts": {
             "selected_features": len(selected_feature_ids),
             "selected_samples": len(selected_samples),
+            "processed_files": sum(r["status"] == "processed" for r in file_records),
             "eic_points": len(point_rows),
             "diagnostic_rows": len(diagnostic_rows),
             "evaluable_rows": evaluable_count,
@@ -957,6 +1039,8 @@ def collect_lcms_signal_diagnostics(
         "feature_count": len(selected_feature_ids),
         "sample_count": len(selected_samples),
         "point_count": len(point_rows),
+        "counts": audit["counts"],
+        "sample_file_status": sample_file_status,
         "evaluable_count": evaluable_count,
         "selected_feature_ids": selected_feature_ids,
         "selected_sample_ids": selected_samples,

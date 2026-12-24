@@ -52,7 +52,8 @@ class _MzmlStructure:
     root_tag: object
     spectrum_count: int
     spectrum_list_paths: int  # count of spectrumList elements at mzML/run/
-    declared_count: str | None  # raw @count of the first such spectrumList
+    declared_count: str | None  # raw @count of the mzML run spectrumList
+    start_time: str | None
 
 
 def _local_name(tag: object) -> str:
@@ -70,66 +71,94 @@ def _tag_namespace(tag: object) -> str:
 
 
 def _parse_mzml_structure(path: Path) -> _MzmlStructure:
-    """Stream-parse ``path`` into a compact structure summary.
-
-    Only local names are kept on a start-tag stack, so no element objects are
-    retained between events; each closed element is detached from its parent
-    and cleared.  Attributes of the target ``spectrumList`` are copied out
-    *before* the element is cleared.  ``iterparse`` raises ``ParseError`` when
-    the document is truncated (root element never closed) or malformed.
-    """
+    """流式读取标准 mzML 层级，只统计目标 run 的直接谱图。"""
     root_tag: object = None
-    open_elements: list[ET.Element] = []
-    names: list[str] = []  # local names of open elements, parallel to the stack
+    stack: list[tuple[str, str]] = []
     spectrum_count = 0
+    run_count = 0
+    run_element_count = 0
     list_paths = 0
+    spectrum_list_element_count = 0
     declared_count: str | None = None
+    start_time: str | None = None
+    inner_mzml_count = 0
+    indexed_children: list[str] = []
+    spectrum_element_count = 0
 
     for event, elem in ET.iterparse(path, events=("start", "end")):
-        name = _local_name(elem.tag)
+        local = _local_name(elem.tag)
+        namespace = _tag_namespace(elem.tag)
         if event == "start":
+            if local == SPECTRUM_TAG:
+                spectrum_element_count += 1
+            elif local == RUN_TAG:
+                run_element_count += 1
+            elif local == SPECTRUM_LIST_TAG:
+                spectrum_list_element_count += 1
             if root_tag is None:
                 root_tag = elem.tag
-            # mzML/run/spectrumList: the root, <run> and this list are open.
-            if name == SPECTRUM_LIST_TAG and names[-2:] == [MZML_TAG, RUN_TAG]:
-                list_paths += 1
-                if declared_count is None:
+                expected_root = local
+                if expected_root not in _ACCEPTED_ROOTS or namespace != MZML_NAMESPACE:
+                    raise MzmlValidationError("根元素必须是 PSI mzML 命名空间中的 mzML 或 indexedmzML")
+            expected_namespace = MZML_NAMESPACE
+            depth = len(stack)
+            if depth == 1:
+                indexed_children.append(local)
+            if namespace != expected_namespace:
+                raise MzmlValidationError(f"mzML 层级元素命名空间无效: {local}")
+            if depth == 0:
+                if local != _local_name(root_tag):
+                    raise MzmlValidationError("mzML 根元素层级无效")
+            elif _local_name(root_tag) == MZML_TAG:
+                if depth == 1 and local == RUN_TAG:
+                    run_count += 1
+                    start_time = elem.get("startTimeStamp")
+                elif depth == 2 and local == SPECTRUM_LIST_TAG and stack[-1][0] == RUN_TAG:
+                    list_paths += 1
                     declared_count = elem.get("count")
-            elif name == SPECTRUM_TAG and list_paths and names[-1:] == [SPECTRUM_LIST_TAG]:
-                spectrum_count += 1
-            open_elements.append(elem)
-            names.append(name)
+                elif depth == 3 and local == SPECTRUM_TAG and stack[-1][0] == SPECTRUM_LIST_TAG:
+                    spectrum_count += 1
+            else:
+                if depth == 1 and local == MZML_TAG:
+                    inner_mzml_count += 1
+                elif depth == 2 and local == RUN_TAG and stack[-1][0] == MZML_TAG:
+                    run_count += 1
+                    start_time = elem.get("startTimeStamp")
+                elif depth == 3 and local == SPECTRUM_LIST_TAG and stack[-1][0] == RUN_TAG:
+                    list_paths += 1
+                    declared_count = elem.get("count")
+                elif depth == 4 and local == SPECTRUM_TAG and stack[-1][0] == SPECTRUM_LIST_TAG:
+                    spectrum_count += 1
+            stack.append((local, namespace))
             continue
 
-        # event == "end": detach the completed element so its subtree (large
-        # binaryDataArray payloads) can be freed, then release its own content.
-        open_elements.pop()
-        names.pop()
-        if open_elements:
-            try:
-                open_elements[-1].remove(elem)
-            except ValueError:  # pragma: no cover - defensive
-                pass
+        if not stack or stack.pop()[0] != local:
+            raise MzmlValidationError("mzML XML 层级无法配对")
         elem.clear()
 
-    if root_tag is None:
-        raise MzmlValidationError("输出文件不含任何 XML 元素")
-    return _MzmlStructure(root_tag, spectrum_count, list_paths, declared_count)
+    root_name = _local_name(root_tag)
+    if root_name == INDEXED_MZML_TAG:
+        required_children = [MZML_TAG, "indexList", "indexListOffset", "fileChecksum"]
+        if inner_mzml_count != 1 or indexed_children != required_children:
+            raise MzmlValidationError(
+                "indexedmzML 必须包含且只包含按顺序排列的 mzML、indexList、indexListOffset 和 fileChecksum"
+            )
+    if root_name == MZML_TAG and any(
+        child in {"indexList", "indexListOffset", "fileChecksum"} for child in indexed_children
+    ):
+        raise MzmlValidationError("普通 mzML 根元素不能包含 indexedmzML 层级")
+    if run_count != 1:
+        raise MzmlValidationError(f"mzML 必须恰好包含一个 run，实际找到 {run_count} 个")
+    if run_element_count != run_count:
+        raise MzmlValidationError("run 必须是标准 mzML 直接子层级")
+    if spectrum_list_element_count != list_paths:
+        raise MzmlValidationError("spectrumList 必须是唯一 run 的直接子元素")
+    if spectrum_element_count != spectrum_count:
+        raise MzmlValidationError("spectrum 必须是唯一 mzML/run/spectrumList 的直接子元素")
+    return _MzmlStructure(root_tag, spectrum_count, list_paths, declared_count, start_time)
 
 
-def validate_mzml(path: str | os.PathLike[str], *, require_spectra: bool = True) -> int:
-    """Validate an mzML file and return its actual spectrum count.
-
-    Args:
-        path: mzML file to check (opened read-only).
-        require_spectra: when True (default), the file must contain at least one
-            spectrum; the declared-vs-actual count check always applies.
-
-    Raises:
-        MzmlValidationError: with a readable reason when the file is missing,
-            empty, truncated, not mzML, lacks a declared count, or the declared
-            and actual spectrum counts disagree.
-    """
+def _validate_mzml(path: str | os.PathLike[str], *, require_spectra: bool = True) -> tuple[int, str | None]:
     target = Path(path)
     try:
         size = target.stat().st_size
@@ -139,43 +168,52 @@ def validate_mzml(path: str | os.PathLike[str], *, require_spectra: bool = True)
         raise MzmlValidationError(f"无法读取输出文件信息: {exc}") from exc
     if size == 0:
         raise MzmlValidationError("输出文件为空 (0 字节)")
-
     try:
         structure = _parse_mzml_structure(target)
     except ET.ParseError as exc:
         raise MzmlValidationError(f"mzML 不是完整有效的 XML（可能被截断）: {exc}") from exc
     except OSError as exc:
         raise MzmlValidationError(f"无法读取 mzML 文件: {exc}") from exc
-
     root_name = _local_name(structure.root_tag)
     if root_name not in _ACCEPTED_ROOTS:
+        raise MzmlValidationError(f"根元素不是 mzML（实际为 {root_name!r}）")
+    if structure.spectrum_list_paths != 1:
         raise MzmlValidationError(
-            f"根元素不是 mzML（实际为 {root_name!r}；仅接受 mzML 或 indexedmzML）"
-        )
-    namespace = _tag_namespace(structure.root_tag)
-    if namespace and namespace != MZML_NAMESPACE:
-        raise MzmlValidationError(f"mzML 命名空间无法识别: {namespace}")
-
-    if structure.spectrum_list_paths == 0:
-        raise MzmlValidationError("缺少 mzML/run/spectrumList 子元素")
-    if structure.spectrum_list_paths > 1:
-        raise MzmlValidationError(
-            f"mzML/run 下找到 {structure.spectrum_list_paths} 个 spectrumList，只允许一个"
-        )
-
+            f"mzML/run 下必须恰好包含一个 spectrumList，实际找到 {structure.spectrum_list_paths} 个")
     declared_raw = structure.declared_count
     if declared_raw is None or not declared_raw.strip():
         raise MzmlValidationError("spectrumList 缺少 count 属性")
-    try:
-        declared = int(declared_raw.strip())
-    except ValueError:
-        raise MzmlValidationError(f"spectrumList count 不是整数: {declared_raw!r}") from None
-    if declared < 0:
-        raise MzmlValidationError(f"spectrumList count 为负数: {declared}")
+    if not declared_raw.strip().isascii() or not declared_raw.strip().isdigit():
+        raise MzmlValidationError(f"spectrumList count 不是非负整数: {declared_raw!r}")
+    declared = int(declared_raw.strip())
     if declared != structure.spectrum_count:
         raise MzmlValidationError(
-            f"spectrumList 声明 {declared} 张谱图，实际解析到 {structure.spectrum_count} 张"
-        )
+            f"spectrumList 声明 {declared} 张谱图，实际解析到 {structure.spectrum_count} 张")
     if require_spectra and structure.spectrum_count == 0:
         raise MzmlValidationError("mzML 中谱图数为 0")
-    return structure.spectrum_count
+    return structure.spectrum_count, structure.start_time
+
+
+def validate_mzml(path: str | os.PathLike[str], *, require_spectra: bool = True) -> int:
+    """校验 PSI mzML 结构与真实谱图数量，返回谱图数。"""
+    return _validate_mzml(path, require_spectra=require_spectra)[0]
+
+
+def validate_mzml_details(path: str | os.PathLike[str]) -> dict:
+    """校验转换产物，并返回本文件谱图数量及其 run 采集时间。"""
+    spectra, start_time = _validate_mzml(path)
+    return {"spectrum_count": spectra, "start_time": start_time}
+
+
+
+def collect_output_metrics(output_dir, converted_files=()):
+    """仅使用当前转换工具回报的成功产物登记采集信息，不扫描旧文件。"""
+    from src.tools.shared.acquisition import acquisition_sample_facts
+    from src.measurement_provenance import write_acquisition_samples
+
+    converted_files = list(converted_files)
+    entries = [(record["path"], record.get("start_time")) for record in converted_files]
+    acquisition = acquisition_sample_facts(entries)
+    if converted_files:
+        write_acquisition_samples(output_dir, acquisition["samples"])
+    return {"acquisition_samples": acquisition}

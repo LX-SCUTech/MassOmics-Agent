@@ -1,18 +1,10 @@
-"""Assemble only canonical new five-module B frontdoors on one FastMCP.
-
-Legacy registration functions remain importable Python backups. C scientific
-plotting uses its own registry and is outside this assembly.
-"""
+"""Assemble the public Agent B tools on one FastMCP service."""
 from __future__ import annotations
 
 from collections.abc import Callable
 
 from src.tool_catalog import CATALOG_ENTRIES
-from src.mcp_server.registrations.compatibility import (
-    register_compatibility, convert_raw_to_mzml_msconvert_tool,
-    convert_raw_to_mzml_ThermoRawFileParser_tool,
-)
-from src.mcp_server.registrations.ms_preprocessing import register_ms_preprocessing
+from src.mcp_server.registrations.data_conversion import register_data_conversion
 from src.mcp_server.registrations.identification import register_identification
 from src.mcp_server.registrations.pathway_enrichment import register_pathway_enrichment
 from src.mcp_server.registrations.pre_statistics import register_pre_statistics
@@ -23,34 +15,17 @@ from src.mcp_server.registrations.frontdoors import (
 )
 
 
-
-def register_data_conversion(mcp) -> list[str]:
-    """Restore only the two explicitly requested conversion pre-step tools."""
-    entries = (
-        ("convert_raw_to_mzml_msconvert", convert_raw_to_mzml_msconvert_tool,
-         "msconvert native converter with existing Docker fallback"),
-        ("convert_raw_to_mzml_ThermoRawFileParser", convert_raw_to_mzml_ThermoRawFileParser_tool,
-         "ThermoRawFileParser native converter for Thermo RAW only"),
-    )
-    for name, function, backend in entries:
-        mcp.tool(name=name, description=(
-            "[Category: data_conversion] 00 RAW-to-mzML before 01 preprocessing: " + backend +
-            ". Skip for existing mzML. peak_picking=true uses centroid spectra; set false "
-            "for the current OpenMS pipeline, which requires profile mzML. Missing, partial "
-            "or failed conversions raise an error. Requires the actual converter runtime."
-        ))(function)
-    return [entry[0] for entry in entries]
-
-
 def _identification(mcp):
-    return register_identification_frontdoors(mcp) + register_identification(mcp)
+    register_identification_frontdoors(mcp)
+    register_identification(mcp)
 
 
 def _pathway(mcp):
-    return register_ora_frontdoor(mcp) + register_pathway_enrichment(mcp)
+    register_ora_frontdoor(mcp)
+    register_pathway_enrichment(mcp)
 
 
-REGISTRATION_MODULES: tuple[tuple[str, Callable[[object], list[str]]], ...] = (
+REGISTRATION_MODULES: tuple[tuple[str, Callable[[object], None]], ...] = (
     ("data_conversion", register_data_conversion),
     ("ms_preprocessing", register_preprocessing_frontdoors),
     ("pre_statistics", register_pre_statistics),
@@ -67,6 +42,7 @@ class _CatalogRegistration:
         self.mcp = mcp
         self.allowed = allowed
         self.registered: set[str] = set()
+        self.group: list[str] = []
 
     def tool(self, *args, **kwargs):
         name = kwargs.get("name")
@@ -74,8 +50,13 @@ class _CatalogRegistration:
             return lambda function: function
         if name in self.registered:
             raise ValueError(f"duplicate MCP tool name {name!r}")
-        self.registered.add(name)
-        return self.mcp.tool(*args, **kwargs)
+        def register(function):
+            decorated = self.mcp.tool(*args, **kwargs)(function)
+            self.registered.add(name)
+            self.group.append(name)
+            return decorated
+
+        return register
 
 
 def register_all(mcp) -> dict[str, list[str]]:
@@ -86,13 +67,20 @@ def register_all(mcp) -> dict[str, list[str]]:
     registration = _CatalogRegistration(mcp, allowed)
     groups = {}
     for label, register in REGISTRATION_MODULES:
-        groups[label] = [name for name in register(registration) if name in allowed]
+        registration.group = []
+        register(registration)
+        groups[label] = registration.group
+    if not registration.registered:
+        raise ValueError("没有可用的 MCP 工具")
     if registration.registered != allowed:
-        raise ValueError(f"canonical MCP frontdoors missing registration: {sorted(allowed - registration.registered)}")
+        import warnings
+        warnings.warn(f"未注册的工具不可用 {sorted(allowed - registration.registered)}", RuntimeWarning)
     mcp._moa_catalog_registration_complete = True
     return groups
 
 
-__all__ = ["REGISTRATION_MODULES", "register_all", "register_ms_preprocessing",
-           "register_compatibility", "register_identification", "register_pathway_enrichment",
-           "register_pre_statistics", "register_statistics"]
+__all__ = [
+    "REGISTRATION_MODULES", "register_all", "register_data_conversion",
+    "register_identification", "register_pathway_enrichment", "register_pre_statistics",
+    "register_statistics",
+]

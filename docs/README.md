@@ -9,14 +9,14 @@
 | A → B → C 交互分析 | `python main.py` | [项目说明](../README.md) |
 | Web 服务 | `python run_web.py --port 8888` | 可指定 `--host`；[入口与静态资源](../web_frontend/README.md) |
 | 直接执行 B | `python run_executor.py --plan PLAN --data INPUT_DIR --metadata METADATA.csv` | 输入必须是有效计划和对应数据 |
-| 直接执行 C | `python -m agent_c --plan PLAN --results-dir RUN_DIR --metadata-csv METADATA.csv` | 使用已明确指定的计划和结果目录 |
-| 科研图交付包 | `python -m agent_c.publication_bundle --results-dir RUN_DIR --metadata-csv METADATA.csv` | 读取完整 LC-MS/SIMCA 运行，分配新时间戳输出；不重拟合分析，输出组合图、完整候选分页和注释诊断 |
-| 正式测试收集 | `python -m pytest --collect-only` | 覆盖 `tests/`、`agent_c/tests/`、`web_frontend/backend/` |
+| 直接执行 C | `python -m agent_c --results-dir RUN_DIR` | 使用本次 B 运行的最终执行记录和产物总清单。默认随报告导出科研图交付包 |
+| 正式测试收集 | `python -m pytest --collect-only` | 覆盖 `tests/` 和 `web_frontend/backend/` |
 | 离线回归测试 | `python -m pytest -m "not integration"` | [分类、外部依赖和验证限制](testing/README.md) |
 | Web 隔离验收 | `python temporary_script/organization/verify_web_http.py` | 需完整 Web 依赖，使用临时 SQLite，不迁移真实会话 |
 
-兼容入口保留：`run_agent.py`；两个旧 Web 入口委托 `run_web.py`，保留默认端口和 simple 预检行为。
-`run_version_check.py` 是已有工具版本检查入口；根目录 `paper_method_extractor_V4.py` 是测试依赖的兼容常量模块，不是爬取任务入口。
+两个旧网页入口均委托 `run_web.py`。
+
+旧版固定 LC-MS/SIMCA 独立打包命令已归档。新版运行目录使用上表的 C 入口导出科研图。
 
 ## 使用和测试说明
 
@@ -87,7 +87,6 @@
 
 - [目录整理报告](maintenance/organization-report.md)：本轮实际迁移、零散文件盘点和未处理风险。
 - [零散文件清单](maintenance/loose-files.tsv)：按路径、类别和字节数记录，仅按文件名/元数据盘点，不读取结果或日志正文。
-- [版本矩阵](../doc/02/version_matrix.md)：保留旧路径，因为 `run_version_check.py` 直接引用；本轮未读取或验证矩阵内容。
 - [集成参考](maintenance/integration/INTEGRATION_GUIDE.md)、[配置适配参考](maintenance/integration/CONFIG_ADAPTATION_GUIDE.md)：一次性迁移资料，不是当前项目的部署手册。涉及覆盖源码、写配置、删除目录的命令，不得照抄执行。
 
 - [20261008 自主工具选择实施与验证](testing/20261008-autonomous-tool-selection-implementation.md)：逐文件范围、可信来源准入、新索引、trial 控制、测试与未验证边界。

@@ -1,23 +1,8 @@
 """C-layer scientific figure data views: read-only joins, display transforms, real clustering.
 
-Only four plot types are supported (``hca_dendrogram``, ``annotated_heatmap``,
-``annotated_network``, ``chemical_class_bar``).  Inputs are never modified; each view is
-written under ``output_dir/scientific_data/<figure ordinal>``.  Every failure is reported
-per figure in ``errors`` without inventing a fallback algorithm.
+This legacy adapter is limited to explicitly selected producer directories and files.
+New Agent C binds tables via results_inventory. Supported local views are listed in PLOT_TYPES.
 
-The public entry point is :func:`prepare_scientific_views`.
-
-Two data contracts added for T4/T5:
-
-* ``annotated_network`` classification reuses the step12 classifier
-  (``_classify_compound``): a specific structure skeleton wins over broad name/Benzenoid
-  fallbacks, and each node carries rule/confidence/glycoside/ambiguity/candidate-conflict
-  columns.  Layout can be re-computed with ``layout_method`` (``component`` for
-  connected-component layout) instead of silently reusing an existing ``network_layout.csv``.
-  The node table also carries ``annotation_status`` (annotated/unannotated) and a real ``vip``
-  value joined from ``vip_selected_features.csv`` when that file is available; the audit records
-  ``annotated_nodes``, ``nodes_with_smiles`` and ``vip_values_attached`` so the renderer can pick
-  representative focus nodes from real fields without inventing VIP or identity.
 * :func:`load_explained_variance_axes` reads real ``pca_explained_variance.csv`` /
   ``plsda_explained_variance.csv`` values for axis labels.  PLS-DA only uses the X
   explained-variance column and never substitutes R²Y; missing values are not invented.
@@ -38,16 +23,8 @@ Heatmap selection contract (P1):
   Data ``audit`` records ``annotation_scope``, ``annotation_file_status``,
   ``annotated_selected_ids``, ``unannotated_selected_ids``, ``rt_column`` and ``rt_unit``.
 
-Abundance source contract (P2/C):
-
-* ``annotated_heatmap`` resolves its matrix from the figure's own statistics selection.  The
-  exact statistical input matrix (``statistical_input_features.csv``) that the run copies
-  next to ``selection_path`` (under ``_canonical_inputs``) is preferred and read by explicit
-  path, so ``_SKIP_DIRS`` never has to be relaxed globally.  Only when that source is absent
-  does it fall back to imputed/batch-corrected matrices and finally to the raw
-  ``feature_table.csv``.  Multiple candidates at the same priority are rejected, an explicit
-  ``abundance_file`` always wins, and a non-finite matrix stays an error instead of being
-  silently swapped for another table or zero-filled.
+Heatmap abundance comes from an explicitly provided table or the exact statistical
+input belonging to the selected producer. No other processing stage is substituted.
 
 HCA sample identity contract (P2/C):
 
@@ -69,7 +46,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from agent_c.compat.table_contracts import normalize_feature_table, read_table, sample_name
+from src.table_contracts import normalize_feature_table, read_table, sample_name
 
 PLOT_TYPES = {"hca_dendrogram", "annotated_heatmap", "annotated_network", "chemical_class_bar", "feature_abundance"}
 _TRANSFORMS = {"none", "log2p1", "log10"}
@@ -155,7 +132,7 @@ def _matching(path: Path, patterns: list[str], exclude: list[Path]) -> bool:
 
 def _find_unique(root: Path, patterns: list[str], *, exclude=(), restrict=None, explicit=None) -> Path:
     """Return the one matching file; explicit paths stay inside the run root."""
-    from agent_c.compat.active_artifacts import current_artifact_filter
+    from src.active_artifacts import current_artifact_filter
     is_current = current_artifact_filter(root)
     if explicit is not None:
         path = Path(explicit)
@@ -169,13 +146,13 @@ def _find_unique(root: Path, patterns: list[str], *, exclude=(), restrict=None, 
             raise ViewError(f"显式文件不是当前有效产物: {explicit}")
         return path
     exclude = list(exclude)
-    bases = [Path(b) for b in restrict] if restrict else [Path(root)]
+    bases = [Path(root)] if restrict is None else [Path(b) for b in restrict]
     found: list[Path] = []
     seen: set[str] = set()
     for base in bases:
-        candidates = [base] if base.is_file() else (sorted(base.rglob("*")) if base.exists() else [])
+        candidates = [base] if base.is_file() else (base.iterdir() if base.is_dir() else [])
         for candidate in candidates:
-            if not is_current(candidate) or not _matching(candidate, patterns, exclude):
+            if not _matching(candidate, patterns, exclude) or not _is_within(candidate, root) or not is_current(candidate):
                 continue
             key = str(candidate.resolve())
             if key not in seen:
@@ -282,18 +259,26 @@ def _manifest_dirs(root: Path, exclude) -> dict:
     result = {}
     for record in records:
         stage = str(record.get("producer_stage") or "").split(":")
-        directory = Path(record.get("output_dir") or root)
+        if not record.get("output_dir"):
+            continue
+        directory = Path(record["output_dir"])
+        if not directory.is_absolute():
+            directory = root / directory
         if len(stage) >= 2 and stage[1].isdigit() and _is_within(directory, root):
             result.setdefault(int(stage[1]), set()).add(str(directory))
     return result
 
 
 def _restrict_for(figure: dict, root: Path, manifest: dict, *, explicit_dir, source_step):
-    if explicit_dir is not None:
-        return [_resolve_dir(explicit_dir, root)]
-    if source_step and int(source_step) in manifest:
-        return [Path(p) for p in manifest[int(source_step)]]
-    return None
+    if source_step is not None:
+        directories = manifest.get(int(source_step), set())
+        if not directories:
+            raise ViewError(f"指定步骤没有对应的产物目录: {source_step}")
+        if explicit_dir is None:
+            return [Path(p) for p in directories]
+        if _resolve_dir(explicit_dir, root).resolve() not in {Path(p).resolve() for p in directories}:
+            raise ViewError("指定目录和产物步骤不一致")
+    return [_resolve_dir(explicit_dir, root)] if explicit_dir is not None else None
 
 
 # --------------------------------------------------------------------------- annotations
@@ -329,7 +314,7 @@ def _pick_first_clean(row: pd.Series, columns) -> str:
 
 def _structural_candidate_classes(work: pd.DataFrame, name_cols, smiles_cols) -> pd.Series:
     """候选表无类别列时，逐候选结构分类并合并该 feature 的不同类别（保留冲突）。"""
-    from src.tools.step12_molecular_networking import _classify_compound
+    from src.tools.identification._molecular_networking import _classify_compound
 
     per_feature: dict[str, list[str]] = {}
     for _, row in work.iterrows():
@@ -349,8 +334,8 @@ def _structural_candidate_classes(work: pd.DataFrame, name_cols, smiles_cols) ->
 
 
 def _load_annotations(path: Path) -> pd.DataFrame:
-    """One primary candidate (max score row) per feature, keeping the full candidate row."""
-    from agent_c.compat.annotation_contracts import normalize_annotations
+    """Preserve within-source rankings and suppress ambiguous cross-source labels."""
+    from src.annotation_contracts import normalize_annotations
     frame = normalize_annotations(read_table(path))
     id_col = _find_col(frame, "feature_id", "id")
     if id_col is None:
@@ -409,36 +394,26 @@ def _load_annotations(path: Path) -> pd.DataFrame:
         for value in out["candidate_classes"]
     ]
     if "annotation_source_file" in work:
-        # Cross-tool score scales are incomparable. A conflicting feature has
-        # no privileged primary structure; retain the candidates for inspection.
-        for fid, candidates in work.groupby("_id", sort=False):
-            structures = candidates.get("candidate_structure_id", candidates["_id"]).nunique()
-            conflict = structures > 1 and candidates.annotation_source_file.nunique() > 1
-            out.loc[fid, "candidate_structure_conflict"] = bool(conflict)
-            if conflict:
-                out.loc[fid, ["compound_name", "smiles", "chemical_class"]] = ""
-            out.loc[fid, "annotation_source"] = "|".join(dict.fromkeys(candidates.annotation_source.astype(str)))
+        # Within-source scores cannot choose a winner across different sources.
+        groups = work.groupby("_id", sort=False)
+        multiple = groups["annotation_source_file"].nunique().gt(1)
+        identities = (work["candidate_structure_id"].map(_clean)
+                      if "candidate_structure_id" in work else _pick(work, *smiles_cols))
+        names = _pick(work, *name_cols)
+        structure_counts = identities.replace("", pd.NA).groupby(work["_id"]).nunique()
+        out["candidate_structure_conflict"] = multiple & structure_counts.gt(1)
+        out["candidate_name_conflict"] = multiple & names.groupby(work["_id"]).nunique().gt(1)
+        # A missing identity is not evidence of a different structure.
+        incomplete = multiple & identities.eq("").groupby(work["_id"]).any() & structure_counts.gt(0)
+        ambiguous = out.candidate_structure_conflict | out.candidate_name_conflict | incomplete
+        out.loc[ambiguous, ["compound_name", "smiles", "chemical_class"]] = ""
+        if source_col:
+            out["annotation_source"] = groups[source_col].agg(
+                lambda values: "|".join(dict.fromkeys(values.map(_clean))))
     return out
 
 
-def _find_annotation(root: Path, figure: dict, exclude) -> Path:
-    return _find_unique(root, [_LIBRARY_GLOB], exclude=exclude,
-                        explicit=_opt(figure, "annotation_file"))
-
-
 _ABUNDANCE_STAT_INPUT_NAMES = ("statistical_input_features.csv",)
-_ABUNDANCE_IMPUTED_GLOBS = (
-    "feature_table_filtered_imputed.csv",
-    "feature_table_lcms_preprocessed.csv",
-    "missing_value_imputation_missforest_result.csv",
-    "missing_value_imputation_bpca_result.csv",
-)
-_ABUNDANCE_PROCESSED_GLOBS = (
-    "batch_effect_correction_metnormalizer_result.csv",
-    "batch_effect_correction_waveica_result.csv",
-    "batch_effect_correction_metabogroups_result.csv",
-)
-_ABUNDANCE_RAW_GLOBS = ("feature_table.csv",)
 
 
 def _statistical_input_matrix(root: Path, selection_path) -> Path | None:
@@ -478,39 +453,14 @@ def _statistical_input_matrix(root: Path, selection_path) -> Path | None:
     return hits[0] if hits else None
 
 
-def _find_from_sources(root: Path, patterns, *, prefer, exclude) -> Path | None:
-    """Search the figure's own statistics directory first, then the whole run root."""
-    for base in prefer:
-        found = _find_optional(root, patterns, exclude=exclude, restrict=[base])
-        if found is not None:
-            return found
-    return _find_optional(root, patterns, exclude=exclude)
-
-
 def _find_abundance(root: Path, figure: dict, exclude, *, selection_path=None) -> Path:
-    """Pick the abundance matrix for this heatmap without silently downgrading the source.
-
-    Priority: explicit ``abundance_file`` > exact statistical input matrix beside the figure's
-    selection > batch-corrected matrix > imputed matrix > raw ``feature_table.csv``.  A bad
-    chosen matrix must surface later as an error; it is never swapped for another table.
-    """
     explicit = _opt(figure, "abundance_file")
     if explicit is not None:
         return _find_unique(root, [], exclude=exclude, explicit=explicit)
-    prefer = [Path(selection_path).parent] if selection_path is not None else []
     canonical = _statistical_input_matrix(root, selection_path)
-    if canonical is not None:
-        return canonical
-    for patterns in (_ABUNDANCE_PROCESSED_GLOBS, _ABUNDANCE_IMPUTED_GLOBS):
-        found = _find_from_sources(root, patterns, prefer=prefer, exclude=exclude)
-        if found is not None:
-            return found
-    found = _find_from_sources(root, _ABUNDANCE_RAW_GLOBS, prefer=prefer, exclude=exclude)
-    if found is not None:
-        return found
-    raise _NotFound(
-        "未找到丰度表(统计输入/插补矩阵/batch_effect_correction_metnormalizer_result.csv "
-        "或 feature_table.csv)")
+    if canonical is None:
+        raise _NotFound("未找到丰度表，请明确提供统计步骤使用的丰度矩阵")
+    return canonical
 
 
 # --------------------------------------------------------------------------- HCA
@@ -697,7 +647,7 @@ def load_explained_variance_axes(
                 if candidate.is_file():
                     path = candidate
                     break
-        if path is None:
+        if path is None and scores_path is None:
             path = _find_optional(
                 root, _EXPLAINED_VARIANCE_GLOBS[method_norm], exclude=exclude,
             )
@@ -1027,6 +977,47 @@ def _resolve_heatmap_transform(config: dict, producer_dir: Path, *, legacy_defau
                       "default_origin": "producer" if source == "producer_method_audit" else source}
 
 
+def prepare_bound_vip_view(inputs, evidence, view_dir, config):
+    """Materialize only the selected C table IDs and the model's comparison samples."""
+    from src.table_contracts import table_sha256
+
+    if (config["annotation_scope"] != "all_selected" or config["selection"] != evidence["selection"]
+            or [item["id"] for item in inputs] != evidence["inputs"]):
+        raise ViewError("完整 VIP 热图的表或选集范围不一致")
+    frames = []
+    for item in inputs:
+        path = Path(item["path"])
+        if (item["owner"] != evidence["owner"] or item.get("namespace") != evidence["namespace"]
+                or path.is_symlink() or table_sha256(path) != evidence["source_sha256"][item["id"]]):
+            raise ViewError("VIP 选集或统计输入来源已改变")
+        frame = read_table(path)
+        keys = frame["feature_id"].map(_as_id)
+        if keys.eq("").any() or keys.duplicated().any():
+            raise ViewError("VIP 数据缺少唯一特征 ID")
+        frames.append(frame.set_index(keys))
+    selected, matrix = frames
+    ids = selected.index
+    samples = evidence["sample_ids"]
+    if len(ids) != evidence["n_selected"] or not ids.isin(matrix.index).all():
+        raise ViewError("VIP 入选特征与登记矩阵不一致")
+    if inputs[1].get("feature_count") not in (None, len(matrix)):
+        raise ViewError("VIP 统计矩阵行数与登记特征数不一致")
+    audit = dict(evidence, annotation_evidence_status="unavailable")
+    audit["model_sample_ids"] = audit.pop("sample_ids")
+    values = matrix.loc[ids, samples].apply(pd.to_numeric, errors="raise").astype(float)
+    values = _apply_display(values, config, audit)
+    view_dir.mkdir(parents=True, exist_ok=True)
+    values.to_csv(view_dir / "annotated_abundance.csv", index_label="feature_id")
+    vip = _find_col(selected, "vip")
+    pd.DataFrame(dict(feature_id=ids, VIP=selected[vip].tolist(), compound_name="",
+                      annotation_source="", candidate_count=0, annotation_status="unannotated")).to_csv(
+        view_dir / "feature_annotations.csv", index=False)
+    pd.DataFrame(dict(Sample=samples, Group=[evidence["sample_groups"][s] for s in samples])).to_csv(
+        view_dir / "sample_annotations.csv", index=False)
+    (view_dir / "data_audit.json").write_text(json.dumps(audit, ensure_ascii=False), encoding="utf-8")
+    return audit
+
+
 def prepare_generic_heatmap_view(figure: dict, producer_dir, view_dir, metadata_csv=None) -> dict:
     """Honor explicit generic heatmap science using the existing selection/view contract.
 
@@ -1067,34 +1058,10 @@ def prepare_generic_heatmap_view(figure: dict, producer_dir, view_dir, metadata_
     local_figure = {**figure, "stats_dir": str(root), "plot_config_hint": config}
     # stats_dir in the figure-level options must also override a stale hint.
     local_figure["plot_config_hint"]["stats_dir"] = str(root)
-    display_source = "canonical_raw"
-    display_transform = config["transform"]
-    # Some historical producers publish only their already transformed display matrix.
-    # It is valid for an explicit saved selection only when its declared scale matches;
-    # never treat that matrix (or _ropls_inputs) as raw and transform it a second time.
-    try:
-        _find_abundance(root, local_figure, [view_dir], selection_path=selection_path)
-    except ViewError as exc:
-        if "未找到丰度表" not in str(exc) or config.get("abundance_file"):
-            raise
-        display_name = (source_file or ("heatmap_top_vip_matrix.csv"
-                       if config["selection"] == "vip_only" else "heatmap_differential_matrix.csv"))
-        display_path = selection_dir / display_name
-        if not display_path.is_file() or display_resolution["producer_transform"] != display_transform:
-            raise ViewError("No raw heatmap source; provided display scale does not establish requested transform") from exc
-        local_figure["plot_config_hint"]["abundance_file"] = str(display_path)
-        local_figure["plot_config_hint"]["transform"] = "none"
-        display_source = "as_provided"
     outcome = _heatmap_view(local_figure, root, view_dir, [view_dir], metadata_csv,
                             display_resolution=display_resolution)
     audit = outcome["audit"]
-    audit["display_source"] = display_source
     audit["n_samples"] = audit.get("samples")
-    if display_source == "as_provided":
-        audit["transform"] = display_transform
-        audit["value_transform"] = "none: producer display transform already applied"
-        audit["producer_transform"] = display_transform
-        audit.setdefault("transformations", []).insert(0, "provided display matrix; no repeated producer transform")
     audit["plot_type"] = "heatmap_vip"
     (view_dir / "data_audit.json").write_text(
         json.dumps(_jsonable(audit), ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1114,7 +1081,7 @@ def _heatmap_view(figure: dict, root: Path, view_dir: Path, exclude, metadata_cs
         raise ViewError(
             "annotated_heatmap 的 annotation_scope 必须为 all_selected 或 annotated_only")
     restrict = _restrict_for(figure, root, _manifest_dirs(root, exclude),
-                             explicit_dir=_opt(figure, "stats_dir"), source_step=figure.get("source_step"))
+                             explicit_dir=_opt(figure, "stats_dir"), source_step=_opt(figure, "source_step"))
     if selection == "vip_only":
         selection_path = _find_unique(root, ["vip_selected_features.csv"], exclude=exclude, restrict=restrict)
     else:
@@ -1166,7 +1133,7 @@ def _heatmap_view(figure: dict, root: Path, view_dir: Path, exclude, metadata_cs
     explicit_annotations = _opt(figure, "annotation_file")
     annotation_merge_audit = None
     if isinstance(explicit_annotations, list):
-        from agent_c.compat.annotation_contracts import merge_annotation_sources
+        from src.annotation_contracts import merge_annotation_sources
         from agent_c.annotation_evidence import input_label_provenance
         paths = [_find_unique(root, [_LIBRARY_GLOB], exclude=exclude, explicit=value)
                  for value in explicit_annotations]
@@ -1179,7 +1146,7 @@ def _heatmap_view(figure: dict, root: Path, view_dir: Path, exclude, metadata_cs
             json.dumps(annotation_merge_audit, ensure_ascii=False, indent=2), encoding="utf-8")
     else:
         annotation_path = _find_optional(root, [_LIBRARY_GLOB], exclude=exclude,
-                                         explicit=explicit_annotations)
+                                         restrict=[selection_path.parent], explicit=explicit_annotations)
     if annotation_path is None and annotation_scope == "annotated_only":
         raise _NotFound("未找到注释文件: ['library_match_*_result.csv']")
     if annotation_path is not None:
@@ -1257,6 +1224,7 @@ def _heatmap_view(figure: dict, root: Path, view_dir: Path, exclude, metadata_cs
                          "candidate_count": int(record["candidate_count"]) if annotated else 0,
                          "candidate_classes": _clean(record["candidate_classes"]) if annotated else "",
                          "candidate_class_conflict": bool(record["candidate_class_conflict"]) if annotated else False,
+                         "candidate_name_conflict": bool(record.get("candidate_name_conflict", False)) if annotated else False,
                          "candidate_structure_conflict": bool(record.get("candidate_structure_conflict", False)) if annotated else False,
                          "mz": mz_map.get(feature, ""), "rt": rt_map.get(feature, ""),
                          "rt_unit": rt_unit})
@@ -1265,7 +1233,8 @@ def _heatmap_view(figure: dict, root: Path, view_dir: Path, exclude, metadata_cs
         view_dir / "feature_annotations.csv", index=False)
     pd.DataFrame(map_rows, columns=["feature_id", "compound_name", "annotation_status", "VIP",
                                     "annotation_source", "chemical_class", "candidate_count",
-                                    "candidate_classes", "candidate_class_conflict", "candidate_structure_conflict", "mz", "rt",
+                                    "candidate_classes", "candidate_class_conflict", "candidate_name_conflict",
+                                    "candidate_structure_conflict", "mz", "rt",
                                     "rt_unit"]).to_csv(
         view_dir / "feature_id_annotation_map.csv", index=False)
     pd.DataFrame({"Sample": kept, "Group": [groups.get(s, "") for s in kept]}).to_csv(
@@ -1286,12 +1255,12 @@ def _heatmap_view(figure: dict, root: Path, view_dir: Path, exclude, metadata_cs
 
 # --------------------------------------------------------------------------- network/class
 def _step12_classifiers():
-    from src.tools.step12_molecular_networking import _classify_compound
+    from src.tools.identification._molecular_networking import _classify_compound
     return _classify_compound
 
 
 def _step12_layout_positions():
-    from src.tools.step12_molecular_networking import _compute_layout_positions
+    from src.tools.identification._molecular_networking import _compute_layout_positions
     return _compute_layout_positions
 
 
@@ -1317,15 +1286,6 @@ def _network_view(figure: dict, plot_type: str, root: Path, view_dir: Path, excl
     restrict = _restrict_for(figure, root, _manifest_dirs(root, exclude),
                              explicit_dir=_opt(figure, "network_dir"),
                              source_step=_opt(figure, "source_step"))
-    # An annotated view can name the library step as its primary source.
-    # Bind topology to that step only when it actually owns topology data.
-    if restrict and _opt(figure, "network_dir") is None:
-        from agent_c.compat.active_artifacts import current_artifact_filter
-
-        is_current = current_artifact_filter(root)
-        if not any(is_current(hit) for p in restrict for name in ("fbmn_nodes.csv", "network_nodes.csv")
-                   for hit in p.rglob(name)):
-            restrict = None
     nodes_path = _find_unique(root, ["fbmn_nodes.csv", "network_nodes.csv"],
                               exclude=exclude, restrict=restrict)
     base = nodes_path.parent
@@ -1351,8 +1311,14 @@ def _network_view(figure: dict, plot_type: str, root: Path, view_dir: Path, excl
         if source_col is None or target_col is None:
             raise ViewError("边表缺少 source/target 列")
         cosine_col = _find_col(edges, "cosine")
-        cosine = _finite(edges[cosine_col], "cosine") if cosine_col is not None else pd.Series(
-            np.nan, index=edges.index)
+        if cosine_col is None and not edges.empty:
+            raise ViewError(f"{edges_path} 缺少连线相似度 cosine")
+        cosine = (pd.to_numeric(edges[cosine_col], errors="coerce") if cosine_col is not None
+                  else pd.Series(dtype=float))
+        invalid = ~np.isfinite(cosine)
+        if invalid.any():
+            bad = edges.loc[invalid, [source_col, target_col]].head().to_dict("records")
+            raise ViewError(f"{edges_path} 非法 cosine，涉及连线 {bad}")
         sources = edges[source_col].map(_as_id)
         targets = edges[target_col].map(_as_id)
         known = set(node_ids)
@@ -1404,8 +1370,10 @@ def _network_view(figure: dict, plot_type: str, root: Path, view_dir: Path, excl
                 coords[row["_n"]] = (x, y)
             missing = [n for n in node_ids if n not in coords]
             if missing:
-                raise ViewError("network_layout.csv 未覆盖节点: " + ", ".join(missing[:10]))
-            audit["layout_source"] = str(layout_path)
+                coords = None
+                audit["layout_missing_nodes"] = missing
+            else:
+                audit["layout_source"] = str(layout_path)
         if coords is None:
             compute = _step12_layout_positions()
             if requested_norm in _LAYOUT_METHODS:
@@ -1427,7 +1395,7 @@ def _network_view(figure: dict, plot_type: str, root: Path, view_dir: Path, excl
             if layout_path is not None:
                 audit["layout_file_overridden"] = str(layout_path)
 
-    annotation_path = _find_optional(root, [_LIBRARY_GLOB], exclude=exclude,
+    annotation_path = _find_optional(root, [_LIBRARY_GLOB], exclude=exclude, restrict=[base],
                                      explicit=_opt(figure, "annotation_file"))
     annotations = _load_annotations(annotation_path) if annotation_path is not None else None
     audit["annotation_file"] = str(annotation_path) if annotation_path else ""
@@ -1435,7 +1403,7 @@ def _network_view(figure: dict, plot_type: str, root: Path, view_dir: Path, excl
     # recorded and never fabricated.
     vip_map: dict[str, str] = {}
     try:
-        vip_path = _find_optional(root, ["vip_selected_features.csv"], exclude=exclude, restrict=restrict)
+        vip_path = _find_optional(root, ["vip_selected_features.csv"], exclude=exclude, restrict=[base])
     except ViewError as exc:
         vip_path = None
         audit["vip_lookup_note"] = f"VIP selection not attached: {exc}"
@@ -1631,13 +1599,15 @@ def prepare_scientific_views(plan, results_dir, output_dir, metadata_csv=None) -
                 statistics_dir = _opt(figure, "statistics_dir")
                 manifest_path = root / "artifact_manifest.json"
                 artifact = _opt(figure, "source_artifact")
-                source_step = figure.get("source_step")
-                if manifest_path.is_file() and (artifact or source_step):
+                source_step = _opt(figure, "source_step")
+                if artifact or source_step is not None:
+                    if not manifest_path.is_file():
+                        raise ViewError("指定产物缺少对应的产物清单")
                     all_records = json.loads(manifest_path.read_text()).get("artifacts", [])
                     records = all_records
                     if artifact:
                         records = [row for row in records if row.get("logical_name") == artifact]
-                    if source_step:
+                    if source_step is not None:
                         records = [row for row in records
                                    if len(parts := str(row.get("producer_stage") or "").split(":")) >= 2
                                    and parts[1] == str(source_step)]

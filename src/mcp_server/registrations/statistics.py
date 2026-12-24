@@ -2,9 +2,8 @@
 
 分工（每个工具只包一个真实方法文件，不新增第二份算法）：
 
-- 矩阵统计（无独立入口文件）：``run_two_group_test`` / ``run_multi_group_test`` /
-  ``run_pca`` 直接接收**已处理矩阵**（不读文件、不做 log/标度/填补），返回统计表与元数据。
-  这些方法没有独立的运行目录生产者，因此不创建目录，也不写出 DataFrames。
+- 两组和多组检验使用已处理的矩阵。PCA 和 HCA 按 view 与 scale 处理标度。
+  表格可按要求导出，超过行内上限的距离会写入步骤目录。
 - 差异筛选：``select_differential_features`` 接收上游 ``input_dir`` 与已分配的
   ``output_dir``，写出全量背景、入选子集与审计。
 - PLS-DA / OPLS-DA 身份适配器和折内验证会注册为明确的 R/ropls 方法；注册本身不声称
@@ -17,25 +16,38 @@
 
 from __future__ import annotations
 
-import json
+import asyncio
 from pathlib import Path
 from typing import Annotated, Any
 
 from pydantic import Field
-from src.tools.statistics.differential.feature_selection import FC_DEFINITIONS
-from src.tools.statistics.unsupervised.hca import LINKAGE_METHODS
 
 from src.mcp_server.registrations._result import (
     dataframe_from_table,
+    frame_reference,
+    INLINE_TABLE_LIMIT,
     resolve_run_dir,
     tool_payload,
-    write_frame,
 )
+from src.tools.statistics.parameter_options import FC_DEFINITIONS, LINKAGE_METHODS
 
 
-def _matrix(table: Any, feature_ids: list[str], sample_ids: list[str] | None, *, name: str):
+def _supervised_input(input_dir, view, options):
+    if {"input_dir", "output_dir", "metadata_csv", "view"} & set(options):
+        raise ValueError("parameters must not repeat input_dir, output_dir, metadata_csv or view")
+    if view is None:
+        return input_dir
+    if view not in {"linear", "scaled"}:
+        raise ValueError("view must be linear or scaled")
+    from src.tools.shared.artifact_resolve import resolve_feature_table_csv
+    return resolve_feature_table_csv(input_dir, view=view)
+
+
+def _matrix(table: Any, feature_ids: list[str], sample_ids: list[str], *, name: str):
     frame = dataframe_from_table(table, name=name)
-    if sample_ids is not None and frame.shape[0] != len(sample_ids):
+    if not sample_ids or any(not isinstance(s, str) or not s.strip() for s in sample_ids) or len(set(sample_ids)) != len(sample_ids):
+        raise ValueError("sample_ids must contain unique, nonempty real sample IDs")
+    if frame.shape[0] != len(sample_ids):
         raise ValueError(
             f"{name} has {frame.shape[0]} rows but {len(sample_ids)} sample_ids were given"
         )
@@ -47,7 +59,7 @@ def _matrix(table: Any, feature_ids: list[str], sample_ids: list[str] | None, *,
         raise ValueError(
             "matrix columns must equal feature_ids in the same order (no reordering is assumed)"
         )
-    return frame, [str(sample) for sample in (sample_ids or [f"row{i}" for i in range(len(frame))])]
+    return frame, sample_ids
 
 
 def _emit(frame, output_dir: str | None, outputs_csv: str | None, *, name: str) -> dict[str, Any]:
@@ -55,8 +67,7 @@ def _emit(frame, output_dir: str | None, outputs_csv: str | None, *, name: str) 
         return {"table": frame}
     if output_dir is None:
         raise ValueError(f"{name}: outputs_csv requires output_dir (an allocated run directory)")
-    path, digest = write_frame(frame, output_dir, outputs_csv)
-    return {"table": None, "csv_path": path, "sha256": digest, "rows": int(len(frame))}
+    return {"table": None, **frame_reference(frame, output_dir, outputs_csv)}
 
 
 def _plot_path(output_dir: str, filename: str) -> Path:
@@ -70,16 +81,8 @@ def _plot_path(output_dir: str, filename: str) -> Path:
     return target
 
 
-def register_statistics(mcp) -> list[str]:
-    """把 03 独立方法注册到给定 FastMCP 实例，返回注册的工具名。"""
-    from src.tool_catalog import CATALOG_ENTRIES, producer_parameter_contracts
-
-    supervised_contracts = {
-        entry["keyword"]: "\nparameters 内层选项（名称、类型、默认值与适用条件；资源字段只在外层声明）："
-        + json.dumps(producer_parameter_contracts(entry), ensure_ascii=False)
-        for entry in CATALOG_ENTRIES
-        if entry["keyword"] in {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}
-    }
+def register_statistics(mcp) -> None:
+    """把 03 独立方法注册到给定 FastMCP 实例。"""
 
     @mcp.tool(
         name="statistics_univariate_two_group",
@@ -88,8 +91,8 @@ def register_statistics(mcp) -> list[str]:
     Mann–Whitney U（mannwhitney_u）。恰好 2 组；组数不符直接报错，不静默改成别的检验。
     输入必须是已处理矩阵（行=样本，列=特征，列序与 feature_ids 一致，全为有限值）；
     本方法不做 log、标度、中心化或填补。系数符号：Welch t 为 group2 减 group1 方向，
-    Mann–Whitney U 保持 group1 在前（无方向）。padj 复用人唯一 BH-FDR 实现（全部传入特征）。
-    比值 FC 只在 linear_view=True 时标为可证明，不在此计算。""",
+    Mann–Whitney U 保持 group1 在前（无方向）。padj 复用统一的 BH-FDR 实现（全部传入特征）。
+    比值 FC 只在 view="linear" 时标为可证明，不在此计算。""",
     )
     async def statistics_univariate_two_group_tool(
         table: Any,
@@ -97,18 +100,19 @@ def register_statistics(mcp) -> list[str]:
         rows: list[str],
         feature_namespace: str,
         contrast_id: str,
-        sample_ids: list[str] | None = None,
-        view: Annotated[str, Field(json_schema_extra={"enum": ["linear", "scaled"]})] = "linear",
+        sample_ids: list[str],
+        view: Annotated[str, Field(json_schema_extra={"enum": ["linear", "scaled"]})],
         test_method: Annotated[str, Field(json_schema_extra={"enum": ["welch_t", "mannwhitney_u"]})] = "welch_t",
         group1: str | None = None,
         group2: str | None = None,
         fdr_method: str = "fdr_bh",
-        linear_view: bool = False,
         output_dir: str | None = None,
         outputs_csv: str | None = None,
     ) -> str:
         from src.tools.statistics.univariate.two_group import run_two_group_test
 
+        if view not in {"linear", "scaled"}:
+            raise ValueError("view must be linear or scaled")
         frame, sample_ids_out = _matrix(table, feature_ids, sample_ids, name="table")
         result, meta = run_two_group_test(
             frame.to_numpy(dtype=float),
@@ -121,12 +125,12 @@ def register_statistics(mcp) -> list[str]:
             feature_namespace=feature_namespace,
             contrast_id=contrast_id,
             fdr_method=fdr_method,
-            linear_view=linear_view or view == "linear",
+            linear_view=view == "linear",
         )
         return tool_payload(
             "statistics_univariate_two_group",
             _emit(result, output_dir, outputs_csv, name="statistics_univariate_two_group"),
-            extra={"meta": meta},
+            extra={"meta": {**meta, "view": view}},
         )
 
     @mcp.tool(
@@ -136,7 +140,7 @@ def register_statistics(mcp) -> list[str]:
     需要 >=3 组且每组 >= min_group_size；观察到 2 组时直接报错，不退化成两组检验。
     输入必须是已处理矩阵（行=样本，列=特征，列序与 feature_ids 一致，全为有限值），
     本方法不做 log、标度、中心化或填补。多组方法不给方向性 FC（fc_definition=not_applicable），
-    只给各组均值与样本量；padj 复用人唯一 BH-FDR 实现。""",
+    只给各组均值与样本量；padj 复用统一的 BH-FDR 实现。""",
     )
     async def statistics_univariate_multi_group_tool(
         table: Any,
@@ -144,8 +148,8 @@ def register_statistics(mcp) -> list[str]:
         rows: list[str],
         feature_namespace: str,
         contrast_id: str,
-        sample_ids: list[str] | None = None,
-        view: Annotated[str, Field(json_schema_extra={"enum": ["linear", "scaled"]})] = "linear",
+        sample_ids: list[str],
+        view: Annotated[str, Field(json_schema_extra={"enum": ["linear", "scaled"]})],
         test_method: Annotated[str, Field(json_schema_extra={"enum": ["one_way_anova", "kruskal_wallis"]})] = "one_way_anova",
         fdr_method: str = "fdr_bh",
         min_group_size: int = 2,
@@ -154,6 +158,8 @@ def register_statistics(mcp) -> list[str]:
     ) -> str:
         from src.tools.statistics.univariate.multi_group import run_multi_group_test
 
+        if view not in {"linear", "scaled"}:
+            raise ValueError("view must be linear or scaled")
         frame, sample_ids_out = _matrix(table, feature_ids, sample_ids, name="table")
         result, meta = run_multi_group_test(
             frame.to_numpy(dtype=float),
@@ -169,13 +175,13 @@ def register_statistics(mcp) -> list[str]:
         return tool_payload(
             "statistics_univariate_multi_group",
             _emit(result, output_dir, outputs_csv, name="statistics_univariate_multi_group"),
-            extra={"meta": meta},
+            extra={"meta": {**meta, "view": view}},
         )
 
     @mcp.tool(
         name="statistics_unsupervised_pca",
         description="""[Category: statistical_analysis]
-    03 无监督 PCA（sklearn PCA, svd_solver="full"，复用 step8._fit_pca，确定性）。
+    03 无监督 PCA（sklearn PCA, svd_solver="full"，使用 unsupervised.pca._fit_pca）。
     只做 PCA：不调用任何监督模型、PLS-DA、mixOmics，也不做 HCA。
     view 必须显式声明输入视图：view="linear" 时按 scale（uv/none）在本方法内部中心化/标度；
     view="scaled" 时不得再次标度（scale 必须为 none）。不做 log，不填补缺失。
@@ -187,7 +193,7 @@ def register_statistics(mcp) -> list[str]:
         feature_ids: list[str],
         view: Annotated[str, Field(json_schema_extra={"enum": ["linear", "scaled"]})],
         feature_namespace: str,
-        sample_ids: list[str] | None = None,
+        sample_ids: list[str],
         n_components: int = 5,
         scale: Annotated[str, Field(json_schema_extra={"enum": ["uv", "none"]})] = "none",
         contrast_id: str = "",
@@ -198,6 +204,8 @@ def register_statistics(mcp) -> list[str]:
     ) -> str:
         from src.tools.statistics.unsupervised.pca import run_pca
 
+        if view not in {"linear", "scaled"}:
+            raise ValueError("view must be linear or scaled")
         frame, sample_ids_out = _matrix(table, feature_ids, sample_ids, name="table")
         result = run_pca(
             frame.to_numpy(dtype=float),
@@ -216,11 +224,9 @@ def register_statistics(mcp) -> list[str]:
                 raise ValueError("scores_csv/loadings_csv require output_dir (an allocated run directory)")
             resolve_run_dir(output_dir)
             if scores_csv is not None:
-                path, digest = write_frame(result["scores"].reset_index(), output_dir, scores_csv)
-                written["scores"] = {"csv_path": path, "sha256": digest}
+                written["scores"] = frame_reference(result["scores"].reset_index(), output_dir, scores_csv)
             if loadings_csv is not None:
-                path, digest = write_frame(result["loadings"].reset_index(), output_dir, loadings_csv)
-                written["loadings"] = {"csv_path": path, "sha256": digest}
+                written["loadings"] = frame_reference(result["loadings"].reset_index(), output_dir, loadings_csv)
         return tool_payload(
             "statistics_unsupervised_pca",
             {
@@ -237,8 +243,8 @@ def register_statistics(mcp) -> list[str]:
         description="""[Category: statistical_analysis]
     03 无监督层次聚类（scipy linkage + fcluster）。只做 HCA：不触发 PCA 捆绑执行，
     不调用任何监督模型。observations=samples（默认）或 features；method 默认 ward
-    （ward 只支持 euclidean；其他 method 可用其他 metric）。必须在 n_clusters 与 height 中
-    恰好给出一个用于显式切树，不静默选簇数。view/scale 约束同 PCA：scaled 视图不得再次标度。
+    （ward、median、centroid 只支持 euclidean）。必须在 n_clusters 与 height 中
+    恰好给出一个用于显式切树，不静默选簇数。view/scale 约束同 PCA：scaled 视图不得再次标度。超过 1000 个距离时需 output_dir，写入带双方 ID 的 distances.csv。
     输入必须是已处理矩阵（行=样本，列=特征，列序与 feature_ids 一致，全为有限值），
     不做 log、不填补。""",
     )
@@ -247,7 +253,7 @@ def register_statistics(mcp) -> list[str]:
         feature_ids: list[str],
         view: Annotated[str, Field(json_schema_extra={"enum": ["linear", "scaled"]})],
         feature_namespace: str,
-        sample_ids: list[str] | None = None,
+        sample_ids: list[str],
         scale: Annotated[str, Field(json_schema_extra={"enum": ["uv", "none"]})] = "none",
         contrast_id: str = "",
         method: Annotated[str, Field(json_schema_extra={"enum": list(LINKAGE_METHODS)})] = "ward",
@@ -261,6 +267,8 @@ def register_statistics(mcp) -> list[str]:
     ) -> str:
         from src.tools.statistics.unsupervised.hca import run_hca
 
+        if view not in {"linear", "scaled"}:
+            raise ValueError("view must be linear or scaled")
         frame, sample_ids_out = _matrix(table, feature_ids, sample_ids, name="table")
         result = run_hca(
             frame.to_numpy(dtype=float),
@@ -277,36 +285,48 @@ def register_statistics(mcp) -> list[str]:
             height=height,
         )
         written: dict[str, Any] = {}
+        if linkage_csv is None and len(result["linkage"]) > INLINE_TABLE_LIMIT:
+            linkage_csv = "linkage.csv"
+        if labels_csv is None and len(result["labels"]) > INLINE_TABLE_LIMIT:
+            labels_csv = "labels.csv"
         if linkage_csv is not None or labels_csv is not None:
             if output_dir is None:
                 raise ValueError("linkage_csv/labels_csv require output_dir (an allocated run directory)")
             resolve_run_dir(output_dir)
             if linkage_csv is not None:
-                path, digest = write_frame(result["linkage"], output_dir, linkage_csv)
-                written["linkage"] = {"csv_path": path, "sha256": digest}
+                written["linkage"] = frame_reference(result["linkage"], output_dir, linkage_csv)
             if labels_csv is not None:
-                path, digest = write_frame(result["labels"], output_dir, labels_csv)
-                written["labels"] = {"csv_path": path, "sha256": digest}
+                written["labels"] = frame_reference(result["labels"], output_dir, labels_csv)
         payload: dict[str, Any] = {
             "linkage": None if linkage_csv else result["linkage"],
             "labels": None if labels_csv else result["labels"],
             "meta": result["meta"],
             "written": written,
         }
-        for key in ("distance_matrix_shape", "condensed_distances"):
-            if key in result:
-                payload[key] = result[key]
+        payload["distance_matrix_shape"] = result["distance_matrix_shape"]
+        distances = result["condensed_distances"]
+        if len(distances) > INLINE_TABLE_LIMIT:
+            from itertools import combinations
+            import pandas as pd
+
+            ids = sample_ids_out if observations == "samples" else feature_ids
+            pairs = pd.DataFrame.from_records(combinations(ids, 2), columns=["id_a", "id_b"])
+            pairs["distance"] = distances
+            written["condensed_distances"] = frame_reference(pairs, output_dir, "distances.csv")
+        else:
+            payload["condensed_distances"] = distances
         return tool_payload("statistics_unsupervised_hca", payload)
 
     @mcp.tool(
         name="statistics_differential_selection",
         description="""[Category: differential_feature_extraction]
     03 差异特征筛选（FDR + FC 规则；selection_rule=statistics_and_vip 需要上游真实
-    vip_selected feature view，缺失即报错，不伪造 VIP）。每次运行只做一个显式比较。
+    vip_input_dir 中的完整模型、vip_threshold 和 vip_strict）。每次运行只做一个显式比较。
     contrast_id / contrast / fc_definition / fdr_method 必须显式给出，use_fdr 必须与
     fdr_method 一致；fc_definition=log2_mean_ratio 需要线性强度源（intensity_scale 或上游声明）。
     多组 one_way_anova 必须设 use_fc_threshold=false 与 fc_definition='not_applicable'；
     不计算方向性 FC，不生成 log2fc 列。两组如使用 FC 阈值，必须明确选择适用的 FC 定义。
+    只需提供启用的阈值。use_fdr 时给 padj_threshold，否则给 pvalue_threshold，启用 FC 时还须给 log2fc_threshold。
     输出全量背景（differential_selection_statistics.csv）、入选子集、上下调子集与审计；
     untestable 特征保留在背景中但从不计入入选。只做筛选，不提取 MGF 谱图。
     output_dir 必须是 src.run_directories 分配的运行目录；本次只说明 Python 函数已可调用。""",
@@ -321,14 +341,14 @@ def register_statistics(mcp) -> list[str]:
         fdr_method: Annotated[str, Field(json_schema_extra={"enum": ["benjamini_hochberg", "none"]})],
         use_fdr: bool,
         use_fc_threshold: bool,
-        pvalue_threshold: float,
-        padj_threshold: float,
-        log2fc_threshold: float,
         test_method: Annotated[str, Field(json_schema_extra={"enum": ["welch_t", "mannwhitney_u", "one_way_anova"]})],
+        pvalue_threshold: float | None = None,
+        padj_threshold: float | None = None,
+        log2fc_threshold: float | None = None,
         selection_rule: Annotated[str, Field(json_schema_extra={"enum": ["statistics", "statistics_and_vip"]})] = "statistics",
         comparison_groups: list[str] | None = None,
-        vip_threshold: float = 1.0,
-        vip_strict: bool = False,
+        vip_threshold: float | None = None,
+        vip_strict: bool | None = None,
         transform_method: str = "log2p1",
         intensity_scale: str = "unknown",
         input_type: str = "feature_table",
@@ -361,59 +381,66 @@ def register_statistics(mcp) -> list[str]:
             matrix_schema=matrix_schema,
             vip_input_dir=vip_input_dir,
         )
-        # 审计 JSON 只含路径、计数与文本，可原样序列化；不重读全量统计表（避免大表回传）。
-        return tool_payload("statistics_differential_selection", {"audit": audit})
+        from src.measurement_provenance import load_feature_views
+
+        return tool_payload("statistics_differential_selection", {
+            "audit": audit, "feature_views": load_feature_views(output_dir, strict=True),
+        })
 
     @mcp.tool(
         name="statistics_supervised_pls_da",
         description="""[Category: statistical_analysis]
+    02 同时提供两张表时，外层 view 选择 linear（线性表）或 scaled（建模表），不要放入 parameters。
     03 PLS-DA：调用真实 R/ropls 适配器 run_pls_da；参数对象会由适配器逐项校验。
     支持多类别 PLS2。折内验证仅在 validation_scope='fold_preprocessing' 时启用，
     使用已有训练范围内重拟合实现。没有 R/ropls 或成功运行证据时明确失败，
-    不用 Python 模型替代。注册不证明当前环境已有 R/ropls。""" + supervised_contracts["statistics_supervised_pls_da"],
+    不用 Python 模型替代。注册不证明当前环境已有 R/ropls。""",
     )
     async def statistics_supervised_pls_da_tool(
         input_dir: str,
         output_dir: str,
         metadata_csv: str | None = None,
         parameters: dict[str, Any] | None = None,
+        view: Annotated[str | None, Field(json_schema_extra={"enum": ["linear", "scaled", None]})] = None,
     ) -> str:
-        resolve_run_dir(output_dir)
-        options = dict(parameters or {})
-        if {"input_dir", "output_dir", "metadata_csv"} & set(options):
-            raise ValueError("parameters must not repeat input_dir, output_dir, or metadata_csv")
-        from src.tools.statistics.supervised.pls_da import run_pls_da
+        def execute():
+            resolve_run_dir(output_dir)
+            options = dict(parameters or {})
+            source = _supervised_input(input_dir, view, options)
+            from src.tools.statistics.supervised.pls_da import run_pls_da
 
-        result = run_pls_da(
-            input_dir=input_dir, output_dir=output_dir,
-            metadata_csv=metadata_csv, **options,
-        )
-        return tool_payload("statistics_supervised_pls_da", result)
+            result = run_pls_da(input_dir=source, output_dir=output_dir,
+                                metadata_csv=metadata_csv, **options)
+            return tool_payload("statistics_supervised_pls_da", result)
+
+        return await asyncio.to_thread(execute)
 
     @mcp.tool(
         name="statistics_supervised_opls_da",
         description="""[Category: statistical_analysis]
+    02 同时提供两张表时，外层 view 选择 linear（线性表）或 scaled（建模表），不要放入 parameters。
     03 OPLS-DA：调用真实 R/ropls OPLS-DA 适配器；只接受两组、固定矩阵和固定预测分量。
     不提供折内验证，也不接受 Python 近似模型。额外参数放入 parameters 对象并由适配器
-    校验；R/ropls 运行证据缺失时明确失败。""" + supervised_contracts["statistics_supervised_opls_da"],
+    校验；R/ropls 运行证据缺失时明确失败。""",
     )
     async def statistics_supervised_opls_da_tool(
         input_dir: str,
         output_dir: str,
         metadata_csv: str | None = None,
         parameters: dict[str, Any] | None = None,
+        view: Annotated[str | None, Field(json_schema_extra={"enum": ["linear", "scaled", None]})] = None,
     ) -> str:
-        resolve_run_dir(output_dir)
-        options = dict(parameters or {})
-        if {"input_dir", "output_dir", "metadata_csv"} & set(options):
-            raise ValueError("parameters must not repeat input_dir, output_dir, or metadata_csv")
-        from src.tools.statistics.supervised.opls_da import run_opls_da
+        def execute():
+            resolve_run_dir(output_dir)
+            options = dict(parameters or {})
+            source = _supervised_input(input_dir, view, options)
+            from src.tools.statistics.supervised.opls_da import run_opls_da
 
-        result = run_opls_da(
-            input_dir=input_dir, output_dir=output_dir,
-            metadata_csv=metadata_csv, **options,
-        )
-        return tool_payload("statistics_supervised_opls_da", result)
+            result = run_opls_da(input_dir=source, output_dir=output_dir,
+                                metadata_csv=metadata_csv, **options)
+            return tool_payload("statistics_supervised_opls_da", result)
+
+        return await asyncio.to_thread(execute)
 
     @mcp.tool(
         name="statistics_validation_plsda_fold",
@@ -444,7 +471,8 @@ def register_statistics(mcp) -> list[str]:
             raise ValueError(f"parameters must not repeat explicit design/input fields: {sorted(explicit & set(options))}")
         from src.tools.statistics.validation.plsda_fold import run_plsda_fold_validation
 
-        result = run_plsda_fold_validation(
+        result = await asyncio.to_thread(
+            run_plsda_fold_validation,
             output_dir,
             metadata_csv=metadata_csv,
             input_dir=input_dir,
@@ -456,35 +484,6 @@ def register_statistics(mcp) -> list[str]:
             **options,
         )
         return tool_payload("statistics_validation_plsda_fold", result)
-
-    @mcp.tool(
-        name="statistics_validation_subject_permutation",
-        description="""[Category: statistical_analysis]
-    03 受试者置换条件检查：返回适用、不可用或被阻止的判断及原因；不执行置换统计。
-    只有明确声明受试者间可交换时才评估；输入标签、样本名与 subject 映射必须一一对应。
-    result_csv 可选，用于把判断记录写入已分配的 output_dir。""",
-    )
-    async def statistics_validation_subject_permutation_tool(
-        labels: list[str],
-        samples: list[str],
-        subject_of_sample: dict[str, str],
-        declared_exchangeable: bool,
-        output_dir: str | None = None,
-        result_csv: str | None = None,
-    ) -> str:
-        from src.tools.statistics.validation.permutation_design import assess_subject_permutation_eligibility
-
-        result = assess_subject_permutation_eligibility(
-            labels, samples, subject_of_sample,
-            declared_exchangeable=declared_exchangeable,
-        )
-        import pandas as pd
-
-        return tool_payload(
-            "statistics_validation_subject_permutation",
-            _emit(pd.DataFrame([result]), output_dir, result_csv,
-                  name="subject permutation eligibility"),
-        )
 
     @mcp.tool(
         name="statistics_longitudinal_two_factor_anova",
@@ -608,19 +607,3 @@ def register_statistics(mcp) -> list[str]:
             intensity_scale=intensity_scale, colormap=colormap, title=title,
         )
         return tool_payload("statistics_visualization_heatmap", result)
-
-    return [
-        "statistics_univariate_two_group",
-        "statistics_univariate_multi_group",
-        "statistics_unsupervised_pca",
-        "statistics_unsupervised_hca",
-        "statistics_differential_selection",
-        "statistics_supervised_pls_da",
-        "statistics_supervised_opls_da",
-        "statistics_validation_plsda_fold",
-        "statistics_validation_subject_permutation",
-        "statistics_longitudinal_two_factor_anova",
-        "statistics_longitudinal_mixed_effects",
-        "statistics_visualization_volcano",
-        "statistics_visualization_heatmap",
-    ]

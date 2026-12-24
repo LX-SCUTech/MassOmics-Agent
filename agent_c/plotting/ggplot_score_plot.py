@@ -11,6 +11,8 @@ Point size comes from metadata only when the caller names a column
 """
 from __future__ import annotations
 
+from agent_c.plotting import plot_language as pl
+
 import math
 import re
 from pathlib import Path
@@ -42,27 +44,6 @@ GGPLOT_STYLE = "ggplot"
 GGPLOT_FIGSIZE = (6.4, 5.6)
 _SAMPLE_EXT_RE = re.compile(r"\.(mzml|mzxml|raw|wiff)$", re.IGNORECASE)
 
-_DEFAULT_TITLES = {
-    "",
-    "pca",
-    "pca plot",
-    "pca score plot",
-    "pca scores plot",
-    "pls-da",
-    "plsda",
-    "pls-da score plot",
-    "pls-da scores plot",
-    "plsda score plot",
-    "plsda scores plot",
-    "主成分分析（pca）得分图",
-    "主成分分析(pca)得分图",
-    "偏最小二乘判别分析（pls-da）得分图",
-    "偏最小二乘判别分析(pls-da)得分图",
-    "m1 (pca-x)",
-    "m1 (pls-da)",
-    "figure",
-}
-
 
 def _font(size: float, *, bold: bool = False):
     return cjk_fontproperties(size=size, bold=bold)
@@ -71,7 +52,9 @@ def _font(size: float, *, bold: bool = False):
 def ggplot_title(plot_config: dict[str, Any], plot_type: str) -> str:
     """Left-aligned title; generic/default titles are replaced, user titles kept."""
     title = str(plot_config.get("title") or "").strip()
-    if title.casefold() in _DEFAULT_TITLES or re.fullmatch(r"(figure|fig|图)\s*\d+", title, re.I):
+    if not title or title.casefold() == "figure" or pl.generic_title(plot_type, title):
+        if pl.language_of(plot_config) == "zh":
+            return pl.title_for(plot_type, "", "zh")
         return "PLS-DA plot" if plot_type == "plsda" else "PCA plot"
     return title
 
@@ -132,20 +115,6 @@ def padded_axis_limits(
     return left, right
 
 
-def _normalize_sample_key(name: Any) -> str:
-    stem = Path(str(name).strip()).name
-    return _SAMPLE_EXT_RE.sub("", stem).casefold()
-
-
-def _read_metadata_frame(path: str | Path):
-    import pandas as pd
-
-    frame = pd.read_csv(path)
-    if "Sample" not in frame.columns:
-        raise ValueError("metadata.csv 缺少 Sample 列，无法按 size_by 映射点大小")
-    return frame
-
-
 def _size_breaks(lo: float, hi: float) -> list[float]:
     raw = np.linspace(lo, hi, 3)
     span = hi - lo
@@ -195,24 +164,17 @@ def resolve_ggplot_point_sizes(
         return None
     if metadata_csv is None or not Path(metadata_csv).is_file():
         raise ValueError(f"size_by={column!r} 需要 metadata.csv，但当前没有可读的 metadata 文件")
-    frame = _read_metadata_frame(metadata_csv)
-    match = next(
-        (col for col in frame.columns if str(col).casefold() == column.casefold() and str(col) != "Sample"),
-        None,
-    )
-    if match is None:
-        raise ValueError(f"size_by={column!r} 不在 metadata 列中，无法映射点大小")
-    series = pd.to_numeric(frame[match], errors="coerce")
-    if float(series.notna().mean()) < 0.8 or int(series.nunique(dropna=True)) < 2:
-        raise ValueError(f"size_by={column!r} 的数值缺失过多或没有差异，无法映射点大小")
-    by_key: dict[str, float] = {}
-    for sample, value in zip(frame["Sample"].astype(str), series):
-        if pd.notna(value):
-            by_key[_normalize_sample_key(sample)] = float(value)
-    values = np.array(
-        [by_key.get(_normalize_sample_key(name), np.nan) for name in sample_names],
-        dtype=float,
-    )
+    from agent_c.plotting.metadata_csv import align_metadata, load_metadata_frame
+
+    frame = load_metadata_frame(metadata_csv)
+    matches = [c for c in frame if c != "Sample" and c.casefold() == column.casefold()]
+    if len(matches) != 1:
+        raise ValueError(f"size_by={column!r} 无法唯一对应样本表列")
+    match = matches[0]
+    series = align_metadata(frame, sample_names)[match]
+    values = pd.to_numeric(series, errors="raise").to_numpy(dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError(f"size_by={column!r} 有样本缺少有效数值")
     finite = values[np.isfinite(values)]
     if finite.size < 2 or float(np.nanmax(finite)) <= float(np.nanmin(finite)):
         raise ValueError(f"size_by={column!r} 在已绘制样本上没有可用的数值范围")
@@ -240,12 +202,8 @@ def render_ggplot_score_png(
     del axis_names, ratios  # ggplot style keeps explained variance off the axes
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    comps = plot_config.get("components") or [1, 2]
-    ncol = scores.shape[1]
-    x_idx = min(max(0, int(comps[0]) - 1), ncol - 1)
-    y_idx = min(max(0, int(comps[1]) - 1), ncol - 1)
-    if x_idx == y_idx and ncol >= 2:
-        y_idx = 1 if x_idx != 1 else 0
+    from agent_c.plotting.plot_renderer import score_component_indices
+    x_idx, y_idx = score_component_indices(scores, plot_config)
     xs = np.asarray(scores[:, x_idx], dtype=float)
     ys = np.asarray(scores[:, y_idx], dtype=float)
     names = [_SAMPLE_EXT_RE.sub("", str(s)) for s in sample_names]
@@ -256,6 +214,7 @@ def render_ggplot_score_png(
     show_labels = bool(plot_config.get("show_sample_labels", True))
     draw_ellipse = ellipse_enabled(plot_config) and not quantitative
 
+    size_spec = resolve_ggplot_point_sizes(sample_names, metadata_csv, plot_config)
     fig, ax = plt.subplots(figsize=GGPLOT_FIGSIZE, facecolor="white")
     ax.set_facecolor("white")
     if show_grid_enabled(plot_config, default=False):
@@ -269,8 +228,8 @@ def render_ggplot_score_png(
         spine.set_linewidth(1.0)
 
     ordered = list(dict.fromkeys(groups))
-    colors = semantic_color_map(ordered, palette=palette)
-    size_spec = None if quantitative else resolve_ggplot_point_sizes(names, metadata_csv, plot_config)
+    roles = plot_config.get("_score_roles")
+    colors = semantic_color_map(ordered, palette=palette, roles=roles)
     size_values = size_title = size_breaks = None
     if size_spec is not None:
         size_values, size_title, size_breaks = size_spec
@@ -283,14 +242,17 @@ def render_ggplot_score_png(
     handles: list[Any] = []
     extent_x = [float(np.nanmin(xs)), float(np.nanmax(xs))]
     extent_y = [float(np.nanmin(ys)), float(np.nanmax(ys))]
-    for group in ordered:
+    for group in ([] if quantitative else ordered):
         mask = np.array([g == group for g in groups])
         color = colors[group]
-        qc = is_qc_label(group)
+        qc = is_qc_label(group, roles)
         if draw_ellipse and not qc and int(mask.sum()) >= 3:
             params = confidence_ellipse_params(xs[mask], ys[mask], level=DEFAULT_ELLIPSE_LEVEL)
             if params:
                 cx, cy, width, height, angle = params
+                if "_drawn_regions" in plot_config:
+                    plot_config["_drawn_regions"].append(dict(group=group, method="covariance",
+                                                             level=DEFAULT_ELLIPSE_LEVEL))
                 ax.add_patch(
                     Ellipse(
                         (cx, cy),
@@ -360,7 +322,7 @@ def render_ggplot_score_png(
             ys,
             c=numbers,
             cmap="viridis",
-            s=78,
+            s=78 if size_values is None else [_point_area(float(v), size_lo, size_hi) for v in size_values],
             edgecolors="#222222",
             linewidths=0.45,
             zorder=3,
@@ -403,7 +365,7 @@ def render_ggplot_score_png(
         pad=10,
     )
     legend_cfg = plot_config.get("legend") if isinstance(plot_config.get("legend"), dict) else {}
-    if handles and legend_cfg.get("show", True):
+    if legend_cfg.get("show", True) and handles:
         legend = ax.legend(
             handles=handles,
             title=legend_title or "Group",
@@ -416,44 +378,45 @@ def render_ggplot_score_png(
         )
         if legend.get_title():
             legend.get_title().set_fontproperties(_font(float(fs.get("legend", 12)), bold=True))
-        if size_breaks and size_title:
+        if size_breaks:
             ax.add_artist(legend)
-            size_handles = [
-                Line2D(
-                    [0],
-                    [0],
-                    marker="o",
-                    linestyle="",
-                    markersize=math.sqrt(_point_area(value, size_lo, size_hi)),
-                    markerfacecolor="#6e6e6e",
-                    markeredgecolor="#4a4a4a",
-                    markeredgewidth=0.4,
-                    label=_format_size_break(value),
-                )
-                for value in size_breaks
-            ]
-            size_legend = ax.legend(
-                handles=size_handles,
-                title=size_title,
-                loc="upper left",
-                bbox_to_anchor=(1.02, 0.46),
-                frameon=False,
-                prop=_font(float(fs.get("legend", 11))),
-                labelspacing=0.9,
-                handletextpad=0.6,
-                borderaxespad=0.0,
+    if legend_cfg.get("show", True) and size_breaks and size_title:
+        size_handles = [
+            Line2D(
+                [0],
+                [0],
+                marker="o",
+                linestyle="",
+                markersize=math.sqrt(_point_area(value, size_lo, size_hi)),
+                markerfacecolor="#6e6e6e",
+                markeredgecolor="#4a4a4a",
+                markeredgewidth=0.4,
+                label=_format_size_break(value),
             )
-            if size_legend.get_title():
-                size_legend.get_title().set_fontproperties(_font(float(fs.get("legend", 12)), bold=True))
+            for value in size_breaks
+        ]
+        size_legend = ax.legend(
+            handles=size_handles,
+            title=size_title,
+            loc="upper left",
+            bbox_to_anchor=(1.25 if quantitative else 1.02, 0.46),
+            frameon=False,
+            prop=_font(float(fs.get("legend", 11))),
+            labelspacing=0.9,
+            handletextpad=0.6,
+            borderaxespad=0.0,
+        )
+        if size_legend.get_title():
+            size_legend.get_title().set_fontproperties(_font(float(fs.get("legend", 12)), bold=True))
 
     fig.tight_layout()
-    save_figure_png_svg(fig, out, dpi=600, write_svg=bool(write_svg) or svg_path is not None)
-    if svg_path is not None and Path(svg_path) != out.with_suffix(".svg"):
-        source = out.with_suffix(".svg")
-        if source.is_file():
+    try:
+        source = save_figure_png_svg(fig, out, dpi=600, write_svg=bool(write_svg) or svg_path is not None)
+        if svg_path is not None and source is not None and Path(svg_path) != source:
             Path(svg_path).parent.mkdir(parents=True, exist_ok=True)
             Path(svg_path).write_bytes(source.read_bytes())
-    plt.close(fig)
+    finally:
+        plt.close(fig)
     return out
 
 

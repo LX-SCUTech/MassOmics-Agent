@@ -11,15 +11,13 @@ import re
 from pathlib import Path
 from typing import Any
 
+from src.tools.shared.pathway_resources.names import kegg_compound_names, kegg_pathway_names
 from src.result_tables import FULL_STATISTICS_NAMES, PATHWAY_RESULT_NAMES, validate_result_table
+from .report_audit import design_records
+from agent_c.report_view import load_report_facts
 
 KNOWLEDGE_DIR = Path(__file__).resolve().parent / "knowledge"
 
-_SKIP_DIRS = {
-    "agent_c_output", "edited_plots", "merged_figures", "_abc_handoff", "_handoff_input",
-    "__pycache__", ".git", "converted_mzml", "ThermoRawFileParser", "raw", "bio_evidence",
-}
-_MAX_DEPTH = 4
 MAX_ENTITIES = 20
 MAX_FEATURE_FACTS = 60
 MAX_PATHWAYS = 6
@@ -73,37 +71,9 @@ def _text(value: Any) -> str:
 
 
 def _iter_files(root: Path):
-    from agent_c.compat.active_artifacts import current_artifact_filter
+    from src.active_artifacts import current_artifact_paths
 
-    is_current = current_artifact_filter(root)
-    stack = [(root, 0)]
-    manifest = root / "artifact_manifest.json"
-    if manifest.is_file():
-        try:
-            records = json.loads(manifest.read_text(encoding="utf-8")).get("artifacts", [])
-            for record in records:
-                directory = Path(record.get("output_dir") or "").resolve()
-                if directory.is_dir() and directory.is_relative_to(root.resolve()):
-                    stack.append((directory, 0))
-        except (OSError, ValueError, TypeError):
-            pass
-    visited = set()
-    while stack:
-        current, depth = stack.pop()
-        identity = current.resolve()
-        if identity in visited:
-            continue
-        visited.add(identity)
-        try:
-            entries = sorted(current.iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            if entry.is_dir():
-                if depth < _MAX_DEPTH and entry.name not in _SKIP_DIRS and not entry.name.startswith("."):
-                    stack.append((entry, depth + 1))
-            elif entry.is_file() and is_current(entry):
-                yield entry
+    yield from sorted(current_artifact_paths(root))
 
 
 def _rank_path(root: Path, path: Path) -> tuple[int, int, str]:
@@ -135,15 +105,19 @@ def _artifact_details(root: Path, path: Path) -> dict[str, str]:
         return {}
     resolved = path.resolve()
     for record in manifest.get("artifacts", []):
-        output_dir = record.get("output_dir")
-        if not output_dir:
-            continue
-        directory = Path(output_dir).resolve()
-        if directory == resolved.parent or directory in resolved.parents:
-            return {
+        if any((root / value).resolve() == resolved for value in record.get("files", [])):
+            details = {
                 key: str(record[key]) for key in ("contrast_id", "attempt_id")
                 if record.get(key)
             }
+            namespaces = {
+                str(view.get("feature_namespace"))
+                for view in record.get("feature_views", [])
+                if view.get("feature_namespace")
+            }
+            if len(namespaces) == 1:
+                details["feature_namespace"] = next(iter(namespaces))
+            return details
     return {}
 
 
@@ -169,6 +143,11 @@ def _pathway_outcome(path: Path, dataframe) -> dict[str, Any]:
     if dataframe is not None and not dataframe.empty:
         status = "present"
         reason = ""
+    elif (re.search(r"\bstatus:\s*no_hit\b", normalized)
+          and re.search(r"(?m)^result_rows:\s*0\s*$", normalized)
+          and re.search(r"(?m)^implementation:\s*(?:R fgsea |Python algorithm-equivalent GSEA )", text)):
+        status = "no_hits"
+        reason = "排序与通路检验已完成，没有可报告的通路结果"
     elif any(token in normalized for token in ("未找到", "不可用", "not found", "missing resource")):
         status = "blocked"
         reason = next((line.split(":", 1)[-1].strip(" #") for line in text.splitlines()
@@ -233,22 +212,6 @@ def _load_tsv_map(name: str) -> dict[str, str]:
 _TABLE_CACHE: dict[str, Any] = {}
 
 
-def kegg_pathway_names() -> dict[str, str]:
-    if "pathway" not in _TABLE_CACHE:
-        raw = _load_tsv_map("kegg_pathway_names.tsv")
-        _TABLE_CACHE["pathway"] = {k.replace("path:", ""): v for k, v in raw.items()}
-    return _TABLE_CACHE["pathway"]
-
-
-def kegg_compound_names() -> dict[str, list[str]]:
-    if "compound" not in _TABLE_CACHE:
-        raw = _load_tsv_map("kegg_compound_names.tsv")
-        _TABLE_CACHE["compound"] = {
-            k.replace("cpd:", ""): [n.strip() for n in v.split(";") if n.strip()] for k, v in raw.items()
-        }
-    return _TABLE_CACHE["compound"]
-
-
 def kegg_compound_pathways() -> dict[str, list[str]]:
     if "cpd_path" not in _TABLE_CACHE:
         out: dict[str, list[str]] = {}
@@ -276,7 +239,7 @@ def kegg_pathway_classes() -> dict[str, str]:
 
 
 def _pathway_category_by_number(pathway_id: str) -> str:
-    """Number-range fallback used until ``kegg_pathway_class.tsv`` is installed."""
+    """Unverified number-range fallback used when the official class table is absent."""
     m = re.match(r"^map(\d{5})$", pathway_id or "")
     if not m:
         return "unknown"
@@ -295,7 +258,7 @@ def _pathway_category_by_number(pathway_id: str) -> str:
 
 
 def pathway_category(pathway_id: str) -> str:
-    """Prefer the official BRITE class; otherwise fall back to the map-number range."""
+    """Use official BRITE data when available, otherwise return an explicitly unverified fallback."""
     pid = normalize_pathway_id(pathway_id)
     official = kegg_pathway_classes().get(pid)
     if official:
@@ -317,41 +280,6 @@ _CATEGORY_LABEL = {
 
 
 # ---------------------------------------------------------------- statistics
-def _parse_summary(root: Path) -> dict[str, Any]:
-    info: dict[str, Any] = {}
-    paths = [path for path in _iter_files(root)
-             if path.name.endswith(".txt")
-             and ("summary" in path.name or path.name == "experimental_design_note.txt")]
-    statistical = [path for path in paths if (
-        path.name.startswith("statistical_analysis_") and path.name.endswith("_summary.txt")
-        or path.name == "differential_summary.txt"
-    )]
-    if len(statistical) > 1:
-        return {"summary_status": "ambiguous", "summary_sources": [_rel(root, path) for path in statistical]}
-    relevant = statistical + [path for path in paths if path.name == "experimental_design_note.txt"]
-    for path in relevant:
-        try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        m = re.search(r"^\s*Contrast:\s*(.+?)\s+vs\.?\s+(.+?)(?:\s*\(|$)", text, re.M | re.I)
-        if m and "contrast" not in info:
-            info["contrast"] = [m.group(1).strip(), m.group(2).strip()]
-            info["contrast_source"] = _rel(root, path)
-        m = re.search(r"^\s*groups:\s*(.+)$", text, re.M)
-        if m and "groups" not in info:
-            info["groups"] = [g.strip() for g in m.group(1).split("|") if g.strip()]
-            info["groups_source"] = _rel(root, path)
-        for key in ("significant features", "selected features", "n_features", "n_samples"):
-            m = re.search(rf"^\s*{key}:\s*(\d+)", text, re.M)
-            if m and key not in info:
-                info[key] = int(m.group(1))
-        m = re.search(r"^\s*Differential metabolites:\s*(\d+)", text, re.M)
-        if m and "selected features" not in info:
-            info["selected features"] = int(m.group(1))
-    return info
-
-
 def _sample_groups(metadata_csv: str | Path | None) -> dict[str, str]:
     df = _read_csv(Path(metadata_csv)) if metadata_csv else None
     if df is None or df.empty:
@@ -367,7 +295,9 @@ def _sample_groups(metadata_csv: str | Path | None) -> dict[str, str]:
 def _group_of(sample: str, groups: dict[str, str]) -> str:
     if sample in groups:
         return groups[sample]
-    return re.sub(r"[-_]\d+$", "", sample)
+    # Sample-name suffixes are not a grouping contract. Keep the direction
+    # unknown until an explicit metadata mapping is available.
+    return ""
 
 
 def _group_means(root: Path, metadata_csv) -> tuple[dict[str, dict[str, float]], str]:
@@ -377,6 +307,8 @@ def _group_means(root: Path, metadata_csv) -> tuple[dict[str, dict[str, float]],
         return {}, ""
     df = df.set_index(df.columns[0])
     groups = _sample_groups(metadata_csv)
+    if not groups:
+        return {}, ""
     by_group: dict[str, list[str]] = {}
     for col in df.columns:
         g = _group_of(str(col), groups)
@@ -408,13 +340,12 @@ def _load_stats(root: Path) -> tuple[dict[str, dict[str, Any]], list[str], dict[
         except (OSError, ValueError):
             continue
         candidates.append(path)
-    if len(candidates) > 1:
-        return {}, [], {
-            "status": "ambiguous",
-            "reason": "当前结果中有多份全量统计表；请按工具或比较分别查看，不能任取一份",
-        }
     full_path = candidates[0] if candidates else None
-    for path in (full_path, find_result_file(root, ("vip_scores.csv",))):
+    paths = candidates if len(candidates) > 1 else ([full_path] if full_path else [])
+    vip_path = find_result_file(root, ("vip_scores.csv",))
+    if vip_path and vip_path not in paths:
+        paths.append(vip_path)
+    for path in paths:
         if path is None:
             continue
         df = _read_csv(path)
@@ -429,14 +360,27 @@ def _load_stats(root: Path) -> tuple[dict[str, dict[str, Any]], list[str], dict[
         padj = _pick(cols, ("padj", "p.adjust", "fdr", "qvalue"))
         mz = _pick(cols, ("mz", "m/z", "mzmed", "precursor_mz"))
         rt = _pick(cols, ("rt_med", "rt", "rtmed", "retention_time"))
+        details = _artifact_details(root, path)
+        contrast_id = details.get("contrast_id", "")
+        attempt_id = details.get("attempt_id", "")
+        feature_namespace = details.get("feature_namespace", "")
         for _, row in df.iterrows():
             fid = _text(row[fcol])
             if not fid:
                 continue
-            rec = stats.setdefault(fid, {"feature_id": fid})
+            key = "::".join(part for part in (contrast_id, attempt_id, fid) if part) or fid
+            rec = stats.setdefault(key, {"feature_id": fid, "contrast_id": contrast_id,
+                                         "attempt_id": attempt_id, "feature_namespace": feature_namespace,
+                                         "source": _rel(root, path)})
             for key, col in (("vip", vip), ("log2fc", fc), ("pvalue", pv), ("padj", padj), ("mz", mz), ("rt", rt)):
                 if col and rec.get(key) is None:
                     rec[key] = _num(row[col])
+    if len(candidates) > 1:
+        return stats, sources, {
+            "status": "present_multiple",
+            "source": ", ".join(sources),
+            "reason": "多份全量统计表已按比较和尝试分别保留，未任取一份覆盖其他结果",
+        }
     return stats, sources, {
         "status": "present" if full_path is not None else "absent",
         "source": _rel(root, full_path) if full_path is not None else "",
@@ -522,6 +466,9 @@ def load_annotations(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
         sc = _pick(cols, _SCORE_COLS)
         fm = _pick(cols, _FORMULA_COLS)
         ref = _pick(cols, _REF_ID_COLS)
+        details = _artifact_details(root, path)
+        context = (details.get("contrast_id", ""), details.get("attempt_id", ""),
+                   details.get("feature_namespace", ""))
         used = False
         for _, row in df.iterrows():
             fid = _text(row[fcol])
@@ -541,12 +488,26 @@ def load_annotations(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
                 "score": score,
                 "source": _rel(root, path),
                 "status": audit.get(fid, "unverified_library_match"),
+                "contrast_id": context[0], "attempt_id": context[1],
+                "feature_namespace": context[2],
+                "annotation_context": context,
             }
             old = annotations.get(fid)
-            if old is None or (score or 0) > (old.get("score") or 0):
+            old_context = (old or {}).get("annotation_context")
+            if old is not None and old_context is not None and old_context != context:
+                contexts = list(old.get("contexts") or [dict(old)])
+                contexts.append(rec)
+                old["contexts"] = contexts
+                old["status"] = "multiple_contexts"
+                old["searchable"] = False
+                old["name"] = ""
+                old["kegg_id"] = ""
+                old["annotation_context"] = "multiple"
+            elif old is None or (score or 0) > (old.get("score") or 0):
                 if old:
                     for k in ("kegg_id", "inchikey", "formula"):
                         rec[k] = rec[k] or old.get(k, "")
+                rec["annotation_context"] = context
                 annotations[fid] = rec
             else:
                 for k in ("kegg_id", "inchikey", "formula"):
@@ -597,6 +558,7 @@ def load_annotations(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
             "score": None, "source": candidates[0]["source"],
             "status": "conflicting_candidates" if conflicts.get(fid) else "multiple_candidates" if ambiguous else "unverified_consensus_candidate",
             "candidates": candidates, "conflicts": conflicts.get(fid, []),
+            "annotation_context": ("", "", "consensus"),
         }
     kegg_names = kegg_compound_names()
     for rec in annotations.values():
@@ -627,10 +589,21 @@ def load_enrichment(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
         desc = _pick(cols, ("Description", "pathway_name", "name"))
         pv = _pick(cols, ("pvalue", "p_value", "pval", "p-value", "Raw p", "raw_p"))
         padj = _pick(cols, ("p.adjust", "padj", "fdr", "qvalue", "adjusted_pvalue", "holm_p"))
-        hits = _pick(cols, ("geneID", "compounds", "hits", "overlap_empirical_compounds"))
+        hits = _pick(cols, ("geneID", "compounds", "overlap_empirical_compounds", "overlap_features (id)"))
+        count = _pick(cols, ("Count", "hits", "overlap_size"))
         ratio = _pick(cols, ("GeneRatio", "overlap_ratio"))
+        # The official mummichog table exports its empirical adjusted P as p-value.
+        if result_path.name == "enrichment_analysis_mummichog_result.csv" and "p-value" in cols:
+            pv = None
+            padj = "p-value"
         feature_hits = _pick(cols, ("overlap_features", "features"))
         outcome = _pathway_outcome(result_path, df)
+        summary_path = result_path.with_name(result_path.name.replace("_result.csv", "_summary.txt"))
+        try:
+            summary_text = summary_path.read_text(encoding="utf-8") if summary_path.is_file() else ""
+        except OSError:
+            summary_text = ""
+        degenerate_run = bool(re.search(r"\bdegenerate[=:]\s*(?:true|yes|1)\b", summary_text, re.I))
         details = _artifact_details(root, result_path)
         for _, record in df.iterrows():
             pid = normalize_pathway_id(_text(record[idc]) if idc else "")
@@ -652,6 +625,10 @@ def load_enrichment(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
                 "pvalue": _num(record[pv]) if pv else None,
                 "padj": _num(record[padj]) if padj else None,
                 "ratio": ratio_value,
+                "hit_count": _num(record[count]) if count else None,
+                "degenerate": degenerate_run or (
+                    "degenerate" in cols and _text(record["degenerate"]).casefold() in {"true", "yes", "1"}),
+                "degeneracy_reason": _text(record["degeneracy_reason"]) if "degeneracy_reason" in cols else "",
                 "compounds": compounds,
                 "features": [value for value in re.split(r"[/;,\s]+", _text(record[feature_hits])) if value]
                 if feature_hits else [],
@@ -774,30 +751,65 @@ def _fmt(value: float | None, digits: int = 3) -> str:
     return f"{value:.{digits}f}"
 
 
-def _direction(rec: dict[str, Any], contrast: list[str] | None, means: dict[str, float] | None) -> str:
-    if means and len(means) >= 2:
+def _direction(rec: dict[str, Any], means: dict[str, float] | None) -> str:
+    if means and len(means) == 2:
         ordered = sorted(means.items(), key=lambda kv: kv[1], reverse=True)
-        if len(ordered) == 2:
-            return f"{ordered[0][0]} 组均值高于 {ordered[1][0]} 组"
-        return f"{ordered[0][0]} 组均值最高，{ordered[-1][0]} 组最低"
+        return f"{ordered[0][0]} 组均值高于 {ordered[1][0]} 组"
     fc = rec.get("log2fc")
     if fc is None:
         return ""
-    if contrast:
-        a, b = contrast
-        return f"log2FC={_fmt(fc, 2)}（{a} vs {b}，{a if fc > 0 else b} 较高）"
+    # Group order alone does not establish the numerator of this feature's ratio.
     return f"log2FC={_fmt(fc, 2)}（对比方向未声明）"
+
+
+def _record_context(record: dict[str, Any]) -> tuple[str, str, str]:
+    return tuple(str(record.get(key) or "") for key in ("contrast_id", "attempt_id", "feature_namespace"))
+
+
+def _annotation_context(record: dict[str, Any]) -> tuple[str, str, str]:
+    context = record.get("annotation_context")
+    if isinstance(context, (tuple, list)) and len(context) == 3:
+        return tuple(str(value or "") for value in context)
+    return tuple(str(record.get(key) or "") for key in ("contrast_id", "attempt_id", "feature_namespace"))
+
+
+def _annotation_for_record(annotations: dict[str, dict[str, Any]], record: dict[str, Any]) -> dict[str, Any] | None:
+    """Select an annotation only when its producer context matches the statistic."""
+    annotation = annotations.get(record.get("feature_id"))
+    if annotation is None:
+        return None
+    target = _record_context(record)
+    contexts = annotation.get("contexts") or [annotation]
+    matches = [item for item in contexts if _annotation_context(item) == target]
+    if matches:
+        return matches[0]
+    generic = [item for item in contexts if _annotation_context(item) == ("", "", "")]
+    if generic:
+        return generic[0]
+    if _annotation_context(annotation) == ("", "", "consensus"):
+        return annotation
+    if not any(target) and len(contexts) == 1:
+        return contexts[0]
+    return None
 
 
 def build_bio_targets(
     results_dir: str | Path,
     *,
     metadata_csv: str | Path | None = None,
+    snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Collect deterministic, citable result facts (R*) for biological interpretation."""
     root = Path(results_dir)
-    summary = _parse_summary(root)
-    contrast = summary.get("contrast")
+    if snapshot is None:
+        try:
+            snapshot = load_report_facts(root)
+        except (FileNotFoundError, ValueError):
+            # Standalone evidence assembly may run before a C delivery exists.
+            # The formal runner passes its bound snapshot explicitly. Keeping an
+            # empty snapshot here preserves B-derived facts without inventing a
+            # report or reading an unrelated historical directory.
+            snapshot = {}
     stats, stat_sources, statistics_status = _load_stats(root)
     means, means_source = _group_means(root, metadata_csv)
     annotations, ann_sources = load_annotations(root)
@@ -814,61 +826,66 @@ def build_bio_targets(
         facts.append({"id": rid, "kind": kind, "text": text, "source": source, **extra})
         return rid
 
-    from web_frontend.backend.agent_c.report_audit import design_audit, design_fact_text
+    design = list(design_records(snapshot))
+    for record in design:
+        add("design", **record)
 
-    audit = design_audit(results_dir=root, metadata_csv=metadata_csv)
-    audited = design_fact_text(audit)
-    if audited:
-        add("design", audited, audit.get("summary_path") or "")
-    else:
-        design_bits = []
-        if summary.get("groups"):
-            design_bits.append("监督分析组 " + " / ".join(summary["groups"]))
-        if contrast:
-            design_bits.append(f"对比 {contrast[0]} vs {contrast[1]}")
-        for key, label in (("n_samples", "样本数"), ("n_features", "特征数"),
-                           ("significant features", "显著特征"), ("selected features", "入选差异特征")):
-            if summary.get(key) is not None:
-                design_bits.append(f"{label} {summary[key]}")
-        if design_bits:
-            add("design", "；".join(design_bits), summary.get("groups_source") or summary.get("contrast_source") or "")
-
-    ranked = sorted(
-        stats.values(),
-        key=lambda r: (-(r.get("vip") or 0), -(abs(r.get("log2fc") or 0))),
-    )
-    top = [r for r in ranked if r.get("vip") is not None][:TOP_PATTERN_N]
-    if top and means:
-        tally: dict[str, int] = {}
-        for rec in top:
-            m = means.get(rec["feature_id"])
-            if m:
-                g = max(m.items(), key=lambda kv: kv[1])[0]
-                tally[g] = tally.get(g, 0) + 1
-        if tally:
-            parts = "，".join(f"{g} {n} 个" for g, n in sorted(tally.items(), key=lambda kv: -kv[1]))
-            add(
-                "pattern",
-                f"VIP 前 {len(top)} 个特征里，组均值最高落在：{parts}。"
-                "这只说明这些特征的最高组均值所在组，不表示该组整体丰度更高，也不表示加工阶段或环境条件不同。",
-                means_source,
-                n=len(top),
-                tally=tally,
-            )
+    records_by_context: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for record in stats.values():
+        records_by_context.setdefault(_record_context(record), []).append(record)
+    for context, context_records in records_by_context.items():
+        ranked_context = sorted(
+            context_records,
+            key=lambda r: (-(r.get("vip") or 0), -(abs(r.get("log2fc") or 0))),
+        )
+        top = [r for r in ranked_context if r.get("vip") is not None][:TOP_PATTERN_N]
+        if top and means:
+            tally: dict[str, int] = {}
+            for rec in top:
+                m = means.get(rec["feature_id"])
+                if m and len(m) == 2:
+                    g = max(m.items(), key=lambda kv: kv[1])[0]
+                    tally[g] = tally.get(g, 0) + 1
+            if tally:
+                parts = "，".join(f"{g} {n} 个" for g, n in sorted(tally.items(), key=lambda kv: -kv[1]))
+                label = f"比较 {context[0]}；" if context[0] else ""
+                add(
+                    "pattern",
+                    f"{label}VIP 前 {len(top)} 个特征里，组均值最高落在：{parts}。"
+                    "这只说明这些特征的最高组均值所在组，不表示该组整体丰度更高，也不表示加工阶段或环境条件不同。",
+                    means_source,
+                    n=len(top),
+                    tally=tally,
+                    contrast_id=context[0],
+                    attempt_id=context[1],
+                    feature_namespace=context[2],
+                )
 
     features: list[dict[str, Any]] = []
-    annotated_ranked = [r for r in ranked if r["feature_id"] in annotations]
+    annotated_ranked: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for context in sorted(records_by_context):
+        ranked_context = sorted(
+            records_by_context[context],
+            key=lambda r: (-(r.get("vip") or 0), -(abs(r.get("log2fc") or 0))),
+        )
+        for record in ranked_context:
+            annotation = _annotation_for_record(annotations, record)
+            if annotation is not None:
+                annotated_ranked.append((record, annotation))
     for fid, ann in annotations.items():
-        if fid not in stats:
-            annotated_ranked.append({"feature_id": fid})
-    seen: set[str] = set()
-    for rec in annotated_ranked:
+        if not any(record.get("feature_id") == fid for record, _ in annotated_ranked):
+            annotated_ranked.append(({"feature_id": fid}, ann))
+    seen: set[tuple[tuple[str, str, str], str]] = set()
+    counts: dict[tuple[str, str, str], int] = {}
+    for rec, ann in annotated_ranked:
         fid = rec["feature_id"]
-        if fid in seen or len(seen) >= MAX_FEATURE_FACTS:
+        context = _record_context(rec)
+        identity = (context, fid)
+        if identity in seen or counts.get(context, 0) >= MAX_FEATURE_FACTS:
             continue
-        seen.add(fid)
-        ann = annotations[fid]
-        direction = _direction(rec, contrast, means.get(fid))
+        seen.add(identity)
+        counts[context] = counts.get(context, 0) + 1
+        direction = _direction(rec, means.get(fid))
         status_label = {
             "verified": "审计已核验",
             "rejected": "审计已拒绝",
@@ -889,9 +906,18 @@ def build_bio_targets(
         if rec.get("padj") is not None:
             bits.append(f"padj {_fmt(rec['padj'])}")
         kegg_paths = [p for p in cpd_paths.get(ann["kegg_id"], []) if p.startswith("map")] if ann["kegg_id"] else []
-        rid = add("feature", " ".join(parts) + "：" + "；".join(bits), ann["source"], feature_id=fid)
+        contrast_id, attempt_id, feature_namespace = context
+        prefix = f"比较 {contrast_id}；" if contrast_id else ""
+        rid = add(
+            "feature", prefix + " ".join(parts) + "：" + "；".join(bits),
+            rec.get("source") or ann["source"], feature_id=fid,
+            contrast_id=contrast_id, attempt_id=attempt_id,
+            feature_namespace=feature_namespace,
+            annotation_source=ann.get("source", ""),
+        )
         features.append({
-            **{k: rec.get(k) for k in ("feature_id", "mz", "rt", "vip", "log2fc", "pvalue", "padj")},
+            **{k: rec.get(k) for k in ("feature_id", "mz", "rt", "vip", "log2fc", "pvalue", "padj",
+                                      "contrast_id", "attempt_id", "feature_namespace", "source")},
             "direction": direction,
             "annotation": ann,
             "kegg_pathways": kegg_paths[:15],
@@ -962,13 +988,17 @@ def build_bio_targets(
     picked = []
     pathway_comparisons = []
     for group, records in grouped_pathways.items():
-        selected = [p for p in sorted(records, key=_sig) if _sig(p) < 0.05][:MAX_PATHWAYS * 2]
+        ordered = sorted(records, key=_sig)
+        selected = ordered[:MAX_PATHWAYS * 2]
+        for item in selected:
+            item["program_significant"] = not item.get("degenerate", False) and _sig(item) < 0.05
         picked.extend(selected)
         pathway_comparisons.append({
             "contrast_id": records[0].get("contrast_id", ""),
             "result_group": group,
             "pathways_total": len(records),
             "selected_pathways": len(selected),
+            "program_significant_pathways": sum(bool(item.get("program_significant")) for item in selected),
             "methods": sorted({p["method"] for p in records}),
         })
     for p in picked:
@@ -981,8 +1011,9 @@ def build_bio_targets(
         p["result_ref"] = add(
             "pathway",
             (f"比较 {p['contrast_id']}；" if p.get("contrast_id") else "")
-            + f"{p['pathway_id']} {label}［{_CATEGORY_LABEL.get(p['category'], p['category'])}］：命中 {p['ratio'] or len(p['compounds'])}，"
+            + f"{p['pathway_id']} {label}［{_CATEGORY_LABEL.get(p['category'], p['category'])}］：命中 {p['ratio'] or p.get('hit_count') or len(p['compounds'])}，"
             f"p {_fmt(p.get('pvalue'))}，校正 p {_fmt(p.get('padj'))}（{p['method']}）"
+            + ("；置换分布退化，不能判为显著" if p.get("degenerate") else "")
             + (f"；命中化合物 {', '.join(cpd_label)}" if cpd_label else ""),
             p["source"],
             pathway_id=p["pathway_id"],
@@ -1035,13 +1066,19 @@ def build_bio_targets(
     return {
         "results_dir": str(root),
         "identity_status": identity_status,
-        "design": summary,
+        "objective": snapshot.get("objective") or snapshot.get("plan_goal") or "",
+        "design": design,
         "features": features,
         "entities": entities,
         "pathways": picked,
         "pathways_total": len(pathways),
         "pathway_comparisons": pathway_comparisons,
         "statistics_status": statistics_status,
+        "grouping_status": {
+            "status": "present" if means else "unknown",
+            "source": means_source,
+            "reason": "" if means else "没有明确 metadata 映射，未根据样本名猜测分组方向",
+        },
         "enrichment_outcomes": enrichment_outcomes,
         "pathway_graphs": pathway_graphs,
         "result_facts": facts,
@@ -1049,7 +1086,12 @@ def build_bio_targets(
         "stats_sources": stat_sources,
         "annotation_sources": ann_sources,
         "annotation_candidates": [candidate for ann in annotations.values() for candidate in ann.get("candidates", [])],
-        "annotation_conflicts": [conflict for ann in annotations.values() for conflict in ann.get("conflicts", [])],
+        "annotation_conflicts": (
+            [conflict for ann in annotations.values() for conflict in ann.get("conflicts", [])]
+            + [{"feature_id": ann["feature_id"], "reason": "same feature ID appears in multiple comparisons",
+                "contexts": ann.get("contexts", [])}
+               for ann in annotations.values() if ann.get("status") == "multiple_contexts"]
+        ),
         "enrichment_sources": enr_sources,
         "kegg_tables": {
             "pathway_names": len(path_names),

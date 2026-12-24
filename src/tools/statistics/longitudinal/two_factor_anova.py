@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import numpy as np
 import pandas as pd
 
-from ._design import fixed_formula, prepare_design, quoted
+from ._design import fixed_formula, prepare_design
 
 
 def run_two_factor_anova(
@@ -47,6 +48,12 @@ def run_two_factor_anova(
             raise ValueError("AnovaRM 不支持 covariates；有协变量时请使用 run_mixed_effects")
         if info["n_subjects"] < 2:
             raise ValueError("重复测量 ANOVA 至少需要两个 subject")
+        by_subject = frame.groupby(subject, observed=True)
+        for factor in (factor_a, factor_b):
+            if by_subject[factor].nunique().eq(1).all():
+                raise ValueError(
+                    f"因素 {factor!r} 在每位受试者内均不变化，AnovaRM 仅支持两个组内因素"
+                )
         cell_keys = [subject, factor_a, factor_b]
         if frame.duplicated(cell_keys).any():
             raise ValueError("重复测量 ANOVA 每个 subject×factor_a×factor_b 组合必须恰有一条记录")
@@ -54,7 +61,7 @@ def run_two_factor_anova(
         expected_cells = len(info["factor_levels"][factor_a]) * len(info["factor_levels"][factor_b])
         if len(observed_cells) != expected_cells:
             raise ValueError("重复测量 ANOVA 必须包含所有 factor_a×factor_b 组合")
-        subject_cells = frame.groupby(subject, observed=True).size()
+        subject_cells = by_subject.size()
         if not subject_cells.eq(expected_cells).all():
             raise ValueError("重复测量 ANOVA 要求每个 subject 都有完整且相同的因素组合")
         from statsmodels.stats.anova import AnovaRM
@@ -70,7 +77,7 @@ def run_two_factor_anova(
                      "Den DF": "df_den", "Pr > F": "pvalue"}
         )
         method = "statsmodels.AnovaRM"
-        formula = f"{quoted(outcome)} ~ C({quoted(factor_a)}) * C({quoted(factor_b)}); subject={quoted(subject)}"
+        formula = None  # AnovaRM receives the outcome, subject and within factors directly.
         design = "balanced_two_within_subject_factors"
     else:
         import statsmodels.api as sm
@@ -80,6 +87,10 @@ def run_two_factor_anova(
         model = smf.ols(formula, data=frame).fit()
         if int(model.model.exog.shape[1]) != int(model.model.rank):
             raise ValueError("两因素 ANOVA 设计矩阵秩不足；因素或协变量存在完全共线")
+        if model.df_resid <= 0:
+            raise ValueError("两因素 ANOVA 残差自由度不足，无法估计误差方差")
+        if np.linalg.norm(model.resid) <= np.finfo(float).eps * len(frame) * np.linalg.norm(model.model.endog):
+            raise ValueError("两因素 ANOVA 残差为零或处于数值精度以内，无法估计误差方差")
         raw = sm.stats.anova_lm(model, typ=2)
         table = raw.rename(columns={"sum_sq": "sum_sq", "df": "df_num", "F": "statistic", "PR(>F)": "pvalue"})
         table.insert(0, "effect", table.index.astype(str))
@@ -87,6 +98,14 @@ def run_two_factor_anova(
         table = table.reset_index(drop=True)
         method = "statsmodels.OLS + type-II ANOVA"
         design = "independent_observations"
+
+    # The OLS residual row reports variance and degrees of freedom only.
+    effects = table if subject is not None else table.loc[table["effect"] != "Residual"]
+    valid = (np.isfinite(effects[["statistic", "df_num", "df_den", "pvalue"]]).all(axis=1)
+             & effects["statistic"].ge(0) & effects["df_num"].gt(0) & effects["df_den"].gt(0)
+             & effects["pvalue"].between(0, 1))
+    if not valid.all():
+        raise ValueError(f"两因素 ANOVA 未得到有效检验结果，涉及效应 {effects.loc[~valid, 'effect'].tolist()}")
 
     info.update({
         "method": "two_factor_anova",

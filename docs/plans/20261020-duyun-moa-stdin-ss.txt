@@ -1,5 +1,0 @@
-/data3/luxiang/MOA_complete/inputspace/raw
-/data3/luxiang/MOA_complete/inputspace/metadata/DY_project_metadata.csv
-都匀毛尖五个等级茶样的非靶向LC-MS/MS数据，输入为Thermo原始文件，包含实验样品、QC和空白；样本对应关系、分组和角色以metadata为准，采集信息以实际文件诊断为准。未提供独立活性、感官或总量实测数据。
-分析不同等级都匀毛尖的非挥发性代谢组成、等级间相似性及候选差异成分，结合MS²注释和分子网络讨论成分及结构联系。参考所附正文和补充材料选择适用的方法，说明必要替代及限制。监督分析仅做PLS-DA，不做OPLS-DA；谱库使用本地适配资源。
-/data3/luxiang/MOA_complete/docs/references/main.md; /data3/luxiang/MOA_complete/docs/references/main_supplement_methods_extracted.txt

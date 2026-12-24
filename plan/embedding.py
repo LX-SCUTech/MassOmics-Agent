@@ -7,9 +7,7 @@
 import hashlib
 import re
 
-SEED = 20260807
 DIM = 512
-_DIM = DIM
 
 STOP = {"the", "and", "for", "with", "this", "that", "from", "are", "was", "were",
         "using", "use", "used", "data", "analysis", "is", "in", "of", "a", "an",
@@ -50,16 +48,29 @@ class NGramEmbedding:
     def name() -> str:
         return "ngram-hash-embedding"
 
-    def embed_query(self, input):
-        t = input[0] if isinstance(input, list) else input
-        return [embed(t)]
+    @staticmethod
+    def is_legacy():
+        return False
 
-    def embed_documents(self, input):
-        if isinstance(input, str):
-            return [embed(input)]
-        return [embed(doc) for doc in input]
+    @staticmethod
+    def default_space():
+        return "l2"
+
+    @staticmethod
+    def supported_spaces():
+        return ["l2"]
+
+    @staticmethod
+    def get_config():
+        return {"dimension": DIM}
+
+    @classmethod
+    def build_from_config(cls, config):
+        if config != cls.get_config():
+            raise ValueError("Incompatible n-gram embedding configuration")
+        return cls()
 
     def __call__(self, input):
-        if isinstance(input, str):
-            return [embed(input)]
-        return [embed(doc) for doc in input]
+        return [embed(input)] if isinstance(input, str) else [embed(doc) for doc in input]
+
+    embed_query = embed_documents = __call__

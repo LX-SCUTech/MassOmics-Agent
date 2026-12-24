@@ -2,16 +2,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any, Iterator
 
 from web_frontend.backend.image_merge_registry import (
-    list_mergeable_images,
-    is_paper_request,
-    list_merged_figures,
+    looks_like_image_merge_request,
     looks_like_merged_figure_edit_request,
 )
 from web_frontend.backend.image_merge_service import (
-    ImageMergeError,
+    ImageMergeError, SelectionRequired,
     agent_edit_merged_figure,
     agent_merge_images,
 )
@@ -24,6 +23,10 @@ def stream_chat_image_merge_deltas(
     storage_slug: str,
     message: str,
     model: str | None = None,
+    revisions=None,
+    failures=None,
+    last_grid=None,
+    grid_pending=False,
 ) -> Iterator[dict[str, Any]]:
     from web_frontend.backend.session_storage import session_work_dir
 
@@ -36,77 +39,32 @@ def stream_chat_image_merge_deltas(
         yield {"delta": "**拼图模式**：正在解析要合并的图片…\n\n"}
 
     try:
+        common = dict(project_root=project_root, session_id=session_id, storage_slug=storage_slug, message=message)
         if is_edit:
-            merged_list = list_merged_figures(work_dir)
-            if not merged_list:
-                raise ImageMergeError(
-                    "当前会话没有可编辑的拼图。请先在 merged_figures/ 生成拼图，"
-                    "或说明要编辑的拼图文件名。"
-                )
-            yield {"delta": f"找到 **{len(merged_list)}** 张已保存拼图，正在应用修改…\n\n"}
-            result = agent_edit_merged_figure(
-                project_root=project_root,
-                session_id=session_id,
-                storage_slug=storage_slug,
-                message=message,
-                model=model,
-            )
+            explicit = re.search(r"merged_figures/|merged_[\w-]+|\.(?:png|svg)", message, re.I)
+            if grid_pending and not explicit:
+                raise ImageMergeError("上一项拼图未完成，请先明确要编辑的拼图。")
+            result = agent_edit_merged_figure(**common, model=model, target_rel=None if explicit else last_grid)
         else:
-            available = list_mergeable_images(work_dir, include_svg=is_paper_request(message))
-            if len(available) < 2:
-                raise ImageMergeError(
-                    "当前会话可合并的图片不足 2 张。请先完成分析，或在右侧输出文件区确认已有 PNG 结果图。"
-                )
-            yield {
-                "delta": f"当前会话共有 **{len(available)}** 张可合并图片，正在自动选择并排版…\n\n"
-            }
-            result = agent_merge_images(
-                project_root=project_root,
-                session_id=session_id,
-                storage_slug=storage_slug,
-                message=message,
-            )
-
-        sources = result.get("sources") or []
-        opts = result.get("options") or {}
+            result = agent_merge_images(**common, revisions=revisions, failures=failures)
+        warning = " ".join(result.get("visual_warnings") or [])
+        if is_edit and result.get("edited") is False:
+            yield {"delta":"图片未发生变化。"+warning, "finished":True,"image_merge_done":True,"edited":False}
+            return
         rel_png = result["file"]["name"]
-        cols = result.get("cols_used")
-        label_mode = opts.get("label_mode", "upper")
-        patch = result.get("agent_patch") or {}
-
-        source_lines = "\n".join(f"- `{rel}`" for rel in sources)
-        summary_parts = []
-        if patch.get("label_mode"):
-            summary_parts.append(f"标签模式 → {patch['label_mode']}")
-        if patch.get("label_font_size"):
-            summary_parts.append(f"标签字号 → {patch['label_font_size']}")
-        if patch.get("cols"):
-            summary_parts.append(f"列数 → {patch['cols']}")
-        if patch.get("gap"):
-            summary_parts.append(f"间距 → {patch['gap']}")
-        if patch.get("custom_labels"):
-            summary_parts.append(f"自定义标签 {len(patch['custom_labels'])} 项")
-        summary = "；".join(summary_parts) if summary_parts else ("已重排" if is_edit else "已合并")
-
-        if opts.get("layout") == "paper":
-            summary = "印刷宽度 180 mm，保留子图原有文字样式"
-        action = "更新" if is_edit and opts.get("layout") != "paper" else "写入"
-        yield {
-            "delta": (
-                f"✅ 拼图已{action}（从原图真实重绘，非 LLM 模拟）\n"
-                f"- 文件夹：`merged_figures/`\n"
-                f"- 文件：`{rel_png}`\n"
-                f"- {summary}\n"
-                f"- 子图 **{len(sources)}** 张"
-                f"{f'，{cols} 列排版' if cols else ''}"
-                f"{'' if label_mode == 'none' else ''}\n"
-                f"{source_lines}\n"
-                f"- 可在图库点击 **AI 改拼图** 继续调整标签/字号\n\n"
-            )
-        }
+        labels = {"gap":"间距","cols":"列数","label_font_size":"标签字号","label_mode":"标签模式"}
+        changes = "、".join(f"{labels[k]} {v}" for k,v in result.get("agent_patch",{}).items() if k in labels)
+        summary = f"已合并 {len(result['sources'])} 张子图。" if not is_edit else "已另存拼图。" + changes
+        if (result.get("options") or {}).get("layout")=="paper":
+            summary += "子图内原有文字保持不变。"
+        yield {"delta":summary + warning + "\n"}
         version = str((work_dir / rel_png).stat().st_mtime_ns)
         yield {"chat_image": {"file": rel_png, "version": version}}
         yield {"image_merge_done": True, "result": result, "finished": True, "edited": is_edit}
+    except SelectionRequired as exc:
+        yield {"delta": str(exc) + "\n"}
+        draft = message if looks_like_image_merge_request(message) else "拼图：" + message
+        yield {"merge_draft": draft, "finished": False}
     except ImageMergeError as exc:
         yield {"delta": f"⚠️ 拼图失败：{exc}\n\n"}
         yield {"error": str(exc), "finished": True}

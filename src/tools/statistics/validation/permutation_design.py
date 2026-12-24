@@ -15,9 +15,11 @@ def assess_subject_permutation_eligibility(
     """Return the producer's subject exchangeability decision.
 
     This function validates the supplied mapping and delegates the statistical
-    decision to ``src.tools.plsda_validation``; it does not define a new
+    decision to ``src.tools.statistics.validation._fold_validation``; it does not define a new
     permutation rule.
     """
+    if not isinstance(declared_exchangeable, bool):
+        raise TypeError("declared_exchangeable must be a bool")
     if len(labels) != len(samples):
         raise ValueError("labels and samples must have the same length")
     normalized_samples = [str(sample) for sample in samples]
@@ -32,13 +34,13 @@ def assess_subject_permutation_eligibility(
     if missing:
         raise ValueError(f"subject mapping is missing sample IDs: {missing[:20]}")
 
-    from src.tools.plsda_validation import _subject_permutation_eligibility
+    from src.tools.statistics.validation._fold_validation import _subject_permutation_eligibility
 
     return _subject_permutation_eligibility(
         labels,
         normalized_samples,
         normalized_subjects,
-        bool(declared_exchangeable),
+        declared_exchangeable,
     )
 
 

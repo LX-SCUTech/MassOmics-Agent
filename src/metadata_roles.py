@@ -2,21 +2,63 @@
 
 from __future__ import annotations
 
+import csv
+
 import pandas as pd
 
-from src.table_contracts import sample_name
+from src.table_contracts import METADATA_SAMPLE_COL_ALIASES, column_key, read_table_header, sample_name
 
-METADATA_SAMPLE_COL_ALIASES = (
-    "Sample", "sample", "SampleName", "sample_name", "sampleID", "SampleID", "sample_id", "样本名", "样本",
-)
 METADATA_ROLE_COL_ALIASES = (
     "SampleType", "sample_type", "Role", "role", "Type", "type", "Class", "class",
 )
 _ROLE_VALUES = {
     **dict.fromkeys(("sample", "biological", "biological sample", "subject", "study sample"), "sample"),
-    **dict.fromkeys(("qc", "quality control", "quality_control", "pool"), "qc"),
-    **dict.fromkeys(("blank", "solvent", "background"), "blank"),
+    **dict.fromkeys(("qc", "quality control", "quality_control", "qualitycontrol", "pool", "qcpool", "pooled qc"), "qc"),
+    **dict.fromkeys(("blank", "solvent", "background", "empty", "blank sample", "method blank", "method_blank"), "blank"),
 }
+
+
+def read_sample_sheet(path):
+    """Read identities as text, including leading zeroes, before selecting any samples."""
+    delimiter, _ = read_table_header(path)
+    with open(path, encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, delimiter=delimiter, strict=True)
+        header = next(reader, [])
+        rows = [row for row in reader if row]
+    columns = [name.strip().casefold() for name in header]
+    if not rows or not columns or len(set(columns)) != len(columns):
+        raise ValueError("metadata 为空或列名重复")
+    if any(len(row) != len(columns) for row in rows):
+        raise ValueError("metadata 行的列数与表头不一致")
+    return pd.DataFrame(rows, columns=[name.strip() for name in header]), header
+
+
+def normalize_role(value):
+    return _ROLE_VALUES.get(str(value).strip().casefold())
+
+
+def sample_name_column(frame):
+    aliases = {column_key(c) for c in METADATA_SAMPLE_COL_ALIASES}
+    columns = [c for c in frame if column_key(c) in aliases]
+    if len(columns) != 1:
+        raise ValueError(f"metadata 必须含唯一的样本名列，实际识别到 {columns}")
+    return columns[0]
+
+
+def matrix_metadata(path, *, role_column=None):
+    """Read all samples independently of comparison and role selection."""
+    frame, _ = read_sample_sheet(path)
+    sample = sample_name_column(frame)
+    roles, _, _ = resolve_metadata_roles(frame, sample_column=sample, role_column=role_column)
+    return frame, frame[sample].map(sample_name).tolist(), roles or {}
+
+
+def read_metadata(path):
+    """Preserve literal IDs and group labels across planning and execution."""
+    frame, header = read_sample_sheet(path)
+    frame.columns = frame.columns.str.casefold()
+    roles, sample_col, _ = resolve_metadata_roles(frame)
+    return frame, roles, sample_col, header
 
 
 def _column(metadata, explicit, aliases, label):
@@ -28,129 +70,81 @@ def _column(metadata, explicit, aliases, label):
     return next((columns[a.casefold()] for a in aliases if a.casefold() in columns), None)
 
 
-def _positive_qc_flags(metadata):
-    column = next((c for c in metadata if str(c).strip().casefold() == "is_qc"), None)
+def _qc_flags(metadata):
+    column = _column(metadata, None, ("is_qc",), "is_qc")
     if column is None:
-        return [False] * len(metadata)
-    return metadata[column].astype(str).str.strip().str.casefold().isin(
-        {"true", "1", "1.0", "yes", "t"}).tolist()
+        return [None] * len(metadata)
+    values = {**dict.fromkeys(("true", "1", "1.0", "yes", "t"), True),
+              **dict.fromkeys(("false", "0", "0.0", "no", "f"), False)}
+    return [values.get(str(v).strip().casefold()) for v in metadata[column]]
 
 
-def resolve_metadata_roles(metadata: pd.DataFrame, sample_cols, *, sample_column=None,
+_RESERVED_GROUPS = {"bk": "blank", "qc": "qc"}
+
+
+def resolve_metadata_roles(metadata: pd.DataFrame, sample_cols=None, *, sample_column=None,
                            role_column=None, sample_aliases=None, role_aliases=None):
-    """Return (normalized sample -> semantic role or None, sample column, role column).
-
-    Explicit column bindings take precedence and never silently fall back.
-    Unknown role values remain unknown. A boolean is_qc flag alone cannot prove
-    biological/blank roles; with semantic roles, its true values mark QC unless
-    the caller explicitly bound a role column.
-    """
-    sample_col = _column(metadata, sample_column,
-                         sample_aliases or METADATA_SAMPLE_COL_ALIASES, "sample_column")
+    """Validate the full sheet before any subset. Only a semantic label proves a role."""
+    sample_col = (sample_name_column(metadata) if sample_column is None and not sample_aliases
+                  else _column(metadata, sample_column, sample_aliases or METADATA_SAMPLE_COL_ALIASES, "sample_column"))
     if sample_col is None:
         raise ValueError(f"metadata 缺少样本名列，实际列: {list(metadata.columns)}")
-    role_col = _column(metadata, role_column,
-                       role_aliases or METADATA_ROLE_COL_ALIASES, "role_column")
-    if role_col is None:
-        return None, sample_col, None
-    names = metadata[sample_col].map(sample_name)
+    names = metadata[sample_col].fillna("").map(sample_name)
+    if not names.all():
+        raise ValueError("metadata 样本名为空")
     if names.duplicated().any():
-        duplicate = sorted({str(v) for v in names[names.duplicated()]})
-        raise ValueError(f"metadata 样本名重复，无法确定角色: {duplicate}")
-    roles = {name: _ROLE_VALUES.get(str(value).strip().casefold())
-             for name, value in zip(names, metadata[role_col])}
-    if role_column is None:
-        for name, flag in zip(names, _positive_qc_flags(metadata)):
-            if flag:
-                roles[name] = "qc"
-    return roles, sample_col, role_col
+        raise ValueError(f"metadata 样本名重复 (duplicate normalized sample identity): {names[names.duplicated()].tolist()}")
+    aliases = role_aliases or METADATA_ROLE_COL_ALIASES
+    role_col = _column(metadata, role_column, aliases, "role_column")
+    keys = {alias.casefold() for alias in aliases}
+    columns = ([role_col] if role_column is not None else
+               [c for c in metadata if str(c).strip().casefold() in keys])
+    group = _column(metadata, None, ("Group", "BiologicalGroup", "biological_group"), "Group")
+    roles = {}
+    for pos, (name, flag) in enumerate(zip(names, _qc_flags(metadata))):
+        row = metadata.iloc[pos]
+        declared = {c: normalize_role(row[c]) for c in columns}
+        known = {r for r in declared.values() if r}
+        if len(known) > 1:
+            raise ValueError(f"样本 {name} 角色列冲突: {declared}")
+        role = next(iter(known), None)
+        reserved = _RESERVED_GROUPS.get(str(row[group]).strip().casefold()) if group else None
+        if reserved and role and reserved != role:
+            raise ValueError(f"样本 {name} 的 {group}={row[group]} 与角色列 {declared} 冲突")
+        if flag is not None and (role or reserved) and flag != ((role or reserved) == "qc"):
+            raise ValueError(f"样本 {name} 的 is_qc={flag} 与分组或角色列 {declared} 冲突")
+        roles[name] = role
+    return roles if role_col is not None else None, sample_col, role_col
 
 
 def statistical_roles(metadata, sample_column, group_column):
-    """Use the legacy biological default only for unmarked statistical samples.
-
-    Positive QC flags override even an explicit sample label.
-    """
-    from src.tool_capabilities import statistical_role
-
-    roles, _, role_column = resolve_metadata_roles(metadata, [], sample_column=sample_column)
-    flags = _positive_qc_flags(metadata)
+    """Unmarked samples can enter ordinary statistics without becoming observed roles."""
+    roles, _, _ = resolve_metadata_roles(metadata, sample_column=sample_column)
     result = []
-    for i, (sample, group) in enumerate(zip(metadata[sample_column], metadata[group_column])):
-        raw = metadata[role_column].iloc[i] if role_column else "sample"
-        role = (roles or {}).get(sample_name(sample)) or raw
-        if flags[i]:
-            role = "qc"
-        result.append(statistical_role(role, group))
+    for sample, group, flag in zip(metadata[sample_column], metadata[group_column], _qc_flags(metadata)):
+        reserved = _RESERVED_GROUPS.get(str(group).strip().casefold())
+        role = roles.get(sample_name(sample)) if roles is not None else "sample"
+        result.append(reserved or ("qc" if flag else role))
     return result
+
+
+def statistical_metadata(path):
+    """One identity-preserving group table for invocation planning and the backends."""
+    frame, _ = read_sample_sheet(path)
+    sample = sample_name_column(frame)
+    group = _column(frame, None, ("Group",), "group")
+    if group is None:
+        raise ValueError("metadata 必须含 Group 列")
+    names = frame[sample].map(sample_name)
+    roles = statistical_roles(frame, sample, group)
+    for name, label, role in zip(names, frame[group], roles):
+        if not role or (role == "sample" and not label.strip()):
+            raise ValueError(f"监督分析无法确定样本 {name} 的角色或分组")
+    marked = _column(frame, None, (*METADATA_ROLE_COL_ALIASES, "is_qc"), "role")
+    return pd.DataFrame({"Sample": names, "Group": frame[group], "Role": roles}), marked is not None
 
 
 def roles_for_columns(sample_cols, roles):
     """Resolve matrix columns without guessing roles from filenames or groups."""
     role_by_col = {c: (roles or {}).get(sample_name(c)) for c in sample_cols}
     return role_by_col, [c for c in sample_cols if role_by_col[c] is None]
-
-
-def validate_preprocessing_roles(metadata, parameters=None):
-    """Validate metadata prerequisites even before the feature matrix exists."""
-    p = parameters or {}
-    required = (p.get("neighbor_scope") == "sample_only" or p.get("presence_scope") == "any_group"
-                or p.get("qc_rsd_max") is not None or p.get("qc_detection_min") is not None
-                or p.get("role_column") is not None or p.get("sample_column") is not None)
-    if metadata is None:
-        if required:
-            raise ValueError("kNN 所选参数需要明确 metadata sample/qc/blank 角色")
-        return
-    roles, sample_col, _ = resolve_metadata_roles(
-        metadata, [], sample_column=p.get("sample_column"), role_column=p.get("role_column"))
-    if roles is None:
-        if required:
-            raise ValueError("kNN 所选参数需要明确 metadata 角色列，例如 SampleType 或 Role")
-        return
-    unresolved = [name for name, role in roles.items() if role is None]
-    if unresolved:
-        raise ValueError(f"metadata 样本缺少明确 sample/qc/blank 角色: {unresolved}")
-    if "sample" not in roles.values():
-        raise ValueError("metadata 角色未标记任何 biological/sample 样本")
-    if ((p.get("qc_rsd_max") is not None or p.get("qc_detection_min") is not None)
-            and sum(role == "qc" for role in roles.values()) < 2):
-        raise ValueError("kNN QC 过滤需要至少 2 个明确 qc 角色样本")
-    if p.get("presence_scope") == "any_group":
-        if "Group" not in metadata.columns:
-            raise ValueError("presence_scope=any_group requires explicit metadata Group")
-        biological = metadata[sample_col].map(sample_name).map(roles).eq("sample")
-        if metadata.loc[biological, "Group"].isna().any():
-            raise ValueError("presence_scope=any_group requires nonmissing biological groups")
-
-
-def validate_batch_preprocessing_metadata(metadata, parameters):
-    """Reuse the batch producer's metadata decisions before a matrix exists."""
-    from copy import deepcopy
-    from src.tools.pre_statistics.batch_pipeline import BATCH_ASSUMPTIONS, prepare_batch_recipe
-    from src.tools.pre_statistics._pipeline import _batch_design_precondition
-
-    validate_preprocessing_roles(metadata, {**parameters, "neighbor_scope": "sample_only"})
-    for name in ("batch_column", "batch_effect_evidence"):
-        if not isinstance(parameters.get(name), str) or not parameters[name].strip():
-            raise ValueError(f"{name} is required and must be a non-empty string")
-    if parameters.get("batch_effect_assumption") not in BATCH_ASSUMPTIONS:
-        raise ValueError(f"batch_effect_assumption must be one of {BATCH_ASSUMPTIONS}")
-    if parameters.get("batch_effect_assumption") == "multiplicative" and not (
-        isinstance(parameters.get("group_column"), str) and parameters["group_column"].strip()
-    ):
-        raise ValueError("batch_effect_assumption='multiplicative' requires group_column")
-    roles, sample_column, _ = resolve_metadata_roles(
-        metadata, [], role_column=parameters.get("role_column"))
-    indexed = metadata.copy()
-    indexed[sample_column] = indexed[sample_column].map(sample_name)
-    indexed = indexed.set_index(sample_column)
-    samples = [sample for sample in indexed.index if roles.get(sample) != "blank"]
-    indexed = indexed.loc[samples]
-    context = {"group_column": None, **deepcopy(parameters), "samples": samples,
-               "role_by_col": roles, "effective_parameters": {}}
-    result = prepare_batch_recipe(context, None, samples, indexed, roles)
-    if result.get("blocked"):
-        raise ValueError("batch metadata_precondition: " + result["blocked"]["reason"])
-    design = _batch_design_precondition(context["effective_parameters"]["step2_sample_ids"], context)
-    if design.get("status") == "blocked":
-        raise ValueError("batch metadata_precondition: " + design["reason"])

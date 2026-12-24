@@ -5,58 +5,8 @@ import re
 from typing import Any
 
 
-_STAGES = (
-    "data_conversion", "feature_detection", "redundant_filtering", "isotope_analysis",
-    "peak_alignment", "missing_value_imputation", "batch_correction", "matrix_normalization",
-    "statistical_analysis", "differential_feature_extraction", "library_matching",
-    "unknown_identification", "network_analysis", "enrichment_analysis", "pathway_analysis",
-)
-
-# Display identities use the actual package / method spelling; helper tools use descriptive names.
-# Entries outside the execution catalog remain outside the execution catalog.
-_EXTRA_TOOLS = {
-    "spectral_annotation": ("Spectra_MetaboAnnotation", "library_matching", "多谱库注释", "Multi-library annotation"),
-    "kegg_compound_enrichment": ("KEGG_ORA", "pathway_analysis", "化合物通路富集", "Compound enrichment"),
-    "data_transformation_proteowizard_batch": ("ProteoWizard_batch", "data_conversion", "批量格式转换", "Batch conversion"),
-    "data_preprocessing_openms": ("OpenMS_pipeline", "feature_detection", "完整预处理", "Complete preprocessing"),
-    "redundant_feature_filtering_pipeline": (
-        "CAMERA / mzAnnotation / RAMClust", "redundant_filtering", "联合冗余过滤", "Combined filtering",
-    ),
-    "peak_alignment_xcms_loess_peakgroups": ("XCMS_loess_peakGroups", "peak_alignment", "LOESS 峰组对齐", "LOESS peak-group alignment"),
-    "statistical_analysis_metaboanalyst": ("MetaboAnalyst_statistics", "statistical_analysis", "统计分析", "Statistical analysis"),
-    "metdna_annotation": ("MetDNA", "unknown_identification", "代谢网络注释（受限）", "Metabolic annotation (restricted)"),
-    "e_sgmn_annotation": ("E-SGMN", "unknown_identification", "结构引导网络（受限）", "Structure-guided network (restricted)"),
-    "neims_annotation": ("NEIMS", "unknown_identification", "EI 谱预测（受限）", "EI prediction (restricted)"),
-}
-
-_NAMES = {
-    "XCMS-Centwave": ("XCMS_centWave", "完整预处理", "Complete preprocessing"),
-    "XCMS-Obiwarp": ("XCMS_obiwarp", "Obiwarp 保留时间对齐", "Obiwarp alignment"),
-    "XCMS-LOESS": ("XCMS_loess", "LOESS 特征表对齐", "LOESS feature-table alignment"),
-    "MZMine-GirdMass": ("MZMine_GridMass", "GridMass 峰检测", "GridMass peak detection"),
-    "MZMine-ADAP": ("MZMine_ADAP", "ADAP 峰检测", "ADAP peak detection"),
-    "MZMine-Pipeline": ("MZMine_pipeline", "完整预处理", "Complete preprocessing"),
-    "MZMine-JointAligner": ("MZMine_JoinAligner", "JoinAligner 谱峰对齐", "JoinAligner alignment"),
-    "OpenMS FileConverter": ("OpenMS_FileConverter", "FileConverter 格式转换", "FileConverter conversion"),
-    "OpenMS-PeakPicking": ("OpenMS_PeakPickerHiRes", "质心化峰提取", "Peak picking"),
-    "OpenMS-FeatureFinderMetabo": ("OpenMS_FeatureFinderMetabo", "FeatureFinderMetabo 特征提取", "FeatureFinderMetabo detection"),
-    "OpenMS-IsotopeTools": ("OpenMS_MetaboliteAdductDecharger", "同位素分析", "Isotope analysis"),
-    "OpenMS-PeakGroup": ("OpenMS_peak_group_alignment", "谱峰分组对齐", "Peak-group alignment"),
-    "msconvert": ("msconvert", "msconvert 格式转换", "msconvert conversion"),
-    "RAMClust": ("RAMClust", "冗余特征过滤", "Redundant-feature filtering"),
-    "LCMS-Signal-Diagnostics": ("色谱信号诊断", "信号诊断", "Signal diagnostics"),
-    "LCMS-Source-Signal-Survey": ("原始质谱信号概览", "原始信号概览", "Source signal survey"),
-    "Quantitative matrix integration": ("定量矩阵整合", "多模式矩阵整合", "Multi-mode matrix integration"),
-    "Compound identifier mapping": ("化合物标识映射", "名称与 KEGG 标识映射", "Name / KEGG identifier mapping"),
-    "FELLA database preparation": ("FELLA_prepare", "数据库准备", "Database preparation"),
-    "FELLA diffusion": ("FELLA_diffusion", "通路扩散分析", "Pathway diffusion"),
-    "Explicit matrix preprocessing": ("定量矩阵预处理", "显式缺失值与过滤策略", "Explicit missing-value / filtering policy"),
-    "Internal-standard ratio": ("内标归一化", "内标比值归一化", "Internal-standard ratio normalization"),
-    "extract_differential_features": ("差异特征提取", "统计结果与 MS2 谱图配对", "Statistics / MS2 feature pairing"),
-    "DeepLearning-based": ("DeepLearning-based", "统计分析", "Statistical analysis"),
-}
-
 _COMMON_HELP = {
+    "parameters": ("工具选项", "由 Agent B 结合当前工具和实际数据决定。"),
     "input_dir": ("输入目录", "选择该工具要求的输入数据目录；具体文件要求见功能说明。"),
     "output_dir": ("输出目录", "工具结果保存目录。"),
     "input_mgf": ("输入谱图", "MGF 格式的串联质谱文件。"),
@@ -103,11 +53,11 @@ _XCMS_HELP = {
 
 _MZMINE_LABELS = {
     "mass_detector": "质量检测算法", "ms1_noise_level": "MS1 噪声阈值", "ms2_noise_level": "MS2 噪声阈值",
-    "min_height": "最低峰高（旧流程）", "mz_tolerance": "质量容差（旧流程）",
-    "min_peak_width": "最短峰宽（旧流程）", "max_peak_width": "最长峰宽（旧流程）",
+    "min_height": "最低峰高（legacy 工作流）", "mz_tolerance": "质量容差（legacy 工作流）",
+    "min_peak_width": "最短峰宽（legacy 工作流）", "max_peak_width": "最长峰宽（legacy 工作流）",
     "smoothing_time": "时间平滑窗口", "smoothing_mz": "质量平滑窗口",
     "false_positive_ratio": "假阳性比例", "ignore_times": "忽略的时间区间",
-    "rt_tolerance": "保留时间容差（旧流程）", "mz_tol_align": "对齐质量容差（旧流程）",
+    "rt_tolerance": "保留时间容差（legacy 工作流）", "mz_tol_align": "对齐质量容差（legacy 工作流）",
     "group_mz_tol": "分组绝对质量容差", "group_mz_ppm_tol": "分组相对质量容差",
     "group_rt_tol": "分组保留时间容差", "min_consecutive_scans": "最少连续扫描数",
     "min_intensity_consecutive": "连续扫描最低强度", "min_absolute_height": "最低绝对峰高",
@@ -119,7 +69,7 @@ _MZMINE_LABELS = {
     "peak_duration_min": "最短色谱峰持续时间", "peak_duration_max": "最长色谱峰持续时间",
     "isotope_mz_tol": "同位素绝对质量容差", "isotope_mz_ppm_tol": "同位素相对质量容差",
     "isotope_max_charge": "同位素最大电荷数", "weight_mz": "质量对齐权重", "weight_rt": "时间对齐权重",
-    "mzuser_file": "MZmine 授权文件", "export_ms2_format": "MS2 导出格式",
+    "mzmine_user": "MZmine 授权文件", "export_ms2_format": "MS2 导出格式",
     "export_ms1_full": "保留完整 MS1 定量表", "rt_start": "保留时间起点", "rt_end": "保留时间终点",
     "isotope_rt_tol": "同位素保留时间容差", "isotope_monotonic_shape": "同位素强度单调约束",
     "require_same_charge": "要求相同电荷", "ms2_pairing_mz_tol": "MS2 配对绝对质量容差",
@@ -129,44 +79,43 @@ _MZMINE_LABELS = {
 }
 
 
+# Public MCP tools accept these documented options inside parameters.
+# These labels never create arguments or modify the server's schema.
+_OPTION_HELP = {
+    "ms_preprocessing_xcms": _XCMS_HELP,
+    "ms_preprocessing_mzmine": {key: (label, "") for key, label in _MZMINE_LABELS.items()},
+}
+
+
 def tool_presentation(name: str, description: str, schema: dict[str, Any], catalog: dict[str, Any]) -> dict[str, Any]:
     """Project semantic labels without mutating the MCP schema or support status."""
     entry = next((e for e in catalog.get("tools", []) if name in e.get("mcp_tools", [])), {})
-    stage = entry.get("stage", "unclassified")
-    stages = catalog.get("stages", {})
+    stage = entry.get("module", "unclassified")
+    stages = catalog.get("modules", {})
     definition = stages.get(stage, {})
     display = entry.get("keyword", name)
     capability = {"zh": definition.get("name_cn", "未分类"), "en": definition.get("name_en", "Unclassified")}
-    if display in _NAMES:
-        display, zh, en = _NAMES[display]
-        capability = {"zh": zh, "en": en}
-    if name in _EXTRA_TOOLS:
-        display, stage, zh, en = _EXTRA_TOOLS[name]
-        capability = {"zh": zh, "en": en}
-        definition = stages.get(stage, {})
-    tags = [{"id": stage, "zh": definition.get("name_cn", "未分类"), "en": definition.get("name_en", "Unclassified")}]
-    if name == "data_preprocessing_xcms":
-        tags += [{"id": "peak_alignment", "zh": "保留时间对齐", "en": "RT alignment"},
-                 {"id": "gap_filling", "zh": "缺失峰填补", "en": "Gap filling"}]
-    explanations = dict(_COMMON_HELP)
-    if name == "data_preprocessing_xcms":
-        explanations.update(_XCMS_HELP)
+    tags = [{"id": stage, **capability}]
+    if display == "msconvert" and entry:
+        capability = {"zh": "msconvert 格式转换", "en": "msconvert conversion"}
     help_by_name = {}
     for parameter in schema.get("properties", {}):
-        if parameter in explanations:
-            label, text = explanations[parameter]
+        if parameter in _COMMON_HELP:
+            label, text = _COMMON_HELP[parameter]
             help_by_name[parameter] = {"label": label, "description": text}
+            if parameter == "parameters" and entry and name in _OPTION_HELP:
+                help_by_name[parameter]["options"] = {
+                    key: {"label": title, "description": detail}
+                    for key, (title, detail) in _OPTION_HELP[name].items()
+                }
             continue
         # Exact parameter bullets only; never infer units from a similar key.
         match = re.search(r"^\s*-\s*" + re.escape(parameter) + r"\s*[:：]\s*(.+)$", description, re.MULTILINE)
         if match:
             help_by_name[parameter] = {"description": match.group(1).strip()}
-        if name == "data_preprocessing_mzmine" and parameter in _MZMINE_LABELS:
-            help_by_name.setdefault(parameter, {})["label"] = _MZMINE_LABELS[parameter]
     return {
-        "display_name": ({"zh": display, "en": entry.get("keyword", name)}
-                         if any(ord(char) > 127 for char in display) else display),
+        "display_name": display,
         "capability_name": capability,
-        "stage_id": stage, "stage_order": _STAGES.index(stage) if stage in _STAGES else 999,
+        "stage_id": stage, "stage_order": list(stages).index(stage) if stage in stages else 999,
         "tags": tags, "parameter_help": help_by_name,
     }

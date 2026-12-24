@@ -2,6 +2,8 @@
 
 继承上级 AGENTS.md 的沟通、授权、测试和安全规则。
 
+- 编写、补充或修复测试时，不得改动项目正式代码。测试数据、替身和自测逻辑放在独立测试文件中。发现业务缺陷时单独记录，按业务修复授权处理。
+
 - 新建 `outputspace/` 一级运行/测试/归档目录一律使用北京时间时间戳
   `YYYYMMDD_HHMMSS_ffffff`（最后六位为微秒），不添加类型、模型、任务名或 UUID。
 - Python 代码调用 `src.run_directories.create_run_directory(output_root)`。

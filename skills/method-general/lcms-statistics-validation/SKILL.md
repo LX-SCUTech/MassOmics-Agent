@@ -1,9 +1,9 @@
 ---
 name: lcms-statistics-validation
-description: LC-MS 矩阵的探索与监督统计、参数依据和验证范围选择
+kind: workflow_reference
+description: 区分探索、差异发现与预测验证，识别重复测量、数据泄漏和结果解释的限制。
 metadata:
-  source_type: tool_reference
-  method_relation: direct_method
+  source_type: method_general
   keywords:
     - 统计
     - PLS-DA
@@ -11,21 +11,12 @@ metadata:
     - 交叉验证
 ---
 
-# LC-MS 统计与验证决策
+# LC-MS 统计目标与验证范围
 
-## 适用与边界
+从特征矩阵和确认的分组出发，核对独立实验单位、配对或重复测量、批次及各组样本量。生物组间比较中，QC 和空白不充当生物响应组。
 
-输入为当前运行的有效 feature×sample 矩阵和原始分组。探索、差异发现和预测是不同目标。缺少重复或样本容量不足时，承认对应检验或验证不可用。
+1. **探索数据结构**。可用 PCA 检查主要变异、异常样本及批次影响。图上分离程度不能代替差异检验或预测验证。
+2. **发现差异**。根据实验设计规划比较，保留全量检验结果和多重比较范围。区分仅按 VIP 选出的特征、统计显著特征与联合筛选结果。有效检验的零命中可如实报告，不能据此断言两组等同或为得到命中而放宽阈值。缺少独立重复导致检验无法进行时，说明限制。
+3. **评估预测能力**。明确验证目标和独立划分单位。预测新受试者时，同一人的重复测量放在同一侧。让依赖数据分布的预处理、特征筛选和模型选择限于训练数据，留出数据用于评价。说明置换检验实际重复了哪些步骤，避免按分离图或 VIP 数量挑选模型。
 
-## 决策流程
-
-1. 根据问题选择探索或监督模型；QC/blank 不能成为监督响应组。
-2. 明确 transform、scale、model_type、component_selection、validation_scope、seed 等本次参数；数值来自数据/通用证据/明确默认，分别记录。
-3. 预测验证选择适用训练/测试协议。依赖分布的预处理在训练集合拟合；记录 fit/donor IDs、真实折划分和容量约束。
-4. 成分选择使用声明的验证依据，不按图形分离或VIP数量择优。置换检验的声明范围须与实际重选/拟合过程一致。
-5. 全量统计、VIP-only、联合筛选集合分开保存；合法零命中不是执行失败，也不触发放宽阈值。
-
-## 证据与验证
-
-引用 `MOA:statistics_workflow`、`RESOURCE:ropls_validation`、`RESOURCE:preprocessing_validation`、`MOA:differential_background`。
-现有 MCP 的 SIMCA 入口是 R/ropls 适配器，不是商业 SIMCA；缺后端不可用近似结果冒充同等参考执行。
+MOA 的 PLS-DA 和 OPLS-DA 使用 R/ropls。规划时区分固定矩阵评估与折内重拟合预处理，按可用入口判断验证范围。训练表现不能替代独立验证。

@@ -1,7 +1,7 @@
-# step14 通路分析：KEGG / HMDB / Reactome / BioCyc 四库通路富集
-# （pathway_analysis_kegg 保持现状；HMDB/Reactome/BioCyc 为 2026-08-26 新增，仅依据各库官方文档/论文，
-#  官方事实清单见 temporary_script/pathway_research/<db>_official_facts.md）
+# KEGG、HMDB、Reactome、BioCyc 的离线或官方服务 ORA 实现。
 import os
+import json
+import math
 import re
 import subprocess
 import tempfile
@@ -11,10 +11,12 @@ import pandas as pd
 from src.annotation_contracts import normalize_annotations
 from src.result_tables import resolve_result_table
 from src.table_contracts import read_table
-from src.tools._shared import _get_rscript, _r_libpaths_prefix
-
-# KEGG REST API 域名：默认 HTTPS，失败回退 HTTP（国内网络常见 SSL 超时）
-_KEGG_REST_BASE = "rest.kegg.jp"
+from src.tools.pathway_enrichment._input_evidence import (
+    BIOCYC_COLUMNS, biocyc_columns, biocyc_ids, compound_key, database_compound_sets,
+    preflight_pathway_outputs, prepare_pathway_input, read_pathway_mapping,
+    write_pathway_mapping_audit,
+)
+from src.tools.shared.runtime_helpers import _get_rscript, _r_libpaths_prefix
 
 # pathway_analysis_kegg_result.csv 的标准列（enricher 输出 / 空表共用）
 _RESULT_COLUMNS = [
@@ -39,39 +41,6 @@ _KEGG_COLUMN_CANDIDATES = [
 
 # 合法 KEGG compound ID 形如 C00031
 _CPD_ID_RE = re.compile(r"^C\d+$")
-
-
-def _kegg_rest(path: str, timeout: float = 10.0) -> str | None:
-    """请求 KEGG REST API（HTTPS→HTTP 回退，透传代理环境变量）。"""
-    import ssl
-    import urllib.error
-    import urllib.request
-
-    proxies = {}
-    http_proxy = os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
-    https_proxy = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
-    if http_proxy:
-        proxies["http"] = http_proxy
-    if https_proxy:
-        proxies["https"] = https_proxy
-    if "http" in proxies:
-        proxies["https"] = proxies["http"]
-
-    handler = urllib.request.ProxyHandler(proxies) if proxies else None
-    for scheme in ("https", "http"):
-        url = f"{scheme}://{_KEGG_REST_BASE}/{path}"
-        try:
-            if handler:
-                opener = urllib.request.build_opener(handler)
-                with opener.open(url, timeout=timeout) as resp:
-                    return resp.read().decode("utf-8").strip()
-            req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=timeout,
-                                         context=ssl._create_unverified_context()) as resp:
-                return resp.read().decode("utf-8").strip()
-        except Exception:
-            continue
-    return None
 
 
 def _find_input_table(input_dir: str) -> str | None:
@@ -110,19 +79,6 @@ def _extract_kegg_ids(df: pd.DataFrame, col: str) -> list[str]:
     return ids
 
 
-def _mass_to_kegg_ids(mass: float, ppm: float, timeout: float = 5.0):
-    """按精确质量（±ppm）查 KEGG compound。返回 (id列表, 网络是否可达)。"""
-    text = _kegg_rest(f"find/compound/{mass}/exact_mass", timeout=timeout)
-    if text is None:
-        return [], False  # 网络不可达
-    results = []
-    for line in text.split("\n"):
-        parts = line.strip().split("\t")
-        if len(parts) >= 1 and _CPD_ID_RE.match(parts[0]):
-            results.append(parts[0])
-    return results, True
-
-
 def _detect_precursor_mz_column(df: pd.DataFrame) -> str | None:
     """Locate measured query-ion m/z, never reference-library or molecular-formula mass."""
     columns = {str(column).strip().casefold(): column for column in df.columns}
@@ -132,17 +88,17 @@ def _detect_precursor_mz_column(df: pd.DataFrame) -> str | None:
     return None
 
 
-def _collect_kegg_ids(df: pd.DataFrame, mass_ppm: float):
-    """收集 KEGG compound ID 列表。返回 (id列表, 是否用质量映射, 说明文本)。"""
+def _collect_kegg_ids(df: pd.DataFrame):
+    """仅收集表中明确给出的 KEGG 化合物编号。"""
     col = _detect_kegg_column(df)
     if col is not None:
         ids = _extract_kegg_ids(df, col)
         if ids:
-            return ids, False, f"KEGG ID 列: {col}"
+            return ids, f"KEGG ID 列: {col}"
 
     if _detect_precursor_mz_column(df) is not None:
-        raise ValueError("KEGG 质量映射缺少固定本地资源、已确认离子模式和物种；请提供真实 kegg_id 注释")
-    return [], False, "无 KEGG compound ID 列且无可用 m/z"
+        raise ValueError("KEGG 不支持由 m/z 推断化合物；请提供真实 kegg_id 注释")
+    return [], "无 KEGG compound ID 列"
 
 
 def _resolve_compound_pathway_tsv(explicit: str | None) -> str | None:
@@ -161,142 +117,18 @@ def _resolve_compound_pathway_tsv(explicit: str | None) -> str | None:
     return None
 
 
-# 常见 KEGG 通路名称（map ID -> 名称）：网络不可用时的离线兜底，仅覆盖常见代谢通路
-_LOCAL_PATHWAY_NAMES = {
-    "map00010": "Glycolysis / Gluconeogenesis",
-    "map00020": "Citrate cycle (TCA cycle)",
-    "map00030": "Pentose phosphate pathway",
-    "map00040": "Pentose and glucuronate interconversions",
-    "map00051": "Fructose and mannose metabolism",
-    "map00052": "Galactose metabolism",
-    "map00053": "Ascorbate and aldarate metabolism",
-    "map00061": "Fatty acid biosynthesis",
-    "map00062": "Fatty acid elongation",
-    "map00071": "Fatty acid degradation",
-    "map00100": "Steroid biosynthesis",
-    "map00120": "Primary bile acid biosynthesis",
-    "map00130": "Ubiquinone and other terpenoid-quinone biosynthesis",
-    "map00190": "Oxidative phosphorylation",
-    "map00220": "Arginine biosynthesis",
-    "map00230": "Purine metabolism",
-    "map00240": "Pyrimidine metabolism",
-    "map00250": "Alanine, aspartate and glutamate metabolism",
-    "map00260": "Glycine, serine and threonine metabolism",
-    "map00270": "Cysteine and methionine metabolism",
-    "map00280": "Valine, leucine and isoleucine degradation",
-    "map00290": "Valine, leucine and isoleucine biosynthesis",
-    "map00300": "Lysine biosynthesis",
-    "map00310": "Lysine degradation",
-    "map00330": "Arginine and proline metabolism",
-    "map00340": "Histidine metabolism",
-    "map00350": "Tyrosine metabolism",
-    "map00360": "Phenylalanine metabolism",
-    "map00380": "Tryptophan metabolism",
-    "map00400": "Phenylalanine, tyrosine and tryptophan biosynthesis",
-    "map00410": "beta-Alanine metabolism",
-    "map00430": "Taurine and hypotaurine metabolism",
-    "map00450": "Selenocompound metabolism",
-    "map00460": "Cyanoamino acid metabolism",
-    "map00480": "Glutathione metabolism",
-    "map00500": "Starch and sucrose metabolism",
-    "map00520": "Amino sugar and nucleotide sugar metabolism",
-    "map00540": "Lipopolysaccharide biosynthesis",
-    "map00562": "Inositol phosphate metabolism",
-    "map00564": "Glycerophospholipid metabolism",
-    "map00590": "Arachidonic acid metabolism",
-    "map00591": "Linoleic acid metabolism",
-    "map00592": "alpha-Linolenic acid metabolism",
-    "map00600": "Sphingolipid metabolism",
-    "map00620": "Pyruvate metabolism",
-    "map00630": "Glyoxylate and dicarboxylate metabolism",
-    "map00640": "Propanoate metabolism",
-    "map00650": "Butanoate metabolism",
-    "map00660": "C5-Branched dibasic acid metabolism",
-    "map00670": "One carbon pool by folate",
-    "map00680": "Methane metabolism",
-    "map00710": "Carbon fixation in photosynthetic organisms",
-    "map00720": "Carbon fixation pathways in prokaryotes",
-    "map00730": "Thiamine metabolism",
-    "map00740": "Riboflavin metabolism",
-    "map00750": "Vitamin B6 metabolism",
-    "map00760": "Nicotinate and nicotinamide metabolism",
-    "map00770": "Pantothenate and CoA biosynthesis",
-    "map00780": "Biotin metabolism",
-    "map00785": "Lipoic acid metabolism",
-    "map00790": "Folate biosynthesis",
-    "map00830": "Retinol metabolism",
-    "map00900": "Terpenoid backbone biosynthesis",
-    "map00910": "Nitrogen metabolism",
-    "map00920": "Sulfur metabolism",
-    "map00930": "Caprolactam degradation",
-    "map00940": "Phenylpropanoid biosynthesis",
-    "map00941": "Flavonoid biosynthesis",
-    "map00950": "Isoquinoline alkaloid biosynthesis",
-    "map00960": "Tropane, piperidine and pyridine alkaloid biosynthesis",
-    "map00970": "Aminoacyl-tRNA biosynthesis",
-    "map00980": "Metabolism of xenobiotics by cytochrome P450",
-    "map00982": "Drug metabolism - cytochrome P450",
-    "map01040": "Biosynthesis of unsaturated fatty acids",
-    "map01062": "Biosynthesis of terpenoids and steroids",
-    "map01100": "Metabolic pathways",
-    "map01110": "Biosynthesis of secondary metabolites",
-    "map01120": "Microbial metabolism in diverse environments",
-    "map01200": "Carbon metabolism",
-    "map01210": "2-Oxocarboxylic acid metabolism",
-    "map01212": "Fatty acid metabolism",
-    "map01230": "Biosynthesis of amino acids",
-    "map01240": "Biosynthesis of cofactors",
-    "map01250": "Biosynthesis of nucleotide sugars",
-    "map04922": "Glucagon signaling pathway",
-    "map04930": "Type II diabetes mellitus",
-    "map04931": "Insulin resistance",
-    "map04940": "Type I diabetes mellitus",
-    "map04970": "Salivary secretion",
-    "map04976": "Bile secretion",
-    "map04977": "Vitamin digestion and absorption",
-    "map04978": "Mineral absorption",
-    "map05230": "Central carbon metabolism in cancer",
-}
+def _get_pathway_names() -> dict[str, str]:
+    """读取共享的离线通路名称，不联网，也不使用内置片段表。"""
+    from src.tools.shared.pathway_resources.names import kegg_pathway_names
+
+    return dict(kegg_pathway_names())
 
 
-def _get_pathway_names() -> dict | None:
-    """获取 KEGG pathway 名称（mapID -> 名称）。
-
-    优先用 KEGG REST API 在线拉取（覆盖更全），失败时回退本地常见通路表。
-    """
-    names = dict(_LOCAL_PATHWAY_NAMES)
-    text = _kegg_rest("list/pathway/map", timeout=8)
-    if text:
-        for line in text.split("\n"):
-            parts = line.split("\t")
-            if len(parts) >= 2:
-                pid = parts[0].strip()
-                if pid.startswith("path:"):
-                    pid = pid[5:]
-                if pid.startswith("map"):
-                    names[pid] = parts[1].strip()
-    return names or None
-
-
-def _prepare_ora_sets(compound_ids: list[str], mapping_tsv: str,
-                      observed_universe: list[str] | None) -> tuple[list[str], list[str], dict[str, int | str]]:
+def _prepare_ora_sets(compound_ids, pathways, observed_universe, id_column):
     """Resolve the query and test background against compounds in TERM2GENE."""
-    mapped_ids: set[str] = set()
-    with open(mapping_tsv, encoding="utf-8") as handle:
-        for line in handle:
-            parts = line.rstrip("\r\n").split("\t")
-            if len(parts) < 2:
-                continue
-            compound = parts[0].strip()
-            if compound.startswith("cpd:"):
-                compound = compound[4:]
-            if compound:
-                mapped_ids.add(compound)
-    if not mapped_ids:
-        raise ValueError(f"通路映射文件没有可用化合物: {mapping_tsv}")
-
+    mapped_ids = {member for members in pathways.values() for member in members}
     query_ids = list(dict.fromkeys(
-        str(value).strip().removeprefix("cpd:")
+        compound_key(value, id_column)
         for value in compound_ids if str(value).strip()
     ))
     if observed_universe is None:
@@ -306,7 +138,7 @@ def _prepare_ora_sets(compound_ids: list[str], mapping_tsv: str,
         if isinstance(observed_universe, (str, bytes)):
             raise TypeError("observed_universe 必须是化合物 ID 列表，不能是单个字符串")
         requested_background = {
-            str(value).strip().removeprefix("cpd:")
+            compound_key(value, id_column)
             for value in observed_universe if str(value).strip()
         }
         if not requested_background:
@@ -325,35 +157,47 @@ def _prepare_ora_sets(compound_ids: list[str], mapping_tsv: str,
         "query_in_background": len(query_in_background),
         "query_outside_background": len(set(query_ids) - set(background_ids)),
     }
+    # R 读取的是交集，需保留取交集前查询为空、未命中库和被背景排除的区别。
+    if not query_in_background:
+        audit["empty_reason"] = ("no_compound" if not query_ids else
+                                 "no_mapping_match" if mapped_ids.isdisjoint(query_ids)
+                                 else "no_query_in_universe")
     return query_in_background, background_ids, audit
 
 
-def _write_id_file(values: list[str]) -> str:
-    fd, path = tempfile.mkstemp(suffix=".txt")
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(values) + "\n")
-    return path
+def _r_string(value: object) -> str:
+    """Render a path or other scalar as a safely quoted R string."""
+    return json.dumps(os.fspath(value) if isinstance(value, os.PathLike) else str(value),
+                      ensure_ascii=False)
+
+
+def _validate_ora_parameters(pvalue_cutoff, padj_method, qvalue_cutoff,
+                             min_gs, max_gs, top_n):
+    if type(pvalue_cutoff) not in (int, float) or not math.isfinite(pvalue_cutoff) or not 0 <= pvalue_cutoff <= 1:
+        raise ValueError("pvalue_cutoff 必须是 [0,1] 内的有限数")
+    if padj_method not in {"holm", "hochberg", "hommel", "bonferroni", "BH", "BY", "fdr", "none"}:
+        raise ValueError(f"不支持的 padj_method: {padj_method!r}")
+    if type(qvalue_cutoff) not in (int, float) or not math.isfinite(qvalue_cutoff) or not 0 <= qvalue_cutoff <= 1:
+        raise ValueError("qvalue_cutoff 必须是 [0,1] 内的有限数")
+    if type(min_gs) is not int or type(max_gs) is not int or min_gs < 1 or max_gs < min_gs:
+        raise ValueError("min_gs/max_gs 必须满足 1 <= min_gs <= max_gs")
+    if type(top_n) is not int or top_n < 0:
+        raise ValueError("top_n 必须是非负整数")
 
 
 def _ora_audit_text(audit: dict[str, int | str]) -> str:
-    return ", ".join(f"{key}={value}" for key, value in audit.items())
+    return ", ".join(f"{key}={value}" for key, value in audit.items() if key != "empty_reason")
 
 
-def _write_empty_outcome(result_out: str, summary_out: str, input_file: str,
-                         source_note: str, reason: str) -> None:
-    """映射缺失/无匹配时输出列结构完整的空富集表 + 摘要说明。"""
-    empty = pd.DataFrame(columns=_RESULT_COLUMNS)
-    empty.to_csv(result_out, index=False)
-    lines = [
-        "# pathway_analysis_kegg 摘要",
-        f"# 输入: {os.path.basename(input_file)}",
-        "# 状态: 富集表为空",
-        f"# 原因: {reason}",
-    ]
-    if source_note:
-        lines.insert(3, f"# 来源: {source_note}")
-    with open(summary_out, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines) + "\n")
+def _prepare_dual_input(database, id_column, input_dir, annotations, output_dir, cutoff, **local):
+    prefix = f"pathway_analysis_{database}"
+    preflight_pathway_outputs(output_dir, f"{prefix}_result.csv", f"{prefix}_summary.txt",
+                              "pathway_mapping_audit.csv", "pathway_da_scores.csv")
+    prepared = prepare_pathway_input(
+        input_dir, annotations, output_dir, pvalue_cutoff=cutoff, background_scope="mapped_compound",
+        mapping_targets=(id_column,) if id_column in {"kegg_id", "hmdb_id"} else (),
+        database_id_column=id_column, **local)
+    return os.path.join(output_dir, "pathway_statistics_background.csv"), prepared.full_background
 
 
 def pathway_analysis_kegg_impl(
@@ -372,317 +216,80 @@ def pathway_analysis_kegg_impl(
     local_compound_key_tsv: str | None = None,
     local_kegg_cross_tsv: str | None = None,
 ) -> None:
-    """
-    KEGG 通路富集分析（ORA，化合物→通路层级）。
-
-    输入：input_dir 内差异特征表（differential_feature_table*.csv 或 KEGG 注释输出），
-    要求含 KEGG compound ID 列（kegg_id / cpd_id / compound_id 等）。
-    若表中无 KEGG ID 但含 m/z 列，则按质量（±mass_ppm ppm）经 KEGG REST API
-    映射到 KEGG compound 后做通路富集（best-effort；网络失败或无法映射时降级
-    为输出列结构完整的空富集表）。
-
-    化合物→通路映射优先级：
-      1) compound_pathway_tsv 参数指定的文件
-      2) database_file/compound_pathway.tsv（默认）
-      3) 均缺失时降级：记录映射缺失并输出空富集表
-
-    输出（写入 output_dir）：
-      pathway_analysis_kegg_result.csv  通路富集结果表（ID、Description、pvalue、
-        p.adjust、qvalue、Count 等，clusterProfiler enricher 输出列）
-      pathway_analysis_kegg_summary.txt 显著通路 top N 摘要
-
-    依赖 R 包：clusterProfiler（MOA 基线已装，无需新装）。
-
-    双输入模式以完整 03 背景和全部 04 候选为证据，严格完整 InChIKey27。
-    local_compound_key_tsv（无表头 HMDB/InChIKey/SMILES）和
-    local_kegg_cross_tsv（无表头 KEGG/HMDB）必须一起显式提供；仅补齐唯一映射，
-    已有标识冲突报错。双输入全程离线，名称来自映射同目录 pathway_names.tsv。
-    """
-    print("\nPerforming KEGG pathway enrichment analysis...")
-
+    """KEGG compound ORA through the shared clusterProfiler engine."""
+    _validate_ora_parameters(pvalue_cutoff, padj_method, qvalue_cutoff, min_gs, max_gs, top_n)
+    if type(mass_ppm) not in (int, float) or not math.isfinite(mass_ppm) or mass_ppm != 10.0:
+        raise ValueError("mass_ppm 已失效，不支持质量换算；请提供真实 KEGG 编号")
     if annotation_candidates_dir is None and (local_compound_key_tsv is not None or local_kegg_cross_tsv is not None):
         raise ValueError("explicit local structure mapping requires annotation_candidates_dir")
 
-    # 1. 定位输入表
+    print("\nPerforming KEGG pathway enrichment analysis...")
     if annotation_candidates_dir is not None:
-        from src.tools.pathway_enrichment._input_evidence import prepare_pathway_input
-
-        prepare_pathway_input(input_dir, annotation_candidates_dir, output_dir,
-                              pvalue_cutoff=pvalue_cutoff, background_scope="mapped_compound",
-                              local_compound_key_tsv=local_compound_key_tsv,
-                              local_kegg_cross_tsv=local_kegg_cross_tsv)
-        input_file = os.path.join(output_dir, "pathway_statistics_background.csv")
-    else:
-        input_file = _find_input_table(input_dir)
-    if input_file is None:
-        raise FileNotFoundError(
-            "input_dir 内未找到差异特征表（候选: " + ", ".join(_INPUT_FILE_CANDIDATES) + "）"
-        )
-
-    df = normalize_annotations(read_table(input_file), require_id=False)
-    if df is None or df.empty:
-        raise ValueError(f"输入表为空: {input_file}")
-
-    # 2. 格式校验：既无 KEGG ID 列也无 m/z 列，无法派生化合物，判为格式不符
-    if _detect_kegg_column(df) is None and _detect_precursor_mz_column(df) is None:
-        raise ValueError(
-            f"输入表缺少 KEGG compound ID 列（候选: {', '.join(_KEGG_COLUMN_CANDIDATES)}）"
-            f"且无 m/z 列: {input_file}"
-        )
-
-    # 3. 提取 KEGG compound ID（无 ID 列时按质量映射）
-    if annotation_candidates_dir is not None:
-        from src.tools.pathway_enrichment._input_evidence import database_compound_sets
-
-        source_note = "offline exact complete InChIKey27 candidates; detected/mapped background"
+        input_file, df = _prepare_dual_input(
+            "kegg", "kegg_id", input_dir, annotation_candidates_dir, output_dir, pvalue_cutoff,
+            local_compound_key_tsv=local_compound_key_tsv, local_kegg_cross_tsv=local_kegg_cross_tsv)
         compound_ids, observed_universe = database_compound_sets(
             df, "kegg_id", output_dir, observed_universe)
+        source_note = "完整观测背景与无歧义 KEGG 候选映射"
     else:
-        compound_ids, _used_mass, source_note = _collect_kegg_ids(df, mass_ppm)
+        input_file = _find_input_table(input_dir)
+        if input_file is None:
+            raise FileNotFoundError("input_dir 内未找到受支持的统计或注释表")
+        df = normalize_annotations(read_table(input_file), require_id=False)
+        if df.empty:
+            raise ValueError(f"输入表为空: {input_file}")
 
+        compound_ids, source_note = _collect_kegg_ids(df)
+        if not compound_ids:
+            raise ValueError(f"无可用 KEGG compound ID（{source_note}）；请连接含有效 KEGG ID 的鉴定结果")
+
+    mapping_tsv = _resolve_compound_pathway_tsv(compound_pathway_tsv)
+    if mapping_tsv is None:
+        raise FileNotFoundError("未找到 compound_pathway.tsv 映射资源；请提供正式本地映射文件")
     os.makedirs(output_dir, exist_ok=True)
     result_out = os.path.join(output_dir, "pathway_analysis_kegg_result.csv")
     summary_out = os.path.join(output_dir, "pathway_analysis_kegg_summary.txt")
-
-    # 4. 解析化合物-通路映射
-    mapping_tsv = _resolve_compound_pathway_tsv(compound_pathway_tsv)
-
-    # 5. 缺少化合物身份或正式映射时在统计前失败
-    if not compound_ids and annotation_candidates_dir is None:
-        raise ValueError(f"无可用 KEGG compound ID（{source_note}）；请连接含有效 KEGG ID 的鉴定结果")
-    if mapping_tsv is None:
-        raise FileNotFoundError("未找到 compound_pathway.tsv 映射资源；请提供正式本地映射文件")
-
-    try:
-        query_ids, background_ids, universe_audit = _prepare_ora_sets(
-            compound_ids, mapping_tsv, observed_universe
-        )
-    except ValueError as exc:
-        if annotation_candidates_dir is not None:
-            import json
-            from pathlib import Path
-            from src.tools.shared.pathway_resources import mapping_audit
-
-            audit_path = Path(output_dir) / "pathway_input_audit.json"
-            audit = json.loads(audit_path.read_text())
-            audit.update(mapping_status="no_pathway_mapping", mapping_error=str(exc),
-                         observed_universe=[], query_compounds=[], n_mapped_compounds=0,
-                         n_query_compounds=0, n_mapped_features=0, n_unmapped_features=len(df),
-                         pathway_resource=mapping_audit(mapping_tsv), offline=True)
-            audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2))
-        raise
-    if annotation_candidates_dir is not None:
-        from src.tools.pathway_enrichment._input_evidence import audit_database_pathways
-        audit_database_pathways(df, "kegg_id", output_dir, mapping_tsv,
-                                background_ids, min_gs, max_gs)
-        import json
-        from pathlib import Path
-        from src.tools.shared.pathway_resources import mapping_audit
-
-        audit_path = Path(output_dir) / "pathway_input_audit.json"
-        audit = json.loads(audit_path.read_text())
-        audit.update(observed_universe=background_ids, query_compounds=query_ids,
-                     n_mapped_compounds=len(background_ids), n_query_compounds=len(query_ids),
-                     mapping_status="mapped" if query_ids else "no_query_hits",
-                     pathway_resource=mapping_audit(mapping_tsv), offline=True)
-        audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2))
-    if not query_ids:
-        _write_empty_outcome(
-            result_out, summary_out, input_file, source_note,
-            "没有输入化合物落在统计背景中（" + _ora_audit_text(universe_audit) + ")",
-        )
-        return None
-
-    # 6. best-effort 获取通路名称（失败则 Description=通路 ID）
-    term2name_file = ""
-    if annotation_candidates_dir is not None:
-        names_path = os.path.join(os.path.dirname(os.path.abspath(mapping_tsv)), "pathway_names.tsv")
-        names = {}
-        if os.path.isfile(names_path):
-            with open(names_path, encoding="utf-8") as handle:
-                for line in handle:
-                    fields = line.rstrip("\r\n").split("\t")
-                    if len(fields) >= 2:
-                        names[fields[0].removeprefix("path:")] = fields[1]
-    else:
+    term2name_file = os.path.join(os.path.dirname(os.path.abspath(mapping_tsv)), "pathway_names.tsv")
+    temporary_names = None
+    if not os.path.isfile(term2name_file):
         names = _get_pathway_names()
-    if names:
-        fd, term2name_file = tempfile.mkstemp(suffix=".tsv")
-        with os.fdopen(fd, "w") as fh:
-            for pid, name in names.items():
-                fh.write(f"{pid}\t{name}\n")
-
-    # 7. 写 query 与 universe 列表到临时文件，供 R 读取
-    compound_file = _write_id_file(query_ids)
-    universe_file = _write_id_file(background_ids)
-
-    mapping_tsv_r = mapping_tsv.replace(os.sep, "/")
-    compound_file_r = compound_file.replace(os.sep, "/")
-    universe_file_r = universe_file.replace(os.sep, "/")
-    term2name_file_r = term2name_file.replace(os.sep, "/")
-    result_out_r = result_out.replace(os.sep, "/")
-
-    r_script = f"""
-{_r_libpaths_prefix()}
-
-library(clusterProfiler)
-
-compound_file <- "{compound_file_r}"
-universe_file <- "{universe_file_r}"
-result_out <- "{result_out_r}"
-mapping_tsv <- "{mapping_tsv_r}"
-term2name_file <- "{term2name_file_r}"
-
-res_cols <- c("ID", "Description", "GeneRatio", "BgRatio",
-              "pvalue", "p.adjust", "qvalue", "geneID", "Count")
-
-write_empty <- function(out, reason) {{
-    df <- data.frame(matrix(ncol = length(res_cols), nrow = 0))
-    colnames(df) <- res_cols
-    write.csv(df, out, row.names = FALSE)
-    cat("EMPTY_REASON:", reason, "\\n")
-}}
-
-compound_list <- readLines(compound_file)
-compound_list <- compound_list[nzchar(compound_list)]
-compound_list <- unique(compound_list)
-universe <- readLines(universe_file)
-universe <- unique(universe[nzchar(universe)])
-
-if (length(compound_list) == 0) {{
-    write_empty(result_out, "no_compound")
-    quit("no", status = 0)
-}}
-
-cpd2path <- read.table(mapping_tsv, sep = "\\t", header = FALSE,
-                       stringsAsFactors = FALSE, fill = TRUE,
-                       quote = "", comment.char = "")
-cpd2path <- cpd2path[, 1:2]
-colnames(cpd2path) <- c("compound", "pathway")
-term2gene <- data.frame(
-    pathway = sub("^path:", "", cpd2path$pathway),
-    compound = sub("^cpd:", "", cpd2path$compound)
-)
-term2gene <- unique(term2gene)
-
-if (length(intersect(compound_list, term2gene$compound)) == 0) {{
-    write_empty(result_out, "no_mapping_match")
-    quit("no", status = 0)
-}}
-
-term2gene <- term2gene[term2gene$compound %in% universe, , drop = FALSE]
-compound_list <- intersect(compound_list, universe)
-if (length(universe) == 0) stop("observed_universe has no compounds in TERM2GENE")
-if (length(compound_list) == 0) {{
-    write_empty(result_out, "no_query_in_universe")
-    quit("no", status = 0)
-}}
-
-term2name <- NULL
-if (file.exists(term2name_file)) {{
-    nm <- read.table(term2name_file, sep = "\\t", header = FALSE,
-                     stringsAsFactors = FALSE, quote = "")
-    if (nrow(nm) > 0) {{
-        colnames(nm) <- c("term", "name")
-        term2name <- nm
-    }}
-}}
-
-res <- enricher(
-    gene = compound_list,
-    universe = universe,
-    TERM2GENE = term2gene,
-    TERM2NAME = term2name,
-    pvalueCutoff = {pvalue_cutoff},
-    pAdjustMethod = "{padj_method}",
-    qvalueCutoff = {qvalue_cutoff},
-    minGSSize = {min_gs},
-    maxGSSize = {max_gs}
-)
-
-if (nrow(as.data.frame(res)) == 0) {{
-    write_empty(result_out, "no_significant")
-    quit("no", status = 0)
-}}
-
-enrich_df <- as.data.frame(res)
-write.csv(enrich_df, result_out, row.names = FALSE)
-cat("DONE\\n")
-"""
-
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".R", delete=False) as f:
-        f.write(r_script)
-        r_file = f.name
-    try:
-        proc = subprocess.run([_get_rscript(), r_file], capture_output=True, text=True)
-    finally:
-        os.unlink(r_file)
-
-    # 清理临时文件
-    if term2name_file:
-        try:
-            os.unlink(term2name_file)
-        except OSError:
-            pass
-    try:
-        os.unlink(compound_file)
-    except OSError:
-        pass
-    try:
-        os.unlink(universe_file)
-    except OSError:
-        pass
-    if proc.returncode != 0:
-        raise RuntimeError(f"R 脚本执行失败:\n{proc.stdout}\n{proc.stderr}")
-
-    # 8. 读回结果，写 summary txt
-    summary_lines = [
-        "# pathway_analysis_kegg 摘要",
-        f"# 输入: {os.path.basename(input_file)}",
-        f"# 来源: {source_note}",
-        f"# 参数: pvalue_cutoff={pvalue_cutoff}, padj_method={padj_method}, top_n={top_n}",
-        f"# 统计背景: {_ora_audit_text(universe_audit)}",
-    ]
-    result_df = pd.read_csv(result_out)
-    if result_df.empty:
-        summary_lines.append("无显著通路（或富集结果为空）")
-    else:
-        if "p.adjust" in result_df.columns:
-            sig = result_df[result_df["p.adjust"] <= pvalue_cutoff]
+        if names:
+            fd, temporary_names = tempfile.mkstemp(suffix=".tsv")
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                for pathway, name in sorted(names.items()):
+                    handle.write(f"{pathway}\t{name}\n")
+            term2name_file = temporary_names
         else:
-            sig = result_df
-        sig = sig.sort_values("p.adjust", na_position="last")
-        summary_lines.append(f"富集通路数: {len(result_df)}; 显著通路数: {len(sig)}")
-        summary_lines.append("")
-        for _, row in sig.head(top_n).iterrows():
-            summary_lines.append(
-                f"{row['ID']}\t{row['Description']}\t"
-                f"p={row['pvalue']:.3g}\tpadj={row['p.adjust']:.3g}\tCount={row['Count']}"
-            )
-    with open(summary_out, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(summary_lines) + "\n")
-
+            term2name_file = None
+    try:
+        audit = _run_ora_enricher(
+            compound_ids, mapping_tsv, term2name_file, result_out,
+            pvalue_cutoff, padj_method, qvalue_cutoff, min_gs, max_gs,
+            id_column="kegg_id", evidence_frame=df if annotation_candidates_dir is not None else None,
+            observed_universe=observed_universe,
+        )
+    finally:
+        if temporary_names:
+            try:
+                os.unlink(temporary_names)
+            except OSError:
+                pass
+    _write_db_summary(
+        "kegg", summary_out, input_file, source_note,
+        f"pvalue_cutoff={pvalue_cutoff}, padj_method={padj_method}, top_n={top_n}; "
+        + _ora_audit_text(audit), result_out, top_n, pvalue_cutoff, audit.get("empty_reason"),
+    )
     print(f"  [pathway_analysis] 结果已写入: {result_out}")
     print(f"  [pathway_analysis] 摘要已写入: {summary_out}")
 
 
 # ===========================================================================
-# HMDB / Reactome / BioCyc 通路分析（2026-08-26 新增，仅依据各库官方文档/论文）
+# HMDB / Reactome / BioCyc 通路分析
 # ---------------------------------------------------------------------------
-# 设计契约：temporary_script/pathway_research/step14_design.md（v0.2）
-# 官方事实：temporary_script/pathway_research/{hmdb,reactome,biocyc}_official_facts.md
-# 离线映射：database_file/{hmdb,reactome}_pathway.tsv 等（官方数据构建，
-#           temporary_script/pathway_research/build_offline_mappings.py + mapping_build_manifest.md）
 # 说明：
-#   - HMDB：官方定位是代谢物条目数据库，无官方在线富集服务（facts §0）；官方通路体系为 PathBank
-#     （HMDB 5.0 官方论文 NAR 2022 50:D622，gkab1062，PathBank 为其引用来源）；本实现离线
-#     优先：官方 PathBank 人类子集 -> 化合物→通路映射 -> ORA。
-#   - Reactome：官方 Analysis Service 为在线 ORA 主路径（超几何 + B-H FDR，官方论文
-#     NAR 2022 50:D687，gkab1028；ChEBI 官方支持，facts §2d）；2026-08-26 实测生产端点 404
-#     （facts §3）→ 自动回退官方离线数据 ChEBI2Reactome_All_Levels（release 98，
-#     官方下载中心 reactome.org/download-data 链接）本地 ORA。
-#   - BioCyc：官方富集能力为 Pathway Tools 本地软件功能（facts §0）；本机 biocyc.org 不可达，
-#     映射文件缺失时明确失败；支持参数指定映射文件。
+#   - HMDB 使用直接编号，或由精确 SMILES / KEGG 对应映射到 HMDB。
+#   - Reactome 可使用官方在线 ORA，或显式选择带来源清单的本地映射。
+#   - BioCyc 使用本地映射，缺少映射文件时明确失败。
 # ===========================================================================
 
 _DB_FILE_DIR = os.path.abspath(
@@ -702,13 +309,6 @@ _REACTOME_COLUMN_CANDIDATES = [
 # 提取时剥 CHEBI: 前缀后应为纯数字（匹配大小写不敏感，见 _extract_ids）
 _CHEBI_ID_RE = re.compile(r"^\d+$")
 _CHEBI_PREFIXES = ("CHEBI:",)
-
-# BioCyc：官方 MetaCyc 化合物 ID 格式 CPD-XXXXX（facts §2a 论文实例 CPD-15776）
-_BIOCYC_COLUMN_CANDIDATES = [
-    "biocyc_id", "biocyc_compound_id", "metacyc_id", "meta_compound_id", "biocyc",
-]
-_BIOCYC_ID_RE = re.compile(r"^CPD-\d+$")
-
 
 def _detect_id_column(df: pd.DataFrame, candidates: list[str]) -> str | None:
     """识别候选 ID 列（忽略大小写匹配列名）。"""
@@ -760,57 +360,56 @@ def _resolve_names_tsv(db: str) -> str | None:
     return p if os.path.isfile(p) else None
 
 
-def _write_empty_outcome_db(db: str, result_out: str, summary_out: str,
-                            input_file: str, source_note: str, reason: str) -> None:
-    """db 版空富集表输出（KEGG 原 _write_empty_outcome 保留不动）。"""
-    empty = pd.DataFrame(columns=_RESULT_COLUMNS)
-    empty.to_csv(result_out, index=False)
-    lines = [
-        f"# pathway_analysis_{db} 摘要",
-        f"# 输入: {os.path.basename(input_file)}",
-        "# 状态: 富集表为空",
-        f"# 原因: {reason}",
-    ]
-    if source_note:
-        lines.insert(3, f"# 来源: {source_note}")
-    with open(summary_out, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines) + "\n")
-
-
 def _run_ora_enricher(compound_ids: list[str], mapping_tsv: str,
                       term2name_file: str | None, result_out: str,
                       pvalue_cutoff: float, padj_method: str, qvalue_cutoff: float,
                       min_gs: int, max_gs: int,
-                      observed_universe: list[str] | None = None) -> dict[str, int | str]:
-    """clusterProfiler::enricher ORA 引擎（与 KEGG 主路径同构，供 HMDB/Reactome 离线/BioCyc 使用）。
+                      observed_universe: list[str] | None = None, *,
+                      require_mapped_query: bool = False, id_column=None,
+                      evidence_frame=None, reactome=None) -> dict[str, int | str]:
+    """四库共用的离线 ORA 引擎。合法零行返回 EMPTY_REASON，R 失败直接报错。
 
-    R 失败或无显著结果时按 KEGG 的 EMPTY_REASON 协议写出空表；R 进程非零退出抛 RuntimeError。
-
-    输出契约：成功结果恒为 _RESULT_COLUMNS 九列且按该顺序写出（值保持不变）；
-    clusterProfiler as.data.frame(res) 额外的后端特有列（RichFactor/FoldEnrichment/zScore）在
-    R 侧即被丢弃，不进入 result CSV；契约列缺失时补 NA 以保持列结构。
+    结果仅保留 _RESULT_COLUMNS 九列，丢弃后端额外列。缺少必要列时直接报错。
     """
+    pathways = read_pathway_mapping(mapping_tsv, id_column)
     query_ids, background_ids, audit = _prepare_ora_sets(
-        compound_ids, mapping_tsv, observed_universe
-    )
-    compound_file = _write_id_file(query_ids)
-    universe_file = _write_id_file(background_ids)
-    try:
-        mapping_tsv_r = mapping_tsv.replace(os.sep, "/")
-        compound_file_r = compound_file.replace(os.sep, "/")
-        universe_file_r = universe_file.replace(os.sep, "/")
-        term2name_file_r = (term2name_file or "").replace(os.sep, "/")
-        result_out_r = result_out.replace(os.sep, "/")
+        compound_ids, pathways, observed_universe, id_column)
+    if evidence_frame is not None:
+        from pathlib import Path
+        from src.tools.shared.pathway_resources import mapping_audit
+        directory = Path(result_out).parent
+        write_pathway_mapping_audit(evidence_frame, id_column, directory, pathways,
+                                    observed_universe=background_ids, min_gs=min_gs,
+                                    max_gs=max_gs, reactome=reactome,
+                                    pathway_resource=reactome or mapping_audit(mapping_tsv))
+    empty_input = audit.pop("empty_reason", None)
+    if require_mapped_query and empty_input == "no_mapping_match":
+        raise ValueError("输入的化合物 ID 均未命中指定通路映射，无法确认数据库身份")
+    with tempfile.TemporaryDirectory(prefix="moa-ora-") as work:
+        compound_file = os.path.join(work, "query.txt")
+        universe_file = os.path.join(work, "background.txt")
+        members_file = os.path.join(work, "members.tsv")
+        for filename, ids in ((compound_file, query_ids), (universe_file, background_ids)):
+            with open(filename, "w", encoding="utf-8") as handle:
+                handle.writelines(f"{value}\n" for value in ids)
+        with open(members_file, "w", encoding="utf-8") as handle:
+            for pathway, members in pathways.items():
+                handle.writelines(f"{value}\t{pathway}\n" for value in sorted(members))
+        mapping_tsv_r = _r_string(os.path.abspath(members_file))
+        compound_file_r = _r_string(os.path.abspath(compound_file))
+        universe_file_r = _r_string(os.path.abspath(universe_file))
+        term2name_file_r = _r_string(os.path.abspath(term2name_file) if term2name_file else "")
+        result_out_r = _r_string(os.path.abspath(result_out))
         r_script = f"""
 {_r_libpaths_prefix()}
 
 library(clusterProfiler)
 
-compound_file <- "{compound_file_r}"
-universe_file <- "{universe_file_r}"
-result_out <- "{result_out_r}"
-mapping_tsv <- "{mapping_tsv_r}"
-term2name_file <- "{term2name_file_r}"
+compound_file <- {compound_file_r}
+universe_file <- {universe_file_r}
+result_out <- {result_out_r}
+mapping_tsv <- {mapping_tsv_r}
+term2name_file <- {term2name_file_r}
 
 res_cols <- c("ID", "Description", "GeneRatio", "BgRatio",
               "pvalue", "p.adjust", "qvalue", "geneID", "Count")
@@ -829,20 +428,16 @@ universe <- readLines(universe_file)
 universe <- unique(universe[nzchar(universe)])
 
 if (length(compound_list) == 0) {{
-    write_empty(result_out, "no_compound")
+    write_empty(result_out, {_r_string(empty_input or "no_compound")})
     quit("no", status = 0)
 }}
 
 cpd2path <- read.table(mapping_tsv, sep = "\\t", header = FALSE,
-                       stringsAsFactors = FALSE, fill = TRUE,
+                       colClasses = c("character", "character"), na.strings = NULL,
+                       stringsAsFactors = FALSE, fill = FALSE,
                        quote = "", comment.char = "")
-cpd2path <- cpd2path[, 1:2]
 colnames(cpd2path) <- c("compound", "pathway")
-term2gene <- data.frame(
-    pathway = sub("^path:", "", cpd2path$pathway),
-    compound = sub("^cpd:", "", cpd2path$compound)
-)
-term2gene <- unique(term2gene)
+term2gene <- cpd2path[, c("pathway", "compound"), drop = FALSE]
 
 if (length(intersect(compound_list, term2gene$compound)) == 0) {{
     write_empty(result_out, "no_mapping_match")
@@ -860,7 +455,9 @@ if (length(compound_list) == 0) {{
 term2name <- NULL
 if (nzchar(term2name_file) && file.exists(term2name_file)) {{
     nm <- read.table(term2name_file, sep = "\\t", header = FALSE,
-                     stringsAsFactors = FALSE, quote = "")
+                     colClasses = c("character", "character"), na.strings = NULL,
+                     stringsAsFactors = FALSE, fill = FALSE, quote = "", comment.char = "")
+    if (ncol(nm) != 2) stop("term2name must contain exactly two columns")
     if (nrow(nm) > 0) {{
         colnames(nm) <- c("term", "name")
         term2name <- nm
@@ -879,7 +476,8 @@ res <- enricher(
     maxGSSize = {max_gs}
 )
 
-if (nrow(as.data.frame(res)) == 0) {{
+# enricher 在没有符合规模要求的集合时可能返回 NULL。
+if (is.null(res)) {{
     write_empty(result_out, "no_significant")
     quit("no", status = 0)
 }}
@@ -889,7 +487,11 @@ if (nrow(as.data.frame(res)) == 0) {{
 enrich_df <- as.data.frame(res)
 missing_cols <- setdiff(res_cols, colnames(enrich_df))
 if (length(missing_cols) > 0) {{
-    for (mc in missing_cols) enrich_df[[mc]] <- NA
+    stop("enricher result missing required columns: ", paste(missing_cols, collapse = ", "))
+}}
+if (nrow(enrich_df) == 0) {{
+    write_empty(result_out, "no_significant")
+    quit("no", status = 0)
 }}
 enrich_df <- enrich_df[, res_cols, drop = FALSE]
 write.csv(enrich_df, result_out, row.names = FALSE)
@@ -904,21 +506,26 @@ cat("DONE\\n")
             os.unlink(r_file)
         if proc.returncode != 0:
             raise RuntimeError(f"R 脚本执行失败:\n{proc.stdout}\n{proc.stderr}")
-    finally:
-        try:
-            os.unlink(compound_file)
-        except OSError:
-            pass
-        try:
-            os.unlink(universe_file)
-        except OSError:
-            pass
+    reasons = [line.partition(":")[2].strip() for line in proc.stdout.splitlines()
+               if line.strip().startswith("EMPTY_REASON:")]
+    if reasons:
+        if len(reasons) != 1 or reasons[0] not in _R_EMPTY_REASONS:
+            raise RuntimeError(f"R 返回异常 EMPTY_REASON: {reasons!r}")
+        audit["empty_reason"] = reasons[0]
     return audit
+
+
+_R_EMPTY_REASONS = {
+    "no_compound": "没有入选的查询化合物",
+    "no_mapping_match": "查询化合物均未命中通路映射",
+    "no_query_in_universe": "没有输入化合物落在统计背景中",
+    "no_significant": "当前通路规模和显著性条件下没有可报告的通路",
+}
 
 
 def _write_db_summary(db: str, summary_out: str, input_file: str, source_note: str,
                       params_line: str, result_out: str, top_n: int,
-                      pvalue_cutoff: float) -> None:
+                      pvalue_cutoff: float, empty_reason: str | None = None) -> None:
     """按 KEGG 摘要格式写 <db> 摘要（显著 = p.adjust <= pvalue_cutoff）。"""
     summary_lines = [
         f"# pathway_analysis_{db} 摘要",
@@ -927,15 +534,22 @@ def _write_db_summary(db: str, summary_out: str, input_file: str, source_note: s
         f"# 参数: {params_line}",
     ]
     result_df = pd.read_csv(result_out)
+    if list(result_df.columns) != _RESULT_COLUMNS:
+        raise RuntimeError(f"ORA 结果列不符合九列契约: {list(result_df.columns)}")
     if result_df.empty:
-        summary_lines.append("无显著通路（或富集结果为空）")
-    else:
-        if "p.adjust" in result_df.columns:
-            sig = result_df[result_df["p.adjust"].notna()]
-            sig = sig[sig["p.adjust"] <= pvalue_cutoff]
-            sig = sig.sort_values("p.adjust", na_position="last")
+        if empty_reason == "reactome_empty" and db == "reactome":
+            summary_lines.append("# 原因: Reactome 在线服务返回空通路列表")
+        elif empty_reason in _R_EMPTY_REASONS:
+            summary_lines.extend([f"# 原因: {_R_EMPTY_REASONS[empty_reason]}",
+                                  f"EMPTY_REASON: {empty_reason}"])
         else:
-            sig = result_df
+            raise RuntimeError("ORA 空表缺少有效的 EMPTY_REASON")
+    else:
+        if empty_reason:
+            raise RuntimeError("ORA 非空结果与 EMPTY_REASON 矛盾")
+        sig = result_df[result_df["p.adjust"].notna()]
+        sig = sig[sig["p.adjust"] <= pvalue_cutoff]
+        sig = sig.sort_values("p.adjust", na_position="last")
         summary_lines.append(f"富集通路数: {len(result_df)}; 显著通路数: {len(sig)}")
         summary_lines.append("")
         for _, row in sig.head(top_n).iterrows():
@@ -949,83 +563,99 @@ def _write_db_summary(db: str, summary_out: str, input_file: str, source_note: s
 
 # ---------- HMDB：ID 解析与离线映射（官方 PathBank 数据） ----------
 
-_HMDB_KEY_CACHE: dict | None = None
-_HMDB_KEGG_CACHE: dict | None = None
+_HMDB_KEY_CACHE: dict[str, set[str]] | None = None
+_HMDB_KEGG_CACHE: dict[str, set[str]] | None = None
 
 
-def _load_hmdb_compound_key() -> dict:
+def _load_hmdb_compound_key() -> dict[str, set[str]]:
     """SMILES -> HMDB ID（官方 PathBank hmdb_compound_key.tsv，惰性加载）。"""
     global _HMDB_KEY_CACHE
     if _HMDB_KEY_CACHE is None:
-        d: dict = {}
+        d: dict[str, set[str]] = {}
         p = os.path.join(_DB_FILE_DIR, "hmdb_compound_key.tsv")
         if os.path.isfile(p):
             with open(p, encoding="utf-8") as fh:
                 for line in fh:
                     parts = line.rstrip("\n").split("\t")
-                    if len(parts) >= 3 and parts[2]:
-                        d.setdefault(parts[2], parts[0])  # SMILES -> HMDB
+                    if len(parts) >= 3 and parts[2].strip() and parts[0].strip():
+                        d.setdefault(parts[2].strip(), set()).add(parts[0].strip())
         _HMDB_KEY_CACHE = d
     return _HMDB_KEY_CACHE
 
 
-def _load_hmdb_kegg_cross() -> dict:
+def _load_hmdb_kegg_cross() -> dict[str, set[str]]:
     """KEGG compound ID -> HMDB ID（官方 PathBank 数据中的官方对应，惰性加载）。"""
     global _HMDB_KEGG_CACHE
     if _HMDB_KEGG_CACHE is None:
-        d: dict = {}
+        d: dict[str, set[str]] = {}
         p = os.path.join(_DB_FILE_DIR, "hmdb_kegg_cross.tsv")
         if os.path.isfile(p):
             with open(p, encoding="utf-8") as fh:
                 for line in fh:
                     parts = line.rstrip("\n").split("\t")
-                    if len(parts) == 2:
-                        d[parts[0].removeprefix("cpd:")] = parts[1].removeprefix("cpd:")
+                    if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+                        key = parts[0].strip().removeprefix("cpd:")
+                        value = parts[1].strip().removeprefix("cpd:")
+                        d.setdefault(key, set()).add(value)
         _HMDB_KEGG_CACHE = d
     return _HMDB_KEGG_CACHE
 
 
 def _resolve_hmdb_ids(df: pd.DataFrame) -> tuple[list[str], str]:
-    """HMDB 化合物 ID 解析（离线优先，官方 PathBank 数据）：
-    1) hmdb_id 列直取；2) SMILES 精确匹配官方 hmdb_compound_key.tsv；
-    3) kegg_id 经官方 KEGG↔HMDB 对应 hmdb_kegg_cross.tsv。"""
-    df = normalize_annotations(df, require_id=False)
+    """逐行解析 HMDB ID，并拒绝映射表或来源之间的歧义。"""
+    try:
+        df = normalize_annotations(df, require_id=False)
+    except ValueError as exc:
+        raise ValueError(f"HMDB 输入表无法解析为注释数据: {exc}") from exc
     col = _detect_id_column(df, _HMDB_COLUMN_CANDIDATES)
-    if col is not None:
-        ids = _extract_ids(df, col, _HMDB_ID_RE, ("HMDB:", "hmdb:"))
-        if ids:
-            return ids, f"HMDB ID 列: {col}"
-
-    hmdb_by_smiles = _load_hmdb_compound_key()
-    if "smiles" in df.columns and hmdb_by_smiles:
-        ids, seen = [], set()
-        for raw in df["smiles"].astype(object).tolist():
-            if raw is None or pd.isna(raw):
-                continue
-            s = str(raw).strip()
-            if not s or s.lower() in ("na", "nan", "none"):
-                continue
-            h = hmdb_by_smiles.get(s)
-            if h and h not in seen:
-                seen.add(h)
-                ids.append(h)
-        if ids:
-            return ids, "SMILES 精确匹配官方 PathBank hmdb_compound_key.tsv"
-
+    has_smiles = "smiles" in df.columns
+    hmdb_by_smiles = _load_hmdb_compound_key() if has_smiles else {}
     kegg_col = _detect_kegg_column(df)
-    if kegg_col is not None:
-        kegg_ids = _extract_kegg_ids(df, kegg_col)
-        cross = _load_hmdb_kegg_cross()
-        ids, seen = [], set()
-        for k in kegg_ids:
-            h = cross.get(k)
-            if h and h not in seen:
-                seen.add(h)
-                ids.append(h)
-        if ids:
-            return ids, f"KEGG ID 列 {kegg_col} 经官方 hmdb_kegg_cross.tsv 映射"
+    cross = _load_hmdb_kegg_cross() if kegg_col is not None else {}
 
-    return [], f"无 HMDB ID 列（候选: {', '.join(_HMDB_COLUMN_CANDIDATES)}）"
+    def values_for(mapping, key: str, source: str) -> set[str]:
+        raw_values = mapping.get(key, set())
+        values = {raw_values} if isinstance(raw_values, str) else set(raw_values)
+        if len(values) > 1:
+            raise ValueError(f"HMDB {source} 映射一对多，拒绝静默选择: {key} -> {sorted(values)}")
+        return values
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    used_sources: set[str] = set()
+    for row_number, (_, row) in enumerate(df.iterrows(), 2):
+        by_source: dict[str, set[str]] = {}
+        if col is not None:
+            direct = _extract_ids(pd.DataFrame({col: [row[col]]}), col,
+                                  _HMDB_ID_RE, ("HMDB:", "hmdb:"))
+            if direct:
+                by_source["HMDB ID"] = set(direct)
+        smiles = row.get("smiles")
+        if smiles is not None and not pd.isna(smiles):
+            values = values_for(hmdb_by_smiles, str(smiles).strip(), "SMILES")
+            if values:
+                by_source["SMILES"] = set(values)
+        if kegg_col is not None:
+            kegg_ids = _extract_kegg_ids(pd.DataFrame({kegg_col: [row[kegg_col]]}), kegg_col)
+            values = {hmdb for kegg_id in kegg_ids
+                      for hmdb in values_for(cross, kegg_id, "KEGG")}
+            if values:
+                by_source["KEGG"] = values
+        if any(len(values) > 1 for values in by_source.values()):
+            raise ValueError(f"HMDB 第 {row_number} 行同一来源映射到多个编号，拒绝静默选择")
+        candidates = set().union(*by_source.values()) if by_source else set()
+        if len(candidates) > 1:
+            details = ", ".join(f"{source}={sorted(values)}" for source, values in by_source.items())
+            raise ValueError(f"HMDB 第 {row_number} 行多来源编号冲突: {details}")
+        if candidates:
+            value = next(iter(candidates))
+            if value not in seen:
+                seen.add(value)
+                resolved.append(value)
+            used_sources.update(by_source)
+    if resolved:
+        return resolved, "逐行核对来源: " + ", ".join(sorted(used_sources))
+    return [], f"无 HMDB ID 列或可解析映射（候选: {', '.join(_HMDB_COLUMN_CANDIDATES)}）"
 
 
 def pathway_analysis_hmdb_impl(
@@ -1058,33 +688,23 @@ def pathway_analysis_hmdb_impl(
     依赖 R 包：clusterProfiler（MOA 基线已装）。
     """
     print("\nPerforming HMDB pathway enrichment analysis...")
+    _validate_ora_parameters(pvalue_cutoff, padj_method, qvalue_cutoff, min_gs, max_gs, top_n)
     if annotation_candidates_dir is not None:
-        from src.tools.pathway_enrichment._input_evidence import prepare_pathway_input
-
-        prepare_pathway_input(input_dir, annotation_candidates_dir, output_dir,
-                              pvalue_cutoff=pvalue_cutoff, background_scope="mapped_compound")
-        input_file = os.path.join(output_dir, "pathway_statistics_background.csv")
-    else:
-        input_file = _find_input_table(input_dir)
-    if input_file is None:
-        raise FileNotFoundError("input_dir 内未找到差异特征表")
-    df = normalize_annotations(read_table(input_file), require_id=False)
-    if df is None or df.empty:
-        raise ValueError(f"输入表为空: {input_file}")
-
-    if (_detect_id_column(df, _HMDB_COLUMN_CANDIDATES) is None
-            and "smiles" not in df.columns and _detect_kegg_column(df) is None):
-        raise ValueError(
-            f"输入表缺少 HMDB compound ID 列（候选: {', '.join(_HMDB_COLUMN_CANDIDATES)}）"
-            f"且无 smiles / kegg_id 可映射列: {input_file}"
-        )
-
-    compound_ids, source_note = _resolve_hmdb_ids(df)
-    if annotation_candidates_dir is not None:
-        from src.tools.pathway_enrichment._input_evidence import database_compound_sets
-
+        input_file, df = _prepare_dual_input(
+            "hmdb", "hmdb_id", input_dir, annotation_candidates_dir, output_dir, pvalue_cutoff)
         compound_ids, observed_universe = database_compound_sets(
             df, "hmdb_id", output_dir, observed_universe)
+        source_note = "完整观测背景与无歧义 HMDB 候选映射"
+    else:
+        input_file = _find_input_table(input_dir)
+        if input_file is None:
+            raise FileNotFoundError("input_dir 内未找到差异特征表")
+        df = normalize_annotations(read_table(input_file), require_id=False)
+        if df is None or df.empty:
+            raise ValueError(f"输入表为空: {input_file}")
+
+        compound_ids, source_note = _resolve_hmdb_ids(df)
+
     os.makedirs(output_dir, exist_ok=True)
     result_out = os.path.join(output_dir, "pathway_analysis_hmdb_result.csv")
     summary_out = os.path.join(output_dir, "pathway_analysis_hmdb_summary.txt")
@@ -1095,26 +715,23 @@ def pathway_analysis_hmdb_impl(
     if mapping_tsv is None:
         raise FileNotFoundError("未找到 hmdb_pathway.tsv 映射资源；请提供正式映射文件")
     term2name_file = _resolve_names_tsv("hmdb")
-    if annotation_candidates_dir is not None:
-        from src.tools.pathway_enrichment._input_evidence import audit_database_pathways
-        audit_database_pathways(df, "hmdb_id", output_dir, mapping_tsv,
-                                observed_universe, min_gs, max_gs)
     universe_audit = _run_ora_enricher(
         compound_ids, mapping_tsv, term2name_file, result_out,
         pvalue_cutoff, padj_method, qvalue_cutoff, min_gs, max_gs,
+        id_column="hmdb_id", evidence_frame=df if annotation_candidates_dir is not None else None,
         observed_universe=observed_universe,
     )
     _write_db_summary(
         "hmdb", summary_out, input_file, source_note,
         f"pvalue_cutoff={pvalue_cutoff}, padj_method={padj_method}, top_n={top_n}; "
         + _ora_audit_text(universe_audit),
-        result_out, top_n, pvalue_cutoff,
+        result_out, top_n, pvalue_cutoff, universe_audit.get("empty_reason"),
     )
     print(f"  [pathway_analysis] HMDB 结果已写入: {result_out}")
     print(f"  [pathway_analysis] HMDB 摘要已写入: {summary_out}")
 
 
-# ---------- Reactome：官方 Analysis Service 主路径 + 官方离线数据回退 ----------
+# ---------- Reactome：官方 Analysis Service 或明确选择的离线数据 ----------
 
 def _resolve_reactome_ids(df: pd.DataFrame) -> tuple[list[str], str]:
     """ChEBI ID 解析（官方支持标识符；剥 CHEBI: 前缀，裸数字保留）。"""
@@ -1132,11 +749,9 @@ def _reactome_analysis_service(chebi_ids: list[str], species: str,
     请求构造按官方源码（IdentifiersController）与官方文档：text/plain，首行 # 头，
     每行一个 CHEBI:xxxxx；species/resource=TOTAL/includeDisease=true 显式传参。
     返回解析后的 JSON dict；网络失败/非 200/响应非 JSON 返回 None。
-    注意：官方端点 2026-08-26 实测 404（facts §3，主站 API 上下文疑似迁移），
-    失败由调用方回退官方离线数据。
+    网络失败、非 200 或响应不可解析时返回 None，由调用方交回 B 决定重试或明确改用离线入口。
     """
     import json as _json
-    import ssl as _ssl
     import urllib.parse
     import urllib.request
 
@@ -1146,8 +761,9 @@ def _reactome_analysis_service(chebi_ids: list[str], species: str,
     req = urllib.request.Request(url, data=body.encode("utf-8"),
                                  headers={"Content-Type": "text/plain"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout,
-                                    context=_ssl._create_unverified_context()) as resp:
+        # 使用系统证书校验。网络失败由调用方明确记录并交回 B，不能用关闭证书
+        # 校验的方式制造“在线成功”或掩盖环境问题。
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
             return _json.loads(resp.read().decode("utf-8"))
@@ -1162,22 +778,38 @@ def _reactome_response_to_df(data: dict) -> pd.DataFrame:
     （facts §2b）；其余列（GeneRatio/BgRatio/geneID/Count）尽力而为：entities.found/total
     存在则填，否则留空——原始响应另存 pathway_analysis_reactome_raw.json 备查。
     """
-    pathways = data.get("pathways") or []
+    if not isinstance(data, dict) or not isinstance(data.get("pathways"), list):
+        raise ValueError("Reactome 在线响应缺少有效 pathways 列表")
+    pathways = data["pathways"]
     rows = []
-    for p in pathways:
-        ent = p.get("entities") or {}
+    for index, p in enumerate(pathways, 1):
+        if not isinstance(p, dict) or not isinstance(p.get("entities"), dict):
+            raise ValueError(f"Reactome pathways[{index}] 不是有效通路记录")
+        ent = p["entities"]
+        st_id = p.get("stId")
+        name = p.get("name")
         found = ent.get("found")
         total = ent.get("total")
+        pvalue = ent.get("pValue")
+        fdr = ent.get("fdr")
+        if not isinstance(st_id, str) or not st_id.strip() or not isinstance(name, str) or not name.strip():
+            raise ValueError(f"Reactome pathways[{index}] 缺少 stId 或 name")
+        if (type(found) is not int or type(total) is not int or found < 0 or total < found
+                or type(pvalue) not in (int, float) or type(fdr) not in (int, float)
+                or not math.isfinite(pvalue) or not math.isfinite(fdr)
+                or not 0 <= pvalue <= 1 or not 0 <= fdr <= 1):
+            raise ValueError(f"Reactome pathways[{index}] 的实体数或 P 值无效")
         rows.append({
-            "ID": p.get("stId"),
-            "Description": p.get("name"),
-            "GeneRatio": f"{found}/{total}" if found is not None and total else "",
+            "ID": st_id,
+            "Description": name,
+            # Reactome entities.total describes pathway entities, not the submitted query size.
+            "GeneRatio": "",
             "BgRatio": "",
-            "pvalue": ent.get("pValue"),
-            "p.adjust": ent.get("fdr"),
-            "qvalue": ent.get("fdr"),
+            "pvalue": pvalue,
+            "p.adjust": fdr,
+            "qvalue": None,
             "geneID": "",
-            "Count": found if found is not None else "",
+            "Count": found,
         })
     return pd.DataFrame(rows, columns=_RESULT_COLUMNS)
 
@@ -1198,14 +830,14 @@ def pathway_analysis_reactome_impl(
     observed_universe: list[str] | None = None,
     annotation_candidates_dir: str | None = None,
 ) -> None:
-    """Reactome 通路富集分析（官方 Analysis Service 主路径 + 官方离线数据回退）。
+    """Reactome 通路富集分析（官方在线服务或明确选择的官方离线数据）。
 
     官方依据：Reactome 官方 Analysis Service 为在线 ORA 服务（超几何检验 + B-H FDR，
     Gillespie et al. NAR 2022, gkab1028；ChEBI 为官方支持标识符，facts §2d）。
     主路径：POST https://reactome.org/AnalysisService/identifiers/（species/resource=TOTAL）；
-    2026-08-26 实测生产端点 404（facts §3）→ 自动回退离线 ORA：
-      映射 = database_file/reactome_pathway.tsv（官方 ChEBI2Reactome_All_Levels
-      release 98，Homo sapiens 子集，reactome.org/download-data 官方链接）。
+    在线服务失败不会自动切换统计口径。调用方需要重试在线服务，或显式设置
+    ``use_online=false`` 使用 database_file/reactome_pathway.tsv（官方
+    ChEBI2Reactome_All_Levels release 98，Homo sapiens 子集）。
     输入：差异特征表需含 ChEBI ID 列（chebi / chebi_id / chebi_compound_id / chebiid，
     接受 CHEBI: 前缀或裸数字）。
     输出：pathway_analysis_reactome_result.csv + pathway_analysis_reactome_summary.txt
@@ -1214,31 +846,47 @@ def pathway_analysis_reactome_impl(
     import json as _json
 
     print("\nPerforming Reactome pathway enrichment analysis...")
+    _validate_ora_parameters(pvalue_cutoff, padj_method, qvalue_cutoff, min_gs, max_gs, top_n)
+    if (not isinstance(species, str) or not species.strip()
+            or type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0
+            or type(use_online) is not bool):
+        raise ValueError("Reactome species 和正数 timeout 必须有效")
+    if use_online and observed_universe is None and annotation_candidates_dir is None:
+        unsupported = []
+        if padj_method != "BH":
+            unsupported.append("padj_method")
+        if qvalue_cutoff != 0.1:
+            unsupported.append("qvalue_cutoff")
+        if min_gs != 3 or max_gs != 500:
+            unsupported.append("min_gs/max_gs")
+        if reactome_pathway_tsv is not None:
+            unsupported.append("reactome_pathway_tsv")
+        if unsupported:
+            raise ValueError(
+                "Reactome 在线服务不支持这些非默认/本地参数，请设置 use_online=False: "
+                + ", ".join(unsupported)
+            )
     if annotation_candidates_dir is not None:
-        from src.tools.pathway_enrichment._input_evidence import prepare_pathway_input
-
-        prepare_pathway_input(input_dir, annotation_candidates_dir, output_dir,
-                              pvalue_cutoff=pvalue_cutoff, background_scope="mapped_compound")
-        input_file = os.path.join(output_dir, "pathway_statistics_background.csv")
-    else:
-        input_file = _find_input_table(input_dir)
-    if input_file is None:
-        raise FileNotFoundError("input_dir 内未找到差异特征表")
-    df = normalize_annotations(read_table(input_file), require_id=False)
-    if df is None or df.empty:
-        raise ValueError(f"输入表为空: {input_file}")
-
-    if _detect_id_column(df, _REACTOME_COLUMN_CANDIDATES) is None:
-        raise ValueError(
-            f"输入表缺少 ChEBI ID 列（候选: {', '.join(_REACTOME_COLUMN_CANDIDATES)}）: {input_file}"
-        )
-
-    chebi_ids, source_note = _resolve_reactome_ids(df)
-    if annotation_candidates_dir is not None:
-        from src.tools.pathway_enrichment._input_evidence import database_compound_sets
-
+        input_file, df = _prepare_dual_input(
+            "reactome", "chebi_id", input_dir, annotation_candidates_dir, output_dir, pvalue_cutoff)
         chebi_ids, observed_universe = database_compound_sets(
             df, "chebi_id", output_dir, observed_universe)
+        source_note = "完整观测背景与无歧义 ChEBI 候选映射"
+    else:
+        input_file = _find_input_table(input_dir)
+        if input_file is None:
+            raise FileNotFoundError("input_dir 内未找到差异特征表")
+        df = normalize_annotations(read_table(input_file), require_id=False)
+        if df is None or df.empty:
+            raise ValueError(f"输入表为空: {input_file}")
+
+        if _detect_id_column(df, _REACTOME_COLUMN_CANDIDATES) is None:
+            raise ValueError(
+                f"输入表缺少 ChEBI ID 列（候选: {', '.join(_REACTOME_COLUMN_CANDIDATES)}）: {input_file}"
+            )
+
+        chebi_ids, source_note = _resolve_reactome_ids(df)
+
     os.makedirs(output_dir, exist_ok=True)
     result_out = os.path.join(output_dir, "pathway_analysis_reactome_result.csv")
     summary_out = os.path.join(output_dir, "pathway_analysis_reactome_summary.txt")
@@ -1252,7 +900,7 @@ def pathway_analysis_reactome_impl(
     online_skipped_for_universe = observed_universe is not None
     if use_online and not online_skipped_for_universe:
         resp = _reactome_analysis_service(chebi_ids, species, timeout)
-        if resp is not None and resp.get("pathways") is not None:
+        if isinstance(resp, dict) and resp.get("pathways") is not None:
             with open(os.path.join(output_dir, "pathway_analysis_reactome_raw.json"),
                       "w", encoding="utf-8") as fh:
                 _json.dump(resp, fh, ensure_ascii=False, indent=1)
@@ -1261,53 +909,52 @@ def pathway_analysis_reactome_impl(
             src = (f"Reactome 官方 Analysis Service（species={species}, resource=TOTAL; "
                    f"接口 2026-08-26 可达性见 facts §3）")
             _write_db_summary("reactome", summary_out, input_file, src, params_line,
-                              result_out, top_n, pvalue_cutoff)
+                              result_out, top_n, pvalue_cutoff, "reactome_empty" if resp_df.empty else None)
             print(f"  [pathway_analysis] Reactome 结果已写入: {result_out}（官方在线服务）")
             print(f"  [pathway_analysis] Reactome 摘要已写入: {summary_out}")
             print("  [pathway_analysis] Reactome 官方原始响应: pathway_analysis_reactome_raw.json")
             return None
+        raise RuntimeError(
+            "Reactome 官方在线 Analysis Service 未返回可解析结果。"
+            "不会静默切换到离线统计，请让 B 重试或明确改用 use_online=false。"
+        )
 
-    # 回退：官方离线数据（ChEBI2Reactome release 98）
+    # 离线物种和版本由实际映射清单确认。
     mapping_tsv = _resolve_db_mapping_tsv("reactome", reactome_pathway_tsv)
     if mapping_tsv is None:
         raise FileNotFoundError("未找到 reactome_pathway.tsv 映射资源；请提供正式映射文件")
     from src.tools.shared.pathway_resources import validate_reactome_mapping
     resource_audit = validate_reactome_mapping(mapping_tsv, species, _DB_FILE_DIR)
     term2name_file = _resolve_names_tsv("reactome")
-    if annotation_candidates_dir is not None:
-        from src.tools.pathway_enrichment._input_evidence import audit_database_pathways
-        audit_database_pathways(df, "chebi_id", output_dir, mapping_tsv,
-                                observed_universe, min_gs, max_gs)
     universe_audit = _run_ora_enricher(
         chebi_ids, mapping_tsv, term2name_file, result_out,
         pvalue_cutoff, padj_method, qvalue_cutoff, min_gs, max_gs,
-        observed_universe=observed_universe,
+        id_column="chebi_id", evidence_frame=df if annotation_candidates_dir is not None else None,
+        reactome=resource_audit, observed_universe=observed_universe,
     )
+    offline_note = (f"{source_note}；离线 ChEBI2Reactome ORA，species={resource_audit['species']}，"
+                    f"release {resource_audit['release']}")
     if online_skipped_for_universe:
-        offline_note = (source_note + "；为应用 observed_universe 使用官方离线 ORA，"
-                        "跳过无法接受自定义背景的在线服务")
-    else:
-        offline_note = (source_note + "；官方在线服务不可用，回退官方 ChEBI2Reactome release 98 离线 ORA"
-                        if use_online else source_note + "；官方离线数据 ORA")
+        offline_note += "；为应用 observed_universe 跳过无法接受自定义背景的在线服务"
     _write_db_summary("reactome", summary_out, input_file, offline_note, params_line,
-                      result_out, top_n, pvalue_cutoff)
+                      result_out, top_n, pvalue_cutoff, universe_audit.get("empty_reason"))
     with open(summary_out, "a", encoding="utf-8") as fh:
         import json
         fh.write("# resource: " + json.dumps(resource_audit, ensure_ascii=False) + "\n")
         fh.write(f"# 统计背景: {_ora_audit_text(universe_audit)}\n")
-    print(f"  [pathway_analysis] Reactome 结果已写入: {result_out}（离线回退）")
+    print(f"  [pathway_analysis] Reactome 结果已写入: {result_out}（明确离线 ORA）")
     print(f"  [pathway_analysis] Reactome 摘要已写入: {summary_out}")
 
 
 # ---------- BioCyc：官方通路数据映射 + ORA（数据缺失时明确失败） ----------
 
 def _resolve_biocyc_ids(df: pd.DataFrame) -> tuple[list[str], str]:
-    """MetaCyc 化合物 ID 解析（官方格式 CPD-XXXXX）。"""
-    col = _detect_id_column(df, _BIOCYC_COLUMN_CANDIDATES)
-    if col is None:
-        return [], f"无 BioCyc/MetaCyc ID 列（候选: {', '.join(_BIOCYC_COLUMN_CANDIDATES)}）"
-    ids = _extract_ids(df, col, _BIOCYC_ID_RE, ("CPD:", "cpd:"))
-    return ids, f"BioCyc ID 列: {col}"
+    """单输入保留明确列内的编号，使用与双输入一致的前缀和分隔符规则。"""
+    columns = biocyc_columns(df)
+    if not columns:
+        raise ValueError(f"输入表缺少 BioCyc/MetaCyc ID 列（候选: {', '.join(BIOCYC_COLUMNS)}）")
+    ids = dict.fromkeys(identifier for col in columns for value in df[col] for identifier in biocyc_ids(value))
+    return list(ids), f"BioCyc ID 列: {', '.join(columns)}"
 
 
 def pathway_analysis_biocyc_impl(
@@ -1329,39 +976,34 @@ def pathway_analysis_biocyc_impl(
     Karp et al., Metabolites 2015, 5:291, doi:10.3390/metabo5020291）；官方富集能力为
     Pathway Tools 本地软件功能，在线无公开 ORA 服务（facts §0/§2c）。
     本机 biocyc.org / websvc.biocyc.org 不可达（facts §3），database_file/biocyc_pathway.tsv
-    无法从官方下载（mapping_build_manifest.md 如实记录）→ 默认输出空富集表并说明原因；
+    无法从官方下载（mapping_build_manifest.md 如实记录）→ 缺少映射资源时明确报错；
     映射文件可经 biocyc_pathway_tsv 参数指定（用户自备官方数据文件）。
     输入：差异特征表需含 BioCyc ID 列（biocyc_id / biocyc_compound_id / metacyc_id /
-    meta_compound_id / biocyc，官方格式 CPD-XXXXX）。
+    metacyc_compound_id / meta_compound_id / biocyc），由本地映射表确认编号身份。
     输出：pathway_analysis_biocyc_result.csv + pathway_analysis_biocyc_summary.txt。
     """
     print("\nPerforming BioCyc pathway enrichment analysis...")
+    _validate_ora_parameters(pvalue_cutoff, padj_method, qvalue_cutoff, min_gs, max_gs, top_n)
+    if observed_universe is not None:
+        if isinstance(observed_universe, (str, bytes)):
+            raise TypeError("observed_universe 必须是化合物 ID 列表")
+        observed_universe = [identifier for value in observed_universe for identifier in biocyc_ids(value)]
     if annotation_candidates_dir is not None:
-        from src.tools.pathway_enrichment._input_evidence import prepare_pathway_input
-
-        prepare_pathway_input(input_dir, annotation_candidates_dir, output_dir,
-                              pvalue_cutoff=pvalue_cutoff, background_scope="mapped_compound")
-        input_file = os.path.join(output_dir, "pathway_statistics_background.csv")
-    else:
-        input_file = _find_input_table(input_dir)
-    if input_file is None:
-        raise FileNotFoundError("input_dir 内未找到差异特征表")
-    df = normalize_annotations(read_table(input_file), require_id=False)
-    if df is None or df.empty:
-        raise ValueError(f"输入表为空: {input_file}")
-
-    if _detect_id_column(df, _BIOCYC_COLUMN_CANDIDATES) is None:
-        raise ValueError(
-            f"输入表缺少 BioCyc/MetaCyc ID 列"
-            f"（候选: {', '.join(_BIOCYC_COLUMN_CANDIDATES)}）: {input_file}"
-        )
-
-    compound_ids, source_note = _resolve_biocyc_ids(df)
-    if annotation_candidates_dir is not None:
-        from src.tools.pathway_enrichment._input_evidence import database_compound_sets
-
+        input_file, df = _prepare_dual_input(
+            "biocyc", "biocyc_id", input_dir, annotation_candidates_dir, output_dir, pvalue_cutoff)
         compound_ids, observed_universe = database_compound_sets(
             df, "biocyc_id", output_dir, observed_universe)
+        source_note = "完整观测背景与无歧义 BioCyc 候选映射"
+    else:
+        input_file = _find_input_table(input_dir)
+        if input_file is None:
+            raise FileNotFoundError("input_dir 内未找到差异特征表")
+        df = normalize_annotations(read_table(input_file), require_id=False)
+        if df is None or df.empty:
+            raise ValueError(f"输入表为空: {input_file}")
+
+        compound_ids, source_note = _resolve_biocyc_ids(df)
+
     os.makedirs(output_dir, exist_ok=True)
     result_out = os.path.join(output_dir, "pathway_analysis_biocyc_result.csv")
     summary_out = os.path.join(output_dir, "pathway_analysis_biocyc_summary.txt")
@@ -1372,20 +1014,17 @@ def pathway_analysis_biocyc_impl(
     if mapping_tsv is None:
         raise FileNotFoundError("未找到 biocyc_pathway.tsv 映射资源；请提供正式映射文件")
     term2name_file = _resolve_names_tsv("biocyc")
-    if annotation_candidates_dir is not None:
-        from src.tools.pathway_enrichment._input_evidence import audit_database_pathways
-        audit_database_pathways(df, "biocyc_id", output_dir, mapping_tsv,
-                                observed_universe, min_gs, max_gs)
     universe_audit = _run_ora_enricher(
         compound_ids, mapping_tsv, term2name_file, result_out,
         pvalue_cutoff, padj_method, qvalue_cutoff, min_gs, max_gs,
-        observed_universe=observed_universe,
+        id_column="biocyc_id", evidence_frame=df if annotation_candidates_dir is not None else None,
+        observed_universe=observed_universe, require_mapped_query=annotation_candidates_dir is None,
     )
     _write_db_summary(
         "biocyc", summary_out, input_file, source_note,
         f"pvalue_cutoff={pvalue_cutoff}, padj_method={padj_method}, top_n={top_n}; "
         + _ora_audit_text(universe_audit),
-        result_out, top_n, pvalue_cutoff,
+        result_out, top_n, pvalue_cutoff, universe_audit.get("empty_reason"),
     )
     print(f"  [pathway_analysis] BioCyc 结果已写入: {result_out}")
     print(f"  [pathway_analysis] BioCyc 摘要已写入: {summary_out}")

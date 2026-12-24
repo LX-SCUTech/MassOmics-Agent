@@ -1,4 +1,4 @@
-# source: copy of /data3/chenyihang/massagent/agent_py_V2.0/database_file/compound_pathway.tsv
+# source: legacy_local_import:compound_pathway.tsv
 # date: 2026-11-03
 cpd:C00022	path:map00010
 cpd:C00024	path:map00010

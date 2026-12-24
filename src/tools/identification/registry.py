@@ -6,7 +6,7 @@ identity, name, module and signature are the real implementation and there is no
 second algorithm to maintain.
 
 The table is this package's own inventory. It does not modify or replace any global
-tool registry/catalog: tool names are the current MCP-style names, and registration,
+tool registry/catalog. These are local method names. MCP registration,
 catalog schema and planner capability changes belong to the registration owners.
 
 The ``entry`` value is documentation only ("已实现" / "已实现（外部依赖就绪后启用）" /
@@ -25,17 +25,17 @@ module                  entry points                            entry names
 ``gnps.py``             ``spectral_annotation``,               ``spectral_annotation``,
                         ``molecular_networking_gnps``          ``molecular_networking_gnps``
 ``sirius.py``           ``sirius_annotation``,                 ``sirius_annotation``
-                        ``sirius_unknowns_annotation``
+                        ``sirius_unknowns_annotation`` (legacy alias)
 ``cfmid.py``            ``cfm_id_annotation``                  ``cfm_id_annotation``
-``library_matching.py`` ``cosine`` … ``msbert`` (7 algorithms)  ``library_match_*`` (7)
 ``additional_methods.py`` ``deepmass``, ``csu_ms2``, ``metdna``,  ``deepmass_annotation`` …
                         ``e_sgmn``, ``neims``, ``fbmn``,        (8)
                         ``ms2lda``, ``molnetenhancer``
-``msdial.py``           ``run_msdial_console``,                (04 platform entry,
-                        ``import_msdial_annotation``            not a consensus tool)
 ``msfinder_metfrag.py`` ``ms_finder``, ``metfrag``             (declared
                                                                non-executable)
 ======================  ======================================  ==================
+
+``SUPPORTED_CONSENSUS_TOOLS`` is the inventory of names in this module. It does not
+assert that each method is enabled in MCP or can run in the current environment.
 
 ``MS_FINDER_METFRAG`` lists the platforms that are deliberately **not executable**
 (no implementation / no verified project format); they never produce candidates and
@@ -52,22 +52,13 @@ PLATFORM_MODULES: Mapping[str, str] = {
     "gnps": "src.tools.identification.gnps",
     "sirius": "src.tools.identification.sirius",
     "cfmid": "src.tools.identification.cfmid",
-    "library_matching": "src.tools.identification.library_matching",
     "additional_methods": "src.tools.identification.additional_methods",
-    "msdial": "src.tools.identification.msdial",
 }
 
 # Public attribute names in each platform module. Producer function names remain in
 # ``MethodEntry.functions`` for resolve_entry(); these names identify the importable
 # 04 entry point when a platform module uses its shorter method name.
 PLATFORM_FUNCTIONS: Mapping[str, str] = {
-    "library_match_cosine": "cosine",
-    "library_match_jaccard": "jaccard",
-    "library_match_spectral_entropy": "spectral_entropy",
-    "library_match_spec2vec": "spec2vec",
-    "library_match_ms2deepscore": "ms2deepscore",
-    "library_match_blink": "blink",
-    "library_match_msbert": "msbert",
     "deepmass_annotation": "deepmass",
     "csu_ms2_annotation": "csu_ms2",
     "metdna_annotation": "metdna",
@@ -84,13 +75,10 @@ MS_FINDER_METFRAG: Mapping[str, str] = {
     "metfrag": "src.tools.identification.msfinder_metfrag",
 }
 
-#: Non-consensus platform entry (04 MS-DIAL: run console / import export).
-MSDIAL_ENTRY_MODULE = "src.tools.identification.msdial"
-
 
 @dataclass(frozen=True)
 class MethodEntry:
-    """One callable identification method and its real implementation identity."""
+    """One identification method inventory entry and its implementation identity."""
 
     name: str
     module: str
@@ -135,84 +123,7 @@ ENTRY_EXPORTS: Mapping[str, MethodEntry] = {
         outputs=("molecular_network.graphml", "network_edges.csv", "network_nodes.csv",
                  "network_clusters.csv", "network_summary.txt"),
     ),
-    # ── 谱库匹配算法（step10，纯 Python / matchms 生态） ──
-    "library_match_cosine": MethodEntry(
-        name="library_match_cosine",
-        module="src.tools.identification._library_matching",
-        functions=("library_match_cosine_impl",),
-        source="Python modified cosine",
-        submodule="library_matching",
-        entry="已实现",
-        identity="library_match_cosine",
-        outputs=("library_match_cosine_result.csv", "library_match_cosine_mode.txt"),
-    ),
-    "library_match_jaccard": MethodEntry(
-        name="library_match_jaccard",
-        module="src.tools.identification._library_matching",
-        functions=("library_match_jaccard_impl",),
-        source="Python (tolerance Jaccard)",
-        submodule="library_matching",
-        entry="已实现",
-        identity="library_match_jaccard",
-        outputs=("library_match_jaccard_result.csv", "library_match_jaccard_mode.txt"),
-    ),
-    "library_match_spectral_entropy": MethodEntry(
-        name="library_match_spectral_entropy",
-        module="src.tools.identification._library_matching",
-        functions=("library_match_spectral_entropy_impl",),
-        source="Python spectral entropy (ms_entropy semantics)",
-        submodule="library_matching",
-        entry="已实现",
-        identity="library_match_spectral_entropy",
-        outputs=("library_match_spectral_entropy_result.csv",
-                 "library_match_spectral_entropy_mode.txt"),
-    ),
-    "library_match_spec2vec": MethodEntry(
-        name="library_match_spec2vec",
-        module="src.tools.identification._library_matching",
-        functions=("library_match_spec2vec_impl",),
-        source="Spec2Vec",
-        submodule="library_matching",
-        entry="已实现（外部依赖就绪后启用）",
-        identity="library_match_spec2vec",
-        outputs=("library_match_spec2vec_result.csv", "library_match_spec2vec_mode.txt"),
-        note="需 Spec2Vec 模型文件；缺失时在匹配前明确失败。",
-    ),
-    "library_match_ms2deepscore": MethodEntry(
-        name="library_match_ms2deepscore",
-        module="src.tools.identification._library_matching",
-        functions=("library_match_ms2deepscore_impl",),
-        source="MS2DeepScore",
-        submodule="library_matching",
-        entry="已实现（外部依赖就绪后启用）",
-        identity="library_match_ms2deepscore",
-        outputs=("library_match_ms2deepscore_result.csv",
-                 "library_match_ms2deepscore_mode.txt"),
-        note="需 MS2DeepScore 权重；缺失时在匹配前明确失败。",
-    ),
-    "library_match_blink": MethodEntry(
-        name="library_match_blink",
-        module="src.tools.identification._library_matching",
-        functions=("library_match_blink_impl",),
-        source="REM-BLINK",
-        submodule="library_matching",
-        entry="已实现（外部依赖就绪后启用）",
-        identity="library_match_blink",
-        outputs=("library_match_blink_result.csv", "library_match_blink_mode.txt"),
-        note="需 BLINK 权重；缺失时在匹配前明确失败。",
-    ),
-    "library_match_msbert": MethodEntry(
-        name="library_match_msbert",
-        module="src.tools.identification._library_matching",
-        functions=("library_match_msbert_impl",),
-        source="MSBERT",
-        submodule="library_matching",
-        entry="已实现（外部依赖就绪后启用）",
-        identity="library_match_msbert",
-        outputs=("library_match_msbert_result.csv", "library_match_msbert_mode.txt"),
-        note="需 MSBERT checkpoint；缺失时在匹配前明确失败。",
-    ),
-    # ── 从头（de novo）鉴定（step11） ──
+    # ── 从头（de novo）鉴定 ──
     "deepmass_annotation": MethodEntry(
         name="deepmass_annotation",
         module="src.tools.identification._de_novo",
@@ -235,19 +146,19 @@ ENTRY_EXPORTS: Mapping[str, MethodEntry] = {
         outputs=("sirius_annotation_result.csv",),
         note=(
             "需 SIRIUS 可执行文件；CSI:FingerID 结构检索另需 SIRIUS 服务登录。"
-            "平台入口 src.tools.identification.sirius 另提供 sirius_unknowns_annotation。"
+            "sirius_unknowns_annotation 是历史兼容别名，不是独立登记入口。"
         ),
     ),
     "cfm_id_annotation": MethodEntry(
         name="cfm_id_annotation",
         module="src.tools.identification._de_novo",
         functions=("cfm_id_annotation_impl",),
-        source="CFM-ID (docker image)",
+        source="CFM-ID (Docker or native Conda)",
         submodule="cfmid",
         entry="已实现（外部依赖就绪后启用）",
         identity="CFM-ID",
         outputs=("cfm_id_annotation_result.csv",),
-        note="需 docker 镜像 CFMID_IMAGE 与候选结构来源；缺 docker 时 producer 抛 FileNotFoundError。",
+        note="需可用 Docker 镜像或原生 Conda 程序、匹配模型及候选结构来源；解析规则见 _cfmid_runtime。",
     ),
     "csu_ms2_annotation": MethodEntry(
         name="csu_ms2_annotation",
@@ -255,11 +166,11 @@ ENTRY_EXPORTS: Mapping[str, MethodEntry] = {
         functions=("csu_ms2_annotation_impl",),
         source="CSU-MS2 (external repo)",
         submodule="additional_methods",
-        entry="已实现（外部依赖就绪后启用）",
+        entry="外部 CLI 调用未核验，当前不应视为可启用",
         identity="CSU-MS2",
         outputs=("csu_ms2_annotation_result.csv",),
         restricted_producer="csu_ms2",
-        note="需 CSUMS2_HOME 仓库、权重与 HuggingFace 检索库；缺失时抛 ToolRestrictedError。",
+        note="CSUMS2_HOME 入口脚本和 --input/--output CLI 契约未核验；当前缺失时抛 ToolRestrictedError。",
     ),
     "metdna_annotation": MethodEntry(
         name="metdna_annotation",
@@ -291,7 +202,7 @@ ENTRY_EXPORTS: Mapping[str, MethodEntry] = {
         identity="NEIMS",
         restricted_producer="neims",
     ),
-    # ── MS² 分子网络 / 题目发现 / 网络增强（step12，纯 Python） ──
+    # ── MS² 分子网络 / 题目发现 / 网络增强（纯 Python） ──
     "molecular_networking_fbmn": MethodEntry(
         name="molecular_networking_fbmn",
         module="src.tools.identification._molecular_networking",
@@ -331,6 +242,7 @@ ENTRY_EXPORTS: Mapping[str, MethodEntry] = {
 }
 
 
+# 12 项本地登记名称，不代表 MCP 已公开、当前环境可执行或已经产出候选。
 SUPPORTED_CONSENSUS_TOOLS: tuple[str, ...] = tuple(ENTRY_EXPORTS)
 
 
@@ -380,6 +292,11 @@ def resolve_entry(name: str) -> Callable[..., object] | None:
     entry = get_method_entry(name)
     try:
         module = __import__(entry.module, fromlist=list(entry.functions))
-    except ImportError:
-        return None
+    except ModuleNotFoundError as exc:
+        missing_name = exc.name
+        if missing_name and (
+            entry.module == missing_name or entry.module.startswith(f"{missing_name}.")
+        ):
+            return None
+        raise
     return getattr(module, entry.functions[0])

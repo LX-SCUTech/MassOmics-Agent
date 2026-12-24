@@ -1,15 +1,19 @@
 """Shared volcano data and significance semantics for every C renderer."""
 from __future__ import annotations
 
+import csv
+import json
 import logging
 from copy import deepcopy
-import re
-import json
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+
+# Existing web and historical callers still import this entry point here.
+from agent_c.plotting.heatmap_data import load_heatmap_frame as load_heatmap_frame
+from agent_c.quality_gates.collision_detection import segment_intersects_rect
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -17,8 +21,8 @@ _LOGGER = logging.getLogger(__name__)
 # 列名大小写与用词不完全一致；渲染器只认右侧规范列名，读入时显式映射。
 _VOLCANO_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "log2FC": ("log2FC", "log2fc", "log2FoldChange"),
-    "pvalue": ("pvalue", "p_value", "PValue"),
-    "padj": ("padj", "FDR", "qvalue"),
+    "pvalue": ("pvalue", "p_value", "PValue", "t.test_p.value"),
+    "padj": ("padj", "FDR", "qvalue", "t.test_p.value_BHcorrect"),
     "Significant": ("Significant", "significant"),
     # 原生差异表用大写 VIP；统一成规范小写列名，供联合筛选与 tooltip 共用。
     "vip": ("vip", "VIP", "Vip"),
@@ -26,22 +30,26 @@ _VOLCANO_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
 
 
 # 特征 ID 候选列：渲染器只在 tooltip / 文字标注中使用，不参与筛选。
-_LABEL_COLUMN_CANDIDATES = ("Feature", "feature_id", "name", "metabolite", "feature")
+_LABEL_COLUMN_CANDIDATES = ("Feature", "feature_id", "ID", "name", "metabolite", "feature")
 # 生产者显式命名的联合筛选列（VIP ∩ 单变量显著）；未声明时不得自行发明。
 _SELECTION_COLUMN_CANDIDATES = ("selected", "Selected", "joint_selected", "is_selected", "selected_joint")
 _EFFECT_FIELD_KEYS = ("effect_field", "x_field", "effect_column", "x_column")
 _TRUE_FLAGS = frozenset({"true", "1", "yes", "y"})
-_FALSE_FLAGS = frozenset({"false", "0", "no", "n", ""})
-
-# 火山图显著性标注的默认条数（Vega 与 matplotlib 共用同一上限）。
-DEFAULT_VOLCANO_LABEL_TOP_N = 15
+_FALSE_FLAGS = frozenset({"false", "0", "no", "n"})
+_MISSING_NUMBERS = ("", "NA", "NaN", "nan", "N/A", "NULL", "null", "None", "<NA>")
 
 
 def read_volcano_frame(path) -> pd.DataFrame:
     """读取火山图源表并保留特征 ID 的原始字符串（前导零不能丢）。"""
-    columns = list(pd.read_csv(path, nrows=0).columns)
-    id_columns = {str(column): str for column in columns if str(column) in _LABEL_COLUMN_CANDIDATES}
-    return pd.read_csv(path, dtype=id_columns) if id_columns else pd.read_csv(path)
+    sep = "\t" if Path(path).suffix.lower() == ".tsv" else ","
+    with Path(path).open(encoding="utf-8-sig", newline="") as handle:
+        columns = next(csv.reader(handle, delimiter=sep), [])
+    if len(columns) != len(set(columns)):
+        raise ValueError("火山图源表存在重复列名")
+    # Only identifiers retain literal NA and leading zeros. Numeric NA stays missing.
+    identities = {key: str for key in columns if key in (*_LABEL_COLUMN_CANDIDATES, "contrast_id")}
+    missing = {key: list(_MISSING_NUMBERS) for key in columns if key not in identities}
+    return pd.read_csv(path, sep=sep, dtype=identities, keep_default_na=False, na_values=missing)
 
 
 def feature_label_column(frame: pd.DataFrame) -> str | None:
@@ -59,7 +67,7 @@ def audited_use_fdr(audit: dict[str, Any] | None) -> bool | None:
 def normalize_volcano_columns(
     frame: pd.DataFrame, *, prefer_adjusted: bool = False, explicit_y: str | None = None
 ) -> pd.DataFrame:
-    """把 B 侧变体列名归一到渲染器约定列名（只补列，不覆盖已有同名列，不改数值）。
+    """保留源表，在副本中统一列名并按本次统计依据生成默认纵坐标。
 
     ``prefer_adjusted`` 由生产者审计的 ``use_fdr`` 决定：为真时默认纵轴用
     ``-log10(padj)``，否则用 ``-log10(pvalue)``；某一列缺失时才退回另一列。
@@ -71,13 +79,30 @@ def normalize_volcano_columns(
     显式映射纵轴时，必须按 ``padj`` 重算默认纵轴，否则会把 FDR 分析画成原始 p 轴。
     """
     out = frame.copy()
+    if "contrast_id" in frame and frame["contrast_id"].nunique(dropna=False) > 1:
+        raise ValueError("火山图包含多个比较")
     for canonical, candidates in _VOLCANO_COLUMN_ALIASES.items():
-        if canonical in out.columns:
+        present = [key for key in candidates if key in frame]
+        if not present:
             continue
-        for name in candidates:
-            if name in out.columns:
-                out[canonical] = out[name]
-                break
+        source = frame[present[0]]
+        if canonical not in out:
+            out[canonical] = source
+        for other in present[1:]:
+            if canonical == "Significant":
+                same = _boolean_flags(source, canonical).equals(_boolean_flags(frame[other], other))
+            else:
+                same = np.allclose(pd.to_numeric(source), pd.to_numeric(frame[other]),
+                                   rtol=1e-6, atol=0, equal_nan=True)
+            if not same:
+                raise ValueError(f"火山图 {canonical} 列冲突")
+    if "neglog10p" in out and "pvalue" in out and (
+            explicit_y == "neglog10p" or (not prefer_adjusted and not explicit_y)):
+        raw = _probability(out["pvalue"])
+        native = pd.to_numeric(out["neglog10p"], errors="raise")
+        both = raw.gt(0) & native.notna()
+        if not np.allclose(native[both], -np.log10(raw[both]), rtol=1e-5, atol=1e-6):
+            raise ValueError("火山图原始 pvalue 与 neglog10p 不一致")
     if explicit_y:
         # 用户显式指定纵轴来源：保留原值，不再按审计口径重写（避免 double log）。
         return out
@@ -86,10 +111,9 @@ def normalize_volcano_columns(
     if source is None:
         # 只有原生 neglog10p 等已变换列时保持原样，交由 prepare 按原口径处理。
         return out
-    if not prefer_adjusted and "neglog10p" in out.columns:
-        # 未审计 FDR 时生产者提供的原生 -log10(p) 就是真实纵轴，不覆盖。
+    if not prefer_adjusted and "neglog10p" in out.columns and source != "pvalue":
         return out
-    pvalues = pd.to_numeric(out[source], errors="coerce").clip(lower=1e-300)
+    pvalues = _probability(out[source]).clip(lower=1e-300)
     out["neglog10p"] = -np.log10(pvalues)
     out.attrs["generated_ordinate"] = {"source_field": source, "transform": "-log10"}
     return out
@@ -97,8 +121,6 @@ def normalize_volcano_columns(
 
 def resolve_volcano_path(data_dir):
     """按别名解析火山图源表（volcano_results.csv / differential_feature_table.csv）。"""
-    from pathlib import Path
-
     from agent_c.plotting.plot_edit_registry import resolve_plot_data_file
 
     path = resolve_plot_data_file(Path(data_dir), "volcano_results.csv")
@@ -109,27 +131,133 @@ def resolve_volcano_path(data_dir):
 
 def load_volcano_frame(data_dir, config: dict[str, Any]):
     """解析 + 列名归一 + 显著性校验，供语义与 matplotlib 两条链路共用。"""
-    frame = read_volcano_frame(resolve_volcano_path(data_dir))
-    attach_statistics_audit(frame, data_dir)
-    prefer_adjusted = audited_use_fdr(frame.attrs.get("statistics_audit")) is True
-    explicit_y = (config.get("field_mapping") or {}).get("y")
-    prepared, y_title, p_cut, fc_cut = prepare_volcano_frame(
-        normalize_volcano_columns(frame, prefer_adjusted=prefer_adjusted, explicit_y=explicit_y),
-        config,
-    )
+    return load_volcano_file(resolve_volcano_path(data_dir), config)
+
+
+def load_volcano_file(path: str | Path, config: dict[str, Any]):
+    """保留调用方明确绑定的源表，只读取同目录统计审计。"""
+    frame = read_volcano_frame(path)
+    attach_statistics_audit(frame, Path(path).parent)
+    prepared, y_title, p_cut, fc_cut = prepare_volcano_data(frame, config)
     # Direct annotation consumers use the same observed viewport/font geometry
     # as the renderer, rather than renormalizing only the labelled subset.
     prepared.attrs["label_layout_config"] = compact_volcano_config(prepared, config, p_cut, fc_cut)
     return prepared, y_title, p_cut, fc_cut
 
 
+def _probability(series):
+    values = pd.to_numeric(series, errors="raise")
+    if not values.dropna().between(0, 1).all():
+        raise ValueError(f"无效的概率列 {series.name}")
+    return values
+
+
+def unclassified_label(language):
+    return "未进行显著性分类" if language == "zh" else "Significance not classified"
+
+
+def table_use_fdr(frame):
+    if "fdr_method" not in frame:
+        return None
+    methods = set(frame["fdr_method"].fillna("").astype(str).str.strip().str.lower())
+    if len(methods) > 1:
+        raise ValueError("统计表中的校正方式不一致")
+    return {"benjamini_hochberg": True, "none": False}.get(next(iter(methods), None))
+
+
+def prepare_volcano_data(frame, config):
+    """Explicitly supplied table and evidence only. Never search for adjacent files here."""
+    # The requested-plot reader keeps CSV cells as text. Apply the same missing
+    # markers to numeric columns only, preserving literal identifiers such as NA.
+    numeric = {name for key in ("log2FC", "pvalue", "padj", "vip") for name in _VOLCANO_COLUMN_ALIASES[key]}
+    numeric.update(("effect_size", "fc", "neglog10p", "group2_mean_minus_group1_mean"))
+    text_columns = [k for k in numeric.intersection(frame.columns) if not pd.api.types.is_numeric_dtype(frame[k])]
+    if text_columns:
+        frame = frame.copy()
+        for key in text_columns:
+            frame[key] = frame[key].mask(frame[key].isin(_MISSING_NUMBERS))
+    audit = frame.attrs.get("statistics_audit") or {}
+    stats = audit.get("differential_statistics") or {}
+    audited = audited_use_fdr(audit)
+    method = table_use_fdr(frame)
+    if method is not None:
+        if "use_fdr" in stats and audited is not method:
+            raise ValueError("统计表和记录中的校正方式冲突")
+        audited = method
+    if audited is not None and "use_fdr" not in stats:
+        frame = frame.copy()
+        frame.attrs["statistics_audit"] = {**audit, "differential_statistics": {**stats, "use_fdr": audited}}
+    adjusted = audited is True
+    explicit_y = (config.get("field_mapping") or {}).get("y")
+    data = normalize_volcano_columns(frame, prefer_adjusted=adjusted, explicit_y=explicit_y)
+    if not explicit_y:
+        if adjusted and "padj" not in data:
+            raise ValueError("火山图缺少校正概率列 padj")
+        if audited is False and "pvalue" not in data and "neglog10p" not in frame:
+            raise ValueError("火山图缺少原始概率列 pvalue")
+    return prepare_volcano_frame(data, config)
+
+
+def bind_volcano_basis(frame, table, basis):
+    """Use the same registered comparison for automatic and requested plots."""
+    if not basis:
+        return
+    if basis["owner"] != table["owner"] or basis["table"] != table["id"]:
+        raise ValueError("统计表与显著性依据来自不同调用")
+    if basis.get("contrast_id") and "contrast_id" in frame and not (
+            frame["contrast_id"].astype(str) == str(basis["contrast_id"])).all():
+        raise ValueError("统计表与显著性依据来自不同比较")
+    stats = {k: basis[k] for k in ("use_fdr", "use_fc_threshold", "effect_field", "effect_label",
+                                  "selection_field", "vip_threshold", "vip_operator")
+             if basis.get(k) is not None}
+    if not stats.get("effect_label") and basis.get("fc_definition") == "difference_of_transformed_means":
+        stats["effect_label"] = "Difference of transformed means"
+    for key, value in basis["thresholds"].items():
+        stats["log2fc_threshold" if key == "abs_log2fc" else key + "_threshold"] = value
+    counts = {k: basis[k] for k in ("n_features", "n_significant", "n_selected") if basis.get(k) is not None}
+    frame.attrs["statistics_audit"] = {"differential_statistics": stats, "counts": counts}
+
+
+def volcano_projection(frame, config):
+    """Keep original fields for tooltips. The host owns coordinates, classes and line positions."""
+    out, y_label, p_cut, _ = prepare_volcano_data(frame, config)
+    classified = out.attrs["classification"] != "unclassified"
+    counts = out["_status"].value_counts()
+    audit = dict(classification=out.attrs["classification"], points=len(out),
+                 thresholds=out.attrs["producer_thresholds"],
+                 up=int(counts.get("Upregulated", 0)) if classified else None,
+                 down=int(counts.get("Downregulated", 0)) if classified else None,
+                 significant=out.attrs["coverage"]["total_significant"],
+                 **out.attrs["coverage"],
+                 x_label=out.attrs["effect_label"], y_label=y_label,
+                 x_lines=out.attrs["rendered_axes"]["x"]["reference_values"],
+                 y_lines=[float(-np.log10(max(p_cut, 1e-300)))] if p_cut is not None else [])
+    out["_status"] = out["_status"].fillna("Unclassified")
+    return out, audit
+
+
 def attach_statistics_audit(frame: pd.DataFrame, data_dir) -> None:
     """Bind display semantics to the statistics producer, without changing measurements."""
     path = Path(data_dir) / "method_audit.json"
+    if path.is_symlink():
+        raise ValueError("统计审计不能是符号链接")
     if path.is_file():
-        audit = json.loads(path.read_text(encoding="utf-8"))
-        frame.attrs["statistics_audit"] = audit
-        declared = _declared_effect_label((audit.get("differential_statistics") or {}))
+        audit = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(audit, dict) or not isinstance(audit.get("counts", {}), dict):
+            raise ValueError(f"统计审计格式错误：{path}")
+        counts = audit.get("counts", {})
+        stats = audit.get("differential_statistics", {})
+        nested = counts.get("differential_statistics", {})
+        if not isinstance(stats, dict) or not isinstance(nested, dict):
+            raise ValueError(f"统计审计格式错误：{path}")
+        if any(stats[k] != nested[k] for k in stats.keys() & nested.keys()):
+            raise ValueError("统计记录中的筛选依据冲突")
+        stats = {**nested, **stats}
+        ids = {str(obj["contrast_id"]) for obj in (audit, counts, stats) if obj.get("contrast_id")}
+        if len(ids) > 1 or (ids and "contrast_id" in frame and not frame["contrast_id"].astype(str).isin(ids).all()):
+            raise ValueError("统计表与统计记录来自不同比较")
+        frame.attrs["statistics_audit"] = {**audit, "differential_statistics": stats}
+        declared = _declared_effect_label(stats)
         if declared:
             frame.attrs["effect_label"] = declared
 
@@ -170,12 +298,17 @@ def _boolean_flags(series: pd.Series, label: str) -> pd.Series:
 def _producer_joint_selection(frame: pd.DataFrame, statistics: dict[str, Any]) -> pd.Series | None:
     """生产者显式声明的联合筛选标志；只做展示，不改变单变量显著性。"""
     declared = statistics.get("selection_field")
-    column = declared if isinstance(declared, str) and declared in frame.columns else None
-    if column is None:
-        column = next((name for name in _SELECTION_COLUMN_CANDIDATES if name in frame.columns), None)
-    if column is None:
+    if "selection_field" in statistics:
+        if not isinstance(declared, str) or declared not in frame or declared.startswith("_"):
+            return None
+        return _boolean_flags(frame[declared], declared)
+    columns = [name for name in _SELECTION_COLUMN_CANDIDATES if name in frame]
+    if not columns:
         return None
-    return _boolean_flags(frame[column], column)
+    flags = _boolean_flags(frame[columns[0]], columns[0])
+    if any(not flags.equals(_boolean_flags(frame[key], key)) for key in columns[1:]):
+        raise ValueError("联合筛选标记冲突")
+    return flags
 
 
 def _audited_vip_threshold(statistics: dict[str, Any]) -> float | None:
@@ -184,12 +317,12 @@ def _audited_vip_threshold(statistics: dict[str, Any]) -> float | None:
         for key in ("vip_threshold", "vip_cutoff"):
             value = (container or {}).get(key)
             if isinstance(value, (int, float)) and not isinstance(value, bool):
-                return float(value)
+                return float(value) if np.isfinite(value) else None
     return None
 
 
-def _audited_vip_operator(statistics: dict[str, Any]) -> str:
-    """审计声明的 VIP 比较符；未声明时沿用 mixOmics 默认的闭区间 ``>=``。"""
+def _audited_vip_operator(statistics: dict[str, Any]) -> str | None:
+    """Missing comparison semantics cannot establish joint selection."""
     selection = statistics.get("selection") if isinstance(statistics.get("selection"), dict) else {}
     for container in (statistics, selection):
         for key in ("vip_operator", "vip_comparison", "vip_rule", "vip_op",
@@ -202,7 +335,7 @@ def _audited_vip_operator(statistics: dict[str, Any]) -> str:
                 return ">"
             if text in {">=", "ge", "gte", "at_least", "greater_or_equal"}:
                 return ">="
-    return ">="
+    return None
 
 
 def _vip_column(frame: pd.DataFrame) -> str | None:
@@ -210,22 +343,10 @@ def _vip_column(frame: pd.DataFrame) -> str | None:
     return next((column for column in frame.columns if str(column).strip().casefold() == "vip"), None)
 
 
-def attach_statistics_audit(frame: pd.DataFrame, data_dir) -> None:
-    """Bind display semantics to the statistics producer, without changing measurements."""
-    path = Path(data_dir) / "method_audit.json"
-    if path.is_file():
-        audit = json.loads(path.read_text(encoding="utf-8"))
-        frame.attrs["statistics_audit"] = audit
-        frame.attrs["effect_label"] = (audit.get("differential_statistics") or {}).get(
-            "effect_label", "log2 Fold Change")
-
-
 def prepare_volcano_frame(
     frame: pd.DataFrame, config: dict[str, Any],
 ) -> tuple[pd.DataFrame, str, float | None, float | None]:
     """Return finite data, ordinate label and only geometrically valid reference lines."""
-    from agent_c.plotting.plot_theme import resolve_volcano_thresholds
-
     statistics = (frame.attrs.get("statistics_audit") or {}).get("differential_statistics") or {}
     mapping = config.get("field_mapping") or {}
     declared_field = _declared_effect_field(statistics)
@@ -241,17 +362,21 @@ def prepare_volcano_frame(
     log_transform = "y=-log10(y)" in transforms
     generated = frame.attrs.get("generated_ordinate") or {}
     generated_source = generated.get("source_field")
+    if y_field in {"pvalue", "padj"}:
+        _probability(frame[y_field])
     if log_transform:
         if y_field in {"pvalue", "padj"}:
-            raw = pd.to_numeric(frame[y_field], errors="coerce")
+            raw = pd.to_numeric(frame[y_field], errors="raise")
             y = -np.log10(raw.where(raw.between(0, 1)).clip(lower=1e-300))
         elif y_field == "neglog10p":
             # 归一化阶段已按审计口径对源字段取 -log10，这里直接使用。
-            y = pd.to_numeric(frame[y_field], errors="coerce")
+            y = pd.to_numeric(frame[y_field], errors="raise")
         else:
             raise ValueError("-log10 transform requires pvalue or padj")
     else:
-        y = pd.to_numeric(frame[y_field], errors="coerce")
+        y = pd.to_numeric(frame[y_field], errors="raise")
+    if y_field == "neglog10p" and (y.dropna() < 0).any():
+        raise ValueError("无效的负对数概率")
     if y_field == "padj" or (y_field == "neglog10p" and generated_source == "padj"):
         adjusted_ordinate = True
     elif y_field in {"pvalue", "neglog10p"}:
@@ -262,73 +387,106 @@ def prepare_volcano_frame(
         y_label = "-log10(FDR)" if adjusted_ordinate else "-log10(p-value)"
     else:
         y_label = y_field
-    thresholds = resolve_volcano_thresholds(config)
-    if "use_fdr" in statistics:
-        key = "padj" if statistics["use_fdr"] else "p"
-        threshold_key = "padj_threshold" if statistics["use_fdr"] else "pvalue_threshold"
-        if threshold_key not in statistics or "log2fc_threshold" not in statistics:
-            raise ValueError("Audited statistics lack effective significance thresholds")
-        thresholds = {key: statistics[threshold_key], "log2fc": statistics["log2fc_threshold"]}
+    # Only producer data may classify points. Historical plot thresholds are not evidence.
+    thresholds = {}
+    if statistics:
+        use_fdr = audited_use_fdr(frame.attrs["statistics_audit"])
+        if "use_fdr" in statistics and use_fdr is None:
+            raise ValueError("无效统计审计字段 use_fdr")
+        if use_fdr is not None:
+            field = "padj_threshold" if use_fdr else "pvalue_threshold"
+            if statistics.get(field) is not None:
+                thresholds["padj" if use_fdr else "p"] = statistics[field]
+        use_fc = statistics.get("use_fc_threshold")
+        if use_fc is not None and not isinstance(use_fc, bool):
+            raise ValueError("无效统计审计字段 use_fc_threshold")
+        if use_fc is not False and statistics.get("log2fc_threshold") is not None:
+            thresholds["log2fc"] = statistics["log2fc_threshold"]
+        elif use_fc is True and "Significant" not in frame:
+            # A partial rule cannot establish significance.
+            thresholds.clear()
+    if any(type(value) not in (float, int) for value in thresholds.values()):
+        raise ValueError("无效的统计阈值")
     if "p" in thresholds and "padj" in thresholds:
         raise ValueError("Specify either p or padj significance, not both")
     key = "padj" if "padj" in thresholds else "p"
     column = "padj" if key == "padj" else "pvalue"
-    cutoff = float(thresholds[key])
-    fc_cut = float(thresholds["log2fc"])
-    if not 0 < cutoff <= 1 or not np.isfinite(fc_cut) or fc_cut < 0:
-        raise ValueError("Invalid volcano significance or fold-change threshold")
-    if column in frame:
-        probabilities = pd.to_numeric(frame[column], errors="coerce")
+    cutoff = float(thresholds[key]) if key in thresholds else None
+    fc_cut = float(thresholds["log2fc"]) if "log2fc" in thresholds else None
+    if cutoff is not None and not 0 < cutoff <= 1:
+        raise ValueError("Invalid volcano significance threshold")
+    if fc_cut is not None and (not np.isfinite(fc_cut) or fc_cut < 0):
+        raise ValueError("Invalid volcano fold-change threshold")
+    classified = "Significant" in frame or cutoff is not None
+    if "Significant" in frame:
+        significant = _boolean_flags(frame["Significant"], "Significant")
+    elif cutoff is None:
+        significant = pd.Series(False, index=frame.index)
+    elif column in frame:
+        probabilities = _probability(frame[column])
         significant = probabilities.between(0, 1) & probabilities.lt(cutoff)
-    elif key == "p" and "neglog10p" in frame and not config.get("field_mapping"):
-        # Legacy CSVs sometimes only contain the already transformed raw p value.
-        significant = pd.to_numeric(frame["neglog10p"], errors="coerce").gt(-np.log10(cutoff))
+    elif key == "p" and "neglog10p" in frame and generated_source is None:
+        significant = pd.to_numeric(frame["neglog10p"], errors="raise").gt(-np.log10(cutoff))
     else:
-        raise ValueError(f"volcano_results.csv 缺少请求的显著性列: {column}")
-    out = frame.copy()
-    ordinate = (frame.attrs.get("generated_ordinate") or {}) if y_field == "neglog10p" else {
-        "source_field": y_field, "transform": "-log10" if log_transform else "identity"}
-    out.attrs["rendered_axes"] = {
-        "x": {"source_field": x_field, "transform": "identity"},
-        "y": {"encoding_field": y_field, "source_field": ordinate.get("source_field"),
-              "transform": ordinate.get("transform") or "as_provided"},
-    }
+        raise ValueError(f"火山图缺少请求的显著性列: {column}")
+    out = frame.drop(columns=["_selected"], errors="ignore").copy()
+    out.attrs["producer_thresholds"] = thresholds
     out.attrs["effect_label"] = resolve_effect_label(str(x_field), statistics)
     ordinate = generated if y_field == "neglog10p" else {
         "source_field": y_field, "transform": "-log10" if log_transform else "identity"}
     out.attrs["rendered_axes"] = {
         "x": {"source_field": x_field, "transform": "identity", "label": out.attrs["effect_label"]},
-        "y": {"encoding_field": y_field, "source_field": ordinate.get("source_field"),
+        "y": {"encoding_field": y_field, "source_field": ordinate.get("source_field", y_field),
               "transform": ordinate.get("transform") or "as_provided"},
     }
-    out["_x"] = pd.to_numeric(frame[x_field], errors="coerce")
+    out["_x"] = pd.to_numeric(frame[x_field], errors="raise")
     out["_y"] = y
-    if statistics.get("use_fc_threshold") is False:
+    if np.isinf(out[["_x", "_y"]].to_numpy(dtype=float)).any():
+        raise ValueError("火山图坐标包含无穷值")
+    effect_field = declared_field or "log2FC"
+    if effect_field in _VOLCANO_COLUMN_ALIASES["log2FC"] and "log2FC" in frame:
+        effect_field = x_field if x_field in _VOLCANO_COLUMN_ALIASES["log2FC"] else "log2FC"
+    if classified and fc_cut is not None and "Significant" not in frame:
+        if effect_field not in frame:
+            raise ValueError(f"缺少统计效应量列：{effect_field}")
+        significant &= pd.to_numeric(frame[effect_field], errors="raise").abs().ge(fc_cut)
+    if x_field != effect_field:
         fc_cut = None
-    else:
-        significant &= out["_x"].abs().ge(fc_cut)
-    if statistics and "Significant" in frame:
-        # The producer's audited selection is authoritative; C does not select again.
-        flags = frame["Significant"].astype(str).str.lower()
-        if not flags.isin({"true", "false", "1", "0"}).all():
-            raise ValueError("Audited significance column contains invalid flags")
-        significant = flags.isin({"true", "1"})
-    out["_significant"] = significant.astype(bool)
-    out["_status"] = np.where(significant & out["_x"].gt(0), "Upregulated",
-                              np.where(significant & out["_x"].lt(0), "Downregulated", "Not significant"))
-    # 联合筛选（VIP ∩ 显著）只做展示区分：单变量显著性才是权威，FDR-only 命中不能被隐藏。
-    selected = _producer_joint_selection(frame, statistics)
-    vip_column = _vip_column(frame)
-    if selected is None and vip_column is not None:
+        out.attrs["effect_label"] = resolve_effect_label(str(x_field), {})
+        out.attrs["rendered_axes"]["x"]["label"] = out.attrs["effect_label"]
+    out.attrs["classification"] = ("flag" if "Significant" in frame else
+                                   "threshold" if classified else "unclassified")
+    # Nullable values distinguish unknown significance from an observed zero-hit result.
+    out["_significant"] = pd.Series(pd.NA, index=frame.index, dtype="boolean")
+    out["_status"] = pd.Series(pd.NA, index=frame.index, dtype="string")
+    counts = (frame.attrs.get("statistics_audit") or {}).get("counts", {})
+    if not isinstance(counts, dict):
+        raise ValueError("统计摘要格式错误")
+    if classified:
+        effect = (pd.to_numeric(frame[effect_field], errors="raise") if effect_field in frame
+                  else pd.Series(np.nan, index=frame.index))
+        effect = effect.where(np.isfinite(effect))
+        out["_significant"] = significant.astype(bool)
+        out["_status"] = np.select(
+            [significant & effect.gt(0), significant & effect.lt(0), significant],
+            ["Upregulated", "Downregulated", "Significant"], default="Not significant")
+        # A producer's selected subset may simply repeat significant when VIP was not used.
+        vip_column = _vip_column(frame)
+        selected = _producer_joint_selection(frame, statistics)
         vip_threshold = _audited_vip_threshold(statistics)
-        if vip_threshold is not None:
-            vip = pd.to_numeric(frame[vip_column], errors="coerce")
-            if _audited_vip_operator(statistics) == ">":
-                selected = significant & vip.gt(vip_threshold)
-            else:
-                selected = significant & vip.ge(vip_threshold)
-    if selected is not None:
-        out["_selected"] = selected.astype(bool)
+        operator = _audited_vip_operator(statistics)
+        if (selected is None and "selection_field" not in statistics and vip_column is not None
+                and vip_threshold is not None and operator is not None):
+            vip = pd.to_numeric(frame[vip_column], errors="raise")
+            selected = significant & np.isfinite(vip) & (
+                vip.gt(vip_threshold) if operator == ">" else vip.ge(vip_threshold))
+        if selected is not None and (vip_column is not None or statistics.get("selection_field")):
+            if (selected & ~significant).any():
+                raise ValueError("联合筛选标记与显著性冲突")
+            if "n_selected" in counts and (type(counts["n_selected"]) is not int
+                                           or counts["n_selected"] != int(selected.sum())):
+                raise ValueError("联合筛选数量和统计摘要冲突")
+            out["_selected"] = selected.astype(bool)
     # A padj cutoff cannot be drawn as a horizontal line on an unadjusted-p axis.
     # Legacy CSVs may ship a native -log10(raw p) column without declaring its source;
     # that is only trusted for a raw-p cutoff, never for an FDR cutoff.
@@ -339,6 +497,36 @@ def prepare_volcano_frame(
         same_scale = (log_transform and y_field == column) or (
             y_field == "neglog10p" and column == "pvalue")
     line_cutoff = cutoff if same_scale else None
+    # Apply display overrides only after the classification and joint selection are final.
+    references = config.get("reference_lines", {})
+    if not isinstance(references, dict) or set(references) - {"p", "padj", "log2fc"}:
+        raise ValueError("火山图参考线需要指定 p、padj 或 log2FC")
+    metric = None
+    if (log_transform or y_field == "neglog10p") and adjusted_ordinate is not None:
+        metric = "padj" if adjusted_ordinate else "p"
+    supports_fc = (x_field == effect_field and x_field.lower() in {"log2fc", "log2foldchange"}
+                   and "difference of transformed means" not in out.attrs["effect_label"].lower())
+    out.attrs["supports_log2fc_reference"] = supports_fc
+    for name, value in references.items():
+        if type(value) not in (float, int) or not np.isfinite(value):
+            raise ValueError("火山图参考线需要有限数值")
+        if name == "log2fc":
+            if not supports_fc:
+                raise ValueError("当前横轴不是 log2FC，无法添加 log2FC 参考线")
+            if value <= 0:
+                raise ValueError("对称参考线需要正数，零线已保留")
+            fc_cut = float(value)
+        else:
+            if name != metric:
+                raise ValueError("参考线与当前纵轴不一致，请核对原始 P 值和校正 P 值")
+            if not 0 < value <= 1:
+                raise ValueError("概率参考线应大于 0 且不超过 1")
+            line_cutoff = float(value)
+    out.attrs["reference_metric"] = metric
+    out.attrs["reference_lines"] = {
+        **({metric: line_cutoff} if line_cutoff is not None and metric else {}),
+        **({"log2fc": fc_cut} if fc_cut is not None and fc_cut > 0 else {}),
+    }
     # Vertical rules the renderers actually draw: the zero line always exists,
     # while ±FC lines exist only when the FC threshold is enabled. Label
     # placement consumes exactly this list instead of re-deriving FC lines.
@@ -355,7 +543,28 @@ def prepare_volcano_frame(
             f"{int(np.isfinite(out['_y']).sum())}/{len(out)}；"
             "无效应量（如 log2FC）时不能绘制火山图"
         )
-    return out.loc[finite], y_label, line_cutoff, fc_cut
+    total = int(significant.sum()) if classified else None
+    for key, expected in (("n_features", len(frame)), ("n_features_total", len(frame)), ("n_significant", total)):
+        if expected is not None and key in counts and (type(counts[key]) is not int or counts[key] != expected):
+            raise ValueError("统计摘要和火山图数据冲突")
+    if classified and "Significant" not in frame and column in frame and frame.loc[finite, column].isna().any():
+        raise ValueError(f"有效坐标缺少分类依据 {column}")
+    missing_x, missing_y = out["_x"].isna(), out["_y"].isna()
+    shown = int(significant[finite].sum()) if classified else None
+    out.attrs["coverage"] = dict(
+        total_points=len(frame), displayed_points=int(finite.sum()), omitted_points=int((~finite).sum()),
+        total_significant=total, displayed_significant=shown,
+        omitted_significant=total - shown if classified else None,
+        omitted_reasons={"missing_x": int((missing_x & ~missing_y).sum()),
+                         "missing_y": int((missing_y & ~missing_x).sum()),
+                         "missing_both": int((missing_x & missing_y).sum())},
+    )
+    if "_selected" in out:
+        out.attrs["coverage"].update(total_selected=int(out["_selected"].sum()),
+                                     displayed_selected=int(out.loc[finite, "_selected"].sum()))
+    if not finite.all():
+        _LOGGER.warning("火山图有缺失坐标，已记录全表及显示数量 %s", out.attrs["coverage"])
+    return out.loc[finite].copy(), y_label, line_cutoff, fc_cut
 
 
 # 标注锚点的候选偏移（归一化坐标，屏幕方向一致）；按顺序贪心选第一个不碰撞的位置。
@@ -392,7 +601,8 @@ def volcano_label_top_n(plot_config: dict[str, Any] | None) -> int:
     marks = (plot_config or {}).get("marks") if isinstance((plot_config or {}).get("marks"), dict) else {}
     value = (marks or {}).get("top_n")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return DEFAULT_VOLCANO_LABEL_TOP_N
+        width, height = (plot_config or {}).get("figure_size", [6.0, 4.8])
+        return min(12, max(4, int(float(width) * float(height) / 3.6)))
     return max(0, int(value))
 
 
@@ -436,26 +646,8 @@ def _overlaps(placed: list[tuple[float, float, float, float]], cx: float, cy: fl
 
 def _segment_hits_box(x1: float, y1: float, x2: float, y2: float,
                       cx: float, cy: float, half_w: float, half_h: float) -> bool:
-    """Liang-Barsky clipping: does the leader segment cross a placed label box?"""
-    left, right = cx - half_w, cx + half_w
-    bottom, top = cy - half_h, cy + half_h
-    dx, dy = x2 - x1, y2 - y1
-    p = (-dx, dx, -dy, dy)
-    q = (x1 - left, right - x1, y1 - bottom, top - y1)
-    lower, upper = 0.0, 1.0
-    for pi, qi in zip(p, q):
-        if abs(pi) < 1e-12:
-            if qi < 0:
-                return False
-            continue
-        t = qi / pi
-        if pi < 0:
-            lower = max(lower, t)
-        else:
-            upper = min(upper, t)
-        if lower > upper:
-            return False
-    return upper >= 0 and lower <= 1
+    return segment_intersects_rect(((x1, y1), (x2, y2)),
+                                   (cx - half_w, cy - half_h, cx + half_w, cy + half_h))
 
 
 def _leader_endpoint(norm_x: float, norm_y: float, cx: float, cy: float,
@@ -512,14 +704,12 @@ def compact_volcano_config(frame: pd.DataFrame, plot_config: dict[str, Any],
     """Resolve display defaults from actual data; never change data or explicit bounds."""
     config = deepcopy(plot_config)
     config.setdefault("figure_size", [6.0, 4.8])
-    width, height = config["figure_size"]
-    area = float(width) * float(height)
     fonts = config.setdefault("font_size", {})
     for key, value in {"title": 14, "axis": 11, "legend": 10, "label": 9}.items():
         fonts.setdefault(key, value)
     marks = config.setdefault("marks", {})
     marks.setdefault("size", 36)
-    marks.setdefault("top_n", min(12, max(4, int(area / 3.6))))
+    marks["top_n"] = volcano_label_top_n(config)
     axes = config.setdefault("axes", {})
     xs = [0.0, *frame["_x"].astype(float)]
     ys = list(frame["_y"].astype(float))
@@ -554,7 +744,7 @@ def significant_label_rows(frame: pd.DataFrame, top_n: int,
     if "_significant" in frame.columns:
         significant = frame["_significant"].fillna(False).astype(bool)
     else:
-        significant = frame.get("_status", pd.Series(index=frame.index, dtype=object)).astype(str).ne("Not significant")
+        significant = frame.get("_status", pd.Series(index=frame.index, dtype=object)).isin(["Upregulated", "Downregulated", "Significant"])
     label_column = feature_label_column(frame)
     if label_column is None:
         return []
@@ -564,7 +754,9 @@ def significant_label_rows(frame: pd.DataFrame, top_n: int,
     subset = subset.loc[subset["_text"].ne("")]
     if subset.empty:
         return []
-    subset = subset.sort_values(["_y", "_x", "_text"], ascending=[False, False, True], kind="mergesort")
+    axis_y = (frame.attrs.get("rendered_axes") or {}).get("y") or {}
+    raw_probability = axis_y.get("source_field") in {"pvalue", "padj"} and axis_y.get("transform") == "identity"
+    subset = subset.sort_values(["_y", "_x", "_text"], ascending=[raw_probability, False, True], kind="mergesort")
     subset = subset.head(int(top_n))
     xs = subset["_x"].to_numpy(dtype=float)
     ys = subset["_y"].to_numpy(dtype=float)
@@ -577,14 +769,10 @@ def significant_label_rows(frame: pd.DataFrame, top_n: int,
     obstacles = [((float(x) - x_min) / x_span, (float(y) - y_min) / y_span, .012, .015)
                  for x, y in zip(frame["_x"], frame["_y"])]
     reference_x = tuple((value - x_min) / x_span for value in _rendered_x_reference_values(frame))
-    statistics = (frame.attrs.get("statistics_audit") or {}).get("differential_statistics") or {}
-    axis_y = (frame.attrs.get("rendered_axes") or {}).get("y") or {}
-    probability_field = "padj" if statistics.get("use_fdr") else "pvalue"
-    probability_cutoff = statistics.get("padj_threshold" if probability_field == "padj" else "pvalue_threshold")
+    probability_cutoff = frame.attrs.get("reference_lines", {}).get(frame.attrs.get("reference_metric"))
     threshold_y = None
-    if (axis_y.get("source_field") == probability_field and axis_y.get("transform") == "-log10"
-            and isinstance(probability_cutoff, (int, float)) and 0 < probability_cutoff <= 1):
-        threshold_y = (-np.log10(probability_cutoff) - y_min) / y_span
+    if probability_cutoff is not None:
+        threshold_y = (-np.log10(max(probability_cutoff, 1e-300)) - y_min) / y_span
     placed: list[tuple[float, float, float, float]] = []
     leaders: list[tuple[float, float, float, float]] = []
     rows: list[dict[str, Any]] = []
@@ -659,192 +847,3 @@ def significant_label_rows(frame: pd.DataFrame, top_n: int,
                 _LOGGER.warning("volcano label omitted: no non-overlapping slot for feature %r "
                                 "(anchor %.4f, %.4f)", text, norm_x, norm_y)
     return rows
-
-
-# 差异热图源文件（由 step8 `_write_mixomics_differential_table` 生产）：
-# 行=联合筛选命中的 feature_id，列=生物样本，值=log2(x+1)。
-DIFFERENTIAL_HEATMAP_SOURCE = "heatmap_differential_matrix.csv"
-DIFFERENTIAL_HEATMAP_TRANSFORM = "log2(x+1)"
-DIFFERENTIAL_SUMMARY_FILE = "statistical_analysis_mixomics_summary.txt"
-DIFFERENTIAL_FULL_TABLE = "differential_feature_table.csv"
-EMPTY_SELECTION_MESSAGE = "No features meet the configured selection criteria"
-
-# 零命中「同源证据」必须带真实统计列，单列/残缺文件不能算合法证据。
-_DIFFERENTIAL_FULL_COLUMNS = (
-    "feature_id", "mz", "rt_med", "vip", "statistic", "pvalue", "padj", "log2fc", "significant",
-)
-_DIFFERENTIAL_NATIVE_SUBSET_COLUMNS = (
-    "Feature", "log2FC", "pvalue", "padj", "neglog10p", "Significant", "VIP", "mz", "rt",
-)
-_DIFFERENTIAL_MULTIGROUP_SUBSET = "statistical_analysis_mixomics_differential.csv"
-
-
-def _parse_summary_fields(path) -> dict[str, str]:
-    """把 producer summary 的 `key: value` 行解析成字典（同键首次出现为准）。"""
-    fields: dict[str, str] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        key, sep, value = raw.partition(":")
-        key = key.strip()
-        if sep and key and key not in fields:
-            fields[key] = value.strip()
-    return fields
-
-
-def _summary_int(fields: dict[str, str], key: str, name: str) -> int:
-    """读取精确非负整数计数字段；`0.5`/`1e0`/负数等一律拒绝，不做取整掩盖。"""
-    raw = fields.get(key)
-    if raw is None:
-        raise ValueError(f"{name} 为空但统计摘要缺少 {key}，无法确认是合法零命中")
-    text = raw.strip()
-    if not re.fullmatch(r"[0-9]+", text):
-        raise ValueError(f"统计摘要 {key}={raw!r} 不是精确非负整数，无法确认 {name} 的零命中")
-    return int(text)
-
-
-def _require_columns(frame: pd.DataFrame, required, label: str, name: str) -> None:
-    """拒绝单列/残缺文件：必须带真实 feature 与统计列。"""
-    missing = [column for column in required if column not in frame.columns]
-    if missing:
-        raise ValueError(f"{label} 缺少必要列 {missing}，无法确认 {name} 的零命中")
-
-
-def _first_header_field(path) -> str | None:
-    """读 CSV 首行第一个字段（header-only 文件也能识别索引列名）。"""
-    try:
-        with open(path, encoding="utf-8") as handle:
-            header = handle.readline().strip()
-    except OSError:
-        return None
-    if not header:
-        return None
-    return header.split(",")[0].strip().strip('"') or None
-
-
-def _validate_differential_heatmap_schema(frame: pd.DataFrame, name: str, path) -> None:
-    """差异矩阵 schema：索引名 feature_id、至少一个生物样本列、特征 ID 唯一。"""
-    header_name = _first_header_field(path)
-    if header_name != "feature_id" and frame.index.name != "feature_id":
-        raise ValueError(
-            f"{name} 索引名必须是 feature_id，实际 {frame.index.name or header_name!r}"
-        )
-    if len(frame.columns) == 0:
-        raise ValueError(f"{name} 缺少生物样本列")
-    if frame.index.astype(str).duplicated().any():
-        raise ValueError(f"{name} feature_id 重复，无法作为差异热图矩阵")
-
-
-def _empty_differential_evidence(root, name: str) -> dict[str, Any]:
-    """校验「真零命中」证据，返回空面板渲染所需的元数据。
-
-    只有同一 producer 落盘、且摘要 / 筛选子集 / 全量统计表三方一致的零命中才允许空矩阵；
-    缺摘要、字段不符、子集非空、全量表为空或缺表一律判为不可信并报错。
-    """
-    audit_path = root / "method_audit.json"
-    audit = json.loads(audit_path.read_text(encoding="utf-8")) if audit_path.is_file() else {}
-    quantitative = audit.get("input_type") == "quantitative_matrix"
-    counts = audit.get("counts") or {}
-    if audit.get("backend") == "R/ropls" and "n_selected" in counts:
-        selected = counts["n_selected"]
-        expected = counts.get("n_features")
-        if type(selected) is not int or selected != 0 or type(expected) is not int or expected <= 0:
-            raise ValueError("Audited ropls counts do not establish a valid empty selection")
-        full = pd.read_csv(root / DIFFERENTIAL_FULL_TABLE)
-        subset_name = "statistical_analysis_simca_differential.csv"
-        subset = pd.read_csv(root / subset_name)
-        required = [c for c in _DIFFERENTIAL_FULL_COLUMNS if not quantitative or c not in {"mz", "rt_med"}]
-        _require_columns(full, required, "ropls full statistics", name)
-        _require_columns(subset, required, "ropls selected statistics", name)
-        ids = full["feature_id"].astype(str)
-        if (len(full) != expected or not subset.empty or ids.duplicated().any()
-                or full["feature_id"].isna().any() or ids.str.strip().eq("").any()):
-            raise ValueError("ropls audit, full statistics and selected subset disagree")
-        return {"source_file": name, "message": EMPTY_SELECTION_MESSAGE,
-                "selected_count": 0, "subset_file": subset_name,
-                "threshold_text": "Audited joint selection; no features selected",
-                "evidence_source": "method_audit.json counts + full/subset/matrix"}
-    summary_path = root / DIFFERENTIAL_SUMMARY_FILE
-    if not summary_path.is_file() and audit.get("backend") == "R/ropls":
-        summary_path = root / "statistical_analysis_simca_summary.txt"
-    if not summary_path.is_file():
-        raise ValueError(
-            f"{name} 为空且缺少同源 {DIFFERENTIAL_SUMMARY_FILE}；空差异矩阵不能当作合法零命中"
-        )
-    fields = _parse_summary_fields(summary_path)
-    if fields.get("heatmap_matrix_file") != name:
-        raise ValueError(
-            f"{name} 与统计摘要 heatmap_matrix_file={fields.get('heatmap_matrix_file')!r} 不一致；"
-            "无法确认同源零命中"
-        )
-    for key in ("selected features", "heatmap_matrix_features"):
-        if _summary_int(fields, key, name) != 0:
-            raise ValueError(f"统计摘要 {key}={fields.get(key)!r} 非 0，与空 {name} 不一致")
-    subset_name = fields.get("subset_file")
-    if not subset_name or Path(subset_name).name != subset_name or "\\" in subset_name:
-        raise ValueError(f"统计摘要缺少合法 subset_file，无法确认 {name} 的零命中来源")
-    subset_path = root / subset_name
-    if not subset_path.is_file():
-        raise ValueError(f"统计摘要指向的筛选子集 {subset_name} 缺失，无法确认 {name} 的零命中")
-    subset = pd.read_csv(subset_path)
-    if subset_name == _DIFFERENTIAL_MULTIGROUP_SUBSET:
-        required = [c for c in _DIFFERENTIAL_FULL_COLUMNS if not quantitative or c not in {"mz", "rt_med"}]
-        _require_columns(subset, required, f"筛选子集 {subset_name}", name)
-    else:
-        required = [c for c in _DIFFERENTIAL_NATIVE_SUBSET_COLUMNS if not quantitative or c not in {"mz", "rt"}]
-        _require_columns(subset, required, f"筛选子集 {subset_name}", name)
-    if len(subset) != 0:
-        raise ValueError(f"筛选子集 {subset_name} 非空，与空 {name} 不一致")
-    full_path = root / DIFFERENTIAL_FULL_TABLE
-    if not full_path.is_file():
-        raise ValueError(f"{name} 为空但缺少全量统计表 {DIFFERENTIAL_FULL_TABLE}，无法确认零命中")
-    full = pd.read_csv(full_path)
-    required = [c for c in _DIFFERENTIAL_FULL_COLUMNS if not quantitative or c not in {"mz", "rt_med"}]
-    _require_columns(full, required, f"全量统计表 {DIFFERENTIAL_FULL_TABLE}", name)
-    if full.empty:
-        raise ValueError(
-            f"全量统计表 {DIFFERENTIAL_FULL_TABLE} 为空，不能把 {name} 的空表当作合法零命中"
-        )
-    return {
-        "source_file": name,
-        "message": EMPTY_SELECTION_MESSAGE,
-        "selected_count": 0,
-        "subset_file": subset_name,
-        "threshold_text": fields.get("selection_rule"),
-    }
-
-
-def load_heatmap_frame(data_dir, config):
-    """Honor the requested feature selection without escaping the producer directory.
-
-    仅差异热图源 ``heatmap_differential_matrix.csv`` 允许在同源证据成立时为空（真零命中）；
-    其他热图源为空、或差异源缺证据/证据不一致，仍按错误处理，不静默出图。
-    """
-    root = Path(data_dir).resolve()
-    name = str(config.get("source_file") or "heatmap_top_vip_matrix.csv")
-    if Path(name).name != name or "\\" in name or not (root / name).resolve().is_relative_to(root):
-        raise ValueError("Heatmap source_file must be a filename within data_dir")
-    path = root / name
-    # feature_id 可能是带前导零的数字串（"001" ≠ 1）：按字符串读索引，不做数值推断。
-    first_field = _first_header_field(path)
-    dtype = {first_field: str} if first_field == "feature_id" else None
-    frame = pd.read_csv(path, index_col=0, dtype=dtype)
-    audit_path = root / "method_audit.json"
-    audit = json.loads(audit_path.read_text(encoding="utf-8")) if audit_path.is_file() else {}
-    import hashlib
-    frame.attrs.update({"producer_dir": str(root), "source_path": str(path),
-                        "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                        "producer_transform": audit.get("transform_method", "unknown")})
-    transform = audit.get("transform_method")
-    value_label = {"log2p1": "log2(x+1)", "log10": "log10(x)",
-                   "none": "Input measurement scale"}.get(transform)
-    if value_label:
-        frame.attrs["value_label"] = value_label
-    if name == DIFFERENTIAL_HEATMAP_SOURCE:
-        _validate_differential_heatmap_schema(frame, name, path)
-        if frame.empty:
-            frame.attrs["empty_differential_evidence"] = _empty_differential_evidence(root, name)
-        else:
-            frame.attrs.setdefault("value_label", DIFFERENTIAL_HEATMAP_TRANSFORM)
-        return frame
-    if frame.empty:
-        raise ValueError(f"{name} has no selected features")
-    return frame

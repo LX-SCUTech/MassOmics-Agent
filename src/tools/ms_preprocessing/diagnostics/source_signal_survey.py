@@ -1,6 +1,6 @@
 """Source-first MS1 signal survey: bounded raw seeds before any feature table exists.
 
-The existing :func:`src.tools.lcms_signal_diagnostics.collect_lcms_signal_diagnostics`
+The existing :func:`src.tools.ms_preprocessing.diagnostics.signal_diagnostics.collect_lcms_signal_diagnostics`
 is honest about the *actually acquired* MS1 signal but it needs a feature table, so it
 cannot answer what the raw source looks like before peak picking / alignment.  This
 module adds one narrow, purely optional capability on top of the same strict decoder:
@@ -37,12 +37,13 @@ import json
 import math
 import numbers
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from src.tools.lcms_signal_diagnostics import (
+from src.tools.ms_preprocessing.diagnostics.signal_diagnostics import (
     InvalidMeasurementError,
     MzMLDecodeError,
     UnsupportedMzMLEncoding,
@@ -52,7 +53,7 @@ from src.tools.lcms_signal_diagnostics import (
     _read_metadata,
     _read_run_start,
     _select_samples,
-    _selection_sort_key,
+    _ordered_samples,
     _validate_array_pair,
     collect_lcms_signal_diagnostics,
 )
@@ -76,6 +77,10 @@ _DECODER_STATUS = {
 }
 
 _WIDTH_NOTE = "local EIC half-height width, not a full resolver peak duration"
+
+
+class SourceSurveyInputError(ValueError):
+    """The provided file list cannot uniquely identify the current mzML inputs."""
 
 
 # ---------------------------------------------------------------------------
@@ -145,7 +150,7 @@ def _scan_metadata_pass(path: Path) -> tuple[list[dict[str, Any]], dict[str, int
         error = {"status": _DECODER_STATUS[type(exc).__name__],
                  "error_type": type(exc).__name__, "reason": str(exc)}
         scans = []
-    except (OSError, ET.ParseError) as exc:
+    except (OSError, EOFError, zlib.error, ET.ParseError) as exc:
         error = {"status": "unreadable_source_file", "error_type": type(exc).__name__,
                  "reason": str(exc)}
         scans = []
@@ -224,7 +229,7 @@ def _decode_selected_scans(path: Path, selected: set[int],
         error = {"status": _DECODER_STATUS[type(exc).__name__],
                  "error_type": type(exc).__name__, "reason": str(exc)}
         points = []
-    except (OSError, ET.ParseError) as exc:
+    except (OSError, EOFError, zlib.error, ET.ParseError) as exc:
         error = {"status": "unreadable_source_file", "error_type": type(exc).__name__,
                  "reason": str(exc)}
         points = []
@@ -368,12 +373,12 @@ def _choose_seed_sample(records: list[dict[str, Any]], explicit: str | None
         }
     qc = [record for record in records if record.get("role") == "qc"]
     if qc:
-        chosen = min(qc, key=_selection_sort_key)
+        chosen = _ordered_samples(qc)[0][0]
         return chosen, {"mode": "metadata_qc",
                         "reason": "first QC role (explicit metadata) used as seed source"}
     samples = [record for record in records if record.get("role") == "sample"]
     if samples:
-        chosen = min(samples, key=_selection_sort_key)
+        chosen = _ordered_samples(samples)[0][0]
         return chosen, {"mode": "metadata_sample",
                         "reason": "first explicit sample role used as seed source"}
     if records:
@@ -424,14 +429,17 @@ def _summarize_widths_by_role(rows: list[dict[str, str]],
         })
         bucket["diagnostic_rows"] += 1
         raw = row.get("fwhm_seconds", "")
+        reason = row.get("reason") or "width_unavailable"
         if raw not in ("", None):
             try:
-                bucket["fwhm_seconds"].append(float(raw))
+                width = float(raw)
+            except ValueError:
+                width = None
+            if width is not None and math.isfinite(width) and width > 0:
+                bucket["fwhm_seconds"].append(width)
                 bucket["width_available"] += 1
                 continue
-            except ValueError:
-                pass
-        reason = row.get("reason", "")
+            reason = "invalid_fwhm_width"
         bucket["unavailable_reasons"][reason] = bucket["unavailable_reasons"].get(reason, 0) + 1
     for bucket in summary.values():
         values = sorted(bucket.pop("fwhm_seconds"))
@@ -460,6 +468,7 @@ def collect_lcms_source_signal_survey(
     rt_half_window_seconds: float = 60.0,
     ion_mode: str | None = None,
     seed_sample: str | None = None,
+    input_files: list[str | Path] | None = None,
 ) -> dict[str, Any]:
     """Survey real raw MS1 signal before any feature table is available.
 
@@ -487,6 +496,9 @@ def collect_lcms_source_signal_survey(
         Optional explicit sample identity whose current mzML file provides the seeds.
         When absent, an explicit metadata QC role is preferred, then an explicit sample
         role, else the first current file with the role left unavailable.
+    input_files:
+        Optional explicit list of current-run mzML files.  When supplied, only these
+        files are surveyed and passed to the downstream EIC diagnostic.
 
     Returns
     -------
@@ -505,7 +517,7 @@ def collect_lcms_source_signal_survey(
     if seed_sample is not None:
         seed_sample = str(seed_sample)
 
-    input_path = Path(input_dir)
+    input_path = Path(input_dir).absolute()
     output_path = Path(output_dir)
     metadata_path = Path(metadata_csv) if metadata_csv else None
     output_path.mkdir(parents=True, exist_ok=True)
@@ -514,10 +526,22 @@ def collect_lcms_source_signal_survey(
     internal_seed_table_path = (output_path / INTERNAL_INPUT_DIRNAME
                                 / INTERNAL_SEED_TABLE_NAME)
 
-    mzml_files = sorted(
-        path for path in input_path.iterdir()
-        if path.is_file() and _is_mzml_file(path.name)
-    ) if input_path.is_dir() else []
+    if input_files is None:
+        selected_mzml_files = sorted(
+            path for path in input_path.iterdir()
+            if path.is_file() and _is_mzml_file(path.name)
+        ) if input_path.is_dir() else []
+    else:
+        selected_mzml_files = []
+        for value in input_files:
+            path = Path(value)
+            if not path.is_absolute():
+                path = input_path / path
+            if not path.is_file() or not _is_mzml_file(path.name):
+                raise SourceSurveyInputError(f"input_files contains a non-existent or non-mzML file: {value}")
+            selected_mzml_files.append(path)
+        selected_mzml_files = sorted(selected_mzml_files)
+    mzml_files = selected_mzml_files
 
     file_by_sample: dict[str, Path] = {}
     duplicate_file_samples: list[str] = []
@@ -529,7 +553,8 @@ def collect_lcms_source_signal_survey(
         file_by_sample[key] = path
 
     if duplicate_file_samples:
-        raise ValueError(f"Duplicate normalized mzML sample identities: {duplicate_file_samples}")
+        raise SourceSurveyInputError(
+            f"Duplicate normalized mzML sample identities: {duplicate_file_samples}")
     metadata, metadata_error = _read_metadata(metadata_path)
     records: list[dict[str, Any]] = []
     for key in sorted(file_by_sample):
@@ -557,23 +582,10 @@ def collect_lcms_source_signal_survey(
 
     _write_seeds_csv(seeds_path, seeds)
 
-    # A source survey needs role coverage before multiple QC timepoints consume
-    # a small call budget. The feature-based EIC selector retains its own policy.
-    representatives = []
-    represented_roles = set()
-    for role in ("qc", "sample", "blank"):
-        candidates = [record for record in records if record.get("role") == role]
-        if candidates:
-            representatives.append(min(candidates, key=_selection_sort_key))
-            represented_roles.add(role)
-    if len(representatives) >= max_samples:
-        selection_records = representatives[:max_samples]
-    else:
-        selected_ids = {record["sample_id"] for record in representatives}
-        selection_records = representatives + [record for record in records
-                                               if record["sample_id"] not in selected_ids]
-    sample_selection, sample_audit = _select_samples(selection_records, max_samples)
-    sample_audit["source_survey_role_coverage"] = sorted(represented_roles)
+    sample_selection, sample_audit = _select_samples(records, max_samples, prefer_roles=True)
+    sample_audit["source_survey_role_coverage"] = sorted({
+        entry["role"] for entry in sample_selection if entry.get("role") in {"qc", "sample", "blank"}
+    })
     selected_samples = [entry["sample_id"] for entry in sample_selection]
     role_by_sample = {entry["sample_id"]: entry.get("role") for entry in sample_selection}
 
@@ -587,11 +599,13 @@ def collect_lcms_source_signal_survey(
             eic_result = collect_lcms_signal_diagnostics(
                 input_dir=input_path, output_dir=output_path,
                 feature_table=internal_seed_table_path, metadata_csv=metadata_path,
+                mzml_files=[file_by_sample[sample] for sample in selected_samples],
+                sample_ids=selected_samples,
                 feature_ids=[seed["feature_id"] for seed in seeds],
                 max_features=max_features, max_samples=len(selected_samples),
                 mz_tol_ppm=mz_tol_ppm, rt_half_window_seconds=rt_half_window_seconds,
                 ion_mode=ion_mode)
-        except Exception as exc:  # explicit, honest failure - never a silent fabrication
+        except (MzMLDecodeError, OSError, EOFError, zlib.error, ET.ParseError) as exc:
             eic_error = {"error_type": type(exc).__name__, "reason": str(exc)}
 
     widths_by_role: dict[str, dict[str, Any]] = {}
@@ -599,14 +613,21 @@ def collect_lcms_source_signal_survey(
         widths_by_role = _summarize_widths_by_role(
             _read_csv(Path(eic_result["diagnostics_path"])), role_by_sample)
 
+    eic_counts = {"processed_files": 0, "eic_points": 0, "evaluable_rows": 0}
     if eic_result is not None:
-        eic_audit = json.loads(Path(eic_result["audit_path"]).read_text())
-        unsuccessful_files = [record for record in eic_audit["files"]
-                              if record["status"] != "processed"]
-        if unsuccessful_files:
-            eic_status = "unavailable"
-            eic_reason = "; ".join(f"{record['file']}: {record['status']}: {record['reason']}"
-                                   for record in unsuccessful_files)
+        eic_counts.update({key: eic_result["counts"][key] for key in eic_counts})
+        eic_audit = json.loads(Path(eic_result["audit_path"]).read_text(encoding="utf-8"))
+        failures = [f"{item['file']}: {item['status']}: {item['reason']}"
+                    for item in eic_audit["files"] if item["status"] != "processed"]
+        failures.extend(f"{sample}: {status}" for sample, status in
+                        eic_result["sample_file_status"].items()
+                        if status in ("missing_file", "duplicate_file_identity"))
+        if failures:
+            eic_status, eic_reason = "unavailable", "; ".join(failures)
+        elif not eic_counts["processed_files"]:
+            eic_status, eic_reason = "unavailable", "no source file processed"
+        elif not eic_counts["eic_points"]:
+            eic_status, eic_reason = "unavailable", "no MS1 points in the selected windows"
         else:
             eic_status, eic_reason = "available", ""
     elif eic_error is not None:
@@ -617,6 +638,9 @@ def collect_lcms_source_signal_survey(
     else:
         eic_status, eic_reason = "unavailable", "no current source file for the EIC samples"
 
+    # Measured points can be valid even when they cannot establish a peak width.
+    fwhm_status = "available" if eic_counts["evaluable_rows"] else "unavailable"
+    fwhm_reason = "" if eic_counts["evaluable_rows"] else (eic_reason or "no evaluable local FWHM")
     seed_status = file_survey["status"] if file_survey else "unavailable"
     seed_reason = (file_survey["reason"] if file_survey else seed_choice.get("reason", ""))
 
@@ -673,7 +697,8 @@ def collect_lcms_source_signal_survey(
         "seeds": seeds,
         "eic_sample_selection": sample_audit,
         "eic": {
-            "status": eic_status, "reason": eic_reason,
+            "status": eic_status, "reason": eic_reason, "counts": eic_counts,
+            "fwhm_status": fwhm_status, "fwhm_reason": fwhm_reason,
             "diagnostics_path": str(eic_result["diagnostics_path"]) if eic_result else None,
             "eic_points_path": str(eic_result["eic_points_path"]) if eic_result else None,
             "audit_path": str(eic_result["audit_path"]) if eic_result else None,
@@ -727,6 +752,9 @@ def collect_lcms_source_signal_survey(
         },
         "eic_status": eic_status,
         "eic_reason": eic_reason,
+        "eic_counts": eic_counts,
+        "fwhm_status": fwhm_status,
+        "fwhm_reason": fwhm_reason,
         "selected_sample_ids": selected_samples,
         "eic_summary": eic_result,
     }
@@ -756,7 +784,8 @@ def main(argv: list[str] | None = None) -> int:
         "eic_path": result["eic_path"], "diagnostics_path": result["diagnostics_path"],
         "audit_path": result["audit_path"], "seed_csv_path": result["seed_csv_path"],
         "seed_count": result["seed_count"], "seed_status": result["seed_status"],
-        "eic_status": result["eic_status"],
+        "eic_status": result["eic_status"], "eic_counts": result["eic_counts"],
+        "fwhm_status": result["fwhm_status"], "fwhm_reason": result["fwhm_reason"],
     }, ensure_ascii=False))
     return 0 if result["seed_status"] == "available" and result["eic_status"] == "available" else 1
 

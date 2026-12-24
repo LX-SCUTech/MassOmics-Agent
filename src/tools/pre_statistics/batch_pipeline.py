@@ -2,7 +2,7 @@
 
 六步固定顺序（契约 §3.2）：
 
-1. 过滤与填补：存在率/空白过滤 + KNN（step6 fit/transform，``intensity_filter=False``）
+1. 过滤与填补：存在率/空白过滤 + KNN（shared.preprocessing.imputation fit/transform，``intensity_filter=False``）
 2. 样本归一化：total_area（``preprocess_feature_matrix_impl``，不重复过滤）
 3. 批次/漂移：批内正峰比例校正（共享 ``batch_ratio_correct``，线性输出）
 4. 数据变换：对步骤 3 线性正值做唯一一次 log2
@@ -15,14 +15,13 @@
   ``batch_effect_evidence`` 必须非空（声明依据写进审计）。
 - ``batch_effect_assumption="none_declared"``：调用方声明无需批次校正；步骤 3
   ``status="not_applicable"``，整体 **不** 是 ``success``，不发布消费者视图，也不冒充六步成功。
-- 缺少批次列/分组列、完全混杂（某分组的全部样本在同一批次）、某批只含一个有效分组 →
+- 批次缺失、生物样本分组缺失、每组样本数或每批有效分组数不足 2、设计矩阵不满秩 →
   ``blocked``；正向中位数/乘数非法 → ``failed``。
 - 参考中位数 = **池化所有批次正测值后取中位数**（不是批中位数再取中位数）；审计里逐特征
   复核该公式与 ``multiplier=ref/meas``、``P_corr=P*multiplier``。
 """
 from __future__ import annotations
 
-import time
 from typing import Any
 
 from src.tools.pre_statistics import _pipeline as core
@@ -54,6 +53,8 @@ def run_batch_pipeline(
     exclude_constant_features: bool = False,
     role_column: str | None = None,
     pca_n_components: int = core.PCA_N_COMPONENTS,
+    background_ratio_filter: bool = True,
+    blank_ratio_threshold: float = 2.0,
 ) -> dict[str, Any]:
     """执行批内比例校正六步配方；返回契约 §3.5 的字段（外加真实附加字段）。
 
@@ -62,7 +63,7 @@ def run_batch_pipeline(
     input_dir : str
         上游特征表目录（或单个特征表文件）；不能是另一次 02 的输出。
     output_dir : str
-        ``create_run_directory`` 分配的运行目录；非空即拒绝。
+        调用方须预先创建空目录。目录缺失、非空或目标为文件、符号链接时直接报错，不另选位置。
     metadata_csv : str
         含样本名、SampleType/Role、批次列（与可选分组列）的元数据。
     recipe : str
@@ -85,29 +86,18 @@ def run_batch_pipeline(
         声明依据，必须非空。
     contrast_id : str
         必需；写入 feature view 与审计。
+    background_ratio_filter, blank_ratio_threshold : 按生物样本与空白均值之比过滤，阈值须为正。
     presence_filter, min_presence, presence_scope, knn_neighbors, missing_value_policy,
     exclude_constant_features, role_column, pca_n_components
         同 ``run_qc_pipeline``。
     """
-    started = time.time()
     if recipe != RECIPE:
         raise ValueError(f"run_batch_pipeline 只接受 recipe={RECIPE!r}；收到 {recipe!r}")
-    core._choice(presence_basis, "presence_basis", core.PRESENCE_BASES)
-    core._choice(zero_policy, "zero_policy", core.ZERO_POLICIES)
-    core._choice(scaling, "scaling", core.SCALING_CHOICES)
-    core._choice(missing_value_policy, "missing_value_policy", ("preserve_zero", "zero_as_missing"))
-    core._choice(presence_scope, "presence_scope", ("all_samples", "any_group"))
     core._choice(batch_effect_assumption, "batch_effect_assumption", BATCH_ASSUMPTIONS)
-    if missing_value_policy == "zero_as_missing" and not (
-        isinstance(missing_value_basis, str) and missing_value_basis.strip()
-    ):
-        raise ValueError("zero_as_missing requires missing_value_basis evidence or explicit assumption")
     if not isinstance(batch_column, str) or not batch_column.strip():
         raise ValueError("batch_column is required and must name a metadata column")
     if not isinstance(batch_effect_evidence, str) or not batch_effect_evidence.strip():
         raise ValueError("batch_effect_evidence is required: 声明依据不能为空")
-    if not isinstance(contrast_id, str) or not contrast_id.strip():
-        raise ValueError("contrast_id is required and must be a non-empty string")
     if batch_effect_assumption == "multiplicative" and not (
         isinstance(group_column, str) and group_column.strip()
     ):
@@ -115,41 +105,27 @@ def run_batch_pipeline(
             "batch_effect_assumption='multiplicative' requires group_column："
             "必须核验批次与生物分组不完全混杂"
         )
-    params: dict[str, Any] = {
-        "output_dir": output_dir,
-        "input_dir": input_dir,
-        "metadata_csv": metadata_csv,
-        "role_column": role_column,
-        "presence_basis": presence_basis,
-        "missing_value_basis": missing_value_basis,
-        "missing_value_policy": missing_value_policy,
-        "zero_policy": zero_policy,
-        "scaling": scaling,
-        "batch_column": batch_column,
-        "group_column": group_column,
-        "batch_effect_assumption": batch_effect_assumption,
-        "batch_effect_evidence": batch_effect_evidence,
-        "contrast_id": contrast_id,
-        "presence_filter": bool(presence_filter),
-        "min_presence": float(min_presence),
-        "presence_scope": presence_scope,
-        "knn_neighbors": int(knn_neighbors),
-        "intensity_filter": False,
-        "exclude_constant_features": bool(exclude_constant_features),
-        "pca_n_components": int(pca_n_components),
-        "started_at_utc": core._utc_timestamp(),
-        "started_at_seconds": started,
-    }
-    params["effective_parameters"] = core._base_effective_parameters(params, RECIPE)
+    params = core._prepare_common_params(
+        output_dir=output_dir, input_dir=input_dir, metadata_csv=metadata_csv,
+        role_column=role_column, presence_basis=presence_basis,
+        missing_value_basis=missing_value_basis,
+        missing_value_policy=missing_value_policy, zero_policy=zero_policy,
+        scaling=scaling, contrast_id=contrast_id, presence_filter=presence_filter,
+        background_ratio_filter=background_ratio_filter, blank_ratio_threshold=blank_ratio_threshold,
+        min_presence=min_presence, presence_scope=presence_scope,
+        knn_neighbors=knn_neighbors, exclude_constant_features=exclude_constant_features,
+        pca_n_components=pca_n_components, recipe=RECIPE,
+        batch_column=batch_column,
+        group_column=group_column, batch_effect_assumption=batch_effect_assumption,
+        batch_effect_evidence=batch_effect_evidence,
+    )
     return core._run(RECIPE, params, prepare_batch_recipe)
 
 
 # ============================================================ recipe 前置判定
 def prepare_batch_recipe(params, frame, samples, metadata, role_by_col):
-    """推导步骤 1/3 参数；条件不满足时返回步骤 3 的 blocked/not_applicable。"""
-    samples = [sample for sample in samples if role_by_col.get(sample) != "blank"]
-    params["fit_samples"] = core._knn_config(params)
-    params["effective_parameters"]["step2_sample_ids"] = core._step2_scope(params, role_by_col)
+    """推导步骤 3 参数；条件不满足时返回步骤 3 的 blocked/not_applicable。"""
+    samples = params["numeric_samples"]
     batch_column = core._resolve_column(metadata, params["batch_column"])
     if batch_column is None:
         return {
@@ -185,7 +161,8 @@ def prepare_batch_recipe(params, frame, samples, metadata, role_by_col):
     group_values: dict[str, Any] = {}
     missing_group: list[str] = []
     if group_column is not None:
-        group_values, missing_group = core._column_values(metadata, group_column, samples)
+        biological = [s for s in samples if role_by_col.get(s) == "sample"]
+        group_values, missing_group = core._column_values(metadata, group_column, biological)
     params["batch_column"] = batch_column
     params["group_column"] = group_column
     params["batch_values"] = batch_values

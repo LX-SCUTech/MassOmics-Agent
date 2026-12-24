@@ -12,8 +12,8 @@ Supported modes
   ``sqrt(2 * stats::qf(level, 2, n - 1))`` radius. The geometry is delegated to
   real R; no statistical approximation is reimplemented here.
 
-Groups with fewer than four observations, or with collinear observations, are
-skipped with an explicit audit record and never fall back to a hull.
+For t ellipses, groups with fewer than four observations or collinear
+observations are skipped with an explicit audit record and never fall back to a hull.
 """
 
 from __future__ import annotations
@@ -24,8 +24,11 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-from scipy.spatial import ConvexHull
-from scipy.stats import chi2
+from scipy.spatial import ConvexHull, QhullError
+
+from agent_c.plotting.paper_plot_helpers import (
+    DEFAULT_ELLIPSE_LEVEL, chi_square_radius, ellipse_polyline,
+)
 
 ELLIPSE_METHOD = "ellipse_t"
 ELLIPSE_SOURCE = "R ggplot2::stat_ellipse(type='t')"
@@ -40,12 +43,11 @@ if (!requireNamespace("ggplot2", quietly = TRUE)) {
 }
 suppressPackageStartupMessages(library(ggplot2))
 arguments <- commandArgs(trailingOnly = TRUE)
-frame <- read.csv(arguments[1], stringsAsFactors = FALSE)
-frame$group <- as.character(frame$group)
+frame <- read.csv(arguments[1], colClasses = c("character", "numeric", "numeric"),
+                  na.strings = character(), stringsAsFactors = FALSE)
 collected <- NULL
 for (label in unique(frame$group)) {
   subset <- frame[frame$group == label, , drop = FALSE]
-  if (nrow(subset) < 4) next
   panel <- ggplot(subset, aes(x = x, y = y)) +
     stat_ellipse(type = "t", level = __LEVEL__, segments = __SEGMENTS__)
   built <- ggplot_build(panel)$data[[1]]
@@ -67,32 +69,37 @@ def _ellipse_r_script(level: float) -> str:
     )
 
 
-def _write_ellipse_input(path: Path, points: np.ndarray, labels: np.ndarray, eligible: list[str]) -> None:
+def _write_ellipse_input(path: Path, points: np.ndarray, labels: np.ndarray, eligible: dict[str, str]) -> None:
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["group", "x", "y"])
-        for group in eligible:
+        for token, group in eligible.items():
             for x, y in points[labels == group]:
-                writer.writerow([str(group), repr(float(x)), repr(float(y))])
+                writer.writerow([token, repr(float(x)), repr(float(y))])
 
 
 def _read_ellipse_vertices(path: Path) -> dict[str, list[list[float]]]:
     vertices: dict[str, list[list[float]]] = {}
     with path.open(newline="", encoding="utf-8") as handle:
-        for row in csv.DictReader(handle):
-            vertices.setdefault(str(row["group"]), []).append([float(row["x"]), float(row["y"])])
+        reader = csv.DictReader(handle)
+        if reader.fieldnames != ["group", "x", "y"]:
+            raise ValueError("Unexpected ellipse output columns")
+        for row in reader:
+            if None in row or not row["group"]:
+                raise ValueError(f"Invalid ellipse output row {reader.line_num}")
+            vertices.setdefault(row["group"], []).append([float(row["x"]), float(row["y"])])
     return vertices
 
 
 def _stat_ellipse_vertices(
-    points: np.ndarray, labels: np.ndarray, eligible: list[str], level: float
+    points: np.ndarray, labels: np.ndarray, eligible: list[str], level: float, *, audit: dict
 ) -> dict[str, list[list[float]]]:
     """Delegate each group's bivariate-t ellipse to R ``ggplot2::stat_ellipse``.
 
     R errors, missing packages and timeouts are surfaced as ``RuntimeError`` so
     that a broken R environment never silently degrades into a different region.
     """
-    from src.tools._shared import _get_rscript, _r_libpaths_prefix
+    from src.tools.shared.runtime_helpers import _get_rscript, _r_libpaths_prefix
 
     try:
         rscript = _get_rscript()
@@ -108,7 +115,8 @@ def _stat_ellipse_vertices(
         input_path = root / "scores.csv"
         output_path = root / "vertices.csv"
         script_path = root / "stat_ellipse.R"
-        _write_ellipse_input(input_path, points, labels, eligible)
+        tokens = {f"g{i}": group for i, group in enumerate(eligible)}
+        _write_ellipse_input(input_path, points, labels, tokens)
         script_path.write_text(expression, encoding="utf-8")
         command = [
             rscript,
@@ -133,9 +141,28 @@ def _stat_ellipse_vertices(
             raise RuntimeError(
                 f"R ggplot2::stat_ellipse failed with exit code {result.returncode}: {detail}"
             )
-        if not output_path.is_file():
-            raise RuntimeError("R ggplot2::stat_ellipse produced no vertex output")
-        return _read_ellipse_vertices(output_path)
+        diagnostics = (result.stderr or "").strip()
+        if diagnostics:
+            audit["r_diagnostics"] = diagnostics
+        try:
+            output = _read_ellipse_vertices(output_path)
+            if output.keys() != tokens.keys():
+                missing = [name for key, name in tokens.items() if key not in output]
+                unknown = sorted(output.keys() - tokens.keys())
+                raise ValueError(f"missing groups {missing}, unexpected IDs {unknown}")
+            return {name: output[key] for key, name in tokens.items()}
+        except (OSError, csv.Error, TypeError, ValueError) as exc:
+            raise RuntimeError(f"Invalid R stat_ellipse output: {exc} {diagnostics}".strip()) from exc
+
+
+def _validate_ellipse(vertices, group, diagnostics):
+    points = np.asarray(vertices, dtype=float)
+    if (points.shape != (ELLIPSE_SEGMENTS + 1, 2)
+            or not np.isfinite(points).all()
+            or not np.allclose(points[0], points[-1], rtol=1e-12, atol=1e-12)
+            or np.unique(points[:-1], axis=0).shape[0] != ELLIPSE_SEGMENTS
+            or np.linalg.matrix_rank(points - points.mean(axis=0)) < 2):
+        raise RuntimeError(f"Invalid R stat_ellipse contour for group {group!r} {diagnostics}".strip())
 
 
 def score_regions(xy, groups, config=None):
@@ -145,12 +172,17 @@ def score_regions(xy, groups, config=None):
     if not np.isfinite(points).all():
         raise ValueError("Score regions require finite observed coordinates")
     cfg = config or {}
-    level = float(cfg.get("level", 0.95))
-    if not 0 < level < 1:
-        raise ValueError("Score region level must be between zero and one")
     global_mode, group_mode = cfg.get("global", "none"), cfg.get("groups", "none")
     if global_mode not in {"none", "covariance"} or group_mode not in {"none", "hull", ELLIPSE_METHOD}:
         raise ValueError("Supported score regions: global=none|covariance; groups=none|hull|ellipse_t")
+    level = None
+    if global_mode == "covariance" or group_mode == ELLIPSE_METHOD:
+        try:
+            level = float(cfg.get("level", DEFAULT_ELLIPSE_LEVEL))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Score region level must be numeric") from exc
+        if not 0 < level < 1:
+            raise ValueError("Score region level must be between zero and one")
     regions = []
     audit = {
         "n_samples": len(points),
@@ -161,19 +193,16 @@ def score_regions(xy, groups, config=None):
     if global_mode == "covariance":
         rec = audit["global"]
         rec.update(level=level, interpretation="descriptive Gaussian score contour; not a mean confidence interval")
-        if len(points) < 3 or np.linalg.matrix_rank(points - points.mean(axis=0)) < 2:
-            rec["skipped"] = "fewer than three non-collinear points"
+        outline = ellipse_polyline(points[:, 0], points[:, 1], level=level, n_points=ELLIPSE_SEGMENTS)
+        if not outline:
+            rec["skipped"] = "too few points or no stable two-dimensional spread"
         else:
-            covariance = np.cov(points, rowvar=False, ddof=1)
-            values, vectors = np.linalg.eigh(covariance)
-            radius2 = float(chi2.ppf(level, 2))
-            angle = np.linspace(0, 2 * np.pi, 181)
-            unit = np.column_stack([np.cos(angle), np.sin(angle)])
-            vertices = points.mean(axis=0) + (unit * np.sqrt(values * radius2)) @ vectors.T
-            regions.append({"group": None, "method": "covariance", "vertices": vertices.tolist()})
-            rec.update(
-                center=points.mean(axis=0).tolist(), covariance=covariance.tolist(), squared_radius=radius2, ddof=1
-            )
+            vertices = [[p["x"], p["y"]] for p in outline]
+            if not np.isfinite(vertices).all():
+                raise ValueError("Non-finite global score contour")
+            regions.append({"group": None, "method": "covariance", "vertices": vertices})
+            rec.update(center=points.mean(axis=0).tolist(), covariance=np.cov(points.T, ddof=1).tolist(),
+                       squared_radius=chi_square_radius(level) ** 2, ddof=1)
     if group_mode == "hull":
         labels = np.asarray(groups, dtype=str)
         for group in dict.fromkeys(labels):
@@ -181,8 +210,17 @@ def score_regions(xy, groups, config=None):
             unique = np.unique(subset, axis=0)
             method = "hull"
             if len(unique) >= 3 and np.linalg.matrix_rank(unique - unique.mean(axis=0)) == 2:
-                vertices = unique[ConvexHull(unique).vertices]
-                vertices = np.vstack([vertices, vertices[0]])
+                try:
+                    vertices = unique[ConvexHull(unique).vertices]
+                    vertices = np.vstack([vertices, vertices[0]])
+                except QhullError:
+                    # Near-collinear replicates can pass matrix_rank but fail
+                    # Qhull's stricter tolerance. Keep actual endpoints; never
+                    # joggle measured scores to manufacture a nonzero area.
+                    _, _, basis = np.linalg.svd(unique - unique.mean(axis=0), full_matrices=False)
+                    projection = unique @ basis[0]
+                    vertices = unique[[projection.argmin(), projection.argmax()]]
+                    method = "degenerate_range"
             else:
                 # Degenerate range: a point or the segment joining extreme observations.
                 vertices = unique if len(unique) <= 1 else unique[[0, -1]]
@@ -218,16 +256,9 @@ def score_regions(xy, groups, config=None):
                 eligible.append(str(group))
             audit["groups"][str(group)] = record
         if eligible:
-            computed = _stat_ellipse_vertices(points, labels, eligible, level)
+            computed = _stat_ellipse_vertices(points, labels, eligible, level, audit=audit)
             for group in eligible:
-                record = audit["groups"][group]
-                vertices = computed.get(group)
-                usable = bool(vertices) and len(vertices) >= 3 and bool(
-                    np.isfinite(np.asarray(vertices, dtype=float)).all()
-                )
-                if not usable:
-                    record["method"] = "none"
-                    record["skipped"] = "stat_ellipse returned no usable vertices"
-                    continue
+                vertices = computed[group]
+                _validate_ellipse(vertices, group, audit.get("r_diagnostics", ""))
                 regions.append({"group": group, "method": ELLIPSE_METHOD, "vertices": vertices})
     return regions, audit

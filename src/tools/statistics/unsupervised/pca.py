@@ -15,7 +15,7 @@ mixOmics、ropls 或任何 PLS/PLS-DA 监督模型；也不做聚类或 HCA。
     这正是“scaled 视图不再缩放”的硬约束。
 - 本模块不做 log 变换，不做缺失值填补。
 
-方法身份：sklearn ``PCA``（``svd_solver="full"``，确定性），与 step8 ``_fit_pca`` 同一实现，
+方法身份：sklearn ``PCA``（``svd_solver="full"``），由本模块 ``_fit_pca`` 实现，
 只在特征×样本矩阵上传入中心化/标度后的样本×特征矩阵。
 """
 
@@ -25,6 +25,9 @@ from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
+from sklearn.decomposition import PCA
+
+from src.tools.statistics._matrix import checked_matrix
 
 #: 允许的输入视图声明。
 VIEWS: tuple[str, ...] = ("linear", "scaled")
@@ -33,27 +36,21 @@ VIEWS: tuple[str, ...] = ("linear", "scaled")
 SCALE_METHODS: tuple[str, ...] = ("uv", "none")
 
 
-def _as_matrix(values, feature_ids: Sequence[str], sample_ids: Sequence[str]) -> np.ndarray:
-    matrix = np.asarray(values, dtype=float)
+def _check_components(count: int) -> None:
+    if isinstance(count, (bool, np.bool_)) or not isinstance(count, (int, np.integer)) or count < 1:
+        raise ValueError("n_components 必须是正整数")
+
+
+def _fit_pca(X, ncomp=5, seed=123):
+    """Preserve the historical PCA component truncation contract."""
+    _check_components(ncomp)
+    matrix = np.asarray(X, dtype=float)
     if matrix.ndim != 2:
-        raise ValueError("values 必须是二维矩阵（samples × features）")
-    if list(sample_ids) and matrix.shape[0] != len(sample_ids):
-        raise ValueError(
-            f"values 行数 {matrix.shape[0]} 与 sample_ids 长度 {len(sample_ids)} 不一致"
-        )
-    if list(feature_ids) and matrix.shape[1] != len(feature_ids):
-        raise ValueError(
-            f"values 列数 {matrix.shape[1]} 与 feature_ids 长度 {len(feature_ids)} 不一致"
-        )
-    if matrix.shape[0] < 2:
-        raise ValueError("PCA 至少需要 2 个样本")
-    if matrix.shape[1] == 0:
-        raise ValueError("values 至少需要一个特征列")
-    if not np.isfinite(matrix).all():
-        raise ValueError(
-            "输入矩阵含缺失或非有限值；PCA 不填补、不绕过，需先显式处理"
-        )
-    return matrix
+        raise ValueError("PCA input must be features × samples")
+    transposed = matrix.T
+    count = min(int(ncomp), *transposed.shape)
+    model = PCA(n_components=count, svd_solver="full", random_state=seed)
+    return model, model.fit_transform(transposed)
 
 
 def _center_and_scale(matrix: np.ndarray, scale: str) -> tuple[np.ndarray, dict]:
@@ -106,7 +103,7 @@ def run_pca(
     feature_ids, sample_ids : sequence of str
         身份列，必须与矩阵形状一致。
     n_components : int
-        请求的分量数；实际为 ``max(1, min(n_components, n_samples, n_features))``。
+        请求值必须是正整数，实际为 ``min(n_components, n_samples, n_features)``。
     view : {"linear", "scaled"}
         输入视图声明（必填，无默认，防止误缩放）。
     scale : {"uv", "none"}
@@ -116,7 +113,7 @@ def run_pca(
     contrast_id : str
         可选的多比较标识；无比较的探索性 PCA 留空。
     random_state : int
-        传给 sklearn PCA 的确定性种子（``svd_solver="full"`` 下无随机性，仍记录）。
+        保留并记录该参数。完整 SVD 不使用随机种子。
 
     Returns
     -------
@@ -135,17 +132,20 @@ def run_pca(
         )
     if not str(feature_namespace).strip():
         raise ValueError("feature_namespace 必填")
-    if int(n_components) < 1:
-        raise ValueError("n_components 必须 >= 1")
+    _check_components(n_components)
 
-    feature_ids = [str(f) for f in feature_ids]
-    sample_ids = [str(s) for s in (sample_ids if sample_ids is not None else range(len(values)))]
-    matrix = _as_matrix(values, feature_ids, sample_ids)
+    matrix, feature_ids, sample_ids = checked_matrix(values, feature_ids, sample_ids, require_samples=True)
 
+    if matrix.shape[0] < 2:
+        raise ValueError("PCA 至少需要 2 个样本")
     processed, scale_audit = _center_and_scale(matrix, scale)
-
-    # 单一 PCA 实现：复用 step8._fit_pca（sklearn PCA, svd_solver 默认 full）。
-    from src.tools.step8_statistical_analysis import _fit_pca
+    if not np.isfinite(processed).all():
+        raise ValueError("PCA 预处理产生非有限值，无法估计解释方差")
+    if np.all(matrix == matrix[0]):
+        raise ValueError(
+            "输入矩阵所有样本在全部特征上都没有变化，PCA 无法估计解释方差比例；"
+            "请提供有变化的特征或改用其他步骤"
+        )
 
     pca, scores = _fit_pca(processed.T, ncomp=n_components, seed=random_state)
 
@@ -157,6 +157,8 @@ def run_pca(
                                columns=comp_names)
     ev = pca.explained_variance_
     ratio = pca.explained_variance_ratio_
+    if not np.isfinite(ratio).all() or not np.isfinite(ev).all():
+        raise ValueError("PCA 无法估计有限的解释方差及比例，请核对输入矩阵及尺度")
     variance_df = pd.DataFrame({
         "component": comp_names,
         "explained_variance": ev,
@@ -166,7 +168,8 @@ def run_pca(
     meta = {
         "method": "pca",
         "method_family": "unsupervised",
-        "implementation": "sklearn.decomposition.PCA(svd_solver='full') via step8._fit_pca",
+        "implementation": "sklearn.decomposition.PCA(svd_solver='full') via statistics.unsupervised.pca._fit_pca",
+        "svd_solver": pca.svd_solver,
         "n_samples": int(matrix.shape[0]),
         "n_features": int(matrix.shape[1]),
         "n_components": int(k),

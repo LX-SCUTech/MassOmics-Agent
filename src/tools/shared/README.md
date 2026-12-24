@@ -7,14 +7,26 @@
 |---|---|
 | `preprocessing/` | 共享拟合、填补、批次校正、特征矩阵处理与矩阵归一化。 |
 | `conversion/` | ProteoWizard/msconvert 与 ThermoRawFileParser 格式转换。 |
-| `reference_library.py` | 多谱库清单、来源和谱库读取。 |
+| `acquisition.py` | 解析 mzML `run.startTimeStamp`、绑定文件名样本身份，并在时间证据充分时整理进样顺序。 |
+| `msp.py` | 解析 MSP 参考谱。非有限前体按缺失处理，丢弃非有限峰，MS 级别只接受整数值。 |
+| `reference_library.py` | 直接使用共享 MSP 解析和前体化学规则，按清单过滤、去重、建立前体索引并记录来源。 |
+| `peak_matching.py` | Agent C 复核镜像谱时按容差和位移收集候选峰对，再按权重贪心一对一配对。 |
 | `precursor_chemistry.py` | 前体、加合物及质量规则。 |
-| `artifact_resolve.py` | 输入与产物路径解析。 |
+| `artifact_resolve.py` | 只解析已选来源，核实表格用途，准备统计及鉴定输入。 |
+| `mgf.py` | 供 MZmine 配对校验等流程逐张读取谱图，按 FEATURE_ID、TITLE、SCANS 的顺序确定身份，保留原始峰强度。 |
 | `runtime_helpers.py` | Rscript 定位、R 库路径、谱图与网络辅助组件。 |
 | `pathway_resources/` | 通路资源物种、版本和摘要校验；具体接口见该目录说明。 |
 
-旧根目录路径保留为同一模块对象的兼容别名。资源根路径按新的目录深度调整，
-不能把仓库位置或正式数据库路径误解释为共享目录自身的位置。
+运行辅助和文件交接分别从 `src.tools.shared.runtime_helpers` 和
+`src.tools.shared.artifact_resolve` 导入。OpenMS 和 MZmine 共用 `glob_ci` 匹配文件，
+各自负责软件调用和输出。网络计算在筛选和排序时使用未舍入的余弦值。
+
+B 为每次尝试分配独立目录。鉴定交接保留所选 MGF 的全部谱图，缺少配套表时仅提取实际
+特征编号和前体质量。只读输入可用软链接，需要改写的来源记录使用独立副本。
+统计交接暂时保留同一矩阵的两个文件名，读取时核实两份内容。
+`artifact_resolve.py` 读取选定的 RAMClust 化合物强度表，保留原表和同目录的谱表、簇表。
+已有坐标优先。缺列时先用谱表的代表峰或中位数。没有谱表时按簇映射计算原始特征坐标中位数。
+无法恢复真实坐标时停止交接。
 
 ## `shared/preprocessing`
 
@@ -37,11 +49,13 @@ from src.tools.shared.preprocessing import fit_qc_rlsc_on_log, batch_ratio_corre
 懒加载这两个函数；该模块缺失时抛 `SharedPreprocessingUnavailable`（ImportError 子类），
 不会冒充数据 `failed`。
 
-接线状态：旧 `step7_batch_effect_correction` 现在是
-`shared.preprocessing.batch_correction` 的兼容别名；QC-RLSC 调用本目录的
-`fit_qc_rlsc_on_log`。工程变体的数值定义与真实后端验证限制仍按下述约定执行。
+预统计第 1 步和折内验证共同调用 `shared.preprocessing.imputation` 的拟合与变换函数。
+第 3 步使用上面列出的两个数值函数，具体参数和返回值见[共享前处理](preprocessing/README.md)。
 
 ## 约定
 
+- 统计交接同时写入 `feature_table.csv` 与 `feature_table_filtered_imputed.csv`。
+  两者是同一规范化矩阵的文件名别名，内容必须一致。自动发现仅在交接说明存在且
+  文件哈希一致时接受这组别名；内容不一致时返回歧义错误。
 - 纯数值组件保持显式参数与失败语义；I/O 与外部进程限制分别在所属模块声明。
 - 数值等价声明必须限定到具体后端；未对照过的 R/CLI 实现只能标为变体。

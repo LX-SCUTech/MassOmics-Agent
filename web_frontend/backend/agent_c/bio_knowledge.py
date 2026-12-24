@@ -46,25 +46,93 @@ def name_matches(name: str, terms: list[str]) -> bool:
 def load_matrix_terms() -> list[dict[str, Any]]:
     path = KNOWLEDGE_DIR / "matrix_terms.json"
     try:
-        return list(json.loads(path.read_text(encoding="utf-8")).get("matrices") or [])
-    except (OSError, ValueError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        matrices = data.get("matrices")
+        if not isinstance(matrices, list):
+            raise ValueError("matrices must be a list")
+        return list(matrices)
+    except (OSError, ValueError, TypeError):
         return []
+
+
+def knowledge_warnings() -> list[str]:
+    """Report unavailable local knowledge without stopping the main report."""
+    warnings: list[str] = []
+    matrix_path = KNOWLEDGE_DIR / "matrix_terms.json"
+    if not matrix_path.is_file():
+        warnings.append("矩阵词表缺失，未进行材料类型识别")
+    cards_dir = KNOWLEDGE_DIR / "cards"
+    if not cards_dir.is_dir():
+        warnings.append("知识卡片目录缺失，未提供知识卡片")
+    elif not list(cards_dir.glob("*.json")):
+        warnings.append("知识卡片目录为空，未提供知识卡片")
+    if not (KNOWLEDGE_DIR / "compound_pathway.tsv").is_file():
+        warnings.append("KEGG 本地表缺失：compound_pathway.tsv")
+    if not (KNOWLEDGE_DIR / "kegg_pathway_class.tsv").is_file():
+        warnings.append("KEGG 官方通路分类表缺失：当前类别仅为编号范围回退，不能视为官方分类")
+    try:
+        if not kegg_compound_names():
+            warnings.append("KEGG 化合物名称表为空或不可用")
+        if not kegg_pathway_names():
+            warnings.append("KEGG 通路名称表为空或不可用")
+    except (OSError, ValueError, TypeError):
+        warnings.append("KEGG 名称表无法读取")
+    return warnings
 
 
 def detect_matrices(text: str) -> list[dict[str, Any]]:
     """Deterministic matrix detection from plan objective / goal text."""
     hay = str(text or "")
     low = hay.casefold()
-    found = []
-    for m in load_matrix_terms():
-        for trig in m.get("triggers") or []:
-            if re.search(r"[\u4e00-\u9fff]", trig):
-                hit = trig in hay
+    matches: list[tuple[int, int, dict[str, Any], str]] = []
+    for matrix in load_matrix_terms():
+        for trigger in matrix.get("triggers") or []:
+            trigger_low = trigger.casefold()
+            if re.search(r"[\u4e00-\u9fff]", trigger):
+                positions = [m.start() for m in re.finditer(re.escape(trigger), hay)]
             else:
-                hit = re.search(rf"(?<![a-z]){re.escape(trig.casefold())}(?![a-z])", low) is not None
-            if hit:
-                found.append({k: m.get(k) for k in ("id", "label", "query", "card_matrix")} | {"trigger": trig})
+                positions = [m.start() for m in re.finditer(
+                    rf"(?<![\w]){re.escape(trigger_low)}(?![\w])", low
+                )]
+            if positions:
+                matches.append((len(trigger), positions[0], matrix, trigger))
+
+    # Resolve overlapping phrases before grouping by matrix. Short generic terms
+    # such as 葡萄 must not classify compounds such as 葡萄糖 as a study matrix.
+    matches.sort(key=lambda item: (-item[0], item[1]))
+    accepted: list[tuple[int, int, dict[str, Any], str]] = []
+    for candidate in matches:
+        _, start, matrix, trigger = candidate
+        end = start + len(trigger)
+        if any(start < kept[1] + len(kept[3]) and kept[1] < end for kept in accepted):
+            continue
+        exclusions = matrix.get("exclude_triggers") or []
+        excluded = False
+        candidate_end = start + len(trigger)
+        for term in exclusions:
+            if re.search(r"[\u4e00-\u9fff]", term):
+                excluded = any(
+                    start < hit.start() + len(term) and hit.start() < candidate_end
+                    for hit in re.finditer(re.escape(term), hay)
+                )
+            else:
+                excluded = any(
+                    start < hit.end() and hit.start() < candidate_end
+                    for hit in re.finditer(rf"(?<![\w]){re.escape(term.casefold())}(?![\w])", low)
+                )
+            if excluded:
                 break
+        if excluded:
+            continue
+        accepted.append(candidate)
+
+    found = []
+    seen = set()
+    for _, _, matrix, trigger in sorted(accepted, key=lambda item: item[1]):
+        if matrix["id"] in seen:
+            continue
+        seen.add(matrix["id"])
+        found.append({k: matrix.get(k) for k in ("id", "label", "query", "card_matrix")} | {"trigger": trigger})
     return found
 
 
@@ -182,6 +250,7 @@ __all__ = [
     "detect_matrices",
     "kegg_membership",
     "load_cards",
+    "knowledge_warnings",
     "match_cards",
     "name_matches",
     "normalize_name",

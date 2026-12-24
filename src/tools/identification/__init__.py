@@ -7,10 +7,10 @@ Method callables are **not** re-exported under the entry names (that would colli
 with MCP tool names). Use ``resolve_entry(name)``: it returns the producer's own
 function object, so identity, signature and docstring are the real implementation.
 Each platform family also has its own adapter module (``gnps``, ``sirius``, ``cfmid``,
-``library_matching``, ``additional_methods``, ``msdial``, ``msfinder_metfrag``); those
+``additional_methods``, ``msfinder_metfrag``). These
 modules delegate to the producers and are imported explicitly, never at package import.
 Nothing here executes software. Available/restricted status comes from the producers
-(e.g. ``step11._RESTRICTED_TOOLS``); it is not re-declared here.
+(for example, ``_de_novo._RESTRICTED_TOOLS``); it is not re-declared here.
 """
 
 from importlib import import_module
@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 from src.tools.identification.registry import (
     ENTRY_EXPORTS,
     MODULE,
-    MSDIAL_ENTRY_MODULE,
     MS_FINDER_METFRAG,
     PLATFORM_MODULES,
     SUPPORTED_CONSENSUS_TOOLS,
@@ -41,7 +40,6 @@ __all__ = [
     "CONSENSUS_SOURCE",
     "ENTRY_EXPORTS",
     "MODULE",
-    "MSDIAL_ENTRY_MODULE",
     "MS_FINDER_METFRAG",
     "PLATFORM_MODULES",
     "SUPPORTED_CONSENSUS_TOOLS",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import matplotlib as mpl
@@ -11,10 +12,10 @@ import numpy as np
 from matplotlib.patches import Polygon
 from matplotlib.transforms import Bbox
 
-from agent_c.plotting.plot_theme import semantic_color_map
+from agent_c.plotting import plot_language as pl
+from agent_c.plotting.plot_theme import score_axis_limits, score_region_config, semantic_color_map
+from agent_c.plotting.paper_plot_helpers import is_qc_label
 from agent_c.plotting.score_regions import score_regions
-
-DEFAULT_SCORE_REGION = {"global": "none", "groups": "ellipse_t", "level": 0.95}
 
 # Display order and exact labels for the model-quality metrics block. Nothing is
 # inferred: a metric is shown only when the caller supplied a finite number.
@@ -36,6 +37,12 @@ def normalize_model_metrics(raw):
         if np.isfinite(number):
             lookup[str(key).strip().casefold()] = number
     return {label: lookup[label.casefold()] for label in _MODEL_METRIC_ORDER if label.casefold() in lookup}
+
+
+def metrics_outside_title(metrics, title):
+    """Keep requested title text and print each remaining metric only once."""
+    return {key: value for key, value in metrics.items()
+            if not re.search(rf"\b{key}\s*=", str(title or ""), flags=re.I)}
 
 
 def format_model_metrics(metrics):
@@ -175,13 +182,13 @@ def _place_labels(ax, xy, labels, colors, fontsize, obstacle_xy=None, radii=None
     return audit
 
 
-def _place_group_summaries(ax, xy, groups, palette, fontsize):
+def _place_group_summaries(ax, xy, groups, palette, fontsize, display_names):
     """Place compact group labels at real group centroids for dense overview panels."""
     labels, centers, texts, colors = [], [], [], []
     for group in dict.fromkeys(groups):
         mask = np.asarray(groups) == group
         center = np.mean(xy[mask], axis=0)
-        label = f"{group}\nn={int(mask.sum())}"
+        label = f"{display_names.get(group, group)}\nn={int(mask.sum())}"
         labels.append({"group": group, "n": int(mask.sum()), "center": center.tolist()})
         centers.append(center)
         texts.append(label)
@@ -221,27 +228,34 @@ def _resolve_label_mode(ax, samples, fontsize, config):
     return audit
 
 
-def draw_score_panel(ax, scores, groups, sample_names, axis_names, config):
+def draw_score_panel(ax, scores, groups, sample_names, axis_names, config, *, geometry=None):
     values = np.asarray(scores, dtype=float)
-    components = config.get("components", [1, 2])
-    indices = [int(c) - 1 for c in components[:2]]
-    if len(indices) != 2 or indices[0] == indices[1] or min(indices) < 0 or max(indices) >= values.shape[1]:
-        raise ValueError("Publication score plot requires two distinct existing components")
+    from agent_c.plotting.plot_renderer import score_component_indices
+
+    indices = score_component_indices(values, config)
+    components = [index + 1 for index in indices]
     xy = values[:, indices]
     groups = [str(g) for g in groups]
     samples = [str(s).replace(".mzML", "").replace(".mzml", "") for s in sample_names]
     if len(samples) != len(xy):
         raise ValueError("Score sample labels do not match score rows")
-    region_cfg = config.get("score_region") or dict(DEFAULT_SCORE_REGION)
-    regions, audit = score_regions(xy, groups, region_cfg)
-    palette = semantic_color_map(groups, palette=config.get("palette") or {})
+    region_cfg = score_region_config(config)
+    if geometry is None:
+        regions, audit = score_regions(xy, groups, region_cfg)
+    else:
+        regions, source_audit, components = geometry
+        audit = dict(source_audit)
+    palette = semantic_color_map(groups, palette=config.get("palette"), roles=config.get("_score_roles"))
     ordered = list(dict.fromkeys(groups))
+    display_names = config.get("group_labels") or {}
     fs = config.get("font_size") or {}
     extent = np.vstack([xy] + [np.asarray(r["vertices"]) for r in regions])
     lo, hi = extent.min(axis=0), extent.max(axis=0)
     span = np.maximum(hi - lo, 1.0)
-    ax.set_xlim(lo[0] - 0.08 * span[0], hi[0] + 0.08 * span[0])
-    ax.set_ylim(lo[1] - 0.12 * span[1], hi[1] + 0.12 * span[1])
+    axes = config.get("axes") or {}
+    for i, (axis, margin, set_limits) in enumerate((("x", .08, ax.set_xlim), ("y", .12, ax.set_ylim))):
+        automatic = (lo[i] - margin * span[i], hi[i] + margin * span[i])
+        set_limits(*score_axis_limits(axes, axis, automatic))
     aspect = config.get("score_aspect", "equal")
     if aspect == "equal":
         ax.set_aspect("equal", adjustable="box")
@@ -291,8 +305,8 @@ def draw_score_panel(ax, scores, groups, sample_names, axis_names, config):
     symbols = ["o", "s", "^", "D", "v", "P", "X"]
     for i, group in enumerate(ordered):
         mask = np.asarray(groups) == group
-        is_qc = group.casefold() in {"qc", "quality control", "blank"}
-        label = (config.get("group_labels") or {}).get(group, group)
+        is_qc = is_qc_label(group, config.get("_score_roles"))
+        label = display_names.get(group, group)
         ax.scatter(
             *xy[mask].T,
             s=marks.get("size", 34),
@@ -307,19 +321,27 @@ def draw_score_panel(ax, scores, groups, sample_names, axis_names, config):
     if config.get("show_zero_axes", True):
         ax.axhline(0, color="#C3C7CA", lw=0.65, zorder=0)
         ax.axvline(0, color="#C3C7CA", lw=0.65, zorder=0)
-    ax.set_xlabel(axis_names[indices[0]], fontsize=fs.get("axis", 10))
-    ax.set_ylabel(axis_names[indices[1]], fontsize=fs.get("axis", 10))
-    ax.set_title(config.get("title", ""), loc="left", fontsize=fs.get("title", 12), fontweight="bold", pad=10)
+    language = pl.language_of(config)
+    ax.set_xlabel(pl.axis_text(axis_names[indices[0]], language), fontsize=fs.get("axis", 10))
+    ax.set_ylabel(pl.axis_text(axis_names[indices[1]], language), fontsize=fs.get("axis", 10))
+    title = config.get("title", "")
+    if title and config.get("plot_type"):
+        title = pl.title_for(config["plot_type"], title, language)
+    ax.set_title(title, loc="left", fontsize=fs.get("title", 12), fontweight="bold", pad=10)
     ax.tick_params(labelsize=fs.get("axis", 9), width=0.6, length=3)
     for spine in ax.spines.values():
         spine.set_linewidth(0.65)
         spine.set_color("#596169")
     ax.grid(False)
     if (config.get("legend") or {}).get("show", True):
+        legend_title = config.get("legend_title", "Group")
+        if language == "zh":
+            legend_title = {"Analysis group": "分析分组", "Original group": "原始分组"}.get(legend_title, legend_title)
+        else:
+            legend_title = {"分析分组": "Analysis group", "原始分组": "Original group", "组别": "Group"}.get(
+                legend_title, legend_title)
         ax.legend(
-            title=("分析分组" if config.get("legend_title") == "Analysis group" else "组别")
-            if config.get("language") == "zh" and config.get("legend_title", "Group") in {"Group", "Analysis group", "Original group"}
-            else config.get("legend_title", "Group"),
+            title=pl.legend_text(legend_title, language),
             loc="upper left",
             bbox_to_anchor=(1.01, 1.02),
             frameon=False,
@@ -333,7 +355,9 @@ def draw_score_panel(ax, scores, groups, sample_names, axis_names, config):
     group_summary_audit = []
     label_mode = _resolve_label_mode(ax, samples, fs.get("label", 8), config)
     if config.get("show_group_summary", label_mode["resolved"] == "group_summary"):
-        group_summary_audit = _place_group_summaries(ax, xy, groups, palette, fs.get("label", 8))
+        group_summary_audit = _place_group_summaries(
+            ax, xy, groups, palette, fs.get("label", 8), display_names
+        )
     if label_mode["resolved"] == "all":
         label_audit = _place_labels(ax, xy, samples, [palette[g] for g in groups], fs.get("label", 8))
     audit.update(
@@ -348,7 +372,7 @@ def draw_score_panel(ax, scores, groups, sample_names, axis_names, config):
         score_region={
             "global": region_cfg.get("global", "none"),
             "groups": region_cfg.get("groups", "none"),
-            "level": float(region_cfg.get("level", 0.95)),
+            "level": audit["level"],
         },
         regions=[{"group": r["group"], "method": r["method"], "vertices": r["vertices"]} for r in regions],
         limits={"x": list(ax.get_xlim()), "y": list(ax.get_ylim())},
@@ -357,55 +381,68 @@ def draw_score_panel(ax, scores, groups, sample_names, axis_names, config):
     return audit
 
 
-def render_publication_scores(*, scores, groups, sample_names, axis_names, plot_config, output_path):
+def _region_notes(audit, zh):
+    notes = []
+    drawn = audit["regions"]
+    if not any(r["method"] in {"covariance", "ellipse_t"} for r in drawn):
+        return notes
+    percent = 100 * audit["level"]
+    if any(r["method"] == "covariance" for r in drawn):
+        notes.append(f"{percent:g}% 高斯得分轮廓（描述性）" if zh
+                     else f"{percent:g}% Gaussian score contour (descriptive)")
+    count = sum(r["method"] == "ellipse_t" for r in drawn)
+    if count:
+        total = len(audit["groups"])
+        if count < total:
+            notes.append(f"{percent:g}% 二元 t 分布组椭圆（描述性，仅 {count}/{total} 组）" if zh
+                         else f"{percent:g}% bivariate-t ellipses (descriptive, {count} of {total} groups)")
+        else:
+            notes.append(f"{percent:g}% 二元 t 分布组椭圆（描述性）" if zh
+                         else f"{percent:g}% bivariate-t group ellipse (R ggplot2::stat_ellipse, descriptive)")
+    return notes
+
+
+def render_publication_scores(*, scores, groups, sample_names, axis_names, plot_config, output_path,
+                              geometry=None, write_svg=True):
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    zh = str(plot_config.get("language") or "en").startswith("zh")
-    region_cfg = plot_config.get("score_region") or dict(DEFAULT_SCORE_REGION)
+    zh = pl.language_of(plot_config) == "zh"
     metrics = normalize_model_metrics(plot_config.get("model_metrics"))
-    metric_line = (("模型指标：" if zh else "Model metrics: ") + format_model_metrics(metrics)) if metrics else None
-    level_percent = 100 * float(region_cfg.get("level", 0.95))
-    footer_notes = []
-    if region_cfg.get("global", "none") == "covariance":
-        footer_notes.append(f"{level_percent:g}% 高斯得分轮廓（描述性）" if zh
-                            else f"{level_percent:g}% Gaussian score contour (descriptive)")
-    if region_cfg.get("groups", "none") == "ellipse_t":
-        footer_notes.append(
-            f"{level_percent:g}% 二元 t 分布组椭圆（描述性）" if zh
-            else f"{level_percent:g}% bivariate-t group ellipse (R ggplot2::stat_ellipse, descriptive)"
-        )
+    remaining = metrics_outside_title(metrics, plot_config.get("title"))
+    metric_line = (("模型指标：" if zh else "Model metrics: ") + format_model_metrics(remaining)) if remaining else None
     # Reserve a clear band below the axes so the metrics and notes are never clipped.
     bottom = (0.34 if metric_line else 0.26) if zh else (0.30 if metric_line else 0.18)
     from agent_c.plotting.plot_fonts import configure_matplotlib_cjk
     from fontTools.ttLib import TTFont
     from matplotlib import font_manager
 
-    family = configure_matplotlib_cjk() if zh else "DejaVu Sans"
+    labels = (plot_config.get("title"), plot_config.get("legend_title"), plot_config.get("group_labels"))
+    needs_cjk = zh or any(pl.has_cjk(label) for seq in (groups, sample_names, axis_names, labels) for label in seq)
+    family = configure_matplotlib_cjk() if needs_cjk else "DejaVu Sans"
     font_path = font_manager.findfont(font_manager.FontProperties(family=family))
     with TTFont(font_path, fontNumber=0, lazy=True) as font:
         pdf_fonttype = 3 if "CFF " in font or "CFF2" in font else 42
     with mpl.rc_context({"font.family": family, "svg.fonttype": "none", "pdf.fonttype": pdf_fonttype}):
         fig, ax = plt.subplots(figsize=plot_config.get("figure_size", [7.1, 5.0]))
-        fig.subplots_adjust(left=0.11, right=0.78, bottom=bottom, top=0.89)
-        audit = draw_score_panel(ax, scores, groups, sample_names, axis_names, plot_config)
-        note_y = 0.045
-        for note in footer_notes:
-            fig.text(0.11, note_y, note, fontsize=8, color="#56616A", va="bottom", ha="left")
-            note_y += 0.045
-        if metric_line:
-            fig.text(0.11, 0.16, metric_line, fontsize=8, color="#56616A", va="bottom", ha="left")
-        audit["model_metrics"] = metrics
-        audit["model_metrics_text"] = metric_line
-        audit["footer_notes"] = footer_notes
-        from agent_c.plotting.journal_export import export_matplotlib_figure
+        try:
+            fig.subplots_adjust(left=0.11, right=0.78, bottom=bottom, top=0.89)
+            audit = draw_score_panel(ax, scores, groups, sample_names, axis_names, plot_config, geometry=geometry)
+            footer_notes = _region_notes(audit, zh)
+            note_y = 0.045
+            for note in footer_notes:
+                fig.text(0.11, note_y, note, fontsize=8, color="#56616A", va="bottom", ha="left")
+                note_y += 0.045
+            if metric_line:
+                fig.text(0.11, 0.16, metric_line, fontsize=8, color="#56616A", va="bottom", ha="left")
+            audit["model_metrics"] = metrics
+            audit["model_metrics_text"] = metric_line
+            audit["footer_notes"] = footer_notes
+            from agent_c.plotting.journal_export import export_matplotlib_figure
 
-        report = export_matplotlib_figure(fig, out, bbox_inches=None)
-        svg = out.with_suffix(".svg")
-        if report.get("svg"):
-            svg.write_bytes(Path(report["svg"]).read_bytes())
-        outputs = {"png": str(out), "svg": str(svg) if report.get("svg") else None,
-                   "pdf": report["pdf"]}
-        audit["outputs"] = outputs
-        out.with_suffix(".render_audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2))
-        plt.close(fig)
+            report = export_matplotlib_figure(fig, out, bbox_inches=None, copy_svg=True, write_svg=write_svg)
+            outputs = {"png": str(out), "svg": report["preview_svg"], "pdf": report["pdf"]}
+            audit["outputs"] = outputs
+            out.with_suffix(".render_audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2))
+        finally:
+            plt.close(fig)
     return out

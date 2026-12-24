@@ -5,13 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>MassAgent · 登录</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/static/styles.css?v=20260929-auth2" />
+    <link rel="stylesheet" href="/static/styles.css?v=20261218-editor2" />
   </head>
   <body class="auth-body">
     <main class="auth-card">
       <p class="auth-mark">MassAgent</p>
       <h1 id="authTitle">登录</h1>
-      <p id="authLead" class="muted">登录后只能看到该账号自己的对话。</p>
+      <p id="authLead" class="muted">登录后可查看自己的对话和获准查看的分享。</p>
       <div class="auth-tabs" role="tablist">
         <a id="loginTab" href="/login">登录</a>
         <a id="registerTab" href="/register">注册</a>
@@ -41,12 +41,15 @@
       <p class="auth-foot">密码经哈希后保存，不以明文存放。每个账号使用单独的数据库保存对话。</p>
     </main>
     <script>
+      const shareHash = location.hash.startsWith("#share=") ? location.hash : "";
+      document.getElementById("loginTab").href += shareHash;
+      document.getElementById("registerTab").href += shareHash;
       const registerMode = location.pathname === "/register";
       document.title = registerMode ? "MassAgent · 注册" : "MassAgent · 登录";
       document.getElementById("authTitle").textContent = registerMode ? "注册" : "登录";
       document.getElementById("authLead").textContent = registerMode
         ? "注册后会为这个账号建立独立的对话数据库。"
-        : "登录后只能看到该账号自己的对话。";
+        : "登录后可查看自己的对话和获准查看的分享。";
       document.getElementById(registerMode ? "registerTab" : "loginTab").classList.add("active");
       document.getElementById("submitBtn").textContent = registerMode ? "注册" : "登录";
       document.getElementById("password").autocomplete = registerMode ? "new-password" : "current-password";
@@ -96,7 +99,7 @@
           errorEl.hidden = false;
           return;
         }
-        location.href = "/";
+        location.href = "/" + shareHash;
       });
     </script>
   </body>

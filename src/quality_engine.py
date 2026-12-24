@@ -1,8 +1,4 @@
-"""M5 通用 QC 规则引擎：程序化成败判定（R1–R7）+ 纯程序化修正重试。
-
-纯代码规则（D4/D9），不调用 LLM：
-- `run_quality_checks(structured_result, quality_check_text, params) -> QCResult`
-- `apply_retry_fix(qc_result, params, stage_output_dirs) -> 修正动作`
+"""M5 通用 QC 规则引擎。检查工具结果，返回质检记录和重试建议。
 
 规则集（design §3 M5）：
   R1 错误检查    errors 为空 且 MCP isError=false 且 success=true
@@ -28,17 +24,15 @@ from pathlib import Path
 from typing import Any
 
 from src.result_tables import (
-    FULL_STATISTICS_NAMES,
-    MIXOMICS_SELECTED_ALIASES,
-    MIXOMICS_SELECTED_SUBSET_NAMES,
     MUMMICHOG_RESULT_NAME,
+    PRIMARY_CSV_NAMES,
+    NATIVE_TEXT_EXPORTS,
 )
 
-# 目标 csv 候选文件名（按质量检查文本 / 预期输出匹配的关键文件）
+# 仅在明确要求无缺失时检查这些值。
 _NA_SENTINELS = {"nan", "na", "null", "none", "#n/a", "#num!", ""}
 
-# 管道特征标识列在不同阶段命名不一致（Stage5+ 差分表用 'Feature'，
-# Stage7 QC 文本要求 'feature_id'），R5 判定时把别名视为满足。
+# 兼容在用统计结果的特征标识列。
 _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "feature_id": ("feature_id", "Feature"),
 }
@@ -46,12 +40,7 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
 # 规则缺失时的保守默认阈值（FR-4.3 ③）
 _DEFAULT_MIN_ROWS = 1
 
-# ---- D2：受控产物角色（mixOmics 统计、mummichog 富集、library_match_cosine） ----
-#
-# mixOmics 的 QC 旧点名 `diff_metabolites.csv` / `differential_metabolites.csv` 是
-# “筛选子集”的已知旧称，必须解析到当前工具真实生成的两组或多组子集，
-# **不能**回退到全量统计表 `differential_feature_table.csv`。
-_MIXOMICS_TOOL = "statistical_analysis_mixomics"
+# 生产者在摘要中记录的方法名与目录中的公开入口名不同。
 _MUMMICHOG_TOOL = "enrichment_analysis_mummichog"
 _PUBLIC_MUMMICHOG_TOOL = "pathway_enrichment_mummichog"
 _GSEA_TOOL = "pathway_enrichment_gsea"
@@ -75,40 +64,9 @@ _MUMMICHOG_RESULT_COLUMNS = frozenset({
     "pathway", "pathway_size", "overlap_size", "overlap_ratio", "pvalue", "padj",
     "overlap_empirical_compounds", "overlap_features",
 })
-_MIXOMICS_SELECTED_ALIAS_SET = frozenset(a.lower() for a in MIXOMICS_SELECTED_ALIASES)
-_MIXOMICS_SELECTED_SUBSET_SET = frozenset(MIXOMICS_SELECTED_SUBSET_NAMES)
-_FULL_STATISTICS_SET = frozenset(FULL_STATISTICS_NAMES)
-
-# library_match_cosine 的真实零命中：查询谱与参考谱库可能全部低于 min_score /
-# min_match_peaks，生产代码 `_run_library_match` 仍会写出合规结果 CSV 表头
-# （`library_match_cosine_result.csv`，恒含 _RESULT_COLUMNS 核心列）与模式记录
-# `library_match_cosine_mode.txt`（`actual_mode=cosine`）。故以「磁盘真实 CSV 表头
-# 合规 + 磁盘真实非空 mode.txt 证据」允许该角色的空结果；空字节/错表头/工具 errors
-# 仍由 R1/R3/R5 判失败。证据只信 files_created 登记且在磁盘真实存在的文件，
-# summary_contents 元数据不能伪装。仅对该生产工具与该结果名生效：其他工具或自定义
-# 点名保持保守默认（≥1 行），非空匹配不要求 mode.txt。
-_LIBRARY_MATCH_COSINE_TOOL = "library_match_cosine"
-_LIBRARY_MATCH_COSINE_RESULT_NAME = "library_match_cosine_result.csv"
-_COSINE_ACTUAL_MODE = "cosine"
-_COSINE_RESULT_CORE_COLUMNS = frozenset({
-    "feature_id", "match", "ref_id", "score", "n_matched_peaks", "mode",
-})
-
-_STATISTICS_COLUMN_HINTS = frozenset({
-    "pvalue", "p_value", "p-value", "pval", "p", "padj", "p.adjust", "p_adjust",
-    "fdr", "log2fc", "logfc", "log2_fc", "log2foldchange", "statistic",
-})
-_FEATURE_ID_COLUMN_HINTS = frozenset({
-    "feature_id", "featureid", "feature", "id", "peak_id", "row_id", "compound",
-})
-_ENRICHMENT_PATHWAY_HINTS = frozenset({
-    "pathway", "pathways", "pathway_name", "pathway_id", "term", "term_name",
-    "term_id", "name", "feature_id", "compound", "compound_name",
-})
-_ENRICHMENT_SIGNIFICANCE_HINTS = frozenset({
-    "pvalue", "p_value", "p-value", "pval", "p", "pv", "padj", "p.adjust", "p_adjust",
-    "fdr", "qvalue", "q_value", "qval", "significant", "overlap", "overlap_size",
-    "enrichment_factor", "enrichment_score", "enrichment",
+_MUMMICHOG_CLI_COLUMNS = frozenset({
+    "pathway", "overlap_size", "pathway_size", "p-value",
+    "overlap_EmpiricalCompounds (id)", "overlap_features (id)",
 })
 
 
@@ -116,78 +74,10 @@ def _norm_col(value: object) -> str:
     return str(value).strip().lstrip("\ufeff").casefold().replace(" ", "_")
 
 
-def _has_statistics_schema(columns: list) -> bool:
-    return bool({_norm_col(c) for c in columns} & _STATISTICS_COLUMN_HINTS)
-
-
-def _has_selected_schema(columns: list, rel: str = "") -> bool:
-    keys = {_norm_col(c) for c in columns}
-    statistical = {"vip"} if os.path.basename(rel) == "vip_selected_features.csv" else _STATISTICS_COLUMN_HINTS
-    return bool(keys & _FEATURE_ID_COLUMN_HINTS) and bool(keys & statistical)
-
-
-def _has_enrichment_schema(columns: list) -> bool:
-    keys = {_norm_col(c) for c in columns}
-    if not keys:
-        return False
-    significance_like = keys & _ENRICHMENT_SIGNIFICANCE_HINTS
-    pathway_like = keys & _ENRICHMENT_PATHWAY_HINTS
-    path_prefix = {k for k in keys if k.startswith(("path", "term")) or "pathway" in k}
-    return bool(significance_like) and bool(pathway_like or path_prefix)
-
-
-def _is_selected_statistics(structured_result: dict, rel: str) -> bool:
-    """Recognize selected subsets only for their actual statistical producer."""
-    tool = str(structured_result.get("tool") or "")
-    name = os.path.basename(str(rel))
-    if tool == "statistical_analysis_simca":
-        return name in {"statistical_analysis_simca_differential.csv", "vip_selected_features.csv"}
-    return tool == _MIXOMICS_TOOL and name in _MIXOMICS_SELECTED_SUBSET_SET
-
-
 def _is_mummichog_result(structured_result: dict, rel: str) -> bool:
     """仅当产物来自 mummichog 生产工具时，才把该文件名当富集结果角色。"""
-    return (str(structured_result.get("tool") or "") in {_MUMMICHOG_TOOL, _PUBLIC_MUMMICHOG_TOOL}
+    return (structured_result.get("tool") == _PUBLIC_MUMMICHOG_TOOL
             and os.path.basename(str(rel)) == MUMMICHOG_RESULT_NAME)
-
-
-def _is_library_match_cosine_result(structured_result: dict, rel: str) -> bool:
-    """仅当产物来自 library_match_cosine 生产工具时，才把结果名当合法零命中角色。"""
-    return (str(structured_result.get("tool") or "") == _LIBRARY_MATCH_COSINE_TOOL
-            and os.path.basename(str(rel)) == _LIBRARY_MATCH_COSINE_RESULT_NAME)
-
-
-def _has_cosine_result_schema(columns: list) -> bool:
-    """结果 CSV 表头是否含生产契约的核心列（`_write_result_csv` 恒写全部列）。"""
-    return _COSINE_RESULT_CORE_COLUMNS <= {_norm_col(c) for c in columns}
-
-
-def _derive_mode_artifact_name(rel: str) -> str:
-    """由 `<name>_result.csv` 推导生产代码同目录写出的 `<name>_mode.txt`。"""
-    name = os.path.basename(str(rel))
-    if name.endswith("_result.csv"):
-        return name[: -len("_result.csv")] + "_mode.txt"
-    return ""
-
-
-def _locate_real_file(structured_result: dict, name: str) -> str | None:
-    """在 files_created 中按 basename 定位**磁盘真实存在**的文件路径。
-
-    与 `_locate_file` 不同：只认 files_created 登记且磁盘实际存在的文件，避免仅凭
-    csv_summaries / summary_contents 元数据把不存在的产物当作证据。
-    """
-    target = os.path.basename(str(name))
-    if not target:
-        return None
-    for entry in structured_result.get("files_created") or []:
-        rel = str(entry.get("path") or "")
-        if os.path.basename(rel) != target:
-            continue
-        directory = entry.get("directory") or ""
-        path = os.path.join(directory, rel) if directory else rel
-        if path and os.path.isfile(path):
-            return path
-    return None
 
 
 def _published_method_file(structured_result: dict, name: str, output_dir: str) -> Path | None:
@@ -248,8 +138,8 @@ def _differential_selection_evidence(structured_result: dict, target: str = _DIF
         audit = json.loads(audit_path.read_text(encoding="utf-8"))
         if audit != structured_result["result"]["audit"] or audit.get("status") != "ok":
             return None
-        if (audit.get("statistics_implementation") != "src.tools.step8_statistical_analysis._ropls_differential_stats"
-                or audit.get("significance_implementation") != "src.tools.step8_statistical_analysis._significance"):
+        from src.tools.statistics.differential.feature_selection import IMPLEMENTATIONS
+        if any(audit.get(key) != value for key, value in IMPLEMENTATIONS.items()):
             return None
         if Path(structured_result.get("primary_artifact") or "").resolve() != selected_path:
             return None
@@ -319,7 +209,7 @@ def _differential_selection_evidence(structured_result: dict, target: str = _DIF
             subset = read_table(path)
             summary = structured_result["csv_summaries"][target]
             if (summary.get("columns") != list(selected.columns) or summary.get("row_count") != len(subset)
-                    or _peek_csv_columns(str(path)) != list(selected.columns)):
+                    or _read_csv(path)[1] != list(selected.columns)):
                 return None
             effects = pd.to_numeric(selected["fc"], errors="raise")
             if audit["fc_definition"] == "not_applicable" and effects.notna().any():
@@ -420,13 +310,18 @@ def _public_mummichog_zero_evidence(structured_result: dict) -> tuple[Path, str]
         if summary.stat().st_size == 0 or table.stat().st_size == 0:
             return None
         with table.open(encoding="utf-8-sig", newline="") as handle:
-            reader = csv.reader(handle)
+            reader = csv.reader(handle, strict=True)
             columns = next(reader, [])
-            if (len(set(columns)) != len(columns)
-                    or not _MUMMICHOG_RESULT_COLUMNS.issubset(columns)
-                    or any(row for row in reader)):
+            if len(set(columns)) != len(columns) or next(reader, None) is not None:
                 return None
         text = summary.read_text(encoding="utf-8")
+        if re.search(r"(?im)^\s*(?:status|execution_status)\s*[:=]\s*"
+                     r"(?:failed|failure|error|blocked|aborted|interrupted|incomplete)\b", text):
+            return None
+        official = re.search(r"(?m)^implementation: Official Python mummichog CLI ", text)
+        schema = _MUMMICHOG_CLI_COLUMNS if official else _MUMMICHOG_RESULT_COLUMNS
+        if not schema.issubset(columns):
+            return None
         tools = re.findall(r"(?m)^tool:[^\r\n]*", text)
         rows = re.findall(r"(?m)^result_rows:[^\r\n]*", text)
         if ([line.partition(":")[2].strip() for line in tools] != [_MUMMICHOG_TOOL]
@@ -435,43 +330,75 @@ def _public_mummichog_zero_evidence(structured_result: dict) -> tuple[Path, str]
         if (structured_result.get("summary_contents") or {}).get(_MUMMICHOG_SUMMARY_NAME) != text[:3000]:
             return None
         counts = re.findall(r"(?<![\w])sig_mz\s*=\s*([^,;\s]+)", text)
-        if counts:
-            if len(counts) != 1 or not counts[0].isdigit():
-                return None
-            actual = [line for line in diagnostic.read_text(encoding="utf-8").splitlines() if line.strip()]
-            if len(actual) != int(counts[0]) or (counts[0] == "0" and diagnostic.stat().st_size != 0):
-                return None
+        if len(counts) != 1 or not counts[0].isdigit():
+            return None
+        actual = diagnostic.read_text(encoding="utf-8").splitlines()
+        if (len(actual) != int(counts[0]) or any(not math.isfinite(float(x)) for x in actual)
+                or (not actual and diagnostic.stat().st_size != 0)):
+            return None
         return diagnostic, text
     except (OSError, UnicodeError, csv.Error, ValueError):
         return None
-
-
-def _library_match_cosine_zero_evidence(structured_result: dict, rel: str) -> bool:
-    """空 cosine 结果的执行证据：磁盘真实存在且非空的 mode.txt 记录 actual_mode=cosine。
-
-    只信磁盘实物（files_created 登记 + 文件存在 + 非零字节 + 内容匹配），
-    summary_contents 中的同名文本不构成证据，避免元数据伪装「工具已执行」。
-    """
-    mode_name = _derive_mode_artifact_name(rel)
-    if not mode_name:
-        return False
-    path = _locate_real_file(structured_result, mode_name)
-    if not path or os.path.getsize(path) == 0:
-        return False
-    try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            content = fh.read()
-    except OSError:
-        return False
-    return bool(re.search(
-        rf"(?mi)^\s*actual_mode\s*=\s*{re.escape(_COSINE_ACTUAL_MODE)}\s*$", content
-    ))
 
 
 def _is_ora_result(result: dict, rel: str) -> bool:
     return result.get("tool") == _ORA_TOOL and bool(re.fullmatch(
         r"(?:pathway_analysis_(?:kegg|hmdb|biocyc|reactome)|enrichment_analysis_metaboanalyst)_result\.csv",
         Path(rel).name))
+
+
+def _library_zero_evidence(result, params):
+    """Only a completed search with two matching, header-only tables is a zero hit."""
+    from src.table_contracts import read_table, table_sha256
+
+    try:
+        root, = result["output_dirs"]
+        if params.get("output_dir") and Path(params["output_dir"]).resolve() != Path(root).resolve():
+            return None
+        audit, search, raw, candidates = (
+            _published_method_file(result, name, root) for name in (
+                "annotation_candidates_audit.json", "library_search_audit.csv",
+                "library_matches_all.csv", "annotation_candidates.csv"))
+        if not all((audit, search, raw, candidates)):
+            return None
+        evidence = json.loads(audit.read_text(encoding="utf-8"))
+        if (not isinstance(evidence, dict) or evidence.get("tool") != "GNPS"
+                or type(evidence.get("n_candidate_rows")) is not int or evidence["n_candidate_rows"] != 0
+                or evidence.get("candidate_source") != str(raw) or evidence.get("source_sha256") != table_sha256(raw)):
+            return None
+        libraries = read_table(search)
+        if (libraries.empty or libraries.library_path.isna().any()
+                or not all(libraries[key].dtype == bool for key in ("available", "searched"))
+                or not libraries.searched.any() or (libraries.searched & ~libraries.available).any()):
+            return None
+        requested = params.get("library_paths")
+        if requested and (not libraries.searched.all() or set(libraries.library_path) != {
+                os.path.abspath(path) for path in requested}):
+            return None
+        for path, required in ((raw, {"feature_id", "score"}),
+                               (candidates, {"feature_id", "tool", "score", "feature_namespace"})):
+            table = read_table(path, nrows=1)
+            if not table.empty or not required.issubset(table.columns):
+                return None
+        return {"status": "no_hit", "audit": str(search), "candidate_audit": str(audit)}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, csv.Error):
+        return None
+
+
+def _ora_empty_summary(text: str, requested_query: int, matched: int) -> bool:
+    """核对四库零行原因与实际查询计数，并保留旧摘要的读取能力。"""
+    lines = text.splitlines()
+    codes = [line.partition(":")[2].strip() for line in lines if line.startswith("EMPTY_REASON:")]
+    if not codes:
+        return ("无显著通路（或富集结果为空）" in lines
+                or (matched == 0 and "# 原因: 没有输入化合物落在统计背景中" in lines))
+    if len(codes) != 1 or not any(line.startswith("# 原因: ") for line in lines):
+        return False
+    if matched:
+        return codes[0] == "no_significant"
+    if not requested_query:
+        return codes[0] == "no_compound"
+    return codes[0] in {"no_mapping_match", "no_query_in_universe"}
 
 
 def _ora_zero_evidence(result: dict, rel: str, info: dict, params: dict) -> dict | None:
@@ -485,8 +412,11 @@ def _ora_zero_evidence(result: dict, rel: str, info: dict, params: dict) -> dict
     if not route or any(params.get(key, value) != value for key, value in route["when"].items()):
         return None
     implementation = route["implementation"]
-    name = route["legacy_tool"]
-    if (rel != f"{name}_result.csv" or identity.get("backend_tool") != route["backend_tool"]
+    files = route.get("result_files")
+    if not files:
+        return None
+    name = files["table"].removesuffix("_result.csv")
+    if (rel != files["table"] or identity.get("backend_tool") != route["backend_tool"]
             or result.get("implementation") != f"{implementation['module']}.{implementation['callable']}"):
         return None
     try:
@@ -494,9 +424,9 @@ def _ora_zero_evidence(result: dict, rel: str, info: dict, params: dict) -> dict
         if params.get("output_dir") and Path(params["output_dir"]).resolve() != Path(root).resolve():
             return None
         table = _published_method_file(result, rel, root)
-        summary = _published_method_file(result, f"{name}_summary.txt", root)
+        summary = _published_method_file(result, files["summary"], root)
         audit_file = _published_method_file(result, "pathway_input_audit.json", root)
-        if not table or not summary or not audit_file:
+        if not table or not summary:
             return None
         metabo = identity["backend"] == "metaboanalyst_style"
         required = {"pathway", "total", "hits", "raw_p"} if metabo else {"ID", "Description", "pvalue"}
@@ -506,6 +436,55 @@ def _ora_zero_evidence(result: dict, rel: str, info: dict, params: dict) -> dict
             if (len(columns) != len(set(columns)) or not required.issubset(columns)
                     or info.get("columns") != columns or next(reader, None) is not None):
                 return None
+        if audit_file is None:
+            # Single-input ORA has no statistics/annotation join audit. Require its
+            # actual input, complete output schema and a coherent completion summary.
+            options = params.get("parameters") or {}
+            if (not isinstance(options, dict) or options.get("annotation_candidates_dir")
+                    or result.get("input_connection") is not None or not params.get("input_dir")):
+                return None
+            from src.result_tables import resolve_result_table
+            source = resolve_result_table(params["input_dir"], role="enrichment_query" if metabo else "annotation")
+            if not Path(source).is_file():
+                return None
+            expected_columns = (["pathway", "total", "expected", "hits", "raw_p", "holm_p", "fdr"]
+                                if metabo else ["ID", "Description", "GeneRatio", "BgRatio", "pvalue",
+                                                "p.adjust", "qvalue", "geneID", "Count"])
+            if columns != expected_columns or info.get("row_count") != 0:
+                return None
+            text = summary.read_text(encoding="utf-8").strip()
+            if re.search(r"(?i)\b(?:error|failed|failure|exception|interrupted|aborted|traceback)\b|失败|报错|中断", text):
+                return None
+            counts = re.findall(
+                r"background_mode=(term2gene|observed_universe|selected_library), "
+                r"background_requested=(\d+|not_supplied), background_mapped=(\d+), "
+                r"query_requested=(\d+), query_in_background=(\d+), query_outside_background=(\d+)(?!\d)", text)
+            if len(counts) != 1 or text.count("background_mode=") != 1:
+                return None
+            mode, requested, background, query, matched, outside = counts[0]
+            background, query, matched, outside = map(int, (background, query, matched, outside))
+            if not (background > 0 and 0 <= matched <= min(background, query) and matched + outside == query):
+                return None
+            if requested == "not_supplied":
+                if mode != "selected_library":
+                    return None
+            elif background > int(requested):
+                return None
+            if metabo:
+                if not text.startswith(f"tool: {name}\n") or re.findall(r"(?m)^result_rows: (.*)$", text) != ["0"]:
+                    return None
+            elif (not text.startswith(f"# {name} 摘要\n")
+                  or not _ora_empty_summary(text, query, matched)):
+                return None
+            minimum = options.get("min_gs")
+            if minimum is not None and (type(minimum) is not int or minimum < 1):
+                return None
+            reason = ("no_query_in_background" if matched == 0 else
+                      "insufficient_background" if minimum and background < minimum else
+                      "query_equals_background" if matched == background else "no_reportable_pathways")
+            return {"reason": reason, "database": identity["database"], "background_mapped": background,
+                    "query_in_background": matched, "min_gs": minimum,
+                    "input": source, "summary": str(summary)}
         audit = json.loads(audit_file.read_text(encoding="utf-8"))
         if (not isinstance(audit, dict) or audit.get("status") != "success"
                 or audit.get("mapping_error") or audit.get("error") or audit.get("errors")
@@ -536,15 +515,14 @@ def _ora_zero_evidence(result: dict, rel: str, info: dict, params: dict) -> dict
         if not (0 < background <= requested and matched <= background and matched + outside == requested_query
                 and requested_query <= requested and outside <= requested - background):
             return None
-        expected = (background, matched) if name == "pathway_analysis_kegg" else (requested, requested_query)
+        expected = (background, matched) if identity["database"] == "kegg" and not metabo else (requested, requested_query)
         if (mapped, query) != expected:
             return None
         if metabo:
             if not text.startswith(f"tool: {name}\n") or re.findall(r"(?m)^result_rows: (.*)$", text) != ["0"]:
                 return None
         elif (not text.startswith(f"# {name} 摘要\n") or "富集通路数:" in text
-              or not ("无显著通路（或富集结果为空）" in text.splitlines()
-                      or (matched == 0 and "# 原因: 没有输入化合物落在统计背景中" in text))):
+              or not _ora_empty_summary(text, requested_query, matched)):
             return None
         options = params.get("parameters") or {}
         if not isinstance(options, dict):
@@ -567,55 +545,7 @@ def _is_known_role(structured_result: dict, rel: str) -> bool:
              and os.path.basename(str(rel)) in _DIFFERENTIAL_SUBSETS)
             or (structured_result.get("tool") == _GSEA_TOOL and rel == _GSEA_TABLE)
             or _is_ora_result(structured_result, rel)
-            or _is_selected_statistics(structured_result, rel)
-            or _is_mummichog_result(structured_result, rel)
-            or _is_library_match_cosine_result(structured_result, rel))
-
-
-def _has_valid_full_statistics(structured_result: dict) -> bool:
-    """同一工具结果里是否存在**真实可读、非空**的全量统计背景。
-
-    只信磁盘上的真实文件：必须能定位、非零字节、有真实数据行（>0）、表头含统计列。
-    仅 csv_summaries 元数据（无实际文件）或只有表头的全量表都不算有效背景。
-    """
-    def _validate(path: str) -> bool:
-        if not path or not os.path.isfile(path) or os.path.getsize(path) == 0:
-            return False
-        if not _has_statistics_schema(_peek_csv_columns(path)):
-            return False
-        return _count_csv_rows(path) >= 1
-
-    for entry in structured_result.get("files_created") or []:
-        rel = str(entry.get("path") or "")
-        if os.path.basename(rel) not in _FULL_STATISTICS_SET:
-            continue
-        directory = entry.get("directory") or ""
-        if _validate(os.path.join(directory, rel) if directory else rel):
-            return True
-    for rel in (structured_result.get("csv_summaries") or {}):
-        if os.path.basename(str(rel)) not in _FULL_STATISTICS_SET:
-            continue
-        if _validate(_locate_file(structured_result, rel) or ""):
-            return True
-    return False
-
-
-def _mummichog_zero_evidence(structured_result: dict) -> bool:
-    """空富集结果必须有针对性证据：result_rows=0、显式 0 命中，或来自 mummichog 的摘要。"""
-    zero_units = r"(?:pathways?|terms?|hits?|compounds?|annotations?)"
-    for name, content in (structured_result.get("summary_contents") or {}).items():
-        text = f"{name}\n{content or ''}".lower()
-        if re.search(r"result[_ ]?rows?\s*[:=]\s*0(?!\d)", text):
-            return True
-        if re.search(r"\b0\b\s*(?:enriched\s+|significant\s+|matched\s+|found\s+)?" + zero_units, text):
-            return True
-        if re.search(zero_units + r"\s*[:=]?\s*0\b", text):
-            return True
-        if re.search(r"(?:no|zero)\s+(?:significant\s+|enriched\s+)?" + zero_units, text):
-            return True
-        if "mummichog" in text:
-            return True
-    return False
+            or _is_mummichog_result(structured_result, rel))
 
 
 def _default_empty_allowed(structured_result: dict, rel: str, info: dict, *,
@@ -624,7 +554,6 @@ def _default_empty_allowed(structured_result: dict, rel: str, info: dict, *,
 
     返回 (是否允许为空, 不允许时的原因)。默认对其他目标保持 ≥1 行。
     """
-    columns = info.get("columns") or []
     if structured_result.get("tool") == _GSEA_TOOL and rel == _GSEA_TABLE:
         if gsea_zero is not None:
             return True, None
@@ -639,34 +568,9 @@ def _default_empty_allowed(structured_result: dict, rel: str, info: dict, *,
         if evidence is None or evidence[1] != 0:
             return False, "差异筛选缺少一致的真实主表、完整背景与子集审计"
         return True, None
-    if _is_selected_statistics(structured_result, rel):
-        if not _has_valid_full_statistics(structured_result):
-            return False, "缺少可读且有效的全量统计背景，空筛选子集不能判为合法零命中"
-        if not _has_selected_schema(columns, rel):
-            return False, "筛选子集缺少特征/统计列，空表不能判为合法零命中"
-        return True, None
     if _is_mummichog_result(structured_result, rel):
-        if structured_result.get("tool") == _PUBLIC_MUMMICHOG_TOOL:
-            if _public_mummichog_zero_evidence(structured_result) is None:
-                return False, "现役 mummichog 缺少一致的真实零结果、摘要与诊断证据"
-            return True, None
-        if not _has_enrichment_schema(columns):
-            return False, "富集结果缺少通路/显著性列，空表不能判为合法零命中"
-        if not _mummichog_zero_evidence(structured_result):
-            return False, "富集结果为空且缺少针对 mummichog 的执行摘要证据"
-        return True, None
-    if _is_library_match_cosine_result(structured_result, rel):
-        # 非空匹配沿用保守默认，不要求旧产物没有的 mode.txt；合法零命中证明仅在真实
-        # 0 行时采用，且必须核验磁盘实物（存在/非零字节/真实表头/真实 mode 记录）。
-        if int(info.get("row_count", 0)) > 0:
-            return False, None
-        csv_path = _locate_real_file(structured_result, rel)
-        if not csv_path or os.path.getsize(csv_path) == 0:
-            return False, "谱库匹配结果 CSV 不存在或为零字节，空表不能判为合法零命中"
-        if not _has_cosine_result_schema(_peek_csv_columns(csv_path)):
-            return False, "谱库匹配结果实际 CSV 表头缺少 feature_id/match/score 等核心列，空表不能判为合法零命中"
-        if not _library_match_cosine_zero_evidence(structured_result, rel):
-            return False, "空谱库匹配结果缺少 library_match_cosine 模式记录（actual_mode=cosine）证据"
+        if _public_mummichog_zero_evidence(structured_result) is None:
+            return False, "现役 mummichog 缺少一致的真实零结果、摘要与诊断证据"
         return True, None
     return False, None
 
@@ -706,42 +610,23 @@ def _decide_min_rows(
         source = ("quality_check 文本（允许为空）" if (bound == 0 or allow_empty)
                   else "工具角色默认（合法零命中）")
         return 0, source, None
-    if bound == 0:
-        return 0, "quality_check 文本（允许为空）", None
-    if allow_empty:
+    if bound == 0 or allow_empty:
         return 0, "quality_check 文本（允许为空）", None
     return _DEFAULT_MIN_ROWS, "保守默认 (≥1 行)", None
 
 
 def _detect_allow_empty(text: str) -> bool:
-    """判断文本是否明确允许空表（排除 non-empty / not empty 等否定写法）。"""
-    if re.search(r"允许为空|可为空|可以为空|允许空|无匹配结果|没有匹配结果", text):
-        return True
-    if re.search(
+    return bool(re.search(
+        r"允许为空|可为空|可以为空|允许空|无匹配结果|没有匹配结果|"
         r"(?:may|can|might)\s+be\s+empty|empty\s+(?:is\s+)?(?:allowed|acceptable|ok|fine)|"
-        r"allow(?:ed)?\s+(?:an?\s+)?empty|zero[-\s]?rows?\b|\b0[-\s]?rows?\b",
-        text,
-        re.IGNORECASE,
-    ):
-        return True
-    # 裸 "empty"：仅在前后都不是否定要求时才算允许为空（修复 `non-empty` 被当成空表的问题）
-    for match in re.finditer(r"empty", text, re.IGNORECASE):
-        preceding = text[max(0, match.start() - 12):match.start()]
-        if re.search(r"(?:non[-\s]?|not\s+|no\s+|without\s+|must\s+not\s+)$", preceding, re.IGNORECASE):
-            continue
-        following = text[match.end():match.end() + 24]
-        if re.search(r"^\s+(?:is\s+)?not\s+(?:allowed|acceptable|permitted|ok|fine)",
-                     following, re.IGNORECASE):
-            continue
-        return True
-    return False
+        r"allow(?:ed)?\s+(?:an?\s+)?empty|zero[-\s]?rows?\b", text, re.I))
 
 
 def parse_quality_thresholds(quality_check_text: str) -> dict[str, Any]:
     """从 quality_check 文本解析数字阈值与列名要求（FR-4.3 ①）。
 
     解析不出静默回退，不报错；返回 dict 含：
-      - min_rows: int | None（`≥N`、`>=N`、`at least N`、`N rows`、`N 行`）
+      - min_rows: int | None（明确指向行数的整数下限）
       - allow_empty: bool（明确允许空表；`non-empty`/`not empty` 不算）
       - require_nonempty: bool（明确要求非空）
       - required_columns: list[str]（`contains column 'X'`、`column 'X'`、`含 ... 列`）
@@ -751,7 +636,7 @@ def parse_quality_thresholds(quality_check_text: str) -> dict[str, Any]:
     """
     text = (quality_check_text or "").strip()
     # allow_missing 默认 True（容忍缺失）：代谢组学特征表在缺失值插补前天然含 NA/NaN，
-    # 仅当 quality_check 明确要求无缺失（如 Stage 4 插补 "zero NA/NaN values"）时才严格判定。
+    # 仅当 quality_check 明确要求无缺失时才严格判定。
     out: dict[str, Any] = {
         "min_rows": None,
         "allow_empty": False,
@@ -764,7 +649,7 @@ def parse_quality_thresholds(quality_check_text: str) -> dict[str, Any]:
     if not text:
         return out
 
-    # D2 item 7：先识别显式非空要求（non-empty / not empty / 非空 / 不能为空），
+    # 先识别显式非空要求（non-empty / not empty / 非空 / 不能为空），
     # 再识别显式允许为空；冲突时更严格的“非空”优先，`non-empty` 不再匹配成空表。
     nonempty = bool(re.search(
         r"non[-\s]?empty|not\s+empty|must\s+not\s+be\s+empty|"
@@ -776,41 +661,35 @@ def parse_quality_thresholds(quality_check_text: str) -> dict[str, Any]:
     out["require_nonempty"] = nonempty
     out["allow_empty"] = (not nonempty) and _detect_allow_empty(text)
 
-    # — 行数阈值 —
-    m = re.search(r"([≥>=]{1,2})\s*(\d+)\s*(?:行|rows|features)?", text, re.IGNORECASE)
-    if m:
-        out["min_rows"] = int(m.group(2))
-    else:
-        m = re.search(r"(?:at least|≥)\s*(\d+)\s*(?:行|rows|features)?", text, re.IGNORECASE)
-        if m:
-            out["min_rows"] = int(m.group(1))
-        else:
-            m = re.search(r"(\d+)\s*(?:行|rows)\s*(?:以上|或更多|and more)?", text, re.IGNORECASE)
-            if m:
-                out["min_rows"] = int(m.group(1))
+    # 只有数字和行数直接关联时才解析，避免将评分、百分比等当作行数。
+    unit = r"(?:行|rows?\b|features?\b|个?特征)"
+    bounds = []
+    for pattern in (
+        rf"(?:行数|row\s*count|rows?)\s*(>=|≥|>|至少|at least)\s*(\d+)(?![\d.%])",
+        rf"(?<![\d.<])(?:(>=|≥|>|至少|at least)\s*)?(\d+)\s*{unit}",
+    ):
+        for match in re.finditer(pattern, text, re.I):
+            if re.search(r"(?:<|<=|≤|少于|至多|最多|at most)\s*$", text[:match.start()], re.I):
+                continue
+            bounds.append(int(match[2]) + (match[1] == ">"))
+    if bounds:
+        out["min_rows"] = max(bounds)
+        out["allow_empty"] = not nonempty and not max(bounds)
 
-    # — 期望列名（contains column 'X' / column 'X' / 含 ... 列 / 列 'X' / contains 'a', 'b', 'c' columns） —
-    for pattern in [
-        r"contains?\s+(?:the\s+)?column[s]?\s+(?:['\"]?([A-Za-z_]\w*)['\"]?|['\"]([^'\"]+)['\"])",
-        r"['\"]([A-Za-z_]\w*)['\"]\s+column",
-        r"列[s]?\s*['\"]?([A-Za-z_]\w*)['\"]?",
-        r"含\s*(?:有)?\s*['\"]?([A-Za-z_]\w*)['\"]?\s*列",
-        r"column[s]?\s*[^()]*\(\s*((?:['\"][^'\"]*['\"]\s*,?\s*)+)\)",  # columns ('a', 'b', 'c')
-        r"contains?\s+['\"]([A-Za-z_]\w*)['\"]",
-    ]:
-        for pm in re.finditer(pattern, text, re.IGNORECASE):
-            cols = [g for g in pm.groups() if g]
-            for col in cols:
-                if "'" in col or '"' in col:
-                    # 列表/引号场景只提取带引号的列名，避免把解释性括号里的词当列名
-                    found = re.findall(r"['\"]([A-Za-z_]\w*)['\"]", col)
-                else:
-                    found = re.findall(r"['\"]?([A-Za-z_]\w*)['\"]?", col)
-                for cand in found:
-                    if cand and cand not in out["required_columns"]:
-                        out["required_columns"].append(cand)
+    # 列表仅在列名要求中解析，保留引号内的空格和标点。
+    names = r"""(?:['"][^'"\n]+['"]|[A-Za-z_]\w*)"""
+    group = rf"{names}(?:\s*[,，、]\s*{names})*"
+    for pattern in (
+        rf"(?:\bcolumns?\b|列)\s*[:：]?\s*\(?\s*({group})",
+        rf"(?:包含|含有?|\bcontains?\b)\s*({group})\s*(?:列|\bcolumns?\b)",
+        r"""(['"][^'"]+['"])\s+column\b""",
+    ):
+        for match in re.finditer(pattern, text, re.I):
+            for raw in re.findall(names, match[1]):
+                name = raw.strip("'\"")
+                if name not in out["required_columns"]:
+                    out["required_columns"].append(name)
 
-    # — 关键摘要行（引号包裹的片段，如 'Total differential metabolites:'） —
     # 跳过已识别为列名的引号片段；再跳过逗号分隔列名清单中的成员，
     # 避免把列名清单里的项（'Feature', 'log2FC'…）误当关键行。
     for m in re.finditer(r"['\"]([^'\"]{3,80})['\"]", text):
@@ -834,7 +713,7 @@ def parse_quality_thresholds(quality_check_text: str) -> dict[str, Any]:
     # unquoted pipeline filenames use an ASCII token boundary.
     m = re.search(r"['\"`“]([^'\"`“”\r\n]+\.csv)['\"`”]", text, re.IGNORECASE)
     if m is None:
-        m = re.search(r"([A-Za-z0-9_.&-]+\.csv)", text, re.IGNORECASE)
+        m = re.search(r"([A-Za-z0-9_./&-]+\.csv)", text, re.IGNORECASE)
     if m:
         out["target_csv"] = m.group(1)
 
@@ -846,62 +725,16 @@ def parse_quality_thresholds(quality_check_text: str) -> dict[str, Any]:
         re.IGNORECASE,
     ):
         out["allow_missing"] = False
-    # — 显式允许缺失（允许缺失 / 允许 NA / 允许 NaN）→ 覆盖严格判定 —
-    if re.search(r"允许\s*(?:缺失|NA|NaN)", text, re.IGNORECASE):
-        out["allow_missing"] = True
 
     return out
 
 
-# MZmine 系工具：使用**动态导出名**（如 feature_table_mzmine_*_grouped_gapfilled.csv）。
-# 旧计划里的角色名 `feature_table.csv` 解析为原生导出名（见 _pick_target_csv）。
-# 不含 XCMS/OpenMS：它们真实产出 feature_table.csv，点名即精确匹配，无需别名。
-_FEATURE_TABLE_PRODUCERS = frozenset({
-    "data_preprocessing_mzmine", "peak_detection_mzmine_adap",
-    "peak_detection_mzmine_gridmass", "align_features_mzmine_joint_aligner",
-})
-
-# 允许"点名未命中 → 按 FEATURE_TABLE_CANDIDATES 角色解析回退"的工具。
-# 仅限**产出固定文件名**特征表的矩阵级工具（run_20260917_115618 的 CAMERA 场景：
-# LLM 写 filtered_feature_table.csv，真实契约名是 feature_table_filtered.csv）。
-# 不含：
-#   - MZmine 系：由上面的角色别名分支专门处理；其点名（如 required_custom.csv）
-#     必须精确匹配
-#     （tests/test_quality_engine.py::test_native_alias_does_not_override_other_contracts）；
-#   - XCMS/OpenMS：真实产出 feature_table.csv，点名即精确匹配，无需回退。
-_FEATURE_TABLE_ROLE_FALLBACK = frozenset({
-    "redundant_feature_filtering_camera",
-    "redundant_feature_filtering_pipeline",
-    "feature_filtering_and_missing_value_imputation_knn",
-    "missing_value_imputation_missforest",
-    "missing_value_imputation_bpca",
-    "batch_effect_correction_metnormalizer",
-    "batch_effect_correction_metabogroups",
-    "batch_effect_correction_waveica",
-})
-
-# 质检点名 → 工具真实产物名。
-#
-# 动机（run_20260917_122531 实测）：plan 的 quality_check 文本由 LLM 生成，而 LLM
-# 只能看到 artifact_type（如 statistical_result_directory / molecular_network_directory），
-# 猜出的文件名与工具契约名不一致：
-#   mixOmics  点名 diff_features.csv  → 实际 differential_feature_table.csv
-#   FBMN      点名 network.edges.csv  → 实际 fbmn_edges.csv
-# 两者产物都完整产出（21 / 12 个文件），却因 R4"点名目标未产出"被判失败。
-#
-# 设计：只收录**已实测确认的**（工具, 点名, 真实产物）映射；命中且真实产物存在时才替换。
-# 键用小写做大小写不敏感匹配。未收录的点名（如测试里的 required_custom.csv）
-# 一律保持精确匹配语义，不做任何猜测。
-_QC_TARGET_ALIASES: dict[tuple[str, str], str] = {
-    ("library_match_cosine", "matched_library.csv"): "library_match_cosine_result.csv",
-    ("statistical_analysis_mixomics", "diff_features.csv"): "differential_feature_table.csv",
-    ("molecular_networking_fbmn", "network.edges.csv"): "fbmn_edges.csv",
-    ("molecular_networking_fbmn", "network.nodes.csv"): "fbmn_nodes.csv",
-    ("molecular_networking_gnps", "network.edges.csv"): "fbmn_edges.csv",
-    ("molecular_networking_gnps", "network.nodes.csv"): "fbmn_nodes.csv",
-    ("extract_differential_features", "diff_features.csv"): "differential_feature_table.csv",
-    # D2 item 5 / F9：mummichog 已知旧称 → 真实富集结果名。仅对该生产工具生效。
-    (_MUMMICHOG_TOOL, "pathway_enrichment.csv"): MUMMICHOG_RESULT_NAME,
+# 只保留经目录核验的现役产物别名。
+_QC_TARGET_ALIASES = {
+    ("identification_gnps/fbmn", "network.edges.csv"): "fbmn_edges.csv",
+    ("identification_gnps/fbmn", "network.nodes.csv"): "fbmn_nodes.csv",
+    ("identification_gnps/classical_network", "network.edges.csv"): "network_edges.csv",
+    ("identification_gnps/classical_network", "network.nodes.csv"): "network_nodes.csv",
     (_PUBLIC_MUMMICHOG_TOOL, "pathway_enrichment.csv"): MUMMICHOG_RESULT_NAME,
     (_GSEA_TOOL, "pathway_enrichment.csv"): _GSEA_TABLE,
 }
@@ -911,14 +744,14 @@ def _qc_producer_tool(structured_result: dict, params: dict | None = None) -> st
     """Recover only the catalog-verified QC roles of these public frontdoors."""
     tool = str(structured_result.get("tool") or "")
     if tool not in {"ms_preprocessing_mzmine", "identification_gnps"}:
-        return tool
+        return "" if tool.startswith("identification_gnps/") else tool
     identity = structured_result.get("backend_identity")
     if not isinstance(identity, dict):
-        return tool
+        return ""
     selectors = {}
     if tool == "identification_gnps":
         operation = identity.get("operation")
-        if operation not in {"classical_network", "fbmn"}:
+        if operation not in {"classical_network", "fbmn", "library_search", "annotation_propagation"}:
             return tool
         if (params or {}).get("operation", operation) != operation:
             return tool
@@ -931,232 +764,209 @@ def _qc_producer_tool(structured_result: dict, params: dict | None = None) -> st
     expected = f"{implementation['module']}.{implementation['callable']}"
     if (structured_result.get("implementation") != expected
             or identity.get("backend_tool") != route["backend_tool"]):
-        return tool
-    return route["legacy_tool"]
+        return ""
+    return f"{tool}/{operation}" if selectors else tool
 
 
-def _resolve_mixomics_selected(
-    structured_result: dict, target_name: str
-) -> tuple[str, dict | None]:
-    """把 mixOmics 筛选子集旧称解析为真实的两组/多组子集。
-
-    绝不回退到全量统计表 `differential_feature_table.csv`；多个同级候选取歧义失败，
-    找不到候选时返回 (target_name, None) 由 R4 判为“未产出”。
-    """
-    summaries = structured_result.get("csv_summaries") or {}
-    hits: list[tuple[str, dict]] = []
-    seen: set[str] = set()
-    for rel, info in summaries.items():
-        name = os.path.basename(rel)
-        if name in _MIXOMICS_SELECTED_SUBSET_SET:
-            hits.append((rel, info))
-            seen.add(name)
-    for entry in structured_result.get("files_created") or []:
-        rel = str(entry.get("path") or "")
-        name = os.path.basename(rel)
-        if name not in _MIXOMICS_SELECTED_SUBSET_SET or name in seen:
+def _registered_path(result: dict, rel: str) -> Path:
+    """仅按登记目录和完整相对路径匹配，兼容两种收集器的 path 格式。"""
+    matches = []
+    for item in result.get("files_created") or []:
+        if not item.get("directory") or not item.get("path"):
             continue
-        directory = entry.get("directory") or ""
-        path = os.path.join(directory, rel) if directory else ""
-        if path and os.path.isfile(path):
-            hits.append((rel, {"row_count": _count_csv_rows(path),
-                               "columns": _peek_csv_columns(path)}))
-            seen.add(name)
-    if len(hits) > 1:
-        raise ValueError(f"筛选子集候选存在歧义，请指定具体 CSV: {[rel for rel, _ in hits]}")
-    if hits:
-        return hits[0]
-    return target_name, None
+        root = Path(item["directory"]).resolve()
+        path = (root / item["path"]).resolve()
+        if path.is_relative_to(root) and path == (root / rel).resolve() and path.is_file():
+            matches.append(path)
+    if len(matches) != 1:
+        raise ValueError(f"{rel} 未对应本次登记的唯一文件")
+    return matches[0]
+
+
+def _directory_table(result, tool, entry):
+    """目录产物按正式交接用途定位。多张消费者表分别检查，不替 B 选输入。"""
+    kind = entry.get("primary_output", {}).get("artifact_type")
+    summaries = result.get("csv_summaries") or {}
+    if kind == "feature_table_directory":
+        if tool in NATIVE_TEXT_EXPORTS:
+            return NATIVE_TEXT_EXPORTS[tool][1]
+        if tool == "ms_preprocessing_mzmine" or "feature_table.csv" in summaries or result.get("implementation"):
+            return "feature_table.csv"
+    if kind == "preprocessed_feature_table_directory":
+        views = [v for v in result.get("feature_views") or []
+                 if v.get("kind") in {"preprocessing_linear", "preprocessing_model"}]
+        if len(views) != 2 or len({v["kind"] for v in views}) != 2:
+            raise ValueError("缺少完整且唯一的线性表、建模表记录")
+        targets = []
+        for view in views:
+            path = Path(view["path"]).resolve()
+            roots = {Path(item["directory"]).resolve() for item in result["files_created"]
+                     if item.get("directory") and (Path(item["directory"]) / item["path"]).resolve() == path}
+            if len(roots) != 1:
+                raise ValueError(f"{path.name} 与发布的消费者视图不一致")
+            targets.append(str(path.relative_to(roots.pop())))
+        if len(set(targets)) != 2:
+            raise ValueError("线性表和建模表必须分别发布")
+        return targets
+    if tool == "identification_gnps/annotation_propagation":
+        return "enhanced_nodes.csv"
+    if (tool, "network.nodes.csv") in _QC_TARGET_ALIASES:
+        return _QC_TARGET_ALIASES[tool, "network.nodes.csv"]
+    if kind == "compound_annotation_directory":
+        return "annotation_candidates.csv"
+    if kind == "validation_result_directory":
+        return "plsda_fold_validation_metrics.csv"
+    if entry.get("submodule") == "supervised":
+        declared = (result.get("result") or {}).get("result_path")
+        if declared:
+            path = Path(declared)
+            if path.is_absolute() and _registered_path(result, path.name) != path.resolve():
+                raise ValueError("监督模型结果与登记路径不符")
+            return path.name if path.is_absolute() else str(path)
+        return "differential_feature_table.csv"
+    return None
 
 
 def _pick_target_csv(structured_result: dict, target_name: str | None, *,
-                     producer_tool: str | None = None) -> tuple[str, dict | None] | None:
-    """从 csv_summaries 选取目标 csv。
+                     producer_tool: str, output_dir: str | None = None, params: dict | None = None):
+    """显式目标优先。未点名时核对本次主产物、目录契约和已发布文件。"""
+    from src.tool_catalog import CATALOG_ENTRIES
 
-    点名时优先精确匹配；MZmine 的通用 feature_table.csv 名称可解析为唯一原生表。
-    未命中返回 (name, None)，候选歧义抛 ValueError；矩阵工具未点名时按特征表角色解析，
-    其他工具未点名取首个，无 CSV 返回 None。
-    """
     summaries = structured_result.get("csv_summaries") or {}
-    tool_name = producer_tool or str(structured_result.get("tool") or "")
+    tool_name = producer_tool
+    entry = next((item for item in CATALOG_ENTRIES if tool_name in item["mcp_tools"]), {})
+    if not target_name and tool_name == "identification_gnps/library_search":
+        return "annotation_candidates.csv", summaries.get("annotation_candidates.csv")
+    if not target_name and tool_name == _PUBLIC_MUMMICHOG_TOOL:
+        return MUMMICHOG_RESULT_NAME, summaries.get(MUMMICHOG_RESULT_NAME)
     if not target_name and tool_name == _GSEA_TOOL:
         return _GSEA_TABLE, summaries.get(_GSEA_TABLE)
     if not target_name and tool_name == _ORA_TOOL:
+        from src.tool_catalog import resolve_dispatch_route
+
         results = [name for name in summaries if _is_ora_result(structured_result, name)]
-        if len(results) != 1:
-            raise ValueError("ORA 必须发布唯一的通路富集结果表")
+        route = resolve_dispatch_route(entry, params, strict=False)
+        if len(results) != 1 or (route and results[0] != route["result_files"]["table"]):
+            raise ValueError("ORA 必须发布与当前路线一致的唯一通路富集结果表")
         return results[0], summaries[results[0]]
-    if not target_name and structured_result.get("tool") in {"identification_annotation_consensus", _DIFFERENTIAL_TOOL}:
-        primary = structured_result.get("primary_artifact")
-        if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
-                and (not primary or Path(primary).name != _DIFFERENTIAL_SELECTED)):
+    expected = PRIMARY_CSV_NAMES.get(tool_name)
+    parameter = entry.get("primary_output", {}).get("parameter")
+    filename = entry.get("output_filenames", {}).get(parameter)
+    primary = structured_result.get("primary_artifact") or (structured_result.get("metrics") or {}).get("primary_artifact")
+    if not target_name and (expected or entry.get("primary_result") or primary):
+        if not isinstance(primary, (str, Path)) or not primary:
+            raise ValueError(f"{tool_name} 缺少 primary_artifact 主表声明")
+        if tool_name == _DIFFERENTIAL_TOOL and Path(primary).name != _DIFFERENTIAL_SELECTED:
             raise ValueError("差异筛选缺少真实 selected 主产物声明")
-        if not primary:
-            raise ValueError("consensus 缺少真实 candidates_long 主产物声明")
-        primary_path = Path(primary).resolve()
+        roots = {Path(item["directory"]).resolve() for item in structured_result["files_created"] if item.get("directory")}
+        primary_path = Path(primary)
+        if not primary_path.is_absolute() and len(roots) == 1:
+            primary_path = next(iter(roots)) / primary_path
+        primary_path = primary_path.resolve()
+        if filename and primary_path.name != filename:
+            raise ValueError(f"主表声明与正式工具目录 {filename} 不一致")
         published = [item for item in structured_result.get("files_created") or []
-                     if item.get("path") and Path(item["path"]).resolve() == primary_path]
+                     if item.get("directory") and item.get("path")
+                     and (Path(item["directory"]) / item["path"]).resolve() == primary_path]
         if (len(published) != 1 or not primary_path.is_file()
                 or primary_path.suffix.lower() != ".csv"):
-            raise ValueError("consensus primary_artifact 未由该工具发布为真实 CSV")
-        directory = published[0].get("directory")
-        if not directory or not primary_path.is_relative_to(Path(directory).resolve()):
-            raise ValueError("consensus primary_artifact 越过发布目录")
-        matches = [(rel, info) for rel, info in summaries.items()
-                   if (Path(directory) / rel).resolve() == primary_path]
+            raise ValueError("primary_artifact 未对应本次发布的唯一 CSV 主表")
+        directory = Path(published[0]["directory"]).resolve()
+        if not primary_path.is_relative_to(directory) or (output_dir and directory != Path(output_dir).resolve()):
+            raise ValueError("primary_artifact 越过本次输出目录")
+        matches = [(rel, info) for rel, info in summaries.items() if (directory / rel).resolve() == primary_path]
         if len(matches) != 1:
-            raise ValueError("consensus primary_artifact 缺少唯一对应 CSV summary")
+            raise ValueError("primary_artifact 缺少唯一对应的 CSV 摘要")
+        if expected:
+            rel, info = matches[0]
+            if rel != expected or primary_path != directory / expected:
+                raise ValueError(f"primary_artifact 与应发布的主表 {expected} 不一致")
+            if published[0].get("sha256") and _published_method_file(structured_result, expected, directory) != primary_path:
+                raise ValueError(f"{expected} 与本次发布记录不一致")
         return matches[0]
-    if not target_name and tool_name in _FEATURE_TABLE_ROLE_FALLBACK:
-        # Decision/audit CSVs can sort before the actual matrix and legitimately
-        # contain blanks. Reuse the existing producer-specific matrix resolver.
-        return _pick_target_csv(structured_result, "feature_table.csv", producer_tool=tool_name)
+    if not target_name:
+        if entry.get("primary_output", {}).get("artifact_type") in {"mzml_directory", "volcano_plot_png", "heatmap_png"}:
+            return None
+        # 直接调用可省略文件参数，只有生产者实际返回了对应行内表时才有这一种发布形式。
+        result = structured_result.get("result")
+        if filename and not (params or {}).get(parameter) and isinstance(result, dict):
+            field = "table" if parameter == "outputs_csv" else parameter.removesuffix("_csv")
+            inline = result.get(field)
+            if isinstance(inline, dict) and inline.get("type") == "table":
+                filename = f"result_{field}.csv"
+        target_name = filename or _directory_table(structured_result, tool_name, entry)
+        if isinstance(target_name, list):
+            return [(name, summaries.get(name)) for name in target_name]
+        if target_name and tool_name != "ms_preprocessing_mzmine":
+            return target_name, summaries.get(target_name)
     if target_name:
-        for rel, info in summaries.items():
-            if os.path.basename(rel) == os.path.basename(target_name):
-                return rel, info
-        # D2 item 1/2：点名文件确实存在时已在上面精确命中（坏的显式文件必须胜出并失败）。
-        # `diff_metabolites.csv` / `differential_metabolites.csv` 是筛选子集旧称，
-        # 解析到真实两组/多组子集，绝不映射到全量统计表。
-        if tool_name == _MIXOMICS_TOOL and str(target_name).lower() in _MIXOMICS_SELECTED_ALIAS_SET:
-            return _resolve_mixomics_selected(structured_result, target_name)
-        # 点名别名 → 工具真实产物名（仅已实测收录的映射）。
-        # LLM 只能看到 artifact_type，猜的文件名常与工具契约名不符
-        # （diff_features.csv → differential_feature_table.csv 等）。
-        # 命中映射且真实产物存在时才替换；否则保持精确匹配语义。
-        alias_target = _QC_TARGET_ALIASES.get((tool_name, str(target_name).lower()))
-        if alias_target:
-            for rel, info in summaries.items():
-                if os.path.basename(rel) == alias_target:
-                    return rel, info
-            alias_path = _locate_file(structured_result, alias_target)
-            if alias_path and os.path.isfile(alias_path):
-                return alias_target, {"row_count": _count_csv_rows(alias_path),
-                                      "columns": _peek_csv_columns(alias_path)}
-        # MZmine exports the feature-list name (and, for FBMN, _quant_full).
-        # Older plans call this artifact feature_table.csv. Resolve that role
-        # only for this producer, within its reported outputs; never pick an
-        # arbitrary CSV or borrow a table from another stage.
-        if (target_name == "feature_table.csv"
-                and tool_name in _FEATURE_TABLE_PRODUCERS):
-            from src.tools._artifact_resolve import csv_has_mz_rt
-
+        if Path(target_name).name == target_name:
+            matches = [rel for rel in summaries if Path(rel).name == target_name]
+            if len(matches) > 1:
+                raise ValueError(f"目标 {target_name} 存在多个同名文件，请指定相对路径")
+            if matches:
+                return matches[0], summaries[matches[0]]
+        elif target_name in summaries:
+            return target_name, summaries[target_name]
+        alias = _QC_TARGET_ALIASES.get((tool_name, target_name.lower()))
+        if alias:
+            return alias, summaries.get(alias)
+        if target_name == "feature_table.csv" and tool_name == "ms_preprocessing_mzmine":
+            from src.tools.shared.artifact_resolve import csv_has_mz_rt, complete_feature_views
             candidates = []
             for rel, info in summaries.items():
                 name = os.path.basename(rel)
-                path = _locate_file(structured_result, rel)
                 if (name.startswith("feature_table_") and name.endswith(".csv")
-                        and path and csv_has_mz_rt(path)):
+                        and csv_has_mz_rt(_registered_path(structured_result, rel))):
                     candidates.append((rel, info))
             # Official MZmine MS2 export intentionally publishes two views:
             # complete MS1 and ``*_quant_full.csv`` paired with the MGF.  A
             # generic feature_table.csv QC target means the complete view when
             # exactly one exists; the paired-only view remains available to
             # explicit MS2 consumers. Keep genuine same-view ambiguity strict.
-            from src.tools._artifact_resolve import complete_feature_views
-
             complete = {str(path) for path in complete_feature_views([Path(rel) for rel, _ in candidates])}
             candidates = [item for item in candidates if item[0] in complete]
             if len(candidates) > 1:
                 raise ValueError(f"特征表候选存在歧义: {[rel for rel, _ in candidates]}")
             if candidates:
                 return candidates[0]
-        # 点名未命中 → 特征表**角色**回退。
-        #
-        # 动机（run_20260917_115618 实测）：plan 的 quality_check 文本由 LLM 生成，
-        # 而 LLM 只能看到 artifact_type（如 filtered_feature_table_directory），
-        # 猜出的文件名常与工具的契约名不一致（本次写 `filtered_feature_table.csv`，
-        # 实际是 `feature_table_filtered.csv`）。点名未命中即判"目标 csv 未产出"，
-        # 让 CAMERA 在**已成功产出 4 个文件**的情况下被判失败，下游 4 步连锁跳过。
-        #
-        # 回退的严格边界（不掩盖真实失败）：
-        #   1. 仅对产出固定名特征表的工具生效（_FEATURE_TABLE_ROLE_FALLBACK）；其余工具的
-        #      点名即契约，未命中必须失败；
-        #   2. 复用项目既有的产物名清单 FEATURE_TABLE_CANDIDATES 解析，不新造列举；
-        #   3. 解析结果必须通过 csv_has_mz_rt（含 mz 与 rt 列）——纯表头/结果类 CSV
-        #      仍判失败（tests/test_quality_engine.py::test_mzmine_invalid_native_table_still_fails）；
-        #   4. 多候选时抛歧义，保持既有严格语义，绝不猜；
-        #   5. 找不到任何候选取时仍返回 (target_name, None) → 判失败。
-        if tool_name in _FEATURE_TABLE_ROLE_FALLBACK:
-            # 产物目录：工具结果结构里没有 output_dir 键，从 files_created 的
-            # directory 字段推导（executor 在调用前就把 output_dir 注入参数，
-            # _format_tool_result 会把每个文件的 directory 记为它）。
-            directory = ""
-            for _f in structured_result.get("files_created") or []:
-                candidate_dir = _f.get("directory") or ""
-                if candidate_dir and os.path.isdir(candidate_dir):
-                    directory = candidate_dir
-                    break
-            if directory:
-                from src.tools._artifact_resolve import resolve_feature_table_csv
-
-                try:
-                    resolved = resolve_feature_table_csv(directory)
-                except (ValueError, FileNotFoundError, OSError):
-                    resolved = None
-                if resolved:
-                    resolved_name = os.path.basename(resolved)
-                    for rel, info in summaries.items():
-                        if os.path.basename(rel) == resolved_name:
-                            return rel, info
-                    return resolved_name, {"row_count": _count_csv_rows(resolved)}
-        # 点名未命中且无可辨识的特征表：返回目标名 + None，由调用方判为"未产出"
         return target_name, None
     if not summaries:
+        if any(Path(item.get("path", "")).suffix.lower() == ".csv"
+               for item in structured_result.get("files_created") or []):
+            raise ValueError("已登记 CSV 缺少可用的表格摘要")
         return None
-    rel = sorted(summaries.keys())[0]
-    return rel, summaries[rel]
+    if len(summaries) != 1:
+        raise ValueError("有多张 CSV 且无法确定主表，请明确指定质检目标")
+    return next(iter(summaries.items()))
 
 
-def _locate_file(structured_result: dict, relpath: str) -> str | None:
-    """在 files_created 中定位 relpath 的绝对路径。"""
-    for f in structured_result.get("files_created") or []:
-        if f.get("path") == relpath:
-            directory = f.get("directory", "")
-            return os.path.join(directory, relpath) if directory else None
-    return None
+def _read_csv(path: Path, *, check_missing=False):
+    """按 CSV 记录读取，避免把带引号的逗号、换行或空字段读错。"""
+    missing = []
+    count = 0
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.reader(handle, strict=True)
+        columns = next(reader, None)
+        if (not columns or any(not c.strip() for c in columns)
+                or len(set(columns)) != len(columns)):
+            raise ValueError(f"{path.name} 表头缺失或重复")
+        for row in reader:
+            if len(row) != len(columns):
+                raise ValueError(f"{path.name} 第 {reader.line_num} 行列数不符")
+            count += 1
+            if check_missing and len(missing) < 5 and any(c.strip().casefold() in _NA_SENTINELS for c in row):
+                missing.append(reader.line_num)
+    return count, columns, missing
 
 
-def _count_csv_rows(path: str) -> int:
-    """统计 CSV 数据行数（不含表头，与 csv_summaries 的 row_count 同口径）。
-
-    用于点名别名/回退时补齐 row_count —— 目标 csv 不在 files_created 里时没有现成的
-    csv_summaries 条目，但 R4/R5/R6 仍需要行数与列信息。口径与 MCP 侧
-    _summarize_csv（pandas 读表后 len(df)）保持一致，避免 ±1 行差异造成阈值边界误判。
-    """
-    try:
-        import pandas as pd
-
-        return int(len(pd.read_csv(path, low_memory=False)))
-    except Exception:  # noqa: BLE001 — 不可读/格式异常一律记为 0，由 R4 判失败
-        return 0
-
-
-def _peek_csv_columns(path: str) -> list[str]:
-    """读取 CSV 表头列名，供别名/回退路径补齐 csv_summaries 缺失的 schema。"""
-    try:
-        import pandas as pd
-
-        return [str(c) for c in pd.read_csv(path, nrows=0).columns]
-    except Exception:  # noqa: BLE001 — 不可读一律返回空，由 R5 判失败
-        return []
-
-
-def _csv_has_missing(filepath: str) -> list[str]:
-    """读取 csv，返回包含缺失值（NA/NaN/空）的数据行号列表；不可读返回 []（视为未检查）。"""
-    missing_rows: list[str] = []
-    try:
-        with open(filepath, encoding="utf-8", errors="replace") as f:
-            rows = f.read().splitlines()
-    except OSError:
-        return []
-    for i, line in enumerate(rows):
-        if i == 0:
-            continue  # 表头
-        cells = [c.strip() for c in line.split(",")]
-        if any(c.lower() in _NA_SENTINELS for c in cells):
-            missing_rows.append(str(i + 1))
-    return missing_rows
+def _verify_target(result, rel, info, check_missing):
+    path = _registered_path(result, rel)
+    rows, columns, missing = _read_csv(path, check_missing=check_missing)
+    if (not isinstance(info, dict) or type(info.get("row_count")) is not int
+            or rows != info["row_count"] or columns != info.get("columns")):
+        raise ValueError(f"{rel} 实际行数或列名与登记摘要不一致")
+    return rows, path, missing
 
 
 def run_quality_checks(
@@ -1191,7 +1001,7 @@ def run_quality_checks(
     errors = structured_result.get("errors") or []
     files_created = structured_result.get("files_created") or []
     summary_contents = structured_result.get("summary_contents") or {}
-    tool_success = structured_result.get("success", True)
+    tool_success = structured_result.get("success") is True
 
     # — R1 错误检查 —
     r1 = not errors and not mcp_is_error and tool_success
@@ -1202,42 +1012,43 @@ def run_quality_checks(
         elif mcp_is_error:
             issues.append("R1: MCP 协议级错误 (isError=True)")
         else:
-            issues.append("R1: 工具 success=false")
+            issues.append("R1: 工具未明确返回 success=true")
 
-    # — R2 文件存在（磁盘交叉验证） —
-    r2 = True
-    if files_created:
-        missing_on_disk = []
-        for f in files_created:
-            directory = f.get("directory", "")
-            rel = f.get("path", "")
-            if not directory or not os.path.exists(os.path.join(directory, rel)):
-                missing_on_disk.append(rel or f)
-        r2 = len(missing_on_disk) == 0
-        if not r2:
-            issues.append(f"R2: {len(missing_on_disk)}/{len(files_created)} 个文件磁盘缺失: {missing_on_disk[:3]}")
-    else:
-        r2 = False
+    # 两种收集器分别登记相对和绝对路径。只核对本次目录内实际发布的普通文件。
+    root = (params or {}).get("output_dir")
+    sizes = {}
+    r2 = bool(files_created)
+    if not files_created:
         issues.append("R2: 无文件产出（files_created 为空）")
+    count = structured_result.get("total_files", len(files_created))
+    if type(count) is not int or count != len(files_created):
+        r2 = False
+        issues.append("R2: 文件总数与登记清单不符")
+    for item in files_created:
+        try:
+            directory = Path(item["directory"]).resolve()
+            path = (directory / item["path"]).resolve()
+            if (not item["directory"] or not path.is_relative_to(directory) or not path.is_file()
+                    or (root and not path.is_relative_to(Path(root).resolve())) or path in sizes
+                    or ("relative_path" in item and item["relative_path"] != str(path.relative_to(directory)))):
+                raise ValueError("文件不存在、重复、路径不一致或超出本次目录")
+            size = path.stat().st_size
+            sizes[path] = size
+            if "size_bytes" in item and item["size_bytes"] != size:
+                raise ValueError("文件实际大小与登记值不符")
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            r2 = False
+            issues.append(f"R2: 文件登记异常 {item}: {exc}")
     rule_hits["R2"] = r2
 
     # — R3 非零大小 —
     r3 = True
     gsea_zero = _gsea_zero_evidence(structured_result) if r1 and r2 else None
     expected_empty = gsea_zero
-    evidence = _public_mummichog_zero_evidence(structured_result)
+    evidence = _public_mummichog_zero_evidence(structured_result) if r1 and r2 else None
     if evidence is not None:
-        diagnostic, text = evidence
-        if re.findall(r"(?<![\w])sig_mz\s*=\s*([^,;\s]+)", text) == ["0"]:
-            expected_empty = diagnostic
-    zero_bytes = []
-    for file in files_created:
-        actual = Path(str(file.get("directory") or "")) / str(file.get("path") or "")
-        empty = file.get("size_bytes", 0) == 0
-        if structured_result.get("tool") == _PUBLIC_MUMMICHOG_TOOL and actual.is_file():
-            empty = empty or actual.stat().st_size == 0
-        if empty and not (expected_empty is not None and actual.resolve() == expected_empty):
-            zero_bytes.append(file.get("path", "?"))
+        expected_empty = evidence[0]
+    zero_bytes = [str(path) for path, size in sizes.items() if not size and path != expected_empty]
     if zero_bytes:
         r3 = False
         issues.append(f"R3: {len(zero_bytes)} 个零字节文件: {zero_bytes[:3]}")
@@ -1245,150 +1056,130 @@ def run_quality_checks(
 
     # — R4 CSV 行数 / R5 列名 / R6 无缺失（共用目标 csv） —
     r4 = r5 = r6 = True
+    library_zero = None
+    if producer_tool == "identification_gnps/library_search":
+        summaries = structured_result.get("csv_summaries") or {}
+        matches = summaries.get("library_matches_all.csv", {}).get("row_count")
+        candidates = summaries.get("annotation_candidates.csv", {}).get("row_count")
+        if type(matches) is not int or type(candidates) is not int or matches < 0 or matches != candidates:
+            r4 = False
+            issues.append("R4: 谱库原始匹配表与候选结构表缺失或行数不一致")
+        elif matches == 0:
+            library_zero = _library_zero_evidence(structured_result, params or {}) if r1 and r2 and r3 else None
+            if not library_zero:
+                r4 = False
+                issues.append("R4: 缺少已完成的谱库检索记录，或候选结构与原始匹配表不一致")
     if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
             and _differential_selection_evidence(structured_result) is None):
         r4 = False
         issues.append("R4: 差异筛选主表、完整背景与发布审计不一致")
+    engineering = not (r1 and r2 and r3 and r4)
     try:
-        target = _pick_target_csv(structured_result, thresholds.get("target_csv"), producer_tool=producer_tool)
-    except ValueError as exc:
+        target = _pick_target_csv(structured_result, thresholds.get("target_csv"), producer_tool=producer_tool,
+                                  output_dir=(params or {}).get("output_dir"), params=params)
+        if target is None and (thresholds["min_rows"] is not None or thresholds["required_columns"]
+                               or not thresholds["allow_missing"]):
+            raise ValueError("未找到需要检查的 CSV")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
         target = None
         r4 = False
+        engineering = True
         issues.append(f"R4: {exc}")
-    if target:
-        rel, info = target
-        if info is None:
-            # 点名的目标 csv 未产出
+    targets = target if isinstance(target, list) else [target] if target else []
+    for rel, info in targets:
+        if len(targets) == 1:
+            metrics["target_csv"] = rel
+        try:
+            if info is None:
+                raise ValueError(f"目标 csv '{rel}' 未产出")
+            row_count, path, missing_rows = _verify_target(structured_result, rel, info, not thresholds["allow_missing"])
+        except (OSError, ValueError, csv.Error) as exc:
             r4 = False
-            issues.append(f"R4: 目标 csv '{rel}' 未产出")
-            metrics["target_csv"] = rel
-        else:
-            row_count = int(info.get("row_count", 0))
-            ora_zero = None
-            if structured_result.get("tool") == _GSEA_TOOL and rel == _GSEA_TABLE:
-                table = _locate_real_file(structured_result, rel)
-                if (not table or _count_csv_rows(table) != row_count or
-                        (row_count == 0 and not (gsea_zero and r3))):
-                    r4 = False
-                    issues.append("R4: GSEA 真实结果与执行证据不一致")
-            if _is_ora_result(structured_result, rel):
-                actual = _locate_real_file(structured_result, rel)
-                if not actual or _count_csv_rows(actual) != row_count:
-                    r4 = False
-                    issues.append("R4: ORA 结果表与真实文件行数不一致")
-                if r1 and r2 and r3 and r4 and row_count == 0:
-                    ora_zero = _ora_zero_evidence(structured_result, rel, info, params or {})
-            if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
-                    and os.path.basename(rel) in {*_DIFFERENTIAL_SUBSETS, _DIFFERENTIAL_STATISTICS}):
-                if os.path.basename(rel) in _DIRECTIONS and (
-                        not r1 or _differential_selection_evidence(structured_result, os.path.basename(rel)) is None):
-                    r4 = False
-                    issues.append("R4: 上下调子集与实际入选表、方向或审计不一致")
-                actual_table = _published_differential_file(structured_result, os.path.basename(rel))
-                if actual_table is not None:
-                    row_count = _count_csv_rows(str(actual_table))
-                    info = {**info, "row_count": row_count, "columns": _peek_csv_columns(str(actual_table))}
-            if (structured_result.get("tool") == _PUBLIC_MUMMICHOG_TOOL
-                    and os.path.basename(rel) == MUMMICHOG_RESULT_NAME):
-                actual_table = _published_mummichog_file(structured_result, MUMMICHOG_RESULT_NAME)
-                if actual_table is None:
-                    r4 = False
-                    issues.append("R4: 现役 mummichog 主表发布信息与真实文件不一致")
-                else:
-                    actual_rows = _count_csv_rows(str(actual_table))
-                    actual_columns = _peek_csv_columns(str(actual_table))
-                    if row_count != actual_rows or info.get("columns") != actual_columns:
-                        r4 = False
-                        issues.append("R4: 现役 mummichog CSV summary 与真实行数或列名不一致")
-                    row_count = actual_rows
-                    info = {**info, "row_count": actual_rows, "columns": actual_columns}
-            metrics["target_csv"] = rel
+            engineering = True
+            issues.append(f"R4: {exc}")
+            if not thresholds["allow_missing"]:
+                r6 = False
+                issues.append(f"R6: {rel} 无法完成缺失值检查")
+            continue
+        if len(targets) == 1:
             metrics["target_csv_rows"] = row_count
-            min_rows, threshold_source, blocked_reason = _decide_min_rows(
-                thresholds, structured_result, rel, info, ora_zero=ora_zero, gsea_zero=gsea_zero
-            )
-            if row_count < min_rows:
+        else:
+            metrics.setdefault("target_tables", {})[rel] = row_count
+        ora_zero = None
+        if structured_result.get("tool") == _GSEA_TOOL and rel == _GSEA_TABLE:
+            if row_count == 0 and not (gsea_zero and r3):
                 r4 = False
-                detail = f"（{blocked_reason}）" if blocked_reason and row_count == 0 else ""
-                issues.append(f"R4: {rel} 行数 {row_count} < 阈值 {min_rows}{detail}")
-            metrics["min_rows"] = min_rows
-            if r4 and gsea_zero and rel == _GSEA_TABLE:
-                metrics["valid_zero_hits"] = True
-                metrics["gsea_zero_evidence"] = {"status": "no_hit", "pathways": str(gsea_zero)}
-            if r4 and ora_zero:
-                metrics["valid_zero_hits"] = True
-                metrics["ora_zero_evidence"] = ora_zero
-
-            # R5 列名
-            required_cols = thresholds.get("required_columns") or []
-            if required_cols:
-                actual_cols = [str(c) for c in (info.get("columns") or [])]
-                feature_roles = set()
-                if producer_tool in _FEATURE_TABLE_PRODUCERS:
-                    # MZmine exports wide sample-intensity columns and native
-                    # coordinate names. Validate the existing table contract
-                    # before accepting these semantic role names.
-                    from src.table_contracts import FEATURE_ALIASES, normalize_feature_table, read_table
-                    path = _locate_file(structured_result, rel)
-                    if path:
-                        try:
-                            _, samples = normalize_feature_table(read_table(path))
-                            feature_roles = set().union(*FEATURE_ALIASES.values())
-                            if samples:
-                                feature_roles.update({"intensity", "intensities"})
-                        except (OSError, ValueError, KeyError):
-                            pass
-                missing_cols = [
-                    c for c in required_cols
-                    if c not in actual_cols
-                    and not any(a in actual_cols for a in _COLUMN_ALIASES.get(c, ()))
-                    and _norm_col(c) not in feature_roles
-                ]
-                if missing_cols:
-                    r5 = False
-                    issues.append(f"R5: 目标 csv 缺少列 {missing_cols}（实际 {actual_cols[:8]}...）")
-                metrics["required_columns"] = required_cols
-
-            # D2：筛选子集即使为空也必须保留特征/统计列结构；坏文件（缺列的显式文件）
-            # 必须失败，不能被同名的合法空子集或全量表掩盖。仅对已识别的统计生产工具生效。
-            if (_is_selected_statistics(structured_result, rel)
-                    and not _has_selected_schema(info.get("columns") or [], rel)):
+                issues.append("R4: GSEA 真实结果与执行证据不一致")
+        if _is_ora_result(structured_result, rel):
+            if r1 and r2 and r3 and r4 and row_count == 0:
+                ora_zero = _ora_zero_evidence(structured_result, rel, info, params or {})
+        if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
+                and os.path.basename(rel) in {*_DIFFERENTIAL_SUBSETS, _DIFFERENTIAL_STATISTICS}):
+            if os.path.basename(rel) in _DIRECTIONS and (
+                    not r1 or _differential_selection_evidence(structured_result, os.path.basename(rel)) is None):
+                r4 = False
+                issues.append("R4: 上下调子集与实际入选表、方向或审计不一致")
+        if (structured_result.get("tool") == _PUBLIC_MUMMICHOG_TOOL
+                and os.path.basename(rel) == MUMMICHOG_RESULT_NAME):
+            actual_table = _published_mummichog_file(structured_result, MUMMICHOG_RESULT_NAME)
+            if actual_table is None:
+                r4 = False
+                issues.append("R4: 现役 mummichog 主表发布信息与真实文件不一致")
+        if not r4 and len(targets) == 1:
+            engineering = True
+        min_rows, threshold_source, blocked_reason = _decide_min_rows(
+            thresholds, structured_result, rel, info, ora_zero=ora_zero, gsea_zero=gsea_zero
+        )
+        if (library_zero and rel in {"library_matches_all.csv", "annotation_candidates.csv"}
+                and not thresholds.get("require_nonempty") and not thresholds.get("min_rows")):
+            min_rows, threshold_source = 0, "谱库完成检索且未命中"
+            metrics.update(valid_zero_hits=True, library_zero_evidence=library_zero)
+        if row_count < min_rows:
+            r4 = False
+            if blocked_reason and row_count == 0:
+                engineering = True
+            detail = f"（{blocked_reason}）" if blocked_reason and row_count == 0 else ""
+            issues.append(f"R4: {rel} 行数 {row_count} < 阈值 {min_rows}{detail}")
+        metrics["min_rows"] = min_rows
+        if r4 and evidence is not None and rel == MUMMICHOG_RESULT_NAME and row_count == 0:
+            metrics["valid_zero_hits"] = True
+            metrics["mummichog_zero_evidence"] = {"status": "no_hit", "diagnostic": str(evidence[0])}
+        if r4 and gsea_zero and rel == _GSEA_TABLE:
+            metrics["valid_zero_hits"] = True
+            metrics["gsea_zero_evidence"] = {"status": "no_hit", "pathways": str(gsea_zero)}
+        if r4 and ora_zero:
+            metrics["valid_zero_hits"] = True
+            metrics["ora_zero_evidence"] = ora_zero
+        # R5 列名
+        required_cols = thresholds.get("required_columns") or []
+        if required_cols:
+            actual_cols = [str(c) for c in (info.get("columns") or [])]
+            feature_roles = set()
+            if producer_tool == "ms_preprocessing_mzmine":
+                # MZmine exports wide sample-intensity columns and native
+                # coordinate names. Validate the existing table contract
+                # before accepting these semantic role names.
+                from src.table_contracts import FEATURE_ALIASES, normalize_feature_table, read_table
+                try:
+                    _, samples = normalize_feature_table(read_table(path))
+                    feature_roles = set().union(*FEATURE_ALIASES.values())
+                    if samples:
+                        feature_roles.update({"intensity", "intensities"})
+                except (OSError, ValueError, KeyError):
+                    pass
+            missing_cols = [
+                c for c in required_cols
+                if c not in actual_cols
+                and not any(a in actual_cols for a in _COLUMN_ALIASES.get(c, ()))
+                and _norm_col(c) not in feature_roles
+            ]
+            if missing_cols:
                 r5 = False
-                issues.append(f"R5: 筛选子集 {rel} 缺少特征/统计列，不能作为有效筛选产物")
-
-            # R6 无缺失
-            if not thresholds.get("allow_missing"):
-                filepath = _locate_file(structured_result, rel)
-                if (structured_result.get("tool") == _PUBLIC_MUMMICHOG_TOOL
-                        and os.path.basename(rel) == MUMMICHOG_RESULT_NAME):
-                    published = _published_mummichog_file(structured_result, MUMMICHOG_RESULT_NAME)
-                    filepath = str(published) if published is not None else None
-                if (structured_result.get("tool") == _DIFFERENTIAL_TOOL
-                        and os.path.basename(rel) in {*_DIFFERENTIAL_SUBSETS, _DIFFERENTIAL_STATISTICS}):
-                    published = _published_differential_file(structured_result, os.path.basename(rel))
-                    filepath = str(published) if published is not None else None
-                if filepath and os.path.isfile(filepath):
-                    matrix_artifacts = {
-                        "feature_filtering_and_missing_value_imputation_knn": "feature_table_filtered_imputed.csv",
-                        "preprocess_feature_matrix": "feature_table.csv",
-                    }
-                    matrix_artifact = matrix_artifacts.get(structured_result.get("tool"))
-                    if matrix_artifact and Path(rel).name == matrix_artifact:
-                        import numpy as np
-                        from src.table_contracts import normalize_feature_table, read_table
-                        try:
-                            frame, sample_columns = normalize_feature_table(read_table(filepath))
-                            values = frame[sample_columns].to_numpy(dtype=float)
-                            missing_rows = [str(i + 2) for i in np.flatnonzero(~np.isfinite(values).all(axis=1))]
-                            if not sample_columns:
-                                missing_rows = ["no sample intensity columns"]
-                        except (ValueError, OSError) as exc:
-                            missing_rows = [f"invalid intensity matrix: {exc}"]
-                    else:
-                        missing_rows = _csv_has_missing(filepath)
-                    if missing_rows:
-                        r6 = False
-                        issues.append(f"R6: {rel} 存在缺失值（数据行 {missing_rows[:5]}...）")
+                issues.append(f"R5: 目标 csv 缺少列 {missing_cols}（实际 {actual_cols[:8]}...）")
+            metrics["required_columns"] = required_cols
+        if missing_rows:
+            r6 = False
+            issues.append(f"R6: {rel} 存在缺失值（文件行 {missing_rows}）")
     rule_hits["R4"] = r4
     rule_hits["R5"] = r5
     rule_hits["R6"] = r6
@@ -1408,108 +1199,25 @@ def run_quality_checks(
     rule_hits["R7"] = r7
 
     metrics["total_files"] = len(files_created)
-    metrics["total_size_bytes"] = structured_result.get("total_size_bytes", 0)
+    metrics["total_size_bytes"] = sum(sizes.values())
     metrics["rule_hits"] = rule_hits
 
-    # R7 为告警级：摘要关键行是方案对工具输出的"理想标签"（如 'Total differential metabolites:'），
-    # 与基线工具实际摘要标签（如 'Differential metabolites: 473'）存在文案差异，不影响数据正确性；
-    # R2/R3 已保证摘要文件存在且非空。故 R7 不参与 passed，仅记录 rule_hits/issue。
+    # R7 只记录文案差异。零命中必需的摘要已由对应产物检查核验。
     passed = all(rule_hits[r] for r in ("R1", "R2", "R3", "R4", "R5", "R6"))
-    retry = _decide_retry(passed, issues, rule_hits)
+    if not passed:
+        for name in list(metrics):
+            if name == "valid_zero_hits" or name.endswith("_zero_evidence"):
+                del metrics[name]
+    # 零字节写入可能是临时中断，其余失败交由 B 重新决策。
+    action = "clean_output" if r1 and r2 and not r3 else "no_fix"
+    retry = {"action": "none" if passed else action, "issues": [] if passed else issues}
 
     return {
         "passed": passed,
+        **({"failure_kind": "engineering"} if engineering else {}),
         "rule_hits": rule_hits,
         "metrics": metrics,
         "issues": issues,
         "retry": retry,
         "threshold_source": threshold_source,
     }
-
-
-def _decide_retry(passed: bool, issues: list[str], rule_hits: dict[str, bool]) -> dict[str, Any]:
-    """纯程序化决定重试动作（FR-4.4）。无法修正的失败返回 no_fix。"""
-    if passed:
-        return {"action": "none", "issues": []}
-    # 工具自身报错 / 无文件产出 / 文件磁盘缺失 → 纯程序化无法修正，视为失败
-    if not rule_hits.get("R1") or not rule_hits.get("R2"):
-        return {"action": "no_fix", "issues": issues}
-    # R3–R6 失败 → 清理重跑可能修复残留/不完整写入；
-    # R7（摘要关键行）为告警级，不触发清理重跑（文案差异重跑也修复不了）
-    if not all(rule_hits.get(r) for r in ("R3", "R4", "R5", "R6")):
-        return {"action": "clean_output", "issues": issues}
-    return {"action": "none", "issues": issues}
-
-
-def apply_retry_fix(
-    qc_result: dict[str, Any],
-    params: dict[str, Any],
-    stage_output_dirs: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """按 FR-4.4 顺序生成纯程序化修正：
-
-    1. 参数越界 → 回退模板建议值（调用方已过 validate_params_against_template，此处重查）；
-    2. 输入缺失 → 按 stage_output_dirs 重定位上游文件；
-    3. 输出残留 → 标记清理重跑；
-    4. 无法修正 → no_fix。
-    """
-    from src.pipeline_template import validate_params_against_template
-
-    corrected = dict(params or {})
-    action = "none"
-    issues: list[str] = []
-
-    # ① 参数越界回退
-    tool_name = str(qc_result.get("tool_name") or corrected.get("_tool_name") or "")
-    if tool_name:
-        validation = validate_params_against_template("", tool_name, corrected)
-        for v in validation.get("violations", []):
-            pname = v.get("param")
-            suggested = v.get("suggested")
-            if pname in corrected and suggested is not None:
-                corrected[pname] = suggested
-                issues.append(f"参数 {pname} 越界 → 回退建议值 {suggested}")
-                action = "clamp_params"
-
-    # ② 输入路径重定位
-    if stage_output_dirs:
-        for key in ("input_dir", "input_mgf", "input_feature_table", "input_csv", "differential_csv"):
-            val = corrected.get(key)
-            if not val or os.path.exists(str(val)):
-                continue
-            resolved = _relocate(stage_output_dirs, key, str(val))
-            if resolved:
-                corrected[key] = resolved
-                issues.append(f"输入路径 '{key}' 重定位: {val} → {resolved}")
-                action = "relocate_inputs"
-
-    # ③ 传递 retry 判定：无修正时无法修正→no_fix；清理重跑覆盖到已修正之上
-    retry_action = qc_result.get("retry", {}).get("action", "none")
-    if retry_action == "no_fix" and action == "none":
-        action = "no_fix"
-        issues.append("纯程序化无法修正（工具错误或无文件产出）")
-    elif retry_action == "clean_output" and action in ("none", "clamp_params", "relocate_inputs"):
-        action = "clean_output"
-        issues.append("清理失败阶段输出目录后重跑")
-
-    return {"action": action, "params": corrected, "issues": issues}
-
-
-def _relocate(stage_output_dirs: list[dict[str, Any]], key: str, val: str) -> str | None:
-    """在已成功阶段输出目录中按 basename 探测输入文件/目录。"""
-    base = os.path.basename(val.rstrip("/"))
-    if key == "input_dir":
-        # A nearby output directory does not prove dataset or polarity identity.
-        return None
-    for s in stage_output_dirs:
-        d = s.get("output_dir")
-        if not d or not os.path.isdir(d):
-            continue
-        for root, dirs, files in os.walk(d):
-            rel = root[len(os.path.abspath(d)):]
-            depth = len([p for p in rel.split(os.sep) if p])
-            if depth >= 3:
-                dirs[:] = []
-            if base in files:
-                return os.path.join(root, base)
-    return None

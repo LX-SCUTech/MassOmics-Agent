@@ -1,4 +1,4 @@
-"""Host-owned citation registration and source-free planning persistence."""
+"""Register host-provided citations and redact source text in planning audits."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -82,53 +82,6 @@ def _citation_list(citations):
     return list(dict.fromkeys(str(row) for row in rows if str(row)))
 
 
-def sanitize_plan_references(payload, citations):
-    """Deep-copy a plan and replace reference-bearing fields with host citations.
-
-    Actual user input and model scientific reasoning are retained. Explicit
-    reference provenance and source passages are cleaned by structure.
-    """
-    result = deepcopy(payload)
-    allowed = _citation_list(citations)
-
-    def clean(value, key=""):
-        if isinstance(value, dict):
-            value.pop("_reference_audit", None)
-            if value.get("kind") in {"reference_content", "user_reference"}:
-                for field in ("text", "content", "raw_text", "excerpt", "quote", "reference_text"):
-                    value.pop(field, None)
-                value["citation"] = "; ".join(allowed)
-            if value.get("source_kind") in {"skill", "literature"}:
-                value["source"] = "; ".join(allowed)
-                # These fields describe evidence text, not parameter values.
-                for field in ("quote", "excerpt", "source_text", "raw_text"):
-                    value.pop(field, None)
-            for field, child in list(value.items()):
-                if field == "evidence_refs" and isinstance(child, list):
-                    for row in child:
-                        if isinstance(row, dict):
-                            row["quote"] = ""
-                if field in {"reference_content", "reference_text", "raw_reference", "source_text"}:
-                    value[field] = "; ".join(allowed)
-                else:
-                    if isinstance(child, str) and isinstance(citations, CitationRegistry):
-                        value[field] = citations.replace_passages(child)
-                    else:
-                        clean(child, field)
-        elif isinstance(value, list):
-            for index, child in enumerate(value):
-                if isinstance(child, str) and isinstance(citations, CitationRegistry):
-                    value[index] = citations.replace_passages(child)
-                else:
-                    clean(child, key)
-
-    clean(result)
-    result["references"] = allowed
-    if isinstance(result.get("report"), dict):
-        result["report"]["references"] = list(allowed)
-    return result
-
-
 def sanitize_audit_messages(messages, citations=()):
     """Keep role/goal fields while replacing explicit source payloads with citations."""
     allowed = _citation_list(citations)
@@ -140,6 +93,11 @@ def sanitize_audit_messages(messages, citations=()):
         if isinstance(value, dict):
             result = {}
             for key, child in value.items():
+                if not source and key in {"goal", "user_feedback", "data_desc", "data_description",
+                                           "user_description", "user_constraints", "user_figure_intent",
+                                           "source_boundaries", "input_provenance"}:
+                    result[key] = child
+                    continue
                 if key in {"_reference_audit", "reference_processing"}:
                     continue
                 if key == "visualization_skills" and isinstance(child, dict):

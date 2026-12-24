@@ -1,4 +1,4 @@
-"""Evidence-bearing directed species/reaction network from fixed Reactome SBML."""
+"""Evidence-bearing directed species/reaction network from Reactome SBML or tea KEGG KGML."""
 from typing import Any
 
 from src.tools.pathway_enrichment._reaction_graph import (
@@ -12,7 +12,8 @@ METHOD = "network"
 IMPLEMENTED = True
 REQUIRED_RESOURCES = (
     "Explicit species/pathway_id and fixed Reactome SBML or tea KEGG KGML resource/manifest with matching SHA256",
-    "Full observed CSV with feature_id, unambiguous chebi_id and explicit is_hit",
+    "Full observed CSV with feature_id, unambiguous chebi_id and explicit is_hit, "
+    "or full statistics with explicit selection and matching annotation candidates",
 )
 
 
@@ -35,22 +36,19 @@ def network_analysis(
 ) -> None:
     """Export exact species/reaction sides, reversibility and input mapping evidence.
 
+    Node model_id records the SBML identifier or KGML entry ID.
     Modifiers retain their own role. Model direction does not establish measured
     flux; this network method does not calculate an impact or enrichment p-value.
+
+    Dual inputs require an explicit upstream selected/significant/joint_selected
+    decision. The graph does not infer hits from a p-value threshold.
     """
     if _ignored:
         raise TypeError("unknown network parameters: " + ", ".join(sorted(_ignored)))
     archive_path = resolve_archive_alias(archive_path, pathway_relations)
-    if annotation_candidates_dir is not None:
-        from src.tools.pathway_enrichment._input_evidence import prepare_graph_input
-
-        from src.tools.pathway_enrichment._reaction_graph import validate_resource_identity
-        resource = validate_resource_identity(species=species, pathway_id=pathway_id,
-            archive_path=archive_path, manifest_path=manifest_path)
-        input_dir = prepare_graph_input(input_dir, annotation_candidates_dir, output_dir,
-            kegg_crossrefs_path=resource.get("crossref_path"))
-    return analyze(input_dir, output_dir, method="network", species=species, pathway_id=pathway_id,
-                   archive_path=archive_path, manifest_path=manifest_path)
+    return analyze(input_dir, output_dir, method=METHOD, species=species, pathway_id=pathway_id,
+                   archive_path=archive_path, manifest_path=manifest_path,
+                   annotation_candidates_dir=annotation_candidates_dir)
 
 
 __all__ = ["METHOD", "IMPLEMENTED", "REQUIRED_RESOURCES", "PathwayResourceUnavailable", "is_available", "network_analysis"]

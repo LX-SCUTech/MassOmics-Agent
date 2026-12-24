@@ -1,16 +1,6 @@
 # src/tools/ms_preprocessing/mzmine.py
 # MZmine 平台族业务实现（P03 模块身份迁移的唯一实现位置）。
-#
-# 迁移自 src/tools/MZmine.py（M15 软件脚本拆分层，FR-S.1/S.3，D-11）：MZmine 平台族
-# 4 个 _impl 工具 + 私有 batch XML builder / 运行证据 helper 整体迁入，函数体、签名、
-# 默认值与输出行为不变，仅改为包内相对导入（原 `from src.tools._shared import glob_ci`
-# 在更深层级改为 `from .._shared import glob_ci`，解析到同一模块对象）。
-#
-# 兼容契约：src/tools/MZmine.py 不再是独立实现，而是通过 sys.modules 别名指向本模块，
-# 因此 `from src.tools import MZmine`、`import src.tools.MZmine` 与直接导入本模块得到
-# 完全相同的模块对象（`is` 为真），对旧路径私有名的 monkeypatch 直接作用于本模块的
-# 函数 globals（例如 _resolve_mzmine_binary）。
-#
+# 正式入口为 data_preprocessing_mzmine_impl。
 # 族内共享 MZmine 可执行/jar 定位封装 _resolve_mzmine_binary（FR-S.5）。
 import csv
 import glob
@@ -21,13 +11,12 @@ import re
 import shutil
 import subprocess
 import sys
+from xml.sax.saxutils import escape
 
-from src.tool_capabilities import (
-    MZMINE_LEGACY_ONLY_PARAMETER_DEFAULTS,
-    inactive_legacy_parameters,
-    mzmine_normalize_workflow,
-)
-from .._shared import glob_ci
+from inspect import signature
+from copy import deepcopy
+from ..shared.runtime_helpers import glob_ci
+
 
 # Launcher paths are preferred over the application JAR.  A JAR is not an
 # executable argv[0] on Unix; the launchers also provide the JVM options and
@@ -1031,14 +1020,14 @@ def _validate_ms2_exports(csv_files: list[str], require_full_ms1: bool = False) 
         raise RuntimeError("MZmine LC-MS/MS 缺少完整 MS1 特征表 (feature_table_*_*.csv)")
     if not paired_tables:
         raise RuntimeError("MZmine LC-MS/MS 缺少配对 FBMN CSV/MGF")
-    from src.tools.step10_library_matching import _parse_mgf
+    from src.tools.shared.mgf import read_spectra
 
     for table in paired_tables:
         mgf = table.removesuffix("_quant_full.csv") + ".mgf"
         if not os.path.isfile(mgf):
             raise RuntimeError(f"MZmine LC-MS/MS 缺少 MGF: {mgf}")
         ids = _validate_feature_geometry(_read_feature_rows(table), "MZmine LC-MS/MS CSV")
-        spectra = _parse_mgf(mgf)
+        spectra = list(read_spectra(mgf))
         spectrum_ids = [spectrum.feature_id for spectrum in spectra]
         if (len(set(spectrum_ids)) != len(spectrum_ids) or set(ids) != set(spectrum_ids)):
             raise RuntimeError("MZmine LC-MS/MS CSV/MGF ID 不匹配或重复")
@@ -1087,7 +1076,7 @@ def _build_gridmass_batch_xml(
 
     # 构造输入文件列表，MZmine 批处理中每个文件用 <file> 元素表示
     file_elements = "\n".join(
-        f'        <file>{os.path.abspath(f)}</file>' for f in mzml_files
+        f'        <file>{escape(os.path.abspath(f))}</file>' for f in mzml_files
     )
     peak_width_range_xml = _double_range_xml(
         "Min-max width time (min)", min_peak_width, max_peak_width)
@@ -1137,10 +1126,9 @@ def _build_gridmass_batch_xml(
     return xml
 
 
-def _mzml_has_profile_spectrum(mzml_path: str) -> bool:
-    """Read the first mzML spectrum CVs to distinguish profile from centroid data."""
+def _mzml_spectrum_mode(mzml_path: str) -> str:
+    """Return profile, centroid, or unknown from mzML spectrum CV terms."""
     import xml.etree.ElementTree as ET
-
     try:
         for _event, elem in ET.iterparse(mzml_path, events=("end",)):
             if elem.tag.rsplit("}", 1)[-1] != "spectrum":
@@ -1151,91 +1139,152 @@ def _mzml_has_profile_spectrum(mzml_path: str) -> bool:
                 accession = cv_param.attrib.get("accession", "")
                 name = cv_param.attrib.get("name", "").lower()
                 if accession == "MS:1000128" or name == "profile spectrum":
-                    return True
+                    return "profile"
                 if accession == "MS:1000127" or name == "centroid spectrum":
-                    return False
-            return False
+                    return "centroid"
+            return "unknown"
     except (OSError, ET.ParseError):
-        # Let MZmine perform the authoritative input validation.  Incomplete
-        # metadata must not silently force profile-only processing.
-        return False
-    return False
+        return "unknown"
+    return "unknown"
+
+
+def _mzml_has_profile_spectrum(mzml_path: str) -> bool:
+    """Compatibility helper returning True only for confirmed profile data."""
+    return _mzml_spectrum_mode(mzml_path) == "profile"
 
 
 def _resolve_adap_mass_detector(mzml_files: list[str], requested: str = "auto") -> str:
-    """Resolve an ADAP mass detector from an explicit choice or mzML CV metadata."""
+    """Resolve detector while preserving unknown and mixed input evidence."""
     aliases = {
-        "auto": None,
-        "centroid": "Centroid",
-        "exact_mass": "Exact mass",
-        "exact mass": "Exact mass",
-        "wavelet": "Wavelet transform",
+        "auto": None, "centroid": "Centroid", "exact_mass": "Exact mass",
+        "exact mass": "Exact mass", "wavelet": "Wavelet transform",
         "wavelet transform": "Wavelet transform",
     }
     key = str(requested).strip().lower()
     if key not in aliases:
-        raise ValueError(
-            "mass_detector 仅支持 'auto'、'centroid'、'exact_mass' 或 'wavelet'，"
-            f"收到 {requested!r}"
-        )
-    has_profile = any(_mzml_has_profile_spectrum(path) for path in mzml_files)
+        raise ValueError("mass_detector 仅支持 'auto'、'centroid'、'exact_mass' 或 'wavelet'")
+    modes = [_mzml_spectrum_mode(path) for path in mzml_files]
+    known = {mode for mode in modes if mode != "unknown"}
+    if len(known) > 1:
+        raise ValueError("输入 mzML 同时包含 profile 和 centroid 谱，无法为全部文件选择单一质量检测器")
     detector = aliases[key]
     if detector is None:
-        # MZmine's Auto detector uses Exact mass for profile scans and
-        # Centroid for already centroided scans.
-        return "Exact mass" if has_profile else "Centroid"
-    if has_profile and detector == "Centroid":
-        raise ValueError(
-            "检测到 profile mzML，但 mass_detector 被设置为 "
-            f"{detector!r}；请使用 mass_detector='exact_mass'，"
-            "或将输入转换为 centroid 数据。"
-        )
-    return _coerce_mass_detector_to_data(detector, mzml_files, has_profile=has_profile)
+        if not known:
+            raise ValueError("无法从 mzML 谱图元数据确认 profile/centroid，请由 Agent B 明确选择 mass_detector")
+        return "Exact mass" if "profile" in known else "Centroid"
+    if known == {"profile"} and detector == "Centroid":
+        raise ValueError("检测到 profile mzML，但显式选择了 centroid，请改用 exact_mass 或重新转换")
+    if known == {"centroid"} and detector == "Exact mass":
+        raise ValueError("检测到 centroid mzML，但显式选择了 exact_mass，请改用 centroid 或重新提供 profile")
+    return detector
 
 
-def _coerce_mass_detector_to_data(
-    detector_name: str, mzml_files: list[str], *, has_profile: bool | None = None
-) -> str:
-    """把与输入元数据不符的质量检测器改为数据适配的取值（MZmine Auto 规则）。
+# Only names are stored here. Values come from the public implementation.
+_LEGACY_PARAMETERS = (
+    'min_height', 'mz_tolerance', 'min_peak_width', 'max_peak_width',
+    'smoothing_time', 'smoothing_mz', 'false_positive_ratio', 'ignore_times',
+    'rt_tolerance', 'mz_tol_align', 'wavelet_scale_level', 'wavelet_window_pct',
+)
 
-    run_20260917_154008：计划显式写 `mass_detector=exact_mass`，输入却是 centroid
-    mzML。MZmine 在执行期弹"profile mode mass detector on centroided scans"确认框，
-    无头批处理自动拒绝，报 `Invalid parameter settings for module Mass detection: []`，
-    第 2 步失败、下游 5 步连锁跳过（且要跑满 5 分钟才暴露）。
+_MZMINE_WORKFLOWS = {
+    "legacy": {
+        "peak_detection": "GridMass 2D feature detection on MS1 only",
+        "alignment": "RANSAC retention-time alignment (>=2 input files) then Join aligner",
+        "gap_filling": "PeakFinder when gap_filling=True",
+        "export": "CSVExportModularModule feature table; no MS2/MGF export",
+    },
+    "official": {
+        "peak_detection": "ADAP Chromatogram Builder (MS1) then MinimumSearch feature resolver",
+        "alignment": "Join aligner",
+        "gap_filling": "PeakFinder when gap_filling=True",
+        "export": "CSVExportModularModule feature table; optional GNPS FBMN MGF + paired CSV",
+    },
+}
 
-    MZmine 官方 Auto 规则本就是 profile → Exact mass、centroid → Centroid
-    （见 ``_resolve_adap_mass_detector`` 与工具文档字符串），这里按同一规则回退到
-    Centroid 并打印警告，而不是把一个 MZmine 明确拒绝的组合传给批处理。
-    """
-    if detector_name != "Exact mass":
-        return detector_name
-    if has_profile is None:
-        has_profile = any(_mzml_has_profile_spectrum(path) for path in mzml_files)
-    if has_profile:
-        return detector_name
-    print(
-        "  [警告] 输入为 centroid mzML，mass_detector='Exact mass' 不适用"
-        "（MZmine 会拒绝该组合）；已按 MZmine Auto 规则改用 Centroid。"
-    )
-    return "Centroid"
+# 仅声明 official 分支真实消费的参数名、语义与单位；数值默认和基础类型以 MCP 注册表为准。
+_MZMINE_OFFICIAL_PARAMETERS = {
+    "mass_detector": {"meaning": "mass detection algorithm: auto resolves profile input to Exact mass and centroided input to Centroid",
+                      "unit": None},
+    "ms1_noise_level": {"meaning": "MS1 mass detection noise level", "unit": "intensity"},
+    "ms2_noise_level": {"meaning": "MS2 mass detection noise level", "unit": "intensity"},
+    "min_consecutive_scans": {"meaning": "ADAP minimum consecutive scans above threshold", "unit": "scans"},
+    "min_intensity_consecutive": {"meaning": "ADAP minimum intensity for consecutive scans", "unit": "intensity"},
+    "min_absolute_height": {"meaning": "ADAP minimum absolute chromatogram height", "unit": "intensity"},
+    "mz_tolerance_scan_to_scan": {"meaning": "ADAP scan-to-scan m/z accuracy, absolute part", "unit": "Da"},
+    "mz_tolerance_scan_to_scan_ppm": {"meaning": "ADAP scan-to-scan m/z accuracy, relative part", "unit": "ppm"},
+    "chromatographic_threshold": {"meaning": "MinimumSearch chromatographic threshold as a fraction of the chromatogram", "unit": "fraction 0-1"},
+    "min_search_range_rt": {"meaning": "MinimumSearch minimum RT/mobility search range", "unit": "minutes"},
+    "min_relative_height": {"meaning": "MinimumSearch minimum relative height", "unit": "fraction 0-1"},
+    "min_feature_height": {"meaning": "MinimumSearch minimum absolute feature height", "unit": "intensity"},
+    "min_ratio_peak_top_edge": {"meaning": "MinimumSearch minimum peak top/edge intensity ratio", "unit": "ratio"},
+    "min_scans_per_peak": {"meaning": "MinimumSearch minimum data points per peak", "unit": "scans"},
+    "peak_duration_min": {"meaning": "MinimumSearch peak duration lower bound", "unit": "minutes"},
+    "peak_duration_max": {"meaning": "MinimumSearch peak duration upper bound", "unit": "minutes"},
+    "rt_start": {"meaning": "Scan-filter retention-time lower bound applied to MS1 detection and ADAP; requires rt_end", "unit": "minutes"},
+    "rt_end": {"meaning": "Scan-filter retention-time upper bound applied to MS1 detection and ADAP; requires rt_start", "unit": "minutes"},
+    "isotope_mz_tol": {"meaning": "IsotopeFinder m/z tolerance, absolute part", "unit": "Da"},
+    "isotope_mz_ppm_tol": {"meaning": "IsotopeFinder m/z tolerance, relative part", "unit": "ppm"},
+    "isotope_rt_tol": {"meaning": "IsotopeGrouper RT tolerance; falls back to group_rt_tol when omitted", "unit": "minutes"},
+    "isotope_max_charge": {"meaning": "IsotopeFinder/IsotopeGrouper maximum charge", "unit": "charge"},
+    "isotope_monotonic_shape": {"meaning": "IsotopeGrouper monotonic shape requirement", "unit": None},
+    "require_same_charge": {"meaning": "Join aligner requires the same charge state", "unit": None},
+    "group_mz_tol": {"meaning": "Join aligner m/z tolerance, absolute part (also IsotopeGrouper intra-sample)", "unit": "Da"},
+    "group_mz_ppm_tol": {"meaning": "Join aligner m/z tolerance, relative part (also IsotopeGrouper intra-sample)", "unit": "ppm"},
+    "group_rt_tol": {"meaning": "Join aligner retention-time tolerance", "unit": "minutes"},
+    "weight_mz": {"meaning": "Join aligner m/z weight in the match score", "unit": None},
+    "weight_rt": {"meaning": "Join aligner RT weight in the match score", "unit": None},
+    "gap_filling": {"meaning": "run PeakFinder after alignment; False exports the aligned list without gap filling", "unit": None},
+    "gapfill_intensity_tol": {"meaning": "PeakFinder intensity tolerance", "unit": "fraction"},
+    "gapfill_mz_tol": {"meaning": "PeakFinder m/z tolerance, absolute part", "unit": "Da"},
+    "gapfill_rt_tol": {"meaning": "PeakFinder retention-time tolerance", "unit": "minutes"},
+    "export_ms2": {"meaning": "export paired MS2 MGF and comprehensive CSV via GNPS FBMN", "unit": None},
+    "export_ms2_format": {"meaning": "MS2 export format; only mgf is supported", "unit": None},
+    "export_ms1_full": {"meaning": "also export the full MS1 feature table; False is a paired-only scope and requires export_ms2", "unit": None},
+    "ms2_pairing_mz_tol": {"meaning": "MS1-to-MS2 precursor m/z tolerance, absolute part", "unit": "Da"},
+    "ms2_pairing_mz_ppm_tol": {"meaning": "MS1-to-MS2 precursor m/z tolerance, relative part", "unit": "ppm"},
+    "ms2_pairing_rt_tol": {"meaning": "MS2 pairing RT tolerance; ignored by MZmine when the filter mode is feature_edges", "unit": "minutes"},
+    "ms2_pairing_rt_filter_mode": {"meaning": "MS2 pairing RT filter mode: feature_edges uses feature RT edges, tolerance reads ms2_pairing_rt_tol", "unit": None},
+}
+
+_MZMINE = {
+    "workflows": _MZMINE_WORKFLOWS,
+    "official_parameters": _MZMINE_OFFICIAL_PARAMETERS,
+    "legacy_only_parameters": sorted(_LEGACY_PARAMETERS),
+    "mgf_export": {
+        "requires": "workflow='official' and export_ms2=True",
+        "format": "mgf",
+        "paired_only_scope": "export_ms1_full=False is allowed only together with export_ms2=True",
+        "note": "legacy does not export MGF; dropping MS2 export is not an automatic fallback for an unmet MGF requirement",
+    },
+    "inactive_parameter_rule": "under workflow='official' a legacy-only parameter is rejected only when its value differs from the registered legacy default; default values stay accepted and do not prove the setting took effect",
+    "notes": ["Parameter names, numeric defaults and base types come from the producer signature; this contract adds conditional meaning and units only",
+              "workflow='legacy' ignores official-only parameters (rt_start/rt_end, isotope_rt_tol, isotope_monotonic_shape, require_same_charge, MS2 pairing and export_ms1_full) and keeps the GridMass + RANSAC results reproducible",
+              "There is no silent numeric migration between legacy and official parameter names (for example min_height to min_absolute_height); Agent B selects the applicable parameter for the chosen workflow",
+              "Requested time parameters are recorded in minutes and are not converted from observed source widths in seconds"],
+}
 
 
-def _validate_mzmine_workflow(workflow: str) -> str:
-    """Validate the public workflow selector and return its normalized value."""
-    return mzmine_normalize_workflow(workflow)
+def parameter_conditions():
+    """Expose route-specific semantics alongside the real defaults to Agent B."""
+    return deepcopy(_MZMINE)
 
 
-# legacy GridMass + RANSAC 全流程专属参数；official（ADAP + MinimumSearch）不消费它们。
-# 单一来源在 ``src.tool_capabilities``，planner/校验器读取同一事实而不导入本实现。
-_LEGACY_ONLY_PARAMETER_DEFAULTS = MZMINE_LEGACY_ONLY_PARAMETER_DEFAULTS
+def _validate_mzmine_workflow(workflow) -> str:
+    """Normalize the public MZmine workflow selector."""
+    value = str(workflow).strip().lower()
+    aliases = {"legacy": "legacy", "moa_legacy": "legacy", "official": "official"}
+    if value not in aliases:
+        raise ValueError("workflow 仅支持 'official' 或 'legacy'")
+    return aliases[value]
+
 
 
 def _inactive_legacy_parameters(workflow: str, values: dict) -> list:
-    """返回 official 工作流不会消费、却被显式改成非默认值的 legacy 参数名。
-
-    兼容委托入口：规则本体在 ``src.tool_capabilities.inactive_legacy_parameters``。
-    """
-    return inactive_legacy_parameters(workflow, values)
+    if workflow != "official":
+        return []
+    parameters = signature(data_preprocessing_mzmine_impl).parameters
+    return [key for key in _LEGACY_PARAMETERS
+            if key in values and values[key] != parameters[key].default]
 
 
 def _validate_mzmine_numeric_parameters(**values: float) -> None:
@@ -1353,7 +1402,7 @@ def peak_detection_mzmine_gridmass_impl(
     output_abs = os.path.abspath(output_dir)
 
     # 查找输入文件
-    mzml_files = sorted(glob_ci(input_abs, file_pattern))
+    mzml_files = glob_ci(input_abs, file_pattern)
     if not mzml_files:
         raise FileNotFoundError(f"在 {input_abs} 中未找到匹配 {file_pattern} 的 .mzML 文件")
 
@@ -1429,6 +1478,9 @@ def _build_full_pipeline_batch_xml(
     smoothing_mz: float = 0.0,
     false_positive_ratio: float = 0.5,
     ignore_times: str | None = None,
+    require_same_charge: bool = False,
+    weight_mz: float = 5.0,
+    weight_rt: float = 1.0,
     include_ransac: bool = True,
     wavelet_scale_level: int = 30,
     wavelet_window_pct: float = 50.0,
@@ -1443,7 +1495,6 @@ def _build_full_pipeline_batch_xml(
         - 质量检测: 两版本均按 MS level 拆分 MS1/MS2 两步（3.9.0 同样支持 Scan filters，
           旧注释"3.9.0 无 Scan filters"错误）
         - m/z 容差参数名两版本统一 "m/z tolerance (sample-to-sample)"（3.9.0 的
-          "m/z tolerance" 仅为兼容别名）
         - JoinAligner / gapfill 的 "Retention time tolerance" 两版本均有
           （3.9.0 缺写会导致校验失败/NPE）
         - smoothing_time / smoothing_mz / false_positive_ratio / ignore_times 此前
@@ -1453,7 +1504,7 @@ def _build_full_pipeline_batch_xml(
     """
 
     file_elements = "\n".join(
-        f'        <file>{os.path.abspath(f)}</file>' for f in mzml_files
+        f'        <file>{escape(os.path.abspath(f))}</file>' for f in mzml_files
     )
     peak_width_range_xml = _double_range_xml(
         "Min-max width time (min)", min_peak_width, max_peak_width)
@@ -1464,9 +1515,7 @@ def _build_full_pipeline_batch_xml(
         "exact_mass": "Exact mass",
         "wavelet": "Wavelet transform",
     }
-    detector_name = _coerce_mass_detector_to_data(
-        mass_detector_map.get(mass_detector, "Centroid"), mzml_files
-    )
+    detector_name = mass_detector_map.get(mass_detector, mass_detector)
 
     # 双版本统一两步质量检测（MS1/MS2 拆分），恒为 2 步
     n_massdet = 2
@@ -1508,7 +1557,7 @@ def _build_full_pipeline_batch_xml(
         <parameter name="Intensity tolerance">{gapfill_intensity_tol}</parameter>
         <parameter name="{mz_tol_param}">
             <absolutetolerance>{gapfill_mz_tol}</absolutetolerance>
-            <ppmtolerance>9999999</ppmtolerance>
+            <ppmtolerance>0</ppmtolerance>
         </parameter>{rt_tol_gapfill}
         <parameter name="RT correction">false</parameter>
         <parameter name="Name suffix">gapfilled</parameter>
@@ -1526,7 +1575,7 @@ def _build_full_pipeline_batch_xml(
         <parameter name="Feature lists" type="BATCH_LAST_FEATURELISTS"/>
         <parameter name="{mz_tol_param}">
             <absolutetolerance>{mz_tol_align}</absolutetolerance>
-            <ppmtolerance>9999999</ppmtolerance>
+            <ppmtolerance>0</ppmtolerance>
         </parameter>
         <parameter name="RT tolerance" unit="MINUTES">{rt_tolerance}</parameter>
         <parameter name="RT tolerance after correction" unit="MINUTES">0.1</parameter>
@@ -1534,7 +1583,7 @@ def _build_full_pipeline_batch_xml(
         <parameter name="Minimum number of points">0.2</parameter>
         <parameter name="Threshold value">0.15</parameter>
         <parameter name="Linear model">false</parameter>
-        <parameter name="Require same charge state">false</parameter>
+        <parameter name="Require same charge state">{str(require_same_charge).lower()}</parameter>
         <parameter name="Feature list name">{suffix}_aligned</parameter>
     </batchstep>"""
 
@@ -1574,10 +1623,10 @@ def _build_full_pipeline_batch_xml(
         <parameter name="Feature lists" type="BATCH_LAST_FEATURELISTS"/>
         <parameter name="{mz_tol_param}">
             <absolutetolerance>{group_mz_tol}</absolutetolerance>
-            <ppmtolerance>9999999</ppmtolerance>
+            <ppmtolerance>0</ppmtolerance>
         </parameter>{rt_tol_join}
-        <parameter name="Weight for m/z">0.5</parameter>
-        <parameter name="Weight for RT">0.5</parameter>
+        <parameter name="Weight for m/z">{weight_mz}</parameter>
+        <parameter name="Weight for RT">{weight_rt}</parameter>
         <parameter name="Feature list name">{suffix}_grouped</parameter>
     </batchstep>{gapfill_step}
 
@@ -1726,12 +1775,9 @@ def _build_official_pipeline_batch_xml(
         detector_name = detector_map[detector_key]
     else:
         raise ValueError("mass_detector 仅支持 'auto'、'centroid'、'exact_mass' 或 'wavelet'")
-    # 官方流程此前直接把名字写进批处理 XML，不做数据适配：centroid 输入 + Exact mass
-    # 会被 MZmine 在批处理里拒绝（run_20260917_154008 第 2 步失败）。
-    detector_name = _coerce_mass_detector_to_data(detector_name, mzml_files)
 
     file_elements = "\n".join(
-        f'        <file>{os.path.abspath(f)}</file>' for f in mzml_files
+        f'        <file>{escape(os.path.abspath(f))}</file>' for f in mzml_files
     )
     mass_detection_xml = _mass_detection_steps(
         mzmine_version, detector_name, ms1_noise_level, ms2_noise_level, step_start=2,
@@ -1921,14 +1967,14 @@ def _observe_mz_source_signals(
     input with the declared metadata and the default budgets (40 seeds / 3 samples /
     500 scans), then writes ``output_dir/MZ_source_signal_audit.json``.  It is deliberately
     non-authoritative: it never changes a scientific MZmine parameter, never adds a fixed
-    MCP pipeline stage, never falls back to another tool and never blocks the original
+    MCP pipeline stage, never falls back to another tool and expected input failures do not block the original
     MZmine run.  Requested MZmine time parameters are copied *in minutes*, while the
     survey's local FWHM stays in *seconds* under ``widths_by_role``; the two are never
     collapsed, because a local EIC half-height width is not a full resolver peak duration.
 
     Status is one of:
-      - ``available``   real seeds/widths were produced from the current input;
-      - ``unavailable`` no usable raw fact (no seeds, decoder/read failure, missing role);
+      - ``available``   real seeds and EIC points observed, check fwhm_status for widths;
+      - ``unavailable`` no usable seeds or incomplete EIC observations;
       - ``limited``     input is a native format MZmine accepts but this reader cannot
                         XML-survey; the original MZmine run still continues;
       - ``disabled``    the caller explicitly turned the optional inspection off.
@@ -1968,7 +2014,10 @@ def _observe_mz_source_signals(
                      "observed source seconds and never auto-corrected"),
         },
         "seed_sampling": None,
-        "status_basis": "seed_sampling",
+        "status_basis": "seed_sampling_and_eic_points",
+        "eic_counts": None,
+        "fwhm_status": None,
+        "fwhm_reason": None,
         "observed_source_width_unit": "seconds",
         "widths_by_role": None,
         "eic_status": None,
@@ -2004,13 +2053,16 @@ def _observe_mz_source_signals(
     # 延迟导入：仅在真正需要调查时才引入 numpy/table_contracts 依赖链，保持 MZmine 模块
     # 导入面不变；调用方关闭时完全不引入。
     import xml.etree.ElementTree as ET
+    import zlib
 
-    from src.tools.lcms_signal_diagnostics import MzMLDecodeError
-    from src.tools.lcms_source_signal_survey import collect_lcms_source_signal_survey
+    from src.tools.ms_preprocessing.diagnostics.signal_diagnostics import MzMLDecodeError
+    from src.tools.ms_preprocessing.diagnostics.source_signal_survey import (
+        SourceSurveyInputError, collect_lcms_source_signal_survey)
 
     try:
         survey = collect_lcms_source_signal_survey(
             input_dir=os.path.abspath(input_dir),
+            input_files=[os.path.abspath(path) for path in mzml_files],
             output_dir=survey_dir,
             metadata_csv=str(metadata_csv) if metadata_csv else None,
             max_features=MZ_SOURCE_SIGNAL_MAX_FEATURES,
@@ -2019,10 +2071,11 @@ def _observe_mz_source_signals(
             mz_tol_ppm=MZ_SOURCE_SIGNAL_MZ_TOL_PPM,
             rt_half_window_seconds=MZ_SOURCE_SIGNAL_RT_HALF_WINDOW_SECONDS,
         )
-    except (MzMLDecodeError, OSError, ET.ParseError, ValueError) as exc:
+    except (MzMLDecodeError, SourceSurveyInputError, OSError, EOFError,
+            zlib.error, ET.ParseError, UnicodeDecodeError) as exc:
         # Only the survey's declared "current input cannot be surveyed" failures become an
         # honest ``unavailable`` fact: binary decoding, unreadable data, or its documented
-        # input-shape ValueError (e.g. duplicate normalized mzML identities).  Any other
+        # input-shape error (e.g. duplicate normalized mzML identities).  Any other
         # exception - a genuine programming bug - still propagates.
         payload["status"] = "unavailable"
         payload["reason"] = f"raw source survey unavailable: {type(exc).__name__}: {exc}"
@@ -2036,9 +2089,12 @@ def _observe_mz_source_signals(
     payload["seeds_csv_path"] = survey.get("seed_csv_path")
     payload["eic_status"] = survey.get("eic_status")
     payload["eic_reason"] = survey.get("eic_reason")
+    for key in ("eic_counts", "fwhm_status", "fwhm_reason"):
+        payload[key] = survey[key]
     payload["status"] = ("available" if seed_status == "available" and survey.get("eic_status") == "available"
                          else "unavailable")
-    payload["reason"] = survey.get("seed_reason") or survey.get("eic_reason") or ""
+    payload["reason"] = (survey.get("seed_reason") or survey.get("eic_reason")
+                         or survey["fwhm_reason"])
     payload["seed_sampling"] = {
         "source_file": sampling.get("source_file"),
         "selection_mode": sampling.get("selection_mode"),
@@ -2306,23 +2362,7 @@ def data_preprocessing_mzmine_impl(
     workflow = _validate_mzmine_workflow(workflow)
     if export_ms2 and workflow != "official":
         raise ValueError("MZmine MS2 export requires workflow='official'; legacy does not export MGF")
-    # official 流程不消费 legacy GridMass/RANSAC 参数；非默认值必须 pre-execution 拒绝，
-    # 不能静默忽略后仍声称参数已生效。判定来自共享
-    # ``src.tool_capabilities.inactive_legacy_parameters``（默认值不变、不启动 MZmine）。
-    inactive_legacy = _inactive_legacy_parameters(workflow, {
-        "min_height": min_height,
-        "mz_tolerance": mz_tolerance,
-        "min_peak_width": min_peak_width,
-        "max_peak_width": max_peak_width,
-        "smoothing_time": smoothing_time,
-        "smoothing_mz": smoothing_mz,
-        "false_positive_ratio": false_positive_ratio,
-        "ignore_times": ignore_times,
-        "rt_tolerance": rt_tolerance,
-        "mz_tol_align": mz_tol_align,
-        "wavelet_scale_level": wavelet_scale_level,
-        "wavelet_window_pct": wavelet_window_pct,
-    })
+    inactive_legacy = _inactive_legacy_parameters(workflow, locals())
     if inactive_legacy:
         raise ValueError(
             "workflow='official' 不消费以下 legacy GridMass/RANSAC 参数，非默认值会被忽略: "
@@ -2342,7 +2382,7 @@ def data_preprocessing_mzmine_impl(
     input_abs = os.path.abspath(input_dir)
     output_abs = os.path.abspath(output_dir)
 
-    mzml_files = sorted(glob_ci(input_abs, file_pattern))
+    mzml_files = glob_ci(input_abs, file_pattern)
     if not mzml_files:
         raise FileNotFoundError(f"在 {input_abs} 中未找到匹配 {file_pattern} 的 .mzML 文件")
 
@@ -2539,6 +2579,9 @@ def data_preprocessing_mzmine_impl(
         smoothing_mz=smoothing_mz,
         false_positive_ratio=false_positive_ratio,
         ignore_times=ignore_times,
+        require_same_charge=False,
+        weight_mz=weight_mz,
+        weight_rt=weight_rt,
         include_ransac=include_ransac,
         wavelet_scale_level=wavelet_scale_level,
         wavelet_window_pct=wavelet_window_pct,
@@ -2750,7 +2793,7 @@ def _build_adap_batch_xml(
     rt_range = _validate_rt_range(rt_start, rt_end)
 
     file_elements = "\n".join(
-        f'        <file>{os.path.abspath(f)}</file>' for f in mzml_files
+        f'        <file>{escape(os.path.abspath(f))}</file>' for f in mzml_files
     )
 
     # MZmine 4.x 模块 Java 全限定类名（拆出常量以缩短 XML 模板物理行，输出内容不变）
@@ -2979,7 +3022,7 @@ def peak_detection_mzmine_adap_impl(
     input_abs = os.path.abspath(input_dir)
     output_abs = os.path.abspath(output_dir)
 
-    mzml_files = sorted(glob_ci(input_abs, file_pattern))
+    mzml_files = glob_ci(input_abs, file_pattern)
     if not mzml_files:
         raise FileNotFoundError(f"在 {input_abs} 中未找到匹配 {file_pattern} 的 .mzML 文件")
 
@@ -3131,7 +3174,7 @@ def _build_joint_aligner_batch_xml(
     """
 
     file_elements = "\n".join(
-        f'        <file>{os.path.abspath(f)}</file>' for f in mzml_files
+        f'        <file>{escape(os.path.abspath(f))}</file>' for f in mzml_files
     )
     peak_width_range_xml = _double_range_xml(
         "Min-max width time (min)", min_peak_width, max_peak_width)
@@ -3378,7 +3421,7 @@ def align_features_mzmine_joint_aligner_impl(
     input_abs = os.path.abspath(input_dir)
     output_abs = os.path.abspath(output_dir)
 
-    mzml_files = sorted(glob_ci(input_abs, file_pattern))
+    mzml_files = glob_ci(input_abs, file_pattern)
     if not mzml_files:
         raise FileNotFoundError(f"在 {input_abs} 中未找到匹配 {file_pattern} 的 .mzML 文件")
     if len(mzml_files) < 2:
@@ -3439,3 +3482,25 @@ def align_features_mzmine_joint_aligner_impl(
         print("    2. 或提供 .mzuser 登录文件（mzmine_user 参数）")
         print("  [MZmine-JointAligner] 特征对齐因认证限制中止")
         raise RuntimeError(f"MZmine JointAligner authentication blocked: {e}") from e
+
+
+def collect_output_metrics(output_dir):
+    """从本次实际产物提取指标，缺少可选记录时不推断。"""
+    metrics = {}
+    import json
+    from pathlib import Path
+
+    source_audit = Path(output_dir) / "MZ_source_signal_audit.json"
+    if source_audit.is_file():
+        observation = json.loads(source_audit.read_text())
+        if not isinstance(observation, dict) or not observation.get("status"):
+            raise ValueError(f"Invalid source signal audit: {source_audit}")
+        metrics["source_signal_observation"] = {
+            "status": "observed" if observation.get("status") == "available" else "unavailable",
+            "value": observation, "source": str(source_audit),
+            "method": "bounded actual MS1 source survey independent of retained MZmine features",
+            "unit": "seconds for local FWHM; minutes for requested resolver duration",
+            "scope": "sampled source files/scan seeds and explicit metadata roles",
+            "reason": observation.get("reason", ""),
+        }
+    return metrics

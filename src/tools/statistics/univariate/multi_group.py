@@ -24,6 +24,9 @@ from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
+
+from src.tools.statistics._matrix import checked_matrix
+from src.tools.statistics.univariate._two_group_core import bh_fdr
 from scipy import stats as sp_stats
 
 #: 本模块支持的多组检验方法名（确切算法名，不允许别名冒充）。
@@ -33,6 +36,7 @@ MULTI_GROUP_TEST_METHODS: tuple[str, ...] = ("one_way_anova", "kruskal_wallis")
 RESULT_COLUMNS: tuple[str, ...] = (
     "feature_id",
     "statistic",
+    "test_status",
     "pvalue",
     "padj",
     "n",
@@ -47,28 +51,6 @@ RESULT_COLUMNS: tuple[str, ...] = (
     "contrast_id",
     "groups",
 )
-
-
-def _as_matrix(values, feature_ids: Sequence[str], sample_ids: Sequence[str]) -> np.ndarray:
-    """校验矩阵形状与有限性；不做任何数值变换。"""
-    matrix = np.asarray(values, dtype=float)
-    if matrix.ndim != 2:
-        raise ValueError("values 必须是二维矩阵（samples × features）")
-    if list(sample_ids) and matrix.shape[0] != len(sample_ids):
-        raise ValueError(
-            f"values 行数 {matrix.shape[0]} 与 sample_ids 长度 {len(sample_ids)} 不一致"
-        )
-    if list(feature_ids) and matrix.shape[1] != len(feature_ids):
-        raise ValueError(
-            f"values 列数 {matrix.shape[1]} 与 feature_ids 长度 {len(feature_ids)} 不一致"
-        )
-    if matrix.shape[1] == 0:
-        raise ValueError("values 至少需要一个特征列")
-    if not np.isfinite(matrix).all():
-        raise ValueError(
-            "输入矩阵含缺失或非有限值；本方法不填补、不绕过，需先显式处理或显式声明排除样本"
-        )
-    return matrix
 
 
 def _validate_design(rows: Sequence[str], min_group_size: int):
@@ -122,13 +104,13 @@ def run_multi_group_test(
     test_method : {"one_way_anova", "kruskal_wallis"}
         确切的检验算法；其他值 ``ValueError``。
         注意 ``kruskal_wallis`` 调用 scipy 默认（含并列校正）；``one_way_anova`` 为
-        ``scipy.stats.f_oneway``（不假定等方差）。
+        ``scipy.stats.f_oneway``（经典单因素方差分析，假定等方差）。
     feature_namespace : str
         特征身份命名空间（必填）。
     contrast_id : str
         比较身份（必填）。
     fdr_method : {"fdr_bh"}
-        仅支持 BH-FDR，复用 step8 的 ``_bh_fdr`` 单一实现。
+        仅支持 BH-FDR，复用 共享 ``bh_fdr`` 单一实现。
     min_group_size : int
         每组最小样本量，默认 2（ANOVA 与 KW 在此门槛下均可计算）。
 
@@ -151,9 +133,9 @@ def run_multi_group_test(
     if int(min_group_size) < 2:
         raise ValueError("min_group_size 必须 >= 2")
 
-    feature_ids = [str(f) for f in feature_ids]
-    sample_ids = [str(s) for s in (sample_ids if sample_ids is not None else range(len(rows)))]
-    matrix = _as_matrix(values, feature_ids, sample_ids)
+    matrix, feature_ids, sample_ids = checked_matrix(values, feature_ids, sample_ids)
+    if matrix.shape[0] != len(rows):
+        raise ValueError(f"values 行数 {matrix.shape[0]} 与分组行数 {len(rows)} 不一致")
     labels = np.asarray([str(r) for r in rows], dtype=object)
     groups, counts = _validate_design(rows, int(min_group_size))
 
@@ -163,15 +145,16 @@ def run_multi_group_test(
     pvalue = np.full(n_feat, np.nan)
     for j in range(n_feat):
         columns = [block[:, j] for block in blocks]
+        # 常量特征没有可估计的组间检验，保留缺失值并排除在 BH 家族之外。
+        if np.all(matrix[:, j] == matrix[0, j]):
+            continue
         if test_method == "one_way_anova":
             stat[j], pvalue[j] = sp_stats.f_oneway(*columns)
         else:
             stat[j], pvalue[j] = sp_stats.kruskal(*columns)
 
     # 复用唯一 BH-FDR 实现（R p.adjust(method="fdr") 数值一致）。
-    from src.tools.step8_statistical_analysis import _bh_fdr
-
-    padj = _bh_fdr(pvalue)
+    padj = bh_fdr(pvalue)
 
     means = np.column_stack([block.mean(axis=0) for block in blocks])  # (n_feat, n_groups)
     group_n = ";".join(f"{g}:{counts[g]}" for g in groups)
@@ -179,6 +162,7 @@ def run_multi_group_test(
         {
             "feature_id": feature_ids,
             "statistic": stat,
+            "test_status": np.where(np.isfinite(pvalue), "tested", "untestable"),
             "pvalue": pvalue,
             "padj": padj,
             "n": int(matrix.shape[0]),
@@ -214,6 +198,8 @@ def run_multi_group_test(
         "fc_provided": False,
         "fdr_method": fdr_method,
         "fdr_scope": "all tested features",
+        "untestable_feature_ids": result.loc[~np.isfinite(pvalue), "feature_id"].tolist(),
+        "n_untestable": int((~np.isfinite(pvalue)).sum()),
         "feature_namespace": str(feature_namespace),
         "contrast_id": str(contrast_id),
         "transform_applied": "none (input is already-processed matrix)",

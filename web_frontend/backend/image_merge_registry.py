@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import json
-import math
+from agent_c.plotting.image_grid import compute_cols
 import re
 from pathlib import Path
 from typing import Any
 
-from web_frontend.backend.plot_edit_registry import PLOT_ALIASES, plot_type_from_stem
-from web_frontend.backend.session_storage import EDITED_PLOTS_SUBDIR, MERGED_FIGURES_SUBDIR
+from .analysis_intent import mask_visual_text
+from .plot_edit_registry import add_gallery_names, plot_type_from_source, select_images
+from web_frontend.backend.session_storage import MERGED_FIGURES_SUBDIR
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
@@ -21,7 +22,7 @@ _IMAGE_MERGE_INTENT_RE = re.compile(
     r"合并\s+[\w./-]+\.(?:png|jpe?g|webp|gif)|"
     r"拼图|拼在一起|拼成(?:一张|1张)?(?:图|figure)?|"
     r"组合(?:成)?(?:一张|1张)?(?:图|figure)?|"
-    r"一键合并|"
+    r"一键合并|合并(?:全部|所有)(?:的)?(?:图片?|结果图)?|全部合并|"
     r"merge\s+(?:the\s+)?(?:images?|figures?|plots?)|"
     r"merge.{0,120}(?:and|&|,).{0,120}(?:\.(?:png|jpe?g|webp)|plot|figure|image|distribution)|"
     r"combine\s+(?:the\s+)?(?:images?|figures?|plots?)|"
@@ -64,45 +65,26 @@ def is_paper_request(text: str) -> bool:
     return bool(re.search(
         r"(?<!分)组图(?!谱|像)|(?:组合|拼成|拼为|合成).{0,8}大图|论文.{0,8}(?:拼图|合并|组合)|multi[- ]panel figure|"
         r"(?:拼|合并|组合).*(?:统一.*(?:字体|字号)|论文)|统一.*(?:字体|字号).*(?:拼|合并)",
-        text, re.I,
+        mask_visual_text(text), re.I,
     ))
 
 
 def looks_like_merged_figure_edit_request(message: str) -> bool:
     """调整已拼合 figure 的标签、字号、列数等（非首次合并）。"""
-    text = (message or "").strip()
+    text = mask_visual_text(message or "").strip()
     if not text:
         return False
     if re.search(r"(?:调整|编辑|修改|更新|重排)(?:这张|已有的?)?(?:论文)?(?:组图|拼图)|merged_figures/", text, re.I):
         return True
-    if is_paper_request(text):
+    if re.search(r"新建|生成|合并.+(?:和|与|、)|(?:和|与|、|\+).+拼图|拼成|拼在一起",text):
         return False
-    if re.search(
-        r"(?:"
-        r"改(?:一下)?拼图|调整(?:一下)?拼图|编辑拼图|修改拼图|更新拼图|"
-        r"拼图.{0,24}(?:标签|字号|字大小|列|间距|legend|label|font)|"
-        r"合并(?:后的|好的|完的)?图.{0,24}(?:标签|字号|列|间距)|"
-        r"merged_figures/|merged_[\w-]+\.png|"
-        r"edit(?:ing)?\s+(?:the\s+)?(?:merged|composite)\s+(?:figure|image|plot)"
-        r")",
-        text,
-        re.IGNORECASE,
-    ):
-        return True
-    # 「拼图/合并图」+ 样式调整词，但不是「合并 A 和 B」新建
-    if re.search(r"拼图|合并图|merged\s+figure|composite\s+figure", text, re.IGNORECASE):
-        if re.search(r"标签|字号|字大小|列|间距|legend|label|font\s*size|gap", text, re.IGNORECASE):
-            if not re.search(
-                r"合并.{0,80}(?:和|与|、|,|\+|以及|and).{0,80}(?:\.(?:png|jpe?g)|distribution|plot|figure|图)",
-                text,
-                re.IGNORECASE,
-            ):
-                return True
-    return False
+    return bool(re.search(
+        r"改(?:一下)?拼图|(?:拼图|组图|合并后的图).{0,20}(?:改|调|换|增大|缩小)|"
+        r"merged_[\w-]+\.png|editing?\s+(?:the\s+)?(?:merged|composite)\s+(?:figure|image)",text,re.I))
 
 
 def looks_like_image_merge_request(message: str) -> bool:
-    text = (message or "").strip()
+    text = mask_visual_text(message or "").strip()
     if not text:
         return False
     if looks_like_merged_figure_edit_request(text):
@@ -125,18 +107,18 @@ def looks_like_image_merge_request(message: str) -> bool:
     return False
 
 
-def should_route_image_merge(message: str) -> bool:
-    return looks_like_image_merge_request(message) or looks_like_merged_figure_edit_request(message)
-
-
-def list_merged_figures(output_root: Path, *, limit: int = 20) -> list[dict[str, Any]]:
+def list_merged_figures(output_root: Path, *, limit: int | None = None) -> list[dict[str, Any]]:
     """扫描 merged_figures/ 中已保存的拼图及 sidecar。"""
     merge_dir = output_root / MERGED_FIGURES_SUBDIR
     if not merge_dir.is_dir():
         return []
+    from .gallery import ImageScope
+    scope = ImageScope(output_root)
     found: list[dict[str, Any]] = []
     for png in sorted(merge_dir.iterdir()):
         if png.suffix.lower() not in {".png", ".svg"} or not png.is_file():
+            continue
+        if scope.status(png.relative_to(output_root).as_posix()) != "current":
             continue
         meta_path = png.with_suffix(".merge.json")
         meta: dict[str, Any] | None = None
@@ -146,7 +128,9 @@ def list_merged_figures(output_root: Path, *, limit: int = 20) -> list[dict[str,
                 meta = data if isinstance(data, dict) else None
             except json.JSONDecodeError:
                 meta = None
-        if png.suffix.lower() == ".svg" and (meta or {}).get("options", {}).get("layout") != "paper":
+        if not meta or not meta.get("sources") or png.is_symlink():
+            continue
+        if png.suffix.lower() == ".svg" and (png.with_suffix(".png").is_file() or meta.get("options", {}).get("layout") != "paper"):
             continue
         rel = png.relative_to(output_root).as_posix()
         stat = png.stat()
@@ -155,6 +139,9 @@ def list_merged_figures(output_root: Path, *, limit: int = 20) -> list[dict[str,
                 "rel": rel,
                 "name": png.name,
                 "meta_rel": meta_path.relative_to(output_root).as_posix() if meta_path.is_file() else None,
+                "vector": str(Path(rel).with_suffix(".svg")) if png.with_suffix(".svg").is_file()
+                          and meta.get("options", {}).get("layout") == "paper"
+                          and scope.status(str(Path(rel).with_suffix(".svg"))) == "current" else None,
                 "sources": (meta or {}).get("sources") or [],
                 "options": (meta or {}).get("options") or {},
                 "modified": stat.st_mtime,
@@ -165,30 +152,18 @@ def list_merged_figures(output_root: Path, *, limit: int = 20) -> list[dict[str,
 
 
 def resolve_merged_figure_target(message: str, merged: list[dict[str, Any]]) -> str | None:
-    if not merged:
+    text = mask_visual_text(message).lower()
+    if ".svg" in text:
+        merged = [dict(item, rel=item["vector"], name=Path(item["vector"]).name)
+                  for item in merged if item.get("vector")]
+    matches = [item["rel"] for item in merged if any(
+        re.search(r"(?<![a-z0-9_./-])"+re.escape(n.lower())+r"(?![a-z0-9_.-])",text)
+        for n in (item["rel"],item["name"],Path(item["name"]).stem))]
+    if len(matches)==1:
+        return matches[0]
+    if matches or re.search(r"\.(?:png|svg|jpeg|jpg|webp)|merged_figures/",text):
         return None
-    text = (message or "").strip()
-    for item in merged:
-        if item["name"] in text or item["rel"] in text:
-            return item["rel"]
-    if len(merged) == 1:
-        return merged[0]["rel"]
-    lower = text.lower()
-    best_rel = None
-    best_score = -1
-    for item in merged:
-        score = 0
-        stem = Path(item["name"]).stem
-        if stem in lower or stem.replace("_", "") in lower.replace("_", "").replace(" ", ""):
-            score += 5
-        if "merged_figures" in text and item["rel"] in text:
-            score += 10
-        if score > best_score:
-            best_score = score
-            best_rel = item["rel"]
-    if best_score > 0:
-        return best_rel
-    return merged[0]["rel"]
+    return merged[0]["rel"] if len(merged)==1 or merged and "最新" in text else None
 
 
 def apply_merge_options(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
@@ -202,123 +177,145 @@ def apply_merge_options(base: dict[str, Any], patch: dict[str, Any]) -> dict[str
             merged["custom_labels"] = labels
         else:
             merged[key] = val
+    if merged.get("label_mode") != "custom":
+        merged["custom_labels"] = {}
     return merged
 
 
-def list_mergeable_images(output_root: Path, *, limit: int = 40, include_svg: bool = False) -> list[dict[str, Any]]:
-    """扫描 outputspace 中可用于拼图的 PNG/JPG（排除 merged_figures 目录自身）。
+def _checked_revision(root, rel, original):
+    from .image_edits import read_edit
+    from .plot_edit_service import _load_existing_config, PlotEditError
+    from .plot_versioning import file_digest
+    from fastapi import HTTPException
 
-    同 basename 只保留一份（优先 edited_plots，其次最新修改），避免多工具目录重复入选。
-    """
-    if not output_root.is_dir():
-        return []
-    found: list[dict[str, Any]] = []
-    for path in sorted(output_root.rglob("*")):
-        if not path.is_file():
+    path = root / rel
+    if not path.is_file() or path.resolve() != path or path.parent.parent != root / "edited_plots":
+        return False
+    try:
+        if path.parent.name.startswith("revision-semantic-"):
+            record = _load_existing_config(path, root)
+        else:
+            record = read_edit(root, path).get("record")
+        return bool(record and record.get("source_rel") == original
+                    and record.get("source_sha256") == file_digest(root / original))
+    except (HTTPException, PlotEditError, ValueError, OSError):
+        return False
+
+
+def list_mergeable_images(output_root: Path, *, limit=None, include_svg=False, message=""):
+    from .plot_versioning import current_files, find_effective_plot_rel
+    from .paper_figure_service import verified_vectors
+
+    root = output_root.resolve()
+    files = list(current_files(root, "*"))
+    names = {str(f.relative_to(root)) for f in files}
+    from .plot_versioning import _recorded_source
+    requested = set()
+    for match in re.finditer(r"edited_plots/revision-(?:semantic|editable|plotly)-[a-f0-9]{32}/[^/，、；\n]+?\.(?:png|svg)", message):
+        rel = str(Path(match[0]).with_suffix(".png"))
+        if (root / rel).resolve() != root / rel:
             continue
-        if path.suffix.lower() not in IMAGE_SUFFIXES:
-            if not include_svg or path.suffix.lower() != ".svg" or path.with_suffix(".png").exists():
-                continue
         try:
-            rel_parts = path.relative_to(output_root).parts
-        except ValueError:
+            original = _recorded_source(root, rel)
+        except (ValueError, OSError):
             continue
-        if rel_parts[0] == MERGED_FIGURES_SUBDIR or any(part.startswith(".") for part in rel_parts):
+        if original in names and _checked_revision(root, rel, original):
+            requested.add(rel)
+    pairs = verified_vectors(root, names) if include_svg else {}
+    paired = set(pairs.values())
+    found = []
+    for path in files:
+        rel = str(path.relative_to(root))
+        if rel in paired or (path.suffix.lower() not in IMAGE_SUFFIXES and
+                            not (include_svg and path.suffix.lower()==".svg" and str(path.with_suffix(".png").relative_to(root)) not in names)):
             continue
-        rel = path.relative_to(output_root).as_posix()
-        stem = path.stem
-        stat = path.stat()
-        found.append(
-            {
-                "rel": rel,
-                "name": path.name,
-                "stem": stem,
-                "plot_type": plot_type_from_stem(stem),
-                "modified": stat.st_mtime,
-                "size": stat.st_size,
-                "in_edited": bool(rel_parts and rel_parts[0] == EDITED_PLOTS_SUBDIR),
-            }
-        )
-        if len(found) >= limit * 5:
-            break
-
-    by_base: dict[str, dict[str, Any]] = {}
-    for item in found:
-        base = str(item["name"]).lower()
-        prev = by_base.get(base)
-        if prev is None:
-            by_base[base] = item
-            continue
-        if item.get("in_edited") and not prev.get("in_edited"):
-            by_base[base] = item
-        elif item.get("in_edited") == prev.get("in_edited") and item["modified"] >= prev["modified"]:
-            by_base[base] = item
-
-    deduped = list(by_base.values())
-    deduped.sort(key=lambda item: item["modified"], reverse=True)
-    return deduped[:limit]
+        current = rel
+        if path.suffix.lower()==".png":
+            try:
+                current = find_effective_plot_rel(root, rel)["effective_rel"] or rel
+            except (OSError, ValueError) as exc:
+                import logging
+                logging.getLogger(__name__).warning("图件版本无法核实，跳过 %s：%s", rel, exc)
+                continue
+        if current != rel and not _checked_revision(root, current, rel):
+            current = rel
+        stat = (root/current).stat()
+        found.append(dict(rel=current, original=rel, vector=pairs.get(current), name=path.name, stem=path.stem,
+                          plot_type=plot_type_from_source(root,rel), modified=stat.st_mtime, size=stat.st_size,
+                          in_edited=current!=rel))
+    for rel in sorted(requested - {row["rel"] for row in found}):
+        path = root / rel
+        found.append(dict(rel=rel, name=path.name, stem=path.stem, modified=path.stat().st_mtime,
+                          in_edited=True, explicit_only=True))
+    if include_svg:
+        edits = {row["rel"] for row in found if row["in_edited"]}
+        for name, vector in verified_vectors(root, edits).items():
+            pairs[name] = vector
+        for row in found:
+            row["vector"] = pairs.get(row["rel"])
+    add_gallery_names(root, found)
+    return sorted(found,key=lambda row:row["modified"],reverse=True)[:limit]
 
 
-def _mentioned_images(message: str, images: list[dict[str, Any]]) -> list[str]:
-    """Match explicit paths, filenames and plot aliases in the requested panel order."""
-    ordered = sorted(images, key=lambda item: (not item.get("in_edited"), -float(item.get("modified") or 0)))
-    lookup: dict[str, str | None] = {}
-    for item in ordered:
-        for name in (item["rel"], item["name"], item["stem"]):
-            lookup.setdefault(name.lower(), item["rel"])
-    for alias, stem in PLOT_ALIASES.items():
-        match = next((item for item in ordered if item["stem"] == stem or item["stem"].startswith(stem + "_")), None)
-        lookup.setdefault(alias.lower(), match["rel"] if match else None)
-
-    # Longest match wins at the same position (e.g. "VIP热图" before "VIP").
-    pattern = "|".join(re.escape(name) for name in sorted(lookup, key=len, reverse=True) if name)
-    hits = re.findall(pattern, message.lower()) if pattern else []
-    return list(dict.fromkeys(lookup[name] for name in hits if lookup[name]))
-
-
-def _default_merge_selection(images: list[dict[str, Any]]) -> list[str]:
-    """未指明具体图时：每个已知 stem 前缀取最新一张，至少 2 张。"""
-    known_prefixes = set(PLOT_ALIASES.values())
-    by_prefix: dict[str, dict[str, Any]] = {}
-    for item in images:
-        stem = item["stem"]
-        prefix = stem
-        for known in known_prefixes:
-            if stem == known or stem.startswith(f"{known}_"):
-                prefix = known
-                break
-        prev = by_prefix.get(prefix)
-        if prev is None or item["modified"] > prev["modified"]:
-            by_prefix[prefix] = item
-    ordered = sorted(by_prefix.values(), key=lambda x: x["modified"], reverse=True)
-    rels = [item["rel"] for item in ordered]
-    if len(rels) >= 2:
-        return rels
-    return [item["rel"] for item in images[: max(2, len(images))]]
+def merge_selection(message, images):
+    return select_images(mask_visual_text(message), images)
 
 
 def resolve_merge_image_rels(message: str, images: list[dict[str, Any]]) -> list[str]:
-    if not images:
-        return []
-    text = (message or "").strip()
-    lower = text.lower()
+    rels, missing = merge_selection(message, images)
+    return [] if missing else rels
 
-    if re.search(r"所有|全部|all\s+(?:images?|figures?|plots?)", lower):
-        return [item["rel"] for item in images[:12]]
 
-    mentioned = _mentioned_images(text, images)
-    if mentioned:
-        return mentioned[:12]
-    if any(alias.lower() in lower for alias in PLOT_ALIASES) or re.search(r"\.(?:png|svg|jpe?g|webp)\b", lower):
-        return []
+def bind_edited_sources(message, images, selected, revisions, failures):
+    """只绑定本条消息内已成功发布且仍有效的版本。"""
+    from agent_c.plotting.image_grid import ImageMergeError
+    from .plot_edit_registry import image_mentions
 
-    default = _default_merge_selection(images)
-    return default[:12]
+    failed = set(failures)
+    originals = {row.get("original") for row in images}
+    for request in failures:
+        if request not in originals:
+            for ref in image_mentions(mask_visual_text(request), images):
+                failed.update(row.get("original", row["rel"]) for row in ref.matches)
+    by_path = {row[key]: row for row in images for key in ("original", "rel", "vector") if row.get(key)}
+    # “原图”只修饰对应的那一张，不能让整项拼图退回到修改前。
+    prefer_original = set()
+    text = mask_visual_text(message)
+    if re.search(r"原图|修改前|原版", text):
+        for ref in image_mentions(text, images):
+            if len(ref.matches) != 1:
+                continue
+            before, after = text[:ref.start], text[ref.end:]
+            if (re.search(r"(?:修改前|原版|原图)的?\s*$", before)
+                    or re.match(r"\s*(?:图)?的?(?:原图|原版)", after)):
+                row = ref.matches[0]
+                prefer_original.add(row.get("original", row["rel"]))
+    bound = []
+    for rel in selected:
+        row = by_path[rel]
+        source = row.get("original", rel)
+        if source in prefer_original:
+            bound.append(source)
+            continue
+        if source in failed:
+            raise ImageMergeError(f"{source} 尚未改好，已暂缓这项拼图。")
+        if source in revisions:
+            if row["rel"] != revisions[source]:
+                raise ImageMergeError("改图版本已变化，请重新选择子图。")
+            if rel != row.get("vector"):
+                rel = revisions[source]
+        bound.append(rel)
+    return bound
+
+
+def _layout_value(token):
+    # 非整数和过长输入保留原文，交给对应的普通拼图或论文组图检查。
+    return int(token) if token.isdecimal() and len(token) <= 4 else token
 
 
 def parse_merge_options(message: str) -> dict[str, Any]:
     """从消息解析拼图参数；仅包含用户明确提到的字段。"""
-    text = (message or "").strip()
+    text = mask_visual_text(message or "").strip()
     lower = text.lower()
     opts: dict[str, Any] = {}
 
@@ -350,43 +347,43 @@ def parse_merge_options(message: str) -> dict[str, Any]:
     # 注意：勿把 figure size / 150×150 mm 当成标签字号
     font_size = None
     m = re.search(
-        r"(?:子图)?标签.{0,24}?(?:字号|大小|字体)\s*(?:为|是|=|:|：)?\s*(\d+)",
+        r"(?:子图)?标签.{0,24}?(?:字号|大小|字体)\s*(?:改为|改成|设为|为|是|=|:|：)?\s*(-?\d+(?:\.\d+)?)",
         text,
     )
     if m:
-        font_size = int(m.group(1))
+        font_size = _layout_value(m.group(1))
     if font_size is None:
         m = re.search(
-            r"(?:字号|字体大小)\s*(?:为|是|=|:|：)?\s*(\d+)",
+            r"(?:字号|字体大小)\s*(?:改为|改成|设为|为|是|=|:|：)?\s*(-?\d+(?:\.\d+)?)",
             text,
         )
         if m and re.search(r"(?:标签|子图|label|legend)", lower):
-            font_size = int(m.group(1))
+            font_size = _layout_value(m.group(1))
     if font_size is None:
         m = re.search(
-            r"(?:label|legend|subplot)\s*(?:font\s*)?size\s*(?:of\s*)?(\d+)",
+            r"(?:label|legend|subplot)\s*(?:font\s*)?size\s*(?:of\s*)?(-?\d+(?:\.\d+)?)",
             lower,
         )
         if m:
-            font_size = int(m.group(1))
+            font_size = _layout_value(m.group(1))
     if font_size is not None and not re.search(
         r"(?:figure|画布|整图|输出)\s*size|"
         r"\d+\s*[×xX]\s*\d+\s*mm|"
         r"\d+\s*mm\b",
         lower,
     ):
-        opts["label_font_size"] = max(8, min(400, font_size))
+        opts["label_font_size"] = font_size
     elif font_size is not None and re.search(
         r"(?:标签|子图标签|label|legend).{0,40}" + re.escape(str(font_size)),
         text,
         re.IGNORECASE,
     ):
         # 「标签…350」即使同句有 mm，也以标签字号为准
-        opts["label_font_size"] = max(8, min(400, font_size))
+        opts["label_font_size"] = font_size
 
-    m = re.search(r"(\d+)\s*列", text)
+    m = re.search(r"(-?\d+(?:\.\d+)?)\s*列", text)
     if m:
-        opts["cols"] = max(1, int(m.group(1)))
+        opts["cols"] = _layout_value(m.group(1))
     else:
         m = re.search(r"([一二两三四五六七八九十]+)\s*列", text)
         if m:
@@ -394,14 +391,14 @@ def parse_merge_options(message: str) -> dict[str, Any]:
             if token in _CN_COLS:
                 opts["cols"] = _CN_COLS[token]
         else:
-            m = re.search(r"(\d+)\s*[-–]?\s*columns?", lower)
+            m = re.search(r"(-?\d+(?:\.\d+)?)\s*[-–]?\s*columns?", lower)
             if m:
-                opts["cols"] = max(1, int(m.group(1)))
+                opts["cols"] = _layout_value(m.group(1))
             else:
-                m = re.search(r"(\d+)\s*[×xX]\s*(\d+)", text)
+                m = re.search(r"(?<!\d)(\d{1,2})\s*[×xX]\s*(\d{1,2})(?!\d|\s*(?:mm|cm|px|厘米|毫米|像素))", text)
                 if m:
-                    # 2×2 / 2x2 → 取列数（通常两维相同；否则取较小值作列）
-                    opts["cols"] = max(1, min(int(m.group(1)), int(m.group(2))))
+                    # 行数 × 列数
+                    opts["cols"] = _layout_value(m.group(2))
                 elif re.search(r"一行|一排|single\s+row|one\s+row", lower):
                     opts["cols"] = 99
                 elif re.search(r"一列|single\s+column|one\s+column", lower):
@@ -411,9 +408,9 @@ def parse_merge_options(message: str) -> dict[str, Any]:
                 elif re.search(r"三列", text):
                     opts["cols"] = 3
 
-    m = re.search(r"间距\s*(\d+)", text)
+    m = re.search(r"间距\s*(?:改为|为|改成|设为)?\s*(-?\d+(?:\.\d+)?)", text)
     if m:
-        opts["gap"] = max(0, min(120, int(m.group(1))))
+        opts["gap"] = _layout_value(m.group(1))
 
     custom: dict[str, str] = {}
     for m in re.finditer(
@@ -437,21 +434,10 @@ def parse_merge_options(message: str) -> dict[str, Any]:
     return opts
 
 
-def compute_cols(count: int, cols: int | None) -> int:
-    if count <= 0:
-        return 1
-    if cols is None:
-        return max(1, math.ceil(math.sqrt(count)))
-    if cols >= count:
-        return count
-    return max(1, cols)
-
-
 __all__ = [
     "DEFAULT_MERGE_OPTIONS",
     "looks_like_image_merge_request",
     "looks_like_merged_figure_edit_request",
-    "should_route_image_merge",
     "list_mergeable_images",
     "list_merged_figures",
     "resolve_merge_image_rels",

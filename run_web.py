@@ -39,7 +39,6 @@ def _check_environment():
     webapp_path = PROJECT_ROOT / "web_frontend" / "backend" / "webapp.py"
     if not webapp_path.exists():
         print(f"✗ webapp.py 不存在: {webapp_path}")
-        print("  迁移参考: temporary_script/migration/integrate_files.sh；会覆盖源码，运行前需单独确认")
         return False
     print("✓ webapp.py 存在")
     return True

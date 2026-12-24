@@ -1,10 +1,5 @@
-# 网络分析工具族（M17 修订归位）：FBMN / MS2LDA / MolNetEnhancer 3 工具。
-# GNPS 经典分子网络工具已随 M17 迁出至独立软件脚本 src/tools/GNPS.py
-# （与谱库匹配 spectral_annotation 组成 GNPS 软件平台族）；网络可视化函数族
-# （generate_network_figures 等）随共享 helper 并入 src/tools/_shared.py，
-# 本模块与 GNPS.py 均从 _shared 导入，二者无交叉依赖。
-# 本族为本地算法实现（不调用外部软件平台），按 D-10 归为独狼工具，留在原步骤脚本 step12。
-# 供 src/mcp_server/server.py 注册层引用 3 个 *_impl 工具实现。
+# FBMN、MS2LDA 和 MolNetEnhancer 的本地实现。公开入口以工具目录为准。
+# GNPS 经典分子网络位于同目录的 _gnps.py，二者共用 shared.runtime_helpers 的网络辅助函数。
 
 import json
 import math
@@ -19,13 +14,15 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 
-from src.annotation_contracts import best_annotations, normalize_annotations
+from src.annotation_contracts import best_annotations, is_id_mapping_header, normalize_annotations
 from src.table_contracts import normalize_feature_table, read_table
 from src.table_contracts import sample_name as normalize_sample_name
-from src.tools._shared import (
+from src.tools.shared.runtime_helpers import (
     _apply_network_topk,
+    _apply_precursor_window_filter,
+    _edges_df_from_graph,
+    _enforce_max_connected_size,
     _compute_all_vs_all_similarity,
-    _find_file_in_run,
     _parse_mgf,
     generate_network_figures,
 )
@@ -37,7 +34,7 @@ from src.tools._shared import (
 #       https://doi.org/10.1038/s41592-020-0933-6
 #
 # FBMN 在经典 GNPS 基础上的核心改进：
-#   1. 以特征定量表为锚点 — 每个节点同时携带谱图和定量信息
+#   1. 以特征定量表为锚点 — 每个节点携带可用的谱图和定量信息
 #   2. 节点属性增强 — m/z, RT, 各样本强度, log2FC, VIP 等
 #   3. 边属性增强 — 在余弦相似度外增加样本间强度 Pearson 相关性
 #   4. 区分 MS/MS 相似但不同源的节点 — 定量轮廓不一致的节点不会被错误连接
@@ -46,72 +43,26 @@ from src.tools._shared import (
 def _compute_intensity_correlation(
     intensities1: np.ndarray,
     intensities2: np.ndarray,
-) -> float:
-    """
-    计算两个特征在样本间强度轮廓的 Pearson 相关系数。
-
-    需要在至少 3 个共有非零值样本上计算，否则返回 0。
-    （与 step12_molecular_networking.py 旧版同名函数一致；合并阶段可二选一保留。）
-    """
-    mask = (intensities1 > 0) & (intensities2 > 0)
+) -> tuple[float, str]:
+    """计算状态单列保存，让真实的零和无法计算的值可以区分。"""
+    from scipy.stats import pearsonr
+    mask = ((intensities1 > 0) & (intensities2 > 0)
+            & np.isfinite(intensities1) & np.isfinite(intensities2))
     if mask.sum() < 3:
-        return 0.0
+        return np.nan, "insufficient_samples"
+    x, y = intensities1[mask], intensities2[mask]
+    if np.ptp(x) == 0 or np.ptp(y) == 0:
+        return np.nan, "constant"
     try:
-        from scipy.stats import pearsonr
-        corr, _ = pearsonr(intensities1[mask], intensities2[mask])
-        if np.isnan(corr):
-            return 0.0
-        return float(corr)
-    except Exception:
-        return 0.0
+        corr, _ = pearsonr(x, y)
+    except (ValueError, ArithmeticError) as exc:
+        print(f"Pearson 计算失败，已标记对应连线：{exc}")
+        return np.nan, "calculation_error"
+    if not np.isfinite(corr):
+        return np.nan, "nonfinite"
+    return float(corr), "ok"
 
 
-def _apply_precursor_window_filter(
-    spectra: list[dict],
-    window_da: float = 17.0,
-) -> int:
-    """
-    过滤前体 ±window_da 窗口内的碎片峰（GNPS 官方 Filter Precursor Window，默认 ±17 Da）。
-
-    去噪语义审计（两条独立的去噪路径，作用层次不同）：
-      - `min_fragment_intensity`：在 `_shared._parse_mgf` 内按 **raw 绝对强度** 于
-        sqrt 变换前剔除低峰；本函数不再重复。
-      - 本函数：在 sqrt + L2 归一化之后的峰数组上剔除前体 ±window_da 内的残余前体/
-        同位素峰，并对剩余峰重新 L2 归一化。
-
-    已知局限：窗口过滤发生在预处理的“去噪 + 归一化”之后（_shared._parse_mgf 内部已做
-    sqrt+L2），理想的官方顺序是 raw 强度去噪 → 前体窗口过滤 → sqrt → L2；GNPS.py 同此
-    取舍，为保持跨工具一致性沿用，详见 fbmn_plan.md 局限说明。真正的前体质量差候选
-    上限由 max_precursor_shift 在相似度阶段独立控制，与此处去噪无耦合。
-
-    Parameters
-    ----------
-    spectra : list of dict
-        _parse_mgf 输出（就地修改 mz_array / intensity_array）。
-    window_da : float, default=17.0
-        前体 m/z 两侧的排除窗口（Da）。
-
-    Returns
-    -------
-    int
-        被剔除的碎片峰总数。
-    """
-    removed = 0
-    for sp in spectra:
-        pmz = sp["precursor_mz"]
-        if pmz is None or pmz <= 0:
-            continue
-        keep = np.abs(sp["mz_array"] - pmz) > window_da
-        n_removed = int(np.sum(~keep))
-        if n_removed > 0:
-            sp["mz_array"] = sp["mz_array"][keep]
-            sp["intensity_array"] = sp["intensity_array"][keep]
-            # 重新 L2 归一化剩余碎片峰
-            norm = np.linalg.norm(sp["intensity_array"])
-            if norm > 0:
-                sp["intensity_array"] = sp["intensity_array"] / norm
-            removed += n_removed
-    return removed
 
 
 def _build_precursor_map(spectra: list[dict]) -> dict[str, float]:
@@ -127,37 +78,13 @@ def _compute_precursor_delta_da(
     edges_df: pd.DataFrame,
     precursor_map: dict[str, float],
 ) -> np.ndarray:
-    """为每条边计算前体 m/z 差（Da）；缺前体信息时记 0.0。"""
+    """为每条边计算前体 m/z 差（Da），缺少两端任一前体时留空。"""
     src_pmz = edges_df["source"].map(precursor_map)
     tgt_pmz = edges_df["target"].map(precursor_map)
-    delta = (src_pmz - tgt_pmz).abs().fillna(0.0).to_numpy(dtype=np.float64)
+    delta = (src_pmz - tgt_pmz).abs().to_numpy(dtype=np.float64)
     return delta
 
 
-def _filter_edges_by_precursor_tol(
-    edges_df: pd.DataFrame,
-    precursor_map: dict[str, float],
-    precursor_tol_da: float,
-) -> pd.DataFrame:
-    """
-    前体质量差（Da）列标注 + 可选过滤 helper（保留供显式审计/兼容调用）。
-
-    行为保持不变：把每条边的前体 m/z 差写入 `precursor_delta_da` 列，
-    且 `precursor_tol_da > 0` 时丢弃超限边。
-
-    ⚠️ FBMN 主流程**不再**用本函数限制网络：最大前体质量差候选上限改由
-    `max_precursor_shift` 在相似度计算阶段独立控制；主流程只以 `precursor_tol_da=0`
-    调用本函数来补充 `precursor_delta_da` 审计列。`precursor_tol_da`（历史 PIMT）
-    仍保留在签名中仅为兼容旧调用。
-    返回的新 DataFrame 追加 precursor_delta_da 列。
-    """
-    out = edges_df.copy()
-    out["precursor_delta_da"] = np.round(
-        _compute_precursor_delta_da(out, precursor_map), 4
-    )
-    if precursor_tol_da and precursor_tol_da > 0 and len(out) > 0:
-        out = out[out["precursor_delta_da"] <= precursor_tol_da].copy()
-    return out
 
 
 def _apply_topk(
@@ -177,59 +104,6 @@ def _apply_topk(
     return _apply_network_topk(edges_df, top_k, mode)
 
 
-def _enforce_max_connected_size(
-    G: nx.Graph,
-    max_connected_size: int,
-    weight_attr: str = "cosine",
-) -> int:
-    """
-    打破"毛球"网络（GNPS 官方 Maximum Connected Component Size 策略）：
-    只要存在节点数 > max_connected_size 的连通分量，就移除该最大分量中
-    余弦最低的一条边（提高该子网的最低边阈值），直到全部分量 ≤ 上限。
-
-    max_connected_size <= 0 表示不限（官方 docs：Use 0 to allow unlimited）。
-
-    Returns
-    -------
-    int
-        被移除的边数。
-    """
-    removed = 0
-    if max_connected_size and max_connected_size > 0:
-        while True:
-            oversized = [c for c in nx.connected_components(G)
-                         if len(c) > max_connected_size]
-            if not oversized:
-                break
-            largest = max(oversized, key=len)
-            sub = G.subgraph(largest)
-            u, v, data = min(
-                sub.edges(data=True),
-                key=lambda e: e[2].get(weight_attr, 0.0),
-            )
-            G.remove_edge(u, v)
-            removed += 1
-    return removed
-
-
-def _edges_df_from_graph(
-    G: nx.Graph,
-    columns: list[str],
-) -> pd.DataFrame:
-    """从实际保留的图边重建边表（max_connected_size 拆边后 edges_df 需与图一致）。"""
-    rows = []
-    for u, v, d in G.edges(data=True):
-        rows.append({
-            "source": u,
-            "target": v,
-            "cosine": d.get("cosine"),
-            "matched_peaks": d.get("matched_peaks"),
-            "precursor_delta_ppm": d.get("delta_ppm", 0.0),
-            "precursor_delta_da": d.get("precursor_delta_da", 0.0),
-            "pearson_r": d.get("pearson_r", 0.0),
-        })
-    out = pd.DataFrame(rows, columns=columns)
-    return out
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -245,28 +119,14 @@ def _layout_scale(n_nodes: int) -> float:
 
 
 def _spring_layout_all(
-    G: nx.Graph, n_nodes: int, seed: int = _LAYOUT_SEED,
+    G: nx.Graph, n_nodes: int, seed: int = _LAYOUT_SEED, iterations: int = 50,
 ) -> dict[str, tuple[float, float]]:
     pos = nx.spring_layout(
-        G, k=_layout_scale(n_nodes), seed=seed, iterations=50,
+        G, k=_layout_scale(n_nodes), seed=seed, iterations=iterations,
     )
     return {n: (float(x), float(y)) for n, (x, y) in pos.items()}
 
 
-def _auto_layout(G: nx.Graph, n_nodes: int) -> dict[str, tuple[float, float]]:
-    """保留既有默认行为：≤200 节点 Kamada-Kawai，否则 spring（seed=42）。"""
-    if n_nodes <= 200:
-        try:
-            pos = nx.kamada_kawai_layout(G, weight=None)
-        except Exception:
-            pos = nx.spring_layout(
-                G, k=2 / max(1, n_nodes ** 0.3), seed=_LAYOUT_SEED, iterations=50,
-            )
-    else:
-        pos = nx.spring_layout(
-            G, k=_layout_scale(n_nodes), seed=_LAYOUT_SEED, iterations=30,
-        )
-    return {n: (float(x), float(y)) for n, (x, y) in pos.items()}
 
 
 def _ordered_subgraph(G: nx.Graph, nodes) -> nx.Graph:
@@ -344,52 +204,30 @@ def _component_layout(
 def _compute_layout_positions(
     G: nx.Graph, method: str = "auto",
 ) -> tuple[dict[str, tuple[float, float]], dict[str, Any]]:
-    """计算节点坐标，返回 ``(positions, meta)``。
-
-    method:
-      - ``auto``: 旧行为（≤200 Kamada-Kawai，否则 spring seed=42）
-      - ``spring`` / ``kamada_kawai``: 全图单一布局
-      - ``component``: 连通分量分别布局，孤点单独网格区域（确定性 seed）
-    只读取图结构，不增删节点或边。
-    """
+    """计算节点坐标，并记录实际算法及回退原因。"""
     name = str(method if method is not None else "auto").strip().casefold()
     if name not in _LAYOUT_METHODS:
-        raise ValueError(
-            f"不支持的 layout_method: {method}（可选 {_LAYOUT_METHODS}）"
-        )
+        raise ValueError(f"不支持的 layout_method: {method}（可选 {_LAYOUT_METHODS}）")
     n_nodes = G.number_of_nodes()
-    try:
-        n_components = nx.number_connected_components(G) if n_nodes else 0
-    except Exception:
-        n_components = 0
-
-    if name == "auto":
-        pos = _auto_layout(G, n_nodes)
-        meta: dict[str, Any] = {"method": "auto", "seed": None}
-    elif name == "kamada_kawai":
+    n_components = nx.number_connected_components(G) if n_nodes else 0
+    actual = ("kamada_kawai" if n_nodes <= 200 else "spring") if name == "auto" else name
+    meta: dict[str, Any] = {"method": name}
+    if actual == "kamada_kawai":
         try:
-            pos = {
-                n: (float(x), float(y))
-                for n, (x, y) in nx.kamada_kawai_layout(G, weight=None).items()
-            }
-        except Exception:
+            raw = nx.kamada_kawai_layout(G, weight=None)
+            pos = {n: (float(x), float(y)) for n, (x, y) in raw.items()}
+        except Exception as exc:
+            actual = "spring"
+            meta["fallback_reason"] = f"{type(exc).__name__}: {exc}"
             pos = _spring_layout_all(G, n_nodes)
-        meta = {"method": "kamada_kawai", "seed": None}
-    elif name == "spring":
-        pos = _spring_layout_all(G, n_nodes)
-        meta = {"method": "spring", "seed": _LAYOUT_SEED}
+    elif actual == "spring":
+        pos = _spring_layout_all(G, n_nodes, iterations=30 if name == "auto" else 50)
     else:
         pos = _component_layout(G)
-        meta = {"method": "component", "seed": _LAYOUT_SEED}
+    meta.update(actual_method=actual, seed=None if actual == "kamada_kawai" else _LAYOUT_SEED)
     meta["n_components"] = n_components
-    meta["n_singletons"] = sum(
-        1 for c in nx.connected_components(G) if len(c) == 1
-    ) if n_nodes else 0
-    for node in G.nodes():
-        if node not in pos:
-            pos[node] = (0.0, 0.0)
+    meta["n_singletons"] = sum(1 for c in nx.connected_components(G) if len(c) == 1) if n_nodes else 0
     return pos, meta
-
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # FBMN 主实现（M18 官方对齐版）
@@ -400,6 +238,7 @@ def molecular_networking_fbmn_impl(
     input_mgf: str,
     input_feature_table: str,
     output_dir: str,
+    *,
     metadata_csv: str | None = None,
     min_cosine: float = 0.7,
     min_matched_peaks: int = 4,
@@ -411,7 +250,6 @@ def molecular_networking_fbmn_impl(
     max_connected_size: int = 100,             # G2: 官方 Maximum Connected Component Size 默认 100
     filter_precursor_window: bool = True,      # G4: 官方默认开启（±17 Da）
     min_fragment_intensity: float = 0.0,       # G5: 官方默认 0（不过滤）
-    precursor_tol_da: float = 0.02,            # 历史 PIMT 参数：仅为旧调用兼容保留，不再限制网络
     allow_shifted_fragment_matching: bool = False,
     max_precursor_shift: float = 500.0,        # 独立最大前体质量差候选上限（独立最大质量差；论文要求须由Skill引用来源）
     layout_method: str = "auto",               # T6: auto/spring/kamada_kawai/component（仅影响 network_layout.csv）
@@ -426,11 +264,11 @@ def molecular_networking_fbmn_impl(
 
     算法流程（对齐 GNPS 官方 FBMN/经典 networking 共享参数）:
     1. 解析 MGF：GNPS modified cosine 强度预处理（sqrt + 全谱 L2 归一化，
-       _shared._parse_mgf）；min_fragment_intensity > 0 时先按 raw 强度剔除低峰
+       runtime_helpers._parse_mgf）；min_fragment_intensity > 0 时先按 raw 强度剔除低峰
     2. filter_precursor_window 开启时剔除前体 ±17 Da 窗口内碎片峰（去噪后重归一化）
     3. 全对全 modified cosine：直接匹配 + 前体位移匹配放入同一候选池做联合 greedy，
        唯一峰匹配、不重复计数；仅 max_precursor_shift 限制成对比较的前体质量差
-    4. 按 min_cosine / min_matched_peaks 过滤边（不再用 precursor_tol_da 限制网络）
+    4. 按 min_cosine / min_matched_peaks 过滤边
     5. 计算样本间强度 Pearson 相关系数（FBMN 定量属性），按 min_correlation 过滤
     6. MUTUAL TopK（top_k_mode）过滤：边须同时落入两端各自 TopK
     7. max_connected_size 超限连通分量迭代移除最低余弦边（打破 hairball 网络）
@@ -477,9 +315,6 @@ def molecular_networking_fbmn_impl(
         是否过滤前体 ±17 Da 窗口内的碎片峰（官方默认开启，去除残留前体离子峰）。
     min_fragment_intensity : float, default=0.0
         最小碎片峰强度（raw 强度，sqrt 前剔除）。官方默认 0（不过滤）。
-    precursor_tol_da : float, default=0.02
-        历史 PIMT 参数，仅为兼容旧调用保留在签名中；**不再用于限制网络边**。
-        最大前体质量差改由 max_precursor_shift 独立控制。
     allow_shifted_fragment_matching : bool, default=False
         是否启用前体位移 analog matching（GNPS modified cosine 的位移部分）。
         开启后直接匹配与位移匹配在同一 greedy 候选池内联合求解。
@@ -511,8 +346,7 @@ def molecular_networking_fbmn_impl(
           f"filter_precursor_window={filter_precursor_window}, "
           f"min_fragment_intensity={min_fragment_intensity}, "
           f"max_precursor_shift={max_precursor_shift}")
-    print(f"  precursor_tol_da={precursor_tol_da} (legacy, 不限制网络), "
-          f"allow_shifted_fragment_matching={allow_shifted_fragment_matching}, "
+    print(f"  allow_shifted_fragment_matching={allow_shifted_fragment_matching}, "
           f"layout_method={layout_method}")
 
     t_start = time.time()
@@ -539,7 +373,14 @@ def molecular_networking_fbmn_impl(
             print(f"    前体窗口过滤: 剔除 {removed_window} 个前体 ±17 Da 内碎片峰")
 
     # FBMN can obtain precursor m/z and RT from MGF when the table is quantitative only.
-    feat_df, sample_cols = normalize_feature_table(read_table(input_feature_table), require_coordinates=False)
+    raw_table = read_table(input_feature_table)
+    context_cols = [c for c in ("contrast_id", "fc_definition", "effect_size_scale") if c in raw_table]
+    feat_df, sample_cols = normalize_feature_table(
+        raw_table.drop(columns=context_cols), require_coordinates=False, allow_partial_coordinates=True,
+    )
+    for col in context_cols:
+        feat_df[col] = raw_table[col]
+    fc_col = next((c for c in feat_df if c.casefold() == "log2fc"), None)
 
     input_spectrum_count = len(spectra)
     quantified_ids = set(feat_df["feature_id"].astype(str))
@@ -555,6 +396,8 @@ def molecular_networking_fbmn_impl(
 
     group_map = {}
     correlation_cols = sample_cols
+    role_col = None
+    excluded_roles = set()
     if metadata_csv:
         meta = read_table(metadata_csv)
         if "Sample" not in meta or "Group" not in meta:
@@ -565,13 +408,16 @@ def molecular_networking_fbmn_impl(
         role_col = next((c for c in ("SampleType", "sample_type") if c in meta), None)
         if role_col:
             roles = meta[role_col].astype(str).str.strip().str.casefold()
+            excluded_roles = set(meta.loc[roles.isin(
+                {"qc", "quality control", "pool", "blank", "solvent"}), "Sample"])
             meta = meta.loc[~roles.isin({"qc", "quality control", "pool", "blank", "solvent"})].copy()
-        meta = meta.loc[meta["Sample"].isin(sample_cols)].dropna(subset=["Group"])
-        group_map = dict(zip(meta["Sample"], meta["Group"].astype(str)))
-        if role_col:
-            correlation_cols = [c for c in sample_cols if c in group_map]
-            if not correlation_cols:
-                raise ValueError("FBMN metadata 未提供匹配的生物样本用于强度相关性")
+        meta = meta.dropna(subset=["Group"]).copy()
+        meta["Group"] = meta["Group"].astype(str).str.strip()
+        meta = meta.loc[meta["Sample"].isin(sample_cols) & meta["Group"].ne("")]
+        group_map = dict(zip(meta["Sample"], meta["Group"]))
+        correlation_cols = [c for c in sample_cols if c in group_map]
+        if not correlation_cols:
+            raise ValueError("FBMN metadata 未提供匹配的生物样本用于强度相关性")
         print(f"    加载元数据: {len(group_map)} 个匹配样本, {len(set(group_map.values()))} 个生物分组")
 
     print(f"    谱图: {len(spectra)} 个, 特征表: {feat_df.shape[0]} 行 × "
@@ -580,13 +426,12 @@ def molecular_networking_fbmn_impl(
     # ========== 2. 谱图 modified cosine 相似度 ==========
     print("\n  [Step 2/7] 全对全 modified cosine（直接+位移联合 greedy）...")
     all_edges = _compute_all_vs_all_similarity(
-        spectra=spectra, fragment_tol=fragment_tol, precursor_ppm=5,
-        precursor_tol_da=precursor_tol_da,
+        spectra=spectra, fragment_tol=fragment_tol,
         allow_shifted_fragment_matching=allow_shifted_fragment_matching,
         max_precursor_shift=max_precursor_shift,
     )
 
-    # ========== 3. 余弦/匹配峰过滤（不再用 precursor_tol_da 限制网络） ==========
+    # ========== 3. 余弦/匹配峰过滤 ==========
     print("\n  [Step 3/7] 边过滤（cosine / matched_peaks）...")
     edges_df = pd.DataFrame(all_edges, columns=[
         "source", "target", "cosine", "matched_peaks",
@@ -600,131 +445,65 @@ def molecular_networking_fbmn_impl(
           f"{len(edges_df)} 条边")
 
     # 最大前体质量差候选上限已在相似度阶段（max_precursor_shift）独立应用；
-    # precursor_tol_da 是历史 PIMT 参数，保留仅为兼容旧调用，此处只补充审计列。
-    precursor_map = _build_precursor_map(spectra)
-    edges_df = _filter_edges_by_precursor_tol(edges_df, precursor_map, 0.0)
+    edges_df["precursor_delta_da"] = np.round(
+        _compute_precursor_delta_da(edges_df, _build_precursor_map(spectra)), 4
+    )
     if max_precursor_shift and max_precursor_shift > 0:
         print(f"    最大前体质量差 max_precursor_shift={max_precursor_shift} Da "
               f"(候选上限，已在相似度阶段应用)")
-    if precursor_tol_da and precursor_tol_da > 0:
-        print(f"    precursor_tol_da={precursor_tol_da} Da 为 legacy PIMT 参数，"
-              f"不限制网络边")
-
     # ========== 4. 强度相关性计算（FBMN 定量属性） ==========
     print("\n  [Step 4/7] 计算样本间强度 Pearson 相关性...")
 
-    # 构建 feature_id → 强度向量映射
-    feat_intensity = {}
-    for _, row in feat_df.iterrows():
-        fid = str(row["feature_id"])
-        intensities = row[correlation_cols].values.astype(np.float64)
-        intensities = np.nan_to_num(intensities, nan=0.0)
-        feat_intensity[fid] = intensities
-
+    abundance = feat_df.set_index("feature_id")
     pearson_values = []
-    for _, row in edges_df.iterrows():
-        src = str(row["source"])
-        tgt = str(row["target"])
-        if src in feat_intensity and tgt in feat_intensity:
-            r = _compute_intensity_correlation(
-                feat_intensity[src], feat_intensity[tgt]
-            )
-        else:
-            r = 0.0
-        pearson_values.append(round(r, 4))
-
+    pearson_status = []
+    for _, edge in edges_df.iterrows():
+        left = pd.to_numeric(abundance.loc[str(edge["source"]), correlation_cols], errors="coerce").to_numpy(dtype=float)
+        right = pd.to_numeric(abundance.loc[str(edge["target"]), correlation_cols], errors="coerce").to_numpy(dtype=float)
+        value, status = _compute_intensity_correlation(left, right)
+        rounded = round(value, 4) if pd.notna(value) else np.nan
+        pearson_values.append(rounded)
+        pearson_status.append("rounded_zero" if pd.notna(value) and rounded == 0 and value != 0 else status)
     edges_df["pearson_r"] = pearson_values
-
-    # 相关性过滤
+    edges_df["pearson_status"] = pearson_status
     if min_correlation > 0:
-        before = len(edges_df)
         edges_df = edges_df[edges_df["pearson_r"] >= min_correlation].copy()
-        print(f"    相关性过滤 (r >= {min_correlation}): {before} → {len(edges_df)} 条边")
 
-    calcd = (edges_df["pearson_r"] != 0).sum()
-    print(f"    TopK 前非零 Pearson r 边: {calcd}/{len(edges_df)}")
-
-    # ========== 5. TopK 过滤（官方 MUTUAL） ==========
-    print(f"\n  [Step 5/7] TopK 过滤 (top_k={top_k}, mode={top_k_mode})...")
-    edges_df = _apply_topk(edges_df, top_k=top_k, mode=top_k_mode)
-    print(f"    Top-{top_k} 过滤后: {len(edges_df)} 条边")
-
-    # ========== 6. 构建 FBMN 网络 ==========
-    print("\n  [Step 6/7] 构建 FBMN 网络...")
-
+    feat_info = feat_df.set_index("feature_id")
     G = nx.Graph()
-
-    # 构建 feature 信息字典
-    feat_info: dict[str, dict[str, Any]] = {}
-    for _, row in feat_df.iterrows():
-        fid = str(row["feature_id"])
-        info: dict[str, float | None] = {"mz": None, "rt": None}
-        for col in ["mz", "mz_med"]:
-            if col in feat_df.columns and pd.notna(row.get(col)):
-                info["mz"] = round(float(row[col]), 4)
-                break
-        for col in ["rt_med", "rt"]:
-            if col in feat_df.columns and pd.notna(row.get(col)):
-                info["rt"] = round(float(row[col]), 2)
-                break
-
-        # 直接从特征表读取 log2FC（优先于后续组均值重算）
-        for col in ["log2FC", "logFC"]:
-            if col in feat_df.columns:
-                val = row.get(col)
-                if pd.notna(val):
-                    try:
-                        info["log2FC"] = round(float(val), 3)
-                    except (ValueError, TypeError):
-                        pass
-                break
-
-        # 组均值
-        group_means: dict[str, list[float]] = {}
-        if group_map and info["mz"] is not None:
-            for sample_name, group in group_map.items():
-                if sample_name in feat_df.columns:
-                    try:
-                        val = float(row[sample_name])
-                        if pd.notna(val):
-                            group_means.setdefault(group, []).append(val)
-                    except (ValueError, TypeError):
-                        pass
-        group_avg = {g: round(np.mean(vals), 2) for g, vals in group_means.items()} if group_means else {}
-
-        feat_info[fid] = {
-            "mz": info["mz"],
-            "rt": info["rt"],
-            "group_means": group_avg,
-            "log2FC": info.get("log2FC"),
-        }
-
     # 添加节点
     for sp in spectra:
         fid = sp["feature_id"]
-        fi = feat_info.get(fid, {})
-        # RT: 特征表优先（0.0 视为占位，跳过），fallback MGF RTINSECONDS，绝不写 None
-        _rt = fi.get("rt")
-        if not _rt:
-            _rt = round(sp["rt"], 2) if sp.get("rt") else 0.0
-        # precursor_mz: 特征表优先（0.0 视为占位），fallback MGF PEPMASS
-        _pmz = fi.get("mz")
-        if not _pmz:
-            _pmz = round(sp["precursor_mz"], 4) if sp.get("precursor_mz") else 0.0
+        row = feat_info.loc[fid]
+        # 只有表内确实缺值时才采用该谱图中的实测数据，零值保持原样。
+        _rt = None if pd.isna(row.get("rt_med")) else float(row["rt_med"])
+        if _rt is None:
+            _rt = sp.get("rt")
+        _pmz = None if pd.isna(row.get("mz")) else float(row["mz"])
+        if _pmz is None:
+            _pmz = sp.get("precursor_mz")
         G.add_node(
             fid,
-            precursor_mz=_pmz,
             rt=_rt,
-            charge=sp.get("charge", "1+"),
+            charge=sp.get("charge"),
             num_peaks=len(sp["mz_array"]),
         )
-        # 添加组均值信息
-        for grp, val in fi.get("group_means", {}).items():
-            G.nodes[fid][f"mean_{grp}"] = val
-        # log2FC 优先从特征表读取
-        fi_log2fc = fi.get("log2FC")
-        if fi_log2fc is not None:
-            G.nodes[fid]["log2FC"] = fi_log2fc
+        if _pmz is not None:
+            G.nodes[fid]["precursor_mz"] = _pmz
+        group_means: dict[str, list[float]] = {}
+        for sample, group in group_map.items():
+            if pd.notna(row[sample]):
+                group_means.setdefault(group, []).append(float(row[sample]))
+        for group, values in group_means.items():
+            G.nodes[fid][f"mean_{group}"] = round(float(np.mean(values)), 2)
+        if fc_col and pd.notna(row[fc_col]):
+            effect = float(row[fc_col])
+            if not math.isfinite(effect):
+                raise ValueError(f"{fid} 的 {fc_col} 不是有限数值")
+            G.nodes[fid].update(log2FC=effect, log2FC_source=fc_col)
+        for col in ("comparison", "contrast", *context_cols):
+            if col in row and pd.notna(row[col]):
+                G.nodes[fid][col] = str(row[col])
 
     # 添加边
     for _, row in edges_df.iterrows():
@@ -734,7 +513,8 @@ def molecular_networking_fbmn_impl(
                 src, tgt,
                 cosine=row["cosine"],
                 matched_peaks=int(row["matched_peaks"]),
-                pearson_r=row.get("pearson_r", 0.0),
+                pearson_r=row["pearson_r"],
+                pearson_status=row["pearson_status"],
                 delta_ppm=row.get("precursor_delta_ppm", 0.0),
                 precursor_delta_da=row.get("precursor_delta_da", 0.0),
             )
@@ -749,12 +529,15 @@ def molecular_networking_fbmn_impl(
     # 边表同步为打破后实际保留的边（保持输出列序：老列在前，新列追加末尾）
     output_edge_cols = [
         "source", "target", "cosine", "matched_peaks",
-        "precursor_delta_ppm", "pearson_r", "precursor_delta_da",
+        "precursor_delta_ppm", "pearson_r", "precursor_delta_da", "pearson_status",
     ]
     if removed_size > 0:
         edges_df = _edges_df_from_graph(G, columns=output_edge_cols)
     else:
         edges_df = edges_df[output_edge_cols].copy()
+
+    edges_df["min_cosine"] = min_cosine
+    edges_df["min_correlation"] = min_correlation
 
     # 分子家族
     connected_components = list(nx.connected_components(G))
@@ -766,22 +549,6 @@ def molecular_networking_fbmn_impl(
     for node in G.nodes():
         G.nodes[node]["molecular_family"] = family_map.get(node, "singleton")
         G.nodes[node]["degree"] = G.degree(node)
-
-    # 计算 log2FC（fallback：仅对尚未从特征表获取到的节点，尝试组均值重算）
-    if len(group_map) > 0:
-        groups = sorted(set(group_map.values()))
-        if len(groups) == 2:
-            for node in G.nodes():
-                # 特征表已有 log2FC 的节点跳过重算
-                if "log2FC" in G.nodes[node] and G.nodes[node]["log2FC"] is not None:
-                    continue
-                key1 = f"mean_{groups[0]}"
-                key2 = f"mean_{groups[1]}"
-                v1 = G.nodes[node].get(key1) or 0
-                v2 = G.nodes[node].get(key2) or 0
-                if v1 > 0 and v2 > 0:
-                    G.nodes[node]["log2FC"] = round(np.log2((v2 + 1) / (v1 + 1)), 3)
-                # 算不出的节点不写入 log2FC，避免 None 值污染 GraphML
 
     n_nodes = G.number_of_nodes()
     n_edges = G.number_of_edges()
@@ -823,8 +590,9 @@ def molecular_networking_fbmn_impl(
             "degree": attrs.get("degree", 0),
             "molecular_family": attrs.get("molecular_family", "singleton"),
         }
-        if "log2FC" in attrs:
-            row["log2FC"] = attrs["log2FC"]
+        for col in ("log2FC", "log2FC_source", "comparison", "contrast", *context_cols):
+            if col in attrs:
+                row[col] = attrs[col]
         for grp in sorted(set(group_map.values())):
             k = f"mean_{grp}"
             if k in attrs:
@@ -850,7 +618,7 @@ def molecular_networking_fbmn_impl(
     for i, comp in enumerate(connected_components):
         subg = G.subgraph(comp)
         cos_vals = [d.get("cosine", 0) for _, _, d in subg.edges(data=True)]
-        r_vals = [d.get("pearson_r", 0) for _, _, d in subg.edges(data=True) if d.get("pearson_r", 0) != 0]
+        r_vals = [d["pearson_r"] for _, _, d in subg.edges(data=True) if pd.notna(d.get("pearson_r"))]
         mzs = [G.nodes[n].get("precursor_mz", 0) or 0 for n in comp]
         mzs = [m for m in mzs if m > 0]
         cluster_rows.append({
@@ -858,7 +626,7 @@ def molecular_networking_fbmn_impl(
             "size": len(comp),
             "members": "|".join(sorted(comp)),
             "avg_cosine": round(np.mean(cos_vals), 4) if cos_vals else 0.0,
-            "avg_pearson_r": round(np.mean(r_vals), 4) if r_vals else 0.0,
+            "avg_pearson_r": round(np.mean(r_vals), 4) if r_vals else np.nan,
             "min_mz": round(min(mzs), 4) if mzs else None,
             "max_mz": round(max(mzs), 4) if mzs else None,
         })
@@ -879,7 +647,10 @@ def molecular_networking_fbmn_impl(
         f"  特征表: {input_feature_table}",
         f"  MGF 输入谱图: {input_spectrum_count}; 缺少定量记录而排除: {excluded_spectra_count}",
         f"  定量特征无 MS2 而不建节点: {missing_spectra_count}",
-        f"  强度相关性样本数: {len(correlation_cols)}; 生物分组数: {len(set(group_map.values()))}",
+        f"  强度相关性样本: {correlation_cols}; 分组: {group_map}; "
+        f"排除元数据角色样本: {sorted(excluded_roles)}; "
+        f"排除未配对样本列: {sorted(set(sample_cols) - set(correlation_cols) - excluded_roles)}",
+        f"  log2FC 来源: {fc_col or '未提供'}，不从组均值推算。",
         f"  谱图: {len(spectra)}, 节点: {n_nodes}, 边: {n_edges}",
         f"  分子家族: {n_families}, 孤立节点: {n_singletons}",
         f"  最大分子家族: {cluster_df.iloc[0]['size'] if len(cluster_df) > 0 else 0} 个节点",
@@ -892,9 +663,9 @@ def molecular_networking_fbmn_impl(
         f"    filter_precursor_window={filter_precursor_window} (±17 Da)",
         f"    min_fragment_intensity={min_fragment_intensity}",
         f"    max_precursor_shift={max_precursor_shift} Da (前体质量差候选上限)",
-        f"    precursor_tol_da={precursor_tol_da} Da (legacy PIMT, 不限制网络)",
         f"    allow_shifted_fragment_matching={allow_shifted_fragment_matching}",
-        f"    layout_method={layout_meta['method']} (seed={layout_meta.get('seed')}, "
+        f"    layout_method={layout_meta['method']} (actual_method={layout_meta['actual_method']}, "
+        f"seed={layout_meta.get('seed')}, fallback_reason={layout_meta.get('fallback_reason', '无')}, "
         f"覆盖节点={len(pos)}, 分量={layout_meta.get('n_components')}, "
         f"孤点={layout_meta.get('n_singletons')})",
         "    最大前体质量差与前体匹配容差为独立参数；方法来源见计划证据。",
@@ -914,8 +685,8 @@ def molecular_networking_fbmn_impl(
     if removed_size > 0:
         summary.append(f"  max_connected_size 打破移除边数: {removed_size}")
     if len(edges_df) > 0:
-        final_nonzero_r = int(edges_df["pearson_r"].fillna(0).ne(0).sum())
-        summary.append(f"  最终网络非零 Pearson r 边: {final_nonzero_r}/{len(edges_df)}")
+        final_computed_r = int(edges_df["pearson_r"].notna().sum())
+        summary.append(f"  最终网络已计算 Pearson r 边: {final_computed_r}/{len(edges_df)}")
     summary.extend([
         f"  运行时间: {t_elapsed:.1f} 秒",
         "=" * 60,
@@ -955,12 +726,7 @@ def _parse_mgf_raw(mgf_path: str) -> list[dict]:
     """
     解析 MGF 文件，返回**原始峰强度**的谱图列表。
 
-    ⚠️ 本地副本：解析逻辑复制自 `src/tools/_shared._parse_mgf`（第 121-219 行），
-    唯一差异是不做 sqrt 变换与全谱 L2 归一化 —— MS2LDA 特征构建需要原始强度
-    （相对强度过滤 + 强度加权词袋），而 _shared 的归一化无法通过参数绕过。
-    本副本标注为本地实现，避免修改 _shared（该文件面向 GNPS modified cosine，
-    其强度语义与 MS2LDA 不同）。同步维护：若 _shared._parse_mgf 的 MGF
-    语法支持变化，需同步本副本。
+    MS2LDA 的原始峰强度读取保留原实现，供后续专项核对。
 
     Returns
     -------
@@ -982,7 +748,7 @@ def _parse_mgf_raw(mgf_path: str) -> list[dict]:
                     "feature_id": None,
                     "precursor_mz": None,
                     "rt": None,
-                    "charge": "1+",
+                    "charge": None,
                     "peaks": [],  # list of (mz, intensity) tuples, 原始强度
                 }
 
@@ -996,7 +762,7 @@ def _parse_mgf_raw(mgf_path: str) -> list[dict]:
                     mz_mask = peaks_arr[:, 0] > 0
                     mz_array = peaks_arr[mz_mask, 0]
                     int_array = peaks_arr[mz_mask, 1]
-                    # 与 _shared 的差异点：不 sqrt、不 L2 归一化，保留原始强度
+                    # 与 runtime_helpers 的差异点：不 sqrt、不 L2 归一化，保留原始强度
                     current["mz_array"] = mz_array
                     current["intensity_array"] = int_array
                     spectra.append(current)
@@ -2565,6 +2331,31 @@ def _load_ms2lda_data(spectra_motif_scores_csv, mass2motifs_csv):
 # ═══════════════════════════════════════════════════════════════════════════════
 # 4. 主实现
 # ═══════════════════════════════════════════════════════════════════════════════
+def _read_id_mapping(path: str) -> dict[str, set[str]]:
+    """One feature has one compound. A compound can annotate several features."""
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"id_mapping_csv 文件未找到: {path}")
+    frame = read_table(path)
+    if frame.empty or not is_id_mapping_header(frame.columns):
+        raise ValueError("id_mapping_csv 需要有效数据、feature_id 和 cluster 或 compound_id 其中一列")
+    frame = normalize_annotations(frame)
+    key = "cluster" if "cluster" in frame else "compound_id"
+    by_feature: dict[str, str] = {}
+    by_compound: dict[str, set[str]] = {}
+    for fid, raw in zip(frame["feature_id"], frame[key]):
+        if pd.isna(raw) or not str(raw).strip():
+            raise ValueError(f"id_mapping_csv 中 {fid} 缺少 {key}")
+        cid = str(raw).strip()
+        if key == "cluster":
+            if not re.fullmatch(r"[0-9]+(?:[.]0+)?", cid):
+                raise ValueError(f"id_mapping_csv 中 {fid} 的 cluster 必须是非负整数: {cid}")
+            cid = f"C{int(cid.split('.')[0]):04d}"
+        if by_feature.setdefault(fid, cid) != cid:
+            raise ValueError(f"id_mapping_csv 中 {fid} 对应多个化合物: {by_feature[fid]}, {cid}")
+        by_compound.setdefault(cid, set()).add(fid)
+    return by_compound
+
+
 def molecular_networking_molnetenhancer_impl(
     network_edges_csv: str,
     network_nodes_csv: str,
@@ -2612,9 +2403,8 @@ def molecular_networking_molnetenhancer_impl(
     annotation_col : str, default="compound_name"
         注释表中化合物名称所在列名。
     id_mapping_csv : str or None, default=None
-        可选特征ID→化合物ID映射表，桥接网络节点ID（FT00073）与注释表ID
-        （RAMClust C0044）。通常是 ramclust_clusters.csv（feature_id, cluster）；
-        缺省时自动在 run 目录向上搜索该文件。
+        显式指定的特征与化合物编号对应表，含 feature_id 及 compound_id 或 cluster。
+        省略时只按编号直接匹配，映射只用于补充没有直接注释的节点。
 
     Parameters（V2 尾部追加，可选）
     ----------
@@ -2683,42 +2473,8 @@ def molecular_networking_molnetenhancer_impl(
     annotation_smiles: dict[str, str] = {}  # feature_id → SMILES (化学分类后备)
     network_node_ids = set(nodes_df["feature_id"].astype(str).values)
 
-    # --- 2a. 自动尝试 id_mapping（保持旧版行为）---
-    feature_to_compound: dict[str, str] = {}
-    compound_to_features: dict[str, list[str]] = {}
-
-    if not id_mapping_csv or not os.path.isfile(id_mapping_csv):
-        ref_path = network_edges_csv or network_nodes_csv
-        found = _find_file_in_run(os.path.dirname(ref_path), "ramclust_clusters.csv")
-        if found:
-            id_mapping_csv = found
-
-    if id_mapping_csv and os.path.isfile(id_mapping_csv):
-        mapping_df = normalize_annotations(read_table(id_mapping_csv))
-        print(f"    ID 映射表: {id_mapping_csv} ({len(mapping_df)} 行)")
-        if "feature_id" in mapping_df.columns:
-            if "cluster" in mapping_df.columns:
-                # RAMClust 格式: feature_id, cluster → compound_id = C + 4-digit
-                for _, row in mapping_df.iterrows():
-                    fid = str(row["feature_id"])
-                    cluster_num = row["cluster"]
-                    if pd.notna(cluster_num) and int(cluster_num) >= 0:
-                        cid = f"C{int(cluster_num):04d}"
-                        feature_to_compound[fid] = cid
-                        compound_to_features.setdefault(cid, []).append(fid)
-            elif "compound_id" in mapping_df.columns:
-                for _, row in mapping_df.iterrows():
-                    fid = str(row["feature_id"])
-                    cid = str(row["compound_id"])
-                    feature_to_compound[fid] = cid
-                    compound_to_features.setdefault(cid, []).append(fid)
-        if feature_to_compound:
-            print(f"    构建 ID 映射: {len(feature_to_compound)} 个 feature → "
-                  f"{len(compound_to_features)} 个 compound")
-        else:
-            print("    ⚠️ ID 映射表缺少 feature_id 和 cluster/compound_id 列")
-    elif id_mapping_csv:
-        print(f"    ⚠️ ID 映射表未找到: {id_mapping_csv}")
+    # --- 2a. 只读取明确绑定的映射表 ---
+    compound_to_features = _read_id_mapping(id_mapping_csv) if id_mapping_csv is not None else {}
 
     # 可靠外部类别字段（例如已算好的 ClassyFire class）单独保留来源证据
     external_class_map: dict[str, str] = {}
@@ -2734,13 +2490,13 @@ def molecular_networking_molnetenhancer_impl(
             value = row.get(column)
             if pd.notna(value) and str(value).strip():
                 target[fid] = str(value).strip()
-        if node_class_col is not None:
+        if node_class_col is not None and str(row.get("category_confidence", "")).casefold() != "propagated":
             cls = row.get(node_class_col)
             if pd.notna(cls) and str(cls).strip():
                 external_class_map[fid] = str(cls).strip()
 
     # --- 2c. 独立注释优先；先选候选，再按 feature/compound ID 桥接 ---
-    count_direct = count_bridged = count_skipped = 0
+    count_direct = count_bridged = count_skipped = count_protected = 0
     if annotation_csv:
         anno_df = read_table(annotation_csv)
         if annotation_col != "compound_name":
@@ -2752,32 +2508,44 @@ def molecular_networking_molnetenhancer_impl(
             anno_df = anno_df.drop(columns=[c for c in (annotation_col, "match", "name")
                                            if c in anno_df and c != "compound_name"])
         anno_df = best_annotations(anno_df)
-        if "compound_name" not in anno_df and "smiles" not in anno_df:
-            raise ValueError("Annotation table requires compound_name / match or smiles / ref_smiles / SMILES")
-        available = [column for column in ("compound_name", "smiles") if column in anno_df]
-        if not anno_df.empty and not anno_df[available].notna().any().any():
-            raise ValueError("Annotation table has no usable compound name or SMILES; "
-                             "formula alone cannot classify nodes")
+        if anno_df.feature_id.duplicated().any():
+            raise ValueError("网络节点编号对应多个数据集，请选择一个注释来源")
         anno_class_col = next(
             (c for c in ("chemical_class", "chemical_category", "classyfire_class")
              if c in anno_df.columns), None
         )
-        for _, row in anno_df.iterrows():
+        available = [column for column in ("compound_name", "smiles") if column in anno_df]
+        if not available and anno_class_col is None:
+            raise ValueError("Annotation table requires compound_name, SMILES or a chemical class")
+        if not available:
+            anno_df["compound_name"] = pd.NA
+            available = ["compound_name"]
+        if not anno_df.empty and not anno_df[available].notna().any().any() and not (
+            anno_class_col is not None and anno_df[anno_class_col].notna().any()
+        ):
+            raise ValueError("Annotation table has no usable name, SMILES or external class")
+        usable_mask = anno_df[available].notna().any(axis=1)
+        if anno_class_col:
+            usable_mask |= anno_df[anno_class_col].notna()
+        usable = anno_df.loc[usable_mask]
+        direct_ids = set(usable["feature_id"]) & network_node_ids
+        protected = direct_ids | set(annotation_map) | set(annotation_smiles)
+        for _, row in usable.iterrows():
             raw_id = str(row["feature_id"])
             name, smiles = row.get("compound_name"), row.get("smiles")
             ext_class = row.get(anno_class_col) if anno_class_col else None
             has_name = pd.notna(name) and bool(str(name).strip())
             has_smiles = pd.notna(smiles) and bool(str(smiles).strip())
             has_ext = pd.notna(ext_class) and bool(str(ext_class).strip())
-            if not has_name and not has_smiles:
-                continue
-            if raw_id in network_node_ids:
-                targets = [raw_id]
+            if raw_id in direct_ids:
+                targets = {raw_id}
                 count_direct += 1
             else:
-                targets = [fid for fid in compound_to_features.get(raw_id, []) if fid in network_node_ids]
+                mapped = compound_to_features.get(raw_id, set()) & network_node_ids
+                targets = mapped - protected
                 count_bridged += len(targets)
-                count_skipped += int(not targets)
+                count_skipped += int(not mapped)
+                count_protected += len(mapped & protected)
             for fid in targets:
                 # Name, SMILES and external class must come from the same selected candidate.
                 annotation_map.pop(fid, None)
@@ -2791,10 +2559,17 @@ def molecular_networking_molnetenhancer_impl(
                     external_class_map[fid] = str(ext_class).strip()
         print(f"    从注释表加载: {count_direct} 个直接匹配 + {count_bridged} 个 ID 桥接; "
               f"跳过 {count_skipped} 个无法匹配")
-        if count_skipped and not count_direct and not count_bridged:
+        if count_skipped and not (count_direct or count_bridged or count_protected):
             raise ValueError("Annotation IDs do not match network nodes; provide id_mapping_csv to bridge IDs")
 
-    annotated_ids = set(annotation_map) | set(annotation_smiles)
+    annotated_ids = set(annotation_map) | set(annotation_smiles) | set(external_class_map)
+    direct_annotation_records = {
+        fid: {
+            **({"compound_name": annotation_map[fid]} if fid in annotation_map else {}),
+            **({"smiles": annotation_smiles[fid]} if fid in annotation_smiles else {}),
+            **({"chemical_class": external_class_map[fid]} if fid in external_class_map else {}),
+        } for fid in annotated_ids
+    }
     total_annotated = len(annotated_ids & network_node_ids)
     print(f"    总计注释节点: {total_annotated}/{len(nodes_df)} "
           f"({100 * total_annotated / max(1, len(nodes_df)):.1f}%)")
@@ -2827,6 +2602,8 @@ def molecular_networking_molnetenhancer_impl(
         elif source == "smiles":
             n_smiles_classified += 1
 
+    direct_hier = {fid: dict(record) for fid, record in node_hier.items()}
+    direct_sources = dict(node_source)
     n_classified = sum(
         1 for v in node_hier.values() if v["category"] != UNKNOWN
     )
@@ -2858,11 +2635,23 @@ def molecular_networking_molnetenhancer_impl(
 
     G = nx.Graph()
     for _, row in nodes_df.iterrows():
-        G.add_node(str(row["feature_id"]))
+        attrs = {}
+        for key, value in row.items():
+            if pd.isna(value):
+                continue
+            attrs[key] = value.item() if isinstance(value, np.generic) else value
+        G.add_node(str(row["feature_id"]), **attrs)
+    if not {src_col, tgt_col}.issubset(edges_df.columns):
+        raise ValueError("边表必须包含 source 和 target 列")
     for _, row in edges_df.iterrows():
         s_, t_ = str(row[src_col]), str(row[tgt_col])
-        if s_ in G and t_ in G:
-            G.add_edge(s_, t_)
+        missing = {s_, t_} - set(G)
+        if missing:
+            raise ValueError(f"边表端点不在节点表中: {sorted(missing)}")
+        G.add_edge(s_, t_, **{
+            key: value for key, value in row.items()
+            if key not in {src_col, tgt_col} and pd.notna(value)
+        })
 
     components = list(nx.connected_components(G))
     print(f"    分子家族数: {len(components)}")
@@ -2902,14 +2691,18 @@ def molecular_networking_molnetenhancer_impl(
         for lvl in CLASSYFIRE_LEVELS:
             lvl_count = per_level[lvl]
             if lvl_count:
-                top_val, top_n = lvl_count.most_common(1)[0]
-                score = round(top_n / max(1, len(comp)), 4)
+                top_n = max(lvl_count.values())
+                tied = sorted(value for value, count in lvl_count.items() if count == top_n)
+                top_val = tied[0] if len(tied) == 1 else UNKNOWN
+                score = round(top_n / max(1, len(comp)), 4) if len(tied) == 1 else 0.0
                 lvl_consensus[lvl] = (top_val, score, top_n)
                 family_consensus_rows.append({
                     "molecular_family": family_id,
                     "taxonomy_level": lvl,
                     "consensus_class": top_val,
                     "consensus_score": score,
+                    "consensus_ambiguous": len(tied) > 1,
+                    "consensus_candidates": "|".join(tied),
                     "n_classified_at_level": top_n,
                     "family_size": len(comp),
                 })
@@ -2919,16 +2712,28 @@ def molecular_networking_molnetenhancer_impl(
 
         # ---- G4: 保持旧版传播 —— 家族最频类别传播到未分类节点 ----
         if family_categories:
-            consensus_cat = max(family_categories, key=lambda c: family_categories[c])
-            n_known = family_categories[consensus_cat]
+            top_count = max(family_categories.values())
+            tied_categories = sorted(c for c, count in family_categories.items() if count == top_count)
+            consensus_cat = tied_categories[0] if len(tied_categories) == 1 else UNKNOWN
+            for node in comp:
+                node_hier.setdefault(node, _empty_hierarchy())["family_category_ambiguous"] = len(tied_categories) > 1
+                node_hier[node]["family_category_candidates"] = "|".join(tied_categories)
+            n_known = top_count
             n_family = len(comp)
 
             for node in comp:
+                if len(tied_categories) > 1:
+                    continue
                 rec = node_hier.get(node)
                 if rec is None or rec["category"] == UNKNOWN:
-                    node_hier[node] = _hierarchy_record(
-                        consensus_cat, confidence="propagated"
-                    )
+                    original = direct_hier.get(node)
+                    inferred = _hierarchy_record(consensus_cat, confidence="propagated")
+                    if original:
+                        inferred.update({key: original[key] for key in (
+                            "smiles_valid", "smiles_canonical", "structure_evidence",
+                            "rule_id", "ambiguous", "alternative_categories"
+                        ) if key in original})
+                    node_hier[node] = inferred
                     node_source[node] = "propagated"
                     rec = node_hier[node]
                     propagation_log.append({
@@ -2941,7 +2746,9 @@ def molecular_networking_molnetenhancer_impl(
                         **{LEVEL_COLUMNS[lvl]: rec[lvl] for lvl in CLASSYFIRE_LEVELS},
                     })
 
-    prop_df = pd.DataFrame(propagation_log)
+    prop_columns = ["family_id", "feature_id", "inferred_category", "based_on_known", "family_size",
+                    *LEVEL_COLUMNS.values()]
+    prop_df = pd.DataFrame(propagation_log, columns=prop_columns)
     n_prop = len(prop_df)
     print(f"    传播注释: {n_prop} 个节点")
 
@@ -3026,17 +2833,28 @@ def molecular_networking_molnetenhancer_impl(
     for _, row in nodes_df.iterrows():
         fid = str(row["feature_id"])
         node_data = row.to_dict()
-        rec = node_hier.get(fid, _empty_hierarchy())
+        original_rec = node_hier.get(fid)
+        rec = original_rec or _empty_hierarchy()
+        direct_record = direct_annotation_records.get(fid, {})
+        original_class = direct_hier.get(fid, {})
+        for key in ("compound_name", "smiles", "chemical_class", "chemical_category", "classyfire_class"):
+            if key in direct_record:
+                node_data[key] = direct_record[key]
+        for key in ("structure_evidence", "smiles_valid", "smiles_canonical",
+                    "classification_ambiguous", "classification_alternatives",
+                    "classification_rule", "classification_confidence"):
+            if key in original_class:
+                node_data[f"direct_{key}"] = original_class[key]
         node_data["chemical_category"] = rec["category"]
         node_data["category_confidence"] = rec["confidence"]
-        node_data["has_direct_annotation"] = (
-            fid in annotated_ids and rec["confidence"] != "propagated"
-        )
+        node_data["has_direct_annotation"] = fid in direct_annotation_records
         # V2: ClassyFire 五层层级列
         for lvl in CLASSYFIRE_LEVELS:
             node_data[LEVEL_COLUMNS[lvl]] = rec[lvl]
         # V2: 分类来源（external / name / smiles / propagated / unknown）
         node_data["chemical_classification_source"] = node_source.get(fid, UNKNOWN)
+        node_data["family_category_ambiguous"] = bool(rec.get("family_category_ambiguous", False))
+        node_data["family_category_candidates"] = rec.get("family_category_candidates", "")
         # T4: 规则/结构/置信/糖苷/歧义审计（外部类别冲突单独标记）
         node_data["classification_rule"] = rec.get("rule_id", "")
         node_data["classification_confidence"] = rec.get("confidence", "low")
@@ -3046,6 +2864,7 @@ def molecular_networking_molnetenhancer_impl(
         node_data["classification_alternatives"] = rec.get("alternative_categories", "")
         node_data["smiles_valid"] = rec.get("smiles_valid")
         node_data["smiles_canonical"] = rec.get("smiles_canonical", "")
+        node_data["direct_classification_source"] = direct_sources.get(fid, UNKNOWN)
         node_data["classification_external_conflict"] = bool(node_conflict.get(fid, False))
         # V2: 家族层级共识（官方 CF_*_score 对应）
         fam = family_of.get(fid)
@@ -3078,7 +2897,7 @@ def molecular_networking_molnetenhancer_impl(
     print(f"    ✅ {nodes_out}")
 
     # --- 增强网络 GraphML（节点属性同步）---
-    G_attrs = set(enh_nodes_df.columns) - set(nodes_df.columns)
+    G_attrs = set(enh_nodes_df.columns)
     for idx, row in enh_nodes_df.iterrows():
         fid = str(row["feature_id"])
         if fid not in G:
@@ -3086,10 +2905,12 @@ def molecular_networking_molnetenhancer_impl(
         for col in G_attrs:
             v = row[col]
             if pd.isna(v):
+                G.nodes[fid].pop(col, None)
                 continue
             if isinstance(v, float) and v.is_integer():
                 v = int(v)
-            G.nodes[fid][col] = v
+            if isinstance(v, (str, int, float, bool)):
+                G.nodes[fid][col] = v
 
     graphml_out = os.path.join(output_dir, "enhanced_network.graphml")
     nx.write_graphml(G, graphml_out)
@@ -3124,7 +2945,9 @@ def molecular_networking_molnetenhancer_impl(
     for cat, entries in cat_dist.items():
         for e in entries:
             dist_rows.append({"chemical_category": cat, **e})
-    dist_df = pd.DataFrame(dist_rows)
+    dist_columns = ["chemical_category", "molecular_family", "count_in_family", "family_size",
+                    "fraction_in_family", *LEVEL_COLUMNS.values()]
+    dist_df = pd.DataFrame(dist_rows, columns=dist_columns)
     if len(dist_df) > 0:
         dist_df = dist_df.sort_values(
             ["chemical_category", "fraction_in_family"], ascending=[True, False]
@@ -3134,7 +2957,9 @@ def molecular_networking_molnetenhancer_impl(
     print(f"    ✅ {dist_out} ({len(dist_df)} 行)")
 
     # --- 家族层级共识表（新增，官方 CF_*_score 对应）---
-    fam_df = pd.DataFrame(family_consensus_rows)
+    fam_columns = ["molecular_family", "taxonomy_level", "consensus_class", "consensus_score",
+                   "consensus_ambiguous", "consensus_candidates", "n_classified_at_level", "family_size"]
+    fam_df = pd.DataFrame(family_consensus_rows, columns=fam_columns)
     fam_out = os.path.join(output_dir, "family_classification.csv")
     fam_df.to_csv(fam_out, index=False)
     print(f"    ✅ {fam_out} ({len(fam_df)} 行)")
@@ -3176,6 +3001,8 @@ def molecular_networking_molnetenhancer_impl(
         f"  边数: {len(G.edges())}",
         f"  分子家族数: {len(components)}",
         f"  直接注释节点: {total_annotated}",
+        f"  注释表直接匹配节点: {count_direct}，映射补充节点: {count_bridged}，"
+        f"保留已有直接注释节点: {count_protected}，未匹配注释编号: {count_skipped}",
         f"  传播注释节点: {n_prop}",
         f"  总分类覆盖率: {coverage:.1f}%",
         f"  直接分类来源: 外部类别 {n_external_classified}, 名称 {n_name_classified}, "
@@ -3283,6 +3110,7 @@ def molecular_networking_molnetenhancer_impl(
         "n_direct_matched": count_direct,
         "n_bridged": count_bridged,
         "n_skipped": count_skipped,
+        "n_mapping_protected": count_protected,
         "n_propagated": n_prop,
         "classification_coverage_pct": round(coverage, 2),
         "n_external_classified": n_external_classified,
@@ -3297,7 +3125,8 @@ def molecular_networking_molnetenhancer_impl(
         ),
         "output_dir": output_dir,
         "output_files": [
-            nodes_out, graphml_out, dist_out, fam_out, summary_out,
+            nodes_out, graphml_out, os.path.join(output_dir, "enhanced_edges.csv"),
+            dist_out, fam_out, summary_out,
         ] + ([prop_out] if n_prop > 0 else []) + ([motif_out] if motif_out else []),
     }
     return result

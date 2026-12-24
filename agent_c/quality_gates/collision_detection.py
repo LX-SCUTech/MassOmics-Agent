@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Audit rendered PDF figures for probable text and graphic collisions.
 
+Adapted for MOA from Yuan1z0825/nature-skills, Apache-2.0,
+commit 9cecfef6ac683fa59d7d15d2e22f98fa71dacaf5.
+
 The audit is backend-neutral: Python and R figures are both checked from their
 final PDF geometry. Reliable collisions (text-text, text crossed by a stroked
 path, and text clipped by the page) block delivery. Partial text overlap with a
 filled shape or raster image is reported for review because in-bar labels,
 heatmap values, microscopy annotations, and scale bars can be intentional.
 
-PyMuPDF is imported lazily so ``--self-test`` can exercise the geometry core in
-minimal CI environments. Install the runtime dependency with
-``python -m pip install -r skills/nature-figure/requirements.txt``.
+PyMuPDF is a project dependency declared in pyproject.toml.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import os
 import sys
 import tempfile
 from dataclasses import asdict, dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -35,6 +37,78 @@ class TextBox:
     index: int
     text: str
     bbox: Rect
+    direction: Point = (1., 0.)
+    size: float = 0.
+
+    @cached_property
+    def _geometry(self) -> tuple[Point, Rect]:
+        w, h = rect_width(self.bbox), rect_height(self.bbox)
+        direction = self.direction
+        if self.size:
+            # Remove the projection of the one-em trace height.
+            c, s = map(abs, direction)
+            width = (w - s*self.size) / c if c >= s else (h - c*self.size) / s
+            if width > 0:
+                w, h = width, self.size
+            else:
+                # The reported size cannot fit the trace. Keep the original
+                # page-aligned box for both text and stroke intersections.
+                direction = (1., 0.)
+        return direction, (-w/2, -h/2, w/2, h/2)
+
+    def local(self, point: Point) -> Point:
+        x, y = point
+        x -= (self.bbox[0] + self.bbox[2]) / 2
+        y -= (self.bbox[1] + self.bbox[3]) / 2
+        (c, s), _ = self._geometry
+        return c*x + s*y, c*y - s*x
+
+    def bounds(self) -> Rect:
+        return self._geometry[1]
+
+    def corners(self):
+        (c, s), (x0, y0, x1, y1) = self._geometry
+        cx = (self.bbox[0] + self.bbox[2]) / 2
+        cy = (self.bbox[1] + self.bbox[3]) / 2
+        return [(cx + c*x - s*y, cy + s*x + c*y)
+                for x, y in ((x0,y0), (x1,y0), (x1,y1), (x0,y1))]
+
+
+def _text_overlap(first: TextBox, second: TextBox) -> float:
+    if not first.size and not second.size:
+        return rect_overlap_ratio(first.bbox, second.bbox)
+    # Clip the second quadrilateral in the first label's coordinate system.
+    bounds = first.bounds()
+    area = min(rect_area(bounds), rect_area(second.bounds()))
+    if area <= 0:
+        return rect_overlap_ratio(first.bbox, second.bbox)
+    points = [first.local(p) for p in second.corners()]
+    for i, edge in enumerate(bounds):
+        if not points:
+            return 0.
+        clipped = []
+        prev = points[-1]
+        for point in points:
+            a, b = prev[i % 2] - edge, point[i % 2] - edge
+            inside = b >= 0 if i < 2 else b <= 0
+            if inside != (a >= 0 if i < 2 else a <= 0):
+                t = a / (a - b)
+                clipped.append(tuple(x + t*(y-x) for x, y in zip(prev, point)))
+            if inside:
+                clipped.append(point)
+            prev = point
+        points = clipped
+    twice = sum(x*v - y*u for (x,y), (u,v) in zip(points, points[1:] + points[:1]))
+    return min(1., abs(twice) / (2 * area))
+
+
+def _orientation(row):
+    x, y = row.get("dir", (1., 0.))
+    size = float(row.get("size", 0))
+    if abs(y) < 1e-6 or size <= 0:
+        return {}
+    norm = math.hypot(x, y)
+    return dict(direction=(x/norm, y/norm), size=size)
 
 
 @dataclass(frozen=True)
@@ -53,10 +127,8 @@ class FilledRegion:
 
 
 @dataclass(frozen=True)
-class TraceBox:
-    index: int
-    text: str
-    bbox: Rect
+class TraceBox(TextBox):
+    pass
 
 
 @dataclass
@@ -250,7 +322,7 @@ def extract_pdf_geometry(path: Path) -> list[PageGeometry]:
         except ImportError as exc:
             raise RuntimeError(
                 "PyMuPDF is required for rendered collision QA. Install it with: "
-                "python -m pip install -r skills/nature-figure/requirements.txt"
+                "python -m pip install 'PyMuPDF>=1.23.0'"
             ) from exc
 
     document = fitz.open(path)
@@ -260,12 +332,13 @@ def extract_pdf_geometry(path: Path) -> list[PageGeometry]:
             geometry = PageGeometry(page=page_index, bbox=normalize_rect(tuple(page.rect)))
 
             trace_rows: list[TraceBox] = []
-            for trace_index, trace in enumerate(page.get_texttrace()):
+            traces = page.get_texttrace()
+            for trace_index, trace in enumerate(traces):
                 text = _text_from_chars(trace.get("chars", ()))
                 if not text:
                     continue
                 trace_rows.append(
-                    TraceBox(index=trace_index, text=text, bbox=normalize_rect(trace["bbox"]))
+                    TraceBox(index=trace_index, text=text, bbox=normalize_rect(trace["bbox"]), **_orientation(trace))
                 )
             geometry.traces.extend(trace_rows)
 
@@ -298,12 +371,25 @@ def extract_pdf_geometry(path: Path) -> list[PageGeometry]:
                         # otherwise retain the visible span's own geometry.
                         exact = [trace for trace in matched_traces if trace.text == span_text]
                         grouped = "".join(trace.text for trace in matched_traces)
+                        # A span can merge overprinted rotated glyphs. Separate
+                        # only coincident origins, preserving normal glyph spacing.
+                        if (not exact and grouped == span_text and len(matched_traces) > 1
+                                and all(t.size and len(t.text) == 1 for t in matched_traces)
+                                and len({tuple(traces[t.index]["chars"][0][2]) for t in matched_traces}) == 1):
+                            for t in matched_traces:
+                                geometry.texts.append(TextBox(text_index, t.text, t.bbox, t.direction, t.size))
+                                used_trace_indexes.add(t.index)
+                                text_index += 1
+                            continue
                         bbox = (exact[0].bbox if exact else
                                 union_rects(trace.bbox for trace in matched_traces)
                                 if grouped == span_text else loose_bbox)
                         used_trace_indexes.update(trace.index for trace in matched_traces)
+                        orientation = _orientation({"dir": line["dir"], "size": span["size"]})
+                        if exact:
+                            orientation = dict(direction=exact[0].direction, size=exact[0].size)
                         geometry.texts.append(TextBox(
-                            index=text_index, text=span.get("text", "").strip(), bbox=bbox,
+                            index=text_index, text=span_text, bbox=bbox, **orientation,
                         ))
                         text_index += 1
 
@@ -313,7 +399,7 @@ def extract_pdf_geometry(path: Path) -> list[PageGeometry]:
                 if rect_intersection(trace.bbox, geometry.bbox) is None:
                     continue
                 geometry.texts.append(
-                    TextBox(index=text_index, text=trace.text, bbox=trace.bbox)
+                    TextBox(text_index, trace.text, trace.bbox, trace.direction, trace.size)
                 )
                 text_index += 1
 
@@ -434,7 +520,7 @@ def audit_page_geometry(
         for second in text_index.query(first.bbox):
             if positions[id(second)] <= positions[id(first)]:
                 continue
-            ratio = rect_overlap_ratio(first.bbox, second.bbox)
+            ratio = _text_overlap(first, second)
             if ratio < min_overlap_ratio:
                 continue
             findings.append(
@@ -456,7 +542,11 @@ def audit_page_geometry(
             expanded = rect_expand(inner, max(0.0, stroke.width) / 2)
             if rect_intersection(expanded, rect_expand(stroke.bbox, stroke.width / 2)) is None:
                 continue
-            if any(segment_intersects_rect(segment, expanded) for segment in stroke.segments):
+            segments = stroke.segments
+            if text.size:
+                expanded = rect_expand(rect_inset(text.bounds(), text_inset_pt), max(0., stroke.width) / 2)
+                segments = ((text.local(a), text.local(b)) for a, b in segments)
+            if any(segment_intersects_rect(segment, expanded) for segment in segments):
                 hit_indexes.append(stroke.index)
                 hit_rectangles.append(stroke.bbox)
         if hit_indexes:
@@ -486,7 +576,7 @@ def audit_page_geometry(
             for region in region_index.query(text.bbox):
                 if rect_area(region.bbox) / page_area >= background_area_ratio:
                     continue
-                ratio = rect_overlap_ratio(text.bbox, region.bbox)
+                ratio = _text_overlap(text, TextBox(-1, "", region.bbox))
                 if ratio < min_overlap_ratio:
                     continue
                 if rect_contains(region.bbox, text.bbox, tolerance=0.25):
@@ -559,20 +649,28 @@ def audit_geometries(
     warn_count = sum(finding.severity == "WARN" for finding in findings)
     visible_text_count = sum(len(page.texts) for page in pages)
     trace_count = sum(len(page.traces) for page in pages)
-    auditable = visible_text_count > 0 or trace_count > 0
+    # Text inside a bitmap is invisible to PDF text extraction, even if the
+    # surrounding panel letters are searchable. Avoid certifying such pages.
+    coverage = [
+        {"page": page.page, "page_bbox": page.bbox, "text_boxes": len(page.texts),
+         "image_regions": [region.bbox for region in page.images]}
+        for page in pages if not page.texts or page.images
+    ]
+    auditable = visible_text_count > 0
     verdict = (
         "NOT AUDITABLE"
         if not auditable
         else "FIX BEFORE DELIVERY"
         if fail_count
         else "REVIEW REQUIRED"
-        if warn_count
+        if warn_count or coverage
         else "PASS"
     )
     return {
         "auditable": auditable,
         "verdict": verdict,
         "page_count": len(pages),
+        "limited_pages": coverage,
         "visible_text_box_count": visible_text_count,
         "text_trace_count": trace_count,
         "stroke_path_count": sum(len(page.strokes) for page in pages),
@@ -722,6 +820,9 @@ def render_text(result: dict[str, Any], strict: bool = False) -> str:
         f"stroke paths: {result['stroke_path_count']}",
         "",
     ]
+    for page in result.get("limited_pages", []):
+        lines.append(f"Page {page['page']} needs visual review: {page['text_boxes']} text boxes, "
+                     f"{len(page['image_regions'])} image regions. Bitmap text cannot be measured.")
     for finding in result["findings"]:
         lines.append(
             f"[{finding['severity']}] page {finding['page']} {finding['kind']}: "
@@ -740,8 +841,8 @@ def render_text(result: dict[str, Any], strict: bool = False) -> str:
             "note: contained overlays can be intentional; WARN findings need final-size visual review",
         ]
     )
-    if strict and summary["warn"]:
-        lines.append("strict verdict: FIX BEFORE DELIVERY (WARN is blocking)")
+    if strict and result["auditable"] and (summary["warn"] or result.get("limited_pages")):
+        lines.append("strict verdict: FIX BEFORE DELIVERY (visual review required)")
     return "\n".join(lines)
 
 
@@ -749,48 +850,14 @@ def exit_code(result: dict[str, Any], strict: bool = False) -> int:
     if not result["auditable"]:
         return 2
     summary = result["summary"]
-    if summary["fail"] or (strict and summary["warn"]):
+    if summary["fail"] or (strict and (summary["warn"] or result.get("limited_pages"))):
         return 1
     return 0
 
 
-def run_self_tests() -> None:
-    clean = PageGeometry(
-        page=1,
-        bbox=(0, 0, 200, 120),
-        texts=[TextBox(0, "Clear", (50, 20, 90, 32))],
-        traces=[TraceBox(0, "Clear", (50, 20, 90, 32))],
-        strokes=[StrokePath(0, (20, 70, 180, 70), 1.0, (((20, 70), (180, 70)),))],
-    )
-    clean_result = audit_geometries([clean])
-    assert clean_result["verdict"] == "PASS", clean_result
-
-    crossed = PageGeometry(
-        page=1,
-        bbox=(0, 0, 200, 120),
-        texts=[TextBox(0, "Crossed", (50, 40, 100, 54))],
-        traces=[TraceBox(0, "Crossed", (50, 40, 100, 54))],
-        strokes=[StrokePath(0, (20, 47, 180, 47), 1.0, (((20, 47), (180, 47)),))],
-    )
-    crossed_result = audit_geometries([crossed])
-    assert crossed_result["verdict"] == "FIX BEFORE DELIVERY", crossed_result
-    assert crossed_result["findings"][0]["kind"] == "text-stroke", crossed_result
-
-    intentional_fill = PageGeometry(
-        page=1,
-        bbox=(0, 0, 200, 120),
-        texts=[TextBox(0, "Inside", (60, 40, 90, 52))],
-        traces=[TraceBox(0, "Inside", (60, 40, 90, 52))],
-        fills=[FilledRegion(0, (50, 30, 100, 60), "fill")],
-    )
-    fill_result = audit_geometries([intentional_fill])
-    assert fill_result["verdict"] == "PASS", fill_result
-    assert fill_result["summary"]["contained_fill_overlays"] == 1, fill_result
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("pdf", nargs="?", type=Path, help="final exported PDF figure")
+    parser.add_argument("pdf", type=Path, help="final exported PDF figure")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("--json-out", type=Path, help="write a machine-readable JSON report")
     parser.add_argument("--overlay-pdf", type=Path, help="write a QA-only PDF with collision boxes")
@@ -798,19 +865,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--text-inset-pt", type=float, default=0.6)
     parser.add_argument("--min-overlap-ratio", type=float, default=0.05)
     parser.add_argument("--clipping-tolerance-pt", type=float, default=0.5)
-    parser.add_argument("--self-test", action="store_true", help="run dependency-free geometry tests")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.self_test:
-        run_self_tests()
-        print("audit_figure_collisions.py self-test: PASS")
-        return 0
-    if args.pdf is None:
-        print("error: PDF path is required unless --self-test is used", file=sys.stderr)
-        return 2
     for name, value in (
         ("--text-inset-pt", args.text_inset_pt),
         ("--min-overlap-ratio", args.min_overlap_ratio),

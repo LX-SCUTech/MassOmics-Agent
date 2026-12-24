@@ -14,14 +14,16 @@
       "label": "咖啡",
       "triggers": ["咖啡", "coffee"],
       "query": ["coffee"],
-      "card_matrix": "coffee"
+      "card_matrix": "coffee",
+      "exclude_triggers": ["咖啡因", "咖啡碱", "咖啡酸"]
     },
     {
       "id": "wine",
       "label": "葡萄/葡萄酒",
       "triggers": ["葡萄酒", "葡萄", "wine", "grape"],
       "query": ["wine", "grape"],
-      "card_matrix": "wine"
+      "card_matrix": "wine",
+      "exclude_triggers": ["葡萄糖", "葡萄糖酸", "葡萄糖-6-磷酸"]
     },
     {
       "id": "rice",
@@ -49,7 +51,8 @@
       "label": "粪便/肠道菌群",
       "triggers": ["粪便", "肠道", "菌群", "feces", "faecal", "gut microbiota"],
       "query": ["feces", "gut microbiota"],
-      "card_matrix": "gut"
+      "card_matrix": "gut",
+      "exclude_triggers": ["口腔菌群", "口腔微生物", "oral microbiota", "oral microbiome"]
     },
     {
       "id": "lupus",

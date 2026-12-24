@@ -4,13 +4,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
-import shutil
 import sqlite3
 import subprocess
+import tempfile
 import time
+from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,13 +20,13 @@ from pathlib import Path
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
+from web_frontend.backend.session_repository import initialize_session_db
+
 WEB_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = WEB_ROOT / "data"
 ACCOUNTS_DB = DATA_DIR / "accounts.sqlite3"
 USERDB_ROOT = DATA_DIR / "userdbs"
-LEGACY_DB = DATA_DIR / "sessions.sqlite3"
 SECRET_PATH = Path.home() / ".config" / "moa" / "auth_secret"
-NOTE_PATH = Path.home() / ".config" / "moa" / "basic_auth.txt"
 COOKIE = "moa_user"
 MAX_AGE = 14 * 24 * 3600
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_\-\u4e00-\u9fff]{2,32}$")
@@ -71,11 +73,12 @@ def _secret() -> bytes:
     return raw
 
 
-def _accounts() -> sqlite3.Connection:
+@contextmanager
+def _accounts():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(ACCOUNTS_DB)
-    conn.row_factory = sqlite3.Row
-    return conn
+    with closing(sqlite3.connect(ACCOUNTS_DB, timeout=15)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        yield conn
 
 
 def _db_file_for(username: str) -> Path:
@@ -87,62 +90,8 @@ def ensure_conversation_schema(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     _restrict(USERDB_ROOT, 0o700)
     _restrict(path.parent, 0o700)
-    with sqlite3.connect(path) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS sessions (
-              id TEXT PRIMARY KEY,
-              title TEXT NOT NULL,
-              model TEXT,
-              temperature REAL,
-              created_at TEXT NOT NULL,
-              updated_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS messages (
-              id INTEGER PRIMARY KEY AUTOINCREMENT,
-              session_id TEXT NOT NULL,
-              role TEXT NOT NULL,
-              content TEXT NOT NULL,
-              time TEXT NOT NULL,
-              created_at TEXT NOT NULL,
-              FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
-            )
-            """
-        )
-        for statement in (
-            "ALTER TABLE sessions ADD COLUMN is_shared INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE sessions ADD COLUMN storage_slug TEXT",
-            "ALTER TABLE sessions ADD COLUMN workflow_status TEXT NOT NULL DEFAULT 'WAITING_INPUT'",
-            "ALTER TABLE sessions ADD COLUMN plan_version INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE sessions ADD COLUMN plan_locked_at TEXT",
-        ):
-            try:
-                conn.execute(statement)
-            except sqlite3.OperationalError:
-                pass
+    initialize_session_db(path)
     _restrict(path, 0o600)
-
-
-def _table_exists(path: Path, table: str) -> bool:
-    if not path.is_file():
-        return False
-    with sqlite3.connect(path) as conn:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            (table,),
-        ).fetchone()
-    return row is not None
-
-
-def _count_rows(path: Path, table: str) -> int:
-    if not _table_exists(path, table):
-        return 0
-    with sqlite3.connect(path) as conn:
-        return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
 
 
 def init_accounts() -> None:
@@ -160,117 +109,112 @@ def init_accounts() -> None:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
         if "db_file" not in columns:
             conn.execute("ALTER TABLE users ADD COLUMN db_file TEXT NOT NULL DEFAULT ''")
-    _import_legacy_users()
-    if _user_count() == 0:
-        _seed_from_note()
-    _bind_conversation_files()
+        users = conn.execute("SELECT username, db_file FROM users WHERE db_file<>''").fetchall()
     _restrict(ACCOUNTS_DB, 0o600)
-
-
-def _user_count() -> int:
-    with _accounts() as conn:
-        return int(conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"])
-
-
-def _import_legacy_users() -> None:
-    if _user_count() or not _table_exists(LEGACY_DB, "users"):
-        return
-    with sqlite3.connect(LEGACY_DB) as source, _accounts() as dest:
-        source.row_factory = sqlite3.Row
-        rows = source.execute(
-            "SELECT username, password_hash, created_at FROM users"
-        ).fetchall()
-        for row in rows:
-            dest.execute(
-                "INSERT OR IGNORE INTO users (username, password_hash, created_at, db_file) VALUES (?, ?, ?, '')",
-                (row["username"], row["password_hash"], row["created_at"]),
-            )
-
-
-def _seed_from_note() -> None:
-    if not NOTE_PATH.is_file() or _user_count():
-        return
-    user = password = None
-    for line in NOTE_PATH.read_text(encoding="utf-8").splitlines():
-        if line.startswith("user="):
-            user = line.split("=", 1)[1].strip()
-        elif line.startswith("password="):
-            password = line.split("=", 1)[1]
-    if user and password and USERNAME_RE.match(user):
-        _insert_user(user, password)
-
-
-def _insert_user(username: str, password: str) -> None:
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    with _accounts() as conn:
-        conn.execute(
-            "INSERT INTO users (username, password_hash, created_at, db_file) VALUES (?, ?, ?, '')",
-            (username, hash_password(password), now),
-        )
-
-
-def _bind_conversation_files() -> None:
-    with _accounts() as conn:
-        users = conn.execute(
-            "SELECT username, created_at FROM users ORDER BY created_at ASC, username ASC"
-        ).fetchall()
-    if not users:
-        return
-    owner = users[0]["username"]
-    legacy_sessions = _count_rows(LEGACY_DB, "sessions")
-    if legacy_sessions > 0:
-        dest = _db_file_for(owner)
-        if not dest.is_file():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(LEGACY_DB, dest)
-            if dest.stat().st_size != LEGACY_DB.stat().st_size:
-                dest.unlink(missing_ok=True)
-                raise RuntimeError("复制对话库失败")
-            _restrict(dest, 0o600)
-            _restrict(dest.parent, 0o700)
-        migrated = DATA_DIR / "sessions.sqlite3.migrated"
-        if not migrated.exists():
-            LEGACY_DB.rename(migrated)
-        _restrict(migrated, 0o600)
+    # Only update explicitly bound, existing databases. Never assign historical files.
     for row in users:
-        path = _db_file_for(row["username"])
+        try:
+            path = _bound_path(row["username"], row["db_file"])
+            ensure_conversation_schema(path)
+        except (LookupError, OSError, sqlite3.Error):
+            logging.getLogger(__name__).exception("已登记的会话库暂时不可用，保留原绑定")
+
+
+def _bound_path(username: str, registered: str) -> Path:
+    path = Path(registered)
+    base = _db_file_for(username)
+    if (path.parent.parent != USERDB_ROOT or path.name != base.name
+            or path.parent.name.split("-", 1)[0] != base.parent.name
+            or USERDB_ROOT.is_symlink() or path.parent.is_symlink() or path.is_symlink()
+            or not path.is_file() or path.stat().st_nlink != 1):
+        raise LookupError("会话库位置需要核实")
+    return path
+
+
+@contextmanager
+def _new_database(username: str):
+    if USERDB_ROOT.is_symlink():
+        raise OSError("账号目录指向其他位置")
+    USERDB_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    prefix = _db_file_for(username).parent.name + "-"
+    folder = Path(tempfile.mkdtemp(dir=USERDB_ROOT, prefix=prefix))
+    path = folder / "sessions.sqlite3"
+    try:
         ensure_conversation_schema(path)
-        with _accounts() as conn:
-            conn.execute(
-                "UPDATE users SET db_file=? WHERE username=?",
-                (str(path), row["username"]),
-            )
+        yield path
+    except BaseException:
+        # This folder was allocated exclusively for the current registration.
+        try:
+            path.unlink(missing_ok=True)
+            folder.rmdir()
+        except OSError:
+            logging.getLogger(__name__).exception("新会话库初始化失败，保留未绑定的目录供核查")
+        raise
 
 
 def create_user(username: str, password: str) -> None:
-    _insert_user(username, password)
-    path = _db_file_for(username)
-    ensure_conversation_schema(path)
-    with _accounts() as conn:
+    encoded = hash_password(password)
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with ExitStack() as storage, _accounts() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # Reserve the name before allocating storage. No partial user is visible.
         conn.execute(
-            "UPDATE users SET db_file=? WHERE username=?",
-            (str(path), username),
+            "INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)",
+            (username, encoded, now),
         )
+        path = storage.enter_context(_new_database(username))
+        conn.execute("UPDATE users SET db_file=? WHERE username=?", (str(path), username))
+
+
+def _complete_registration(username: str) -> None:
+    """Only an authenticated owner can finish a previously interrupted registration."""
+    with ExitStack() as storage, _accounts() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT db_file FROM users WHERE username=?", (username,)).fetchone()
+        if row is None:
+            raise LookupError(username)
+        if row["db_file"]:
+            _bound_path(username, row["db_file"])
+        else:
+            path = storage.enter_context(_new_database(username))
+            conn.execute("UPDATE users SET db_file=? WHERE username=?", (str(path), username))
 
 
 def db_path_for(username: str) -> Path:
     with _accounts() as conn:
-        row = conn.execute(
-            "SELECT db_file FROM users WHERE username=?",
-            (username,),
-        ).fetchone()
+        row = conn.execute("SELECT db_file FROM users WHERE username=?", (username,)).fetchone()
     if row is None or not row["db_file"]:
         raise LookupError(username)
-    return Path(row["db_file"])
+    return _bound_path(username, row["db_file"])
+
+
+def other_account_uses_directory(database: Path, slug: str, *, cleanup: bool = False) -> bool:
+    """Check registered owners without creating missing databases or changing their schema."""
+    with _accounts() as conn:
+        users = conn.execute("SELECT username, db_file FROM users WHERE db_file<>''").fetchall()
+    for row in users:
+        if Path(row["db_file"]) == database:
+            continue
+        try:
+            path = _bound_path(row["username"], row["db_file"])
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as other:
+                if other.execute("SELECT 1 FROM sessions WHERE id=? OR storage_slug=? LIMIT 1",
+                                 (slug, slug)).fetchone():
+                    return True
+        except (OSError, sqlite3.Error, LookupError) as exc:
+            # Ordinary access already requires this account's own saved binding.
+            # Physical deletion additionally requires every owner to be verifiable.
+            if cleanup:
+                raise
+            logging.getLogger(__name__).warning("其他会话库暂不可用，仅核对可用的绑定（%s）", type(exc).__name__)
+    return False
 
 
 def open_conversation_db() -> Path:
     username = current_username.get()
     if not username:
         raise LookupError("no account")
-    path = db_path_for(username)
-    ensure_conversation_schema(path)
-    return path
+    return db_path_for(username)
 
 
 def verify_password(password: str, stored: str) -> bool:
@@ -383,8 +327,6 @@ def _check_new_account(username: str, password: str) -> str | None:
         return "密码需要 8–64 位，并且同时包含字母和数字"
     if password.lower() == username.lower():
         return "密码不能和用户名相同"
-    if user_exists(username):
-        return "该用户名已被注册"
     return None
 
 
@@ -481,11 +423,17 @@ async def auth_register(request: Request):
     password = str(body.get("password") or "")
     error = _check_new_account(username, password)
     if error:
-        status = 409 if error == "该用户名已被注册" else 400
-        return JSONResponse({"detail": error}, status_code=status)
-    create_user(username, password)
-    response = JSONResponse({"username": username})
-    _set_cookie(response, username)
+        return JSONResponse({"detail": error}, status_code=400)
+    try:
+        response = JSONResponse({"username": username})
+        _set_cookie(response, username)
+        create_user(username, password)
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
+        if getattr(exc, "sqlite_errorcode", None) in (
+                sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY, sqlite3.SQLITE_CONSTRAINT_UNIQUE):
+            return JSONResponse({"detail": "该用户名已被注册"}, status_code=409)
+        logging.getLogger(__name__).exception("注册时无法准备账号与会话库")
+        return JSONResponse({"detail": "会话存储暂时不可用，本次注册未完成，请稍后重试"}, status_code=503)
     return response
 
 
@@ -500,11 +448,16 @@ async def auth_login(request: Request):
         return JSONResponse({"detail": "请求格式不正确"}, status_code=400)
     username = str(body.get("username") or "").strip()
     password = str(body.get("password") or "")
-    if not authenticate(username, password):
-        return JSONResponse({"detail": "账号或密码不正确"}, status_code=401)
+    try:
+        if not authenticate(username, password):
+            return JSONResponse({"detail": "账号或密码不正确"}, status_code=401)
+        _complete_registration(username)
+        response = JSONResponse({"username": username})
+        _set_cookie(response, username)
+    except (OSError, LookupError, sqlite3.Error, RuntimeError):
+        logging.getLogger(__name__).exception("会话库暂时不可用")
+        return JSONResponse({"detail": "会话库暂时不可用，请稍后重试或请管理员核对原库"}, status_code=503)
     _HITS.pop(key, None)
-    response = JSONResponse({"username": username})
-    _set_cookie(response, username)
     return response
 
 

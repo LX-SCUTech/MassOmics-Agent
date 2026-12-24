@@ -31,7 +31,7 @@
 质谱理论误差统一定义为 ``(query_mz - theoretical_mz)/theoretical_mz*1e6``，
 分母是理论质量，不能替换为库记录值或 query。
 
-本模块不 import step10/reference_library，可安全被两者在顶层导入。
+本模块只依赖标准库，供共享谱库等调用方直接导入。
 """
 
 from __future__ import annotations

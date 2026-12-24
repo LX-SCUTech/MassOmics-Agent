@@ -22,6 +22,13 @@ import pandas as pd
 from src.result_tables import resolve_result_table
 from src.table_contracts import read_table
 
+from ._input_evidence import (
+    normalize_chebi as _chebi_id,
+    preflight_pathway_outputs,
+    prepare_graph_input,
+    publish_audit,
+)
+
 SBML = "http://www.sbml.org/sbml/level3/version1/core"
 RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 BIO = "http://biomodels.net/biology-qualifiers/"
@@ -60,13 +67,6 @@ def resolve_archive_alias(archive_path, pathway_relations):
     if archive_path and pathway_relations and Path(archive_path).resolve() != Path(pathway_relations).resolve():
         raise ValueError("conflicting archive_path and pathway_relations")
     return archive_path or pathway_relations
-
-
-def _chebi_id(value):
-    text = str(value).strip()
-    if not re.fullmatch(r"(?:CHEBI:)?[1-9]\d*", text, re.IGNORECASE):
-        raise ValueError(f"Missing, ambiguous or invalid ChEBI identity: {value!r}")
-    return "CHEBI:" + text.upper().removeprefix("CHEBI:")
 
 
 def _chebi_uri(uri):
@@ -258,8 +258,14 @@ def _load_kegg_model(audit):
         identifier, kind = el.get("id"), el.get("type")
         if not identifier or identifier in seen or identifier not in entries or kind not in {"irreversible", "reversible"}:
             raise ValueError("Invalid KGML reaction ID/type")
+        declared = entries[identifier].get("reaction")
+        name = el.get("name", "")
+        if declared is not None:
+            names = set(name.split())
+            if not names or not names.issubset(declared.split()):
+                raise ValueError(f"KGML reaction {identifier} conflicts with its entry declaration")
         seen.add(identifier)
-        reaction = {"id": identifier, "name": el.get("name", ""), "reversible": kind == "reversible",
+        reaction = {"id": identifier, "name": name, "reversible": kind == "reversible",
                     "reactants": [], "products": [], "modifiers": []}
         for tag, side in (("substrate", "reactants"), ("product", "products")):
             for ref in el.findall(tag):
@@ -288,7 +294,7 @@ def validate_resource_identity(*, species, pathway_id, archive_path, manifest_pa
     _require_resource_arguments(species, pathway_id, archive_path, manifest_path)
     archive, manifest_file = Path(archive_path).resolve(), Path(manifest_path).resolve()
     if not archive.is_file() or not manifest_file.is_file():
-        raise FileNotFoundError("Explicit SBML archive or resource manifest does not exist")
+        raise FileNotFoundError("Explicit SBML/KGML model resource or manifest does not exist")
     try:
         manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     except (ValueError, UnicodeError) as exc:
@@ -297,6 +303,8 @@ def validate_resource_identity(*, species, pathway_id, archive_path, manifest_pa
         return _kegg_resource(species, pathway_id, archive, manifest_file, manifest)
     if not isinstance(manifest, dict) or manifest.get("schema_version") != 1 or manifest.get("provider") != "Reactome":
         raise ValueError("Unsupported reaction resource manifest/provider")
+    if not re.fullmatch(r"R-HSA-[1-9]\d*", str(pathway_id)) or manifest.get("pathway_id", pathway_id) != pathway_id:
+        raise ValueError("Reactome reaction resource pathway mismatch; expected human R-HSA pathway_id")
     if str(manifest.get("species", "")).strip().casefold() != str(species).strip().casefold() or str(species).strip().casefold() != "homo sapiens":
         raise ValueError("Reaction resource species mismatch; this adapter requires Homo sapiens")
     for field in ("resource_id", "release", "license", "source_url"):
@@ -323,7 +331,7 @@ def validate_resource_identity(*, species, pathway_id, archive_path, manifest_pa
 
 
 def load_reaction_model(*, species, pathway_id, archive_path, manifest_path):
-    """Validate fixed resource identity and read one SBML member without extraction."""
+    """Validate identity and read one KGML file or one SBML member without extraction."""
     audit = validate_resource_identity(species=species, pathway_id=pathway_id,
         archive_path=archive_path, manifest_path=manifest_path)
     if audit["provider"] == "KEGG":
@@ -366,11 +374,6 @@ def _observations(input_dir, pathway_id, pathway_id_column):
     if path.suffix.casefold() != ".csv":
         raise ValueError("Graph methods require an explicit observed CSV table")
     frame = read_table(path)
-    if "feature_namespace" in frame.columns:
-        # The shared reader preserves feature/chemical IDs; preserve numeric namespace spelling too.
-        text_frame = pd.read_csv(path, dtype=str, encoding="utf-8-sig", sep=None, engine="python")
-        text_frame.columns = [str(c).strip().lstrip("\ufeff") for c in text_frame.columns]
-        frame["feature_namespace"] = text_frame["feature_namespace"]
     required = {"feature_id", "chebi_id", "is_hit"}
     if frame.empty or not required.issubset(frame.columns):
         raise ValueError("Observed CSV requires feature_id, chebi_id, is_hit and at least one row")
@@ -422,13 +425,13 @@ def _projection(species, reactions):
 def _bipartite(species, reactions):
     nodes, edges = [], []
     for row in species.values():
-        nodes.append({"node_id": "species:" + row["id"], "node_type": "species", "sbml_id": row["id"],
+        nodes.append({"node_id": "species:" + row["id"], "node_type": "species", "model_id": row["id"],
             "name": row["name"], "compartment": row["compartment"], "chebi_id": row["chebi_id"],
             "mapping_status": row["mapping_status"], "exact_identity_uris": json.dumps(row["exact_uris"]),
             "has_part_chebi": json.dumps(row["has_part_chebi"]), "reversible": ""})
     for reaction in reactions:
         rid = "reaction:" + reaction["id"]
-        nodes.append({"node_id": rid, "node_type": "reaction", "sbml_id": reaction["id"], "name": reaction["name"],
+        nodes.append({"node_id": rid, "node_type": "reaction", "model_id": reaction["id"], "name": reaction["name"],
             "compartment": "", "chebi_id": "", "mapping_status": "reaction_not_compound",
             "exact_identity_uris": "[]", "has_part_chebi": "[]", "reversible": reaction["reversible"]})
         for side, role in (("reactants", "reactant"), ("products", "product"), ("modifiers", "modifier")):
@@ -446,9 +449,32 @@ def _bipartite(species, reactions):
     return nodes, edges
 
 
-def analyze(input_dir, output_dir, *, method, species, pathway_id, archive_path, manifest_path, pathway_id_column="pathway"):
+def analyze(input_dir, output_dir, *, method, species, pathway_id, archive_path, manifest_path, pathway_id_column="pathway",
+            annotation_candidates_dir=None):
     rows, reactions, audit = load_reaction_model(species=species, pathway_id=pathway_id,
         archive_path=archive_path, manifest_path=manifest_path)
+    # Resolve model and every planned destination before the dual-input join writes evidence.
+    output = Path(output_dir).resolve()
+    for key in ("archive_path", "manifest_path", "crossref_path"):
+        if key in audit and output.is_relative_to(Path(audit[key]).parent):
+            raise ValueError("Output directory cannot be inside the original resource directory")
+    prefix = "pathway_" + method
+    table_names = ["result", "nodes", "edges", "mapping"]
+    if method == "topology":
+        table_names.append("centrality")
+    csv_names = {name: f"{prefix}_{name}.csv" for name in table_names}
+    audit_name, summary_name = f"{prefix}_audit.json", f"{prefix}_summary.txt"
+    output_names = [*csv_names.values(), audit_name, summary_name]
+    impact_scope = None
+    if annotation_candidates_dir is not None:
+        preflight_pathway_outputs(output, "pathway_graph_input.csv", *output_names)
+        input_dir = prepare_graph_input(input_dir, annotation_candidates_dir, output,
+                                        kegg_crossrefs_path=audit.get("crossref_path"))
+        if method == "topology" and audit["provider"] == "Reactome":
+            from ._pathway_views import reactome_scope
+
+            connection = json.loads((output / "pathway_input_audit.json").read_text(encoding="utf-8"))
+            impact_scope = reactome_scope(connection, audit)
     input_path, observations, nrows = _observations(input_dir, pathway_id, pathway_id_column)
     projection, projected_edges, self_loops = _projection(rows, reactions)
     graph_ids = set(projection)
@@ -496,10 +522,6 @@ def analyze(input_dir, output_dir, *, method, species, pathway_id, archive_path,
         audit.update({"status": "computed" if hit_mapped else "no_hit", "centrality_definition": None,
                       "impact": None, "impact_status": "not_computed_by_network_method"})
         extra_tables = {}
-    output = Path(output_dir).resolve()
-    if output.is_relative_to(Path(archive_path).resolve().parent) or output.is_relative_to(Path(manifest_path).resolve().parent):
-        raise ValueError("Output directory cannot be inside the original resource directory")
-    prefix = "pathway_" + method
     resource_evidence = {key: audit[key] for key in ("resource_id", "release", "pathway_id", "archive_sha256", "member_sha256")}
     node_frame = pd.DataFrame([{**row, **resource_evidence} for row in nodes])
     edge_columns = ["source", "target", "reaction_id", *resource_evidence]
@@ -508,16 +530,17 @@ def analyze(input_dir, output_dir, *, method, species, pathway_id, archive_path,
     result_keys = ["role", "method", "status", "species", "pathway_id", "release", "centrality_definition", "impact", "impact_status",
                    "input_unique_features", "input_unique_compounds", "mapped_unique_compounds", "mapping_coverage",
                    "hit_unique_compounds", "hit_mapped_compounds", "archive_sha256", "member_sha256"]
+    if impact_scope and method == "topology" and not kegg:
+        from ._pathway_views import impact_key
+
+        audit["impact_key"] = impact_key(impact_scope, pathway_id, mapped)
+        result_keys.append("impact_key")
     tables = {"result": pd.DataFrame([{key: audit.get(key) for key in result_keys}]),
               "nodes": node_frame, "edges": edge_frame, "mapping": mapping_frame, **extra_tables}
-    if any((output / f"{prefix}_{name}.csv").resolve() == input_path for name in tables):
+    if any((output / name).resolve() == input_path for name in csv_names.values()):
         raise ValueError("Output would overwrite the input CSV")
     summary_fields = ["role", "method", "status", "centrality_definition", "impact", "impact_status", "mapping_coverage", "species", "pathway_id", "release", "archive_sha256", "member_sha256", "direction_semantics"]
-    audit_text = json.dumps(audit, ensure_ascii=False, indent=2, allow_nan=False)
     summary_text = "\n".join(f"{key}: {audit.get(key)}" for key in summary_fields) + "\n"
-    csv_names = {name: f"{prefix}_{name}.csv" for name in tables}
-    audit_name, summary_name = f"{prefix}_audit.json", f"{prefix}_summary.txt"
-    output_names = [*csv_names.values(), audit_name, summary_name]
     output.mkdir(parents=True, exist_ok=True)
     # Pin the directory for preflight and creation; never follow an output-name symlink.
     directory_fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -530,14 +553,14 @@ def analyze(input_dir, output_dir, *, method, species, pathway_id, archive_path,
             raise FileExistsError(f"Refusing to replace existing graph output: {output / name}")
         with ExitStack() as stack:
             handles = {}
-            # Reserve every output exclusively before publishing any contents.
-            for name in output_names:
+            # Publish the complete audit exclusively after tables have closed.
+            for name in [*csv_names.values(), summary_name]:
                 fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                              0o666, dir_fd=directory_fd)
                 handles[name] = stack.enter_context(os.fdopen(fd, "w", encoding="utf-8", newline=""))
             for name, frame in tables.items():
                 frame.to_csv(handles[csv_names[name]], index=False)
-            handles[audit_name].write(audit_text)
             handles[summary_name].write(summary_text)
+        publish_audit(output / audit_name, audit, directory_fd=directory_fd, exclusive=True)
     finally:
         os.close(directory_fd)

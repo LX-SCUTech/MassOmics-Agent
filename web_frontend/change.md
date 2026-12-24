@@ -71,6 +71,7 @@
   - Fig 2 复合图不再把 `pca_scores.csv` 当挥发物得分；茶叶拼图缺 `volatile_pca_scores.csv` 时 panel 标缺。
   - `skill_parameters.json` + `skill_param_inject.py`：在 B 规范化计划后写入 `steps[].tool_parameters`（VIP、UV→autoscale）；论文指定 MZmine 时改预处理工具，catalog 没有则记录 `software_substitution` 并继续 XCMS。`n_permutations` 只给 SIMCA，避免 mixOmics 因未知参数失败。
 - 单测：`test_b_paper_contract.py`。
+- 当前状态（2026-12-20）：上述旧 `skill_param_inject.py` 和旧计划规范化逻辑已迁出，论文文件契约仍保留。
 
 ## 2026-09-19
 

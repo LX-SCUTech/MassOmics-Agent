@@ -1,4 +1,4 @@
-"""一次性生成 C 侧生物学解释用的 KEGG 本地表（解释运行时不联网）。
+"""维护 C 侧生物学解释使用的 KEGG 本地表。
 
 本机到 rest.kegg.jp 经常超时。请在能访问 KEGG 的机器上下载，放到
 ``knowledge/incoming/``，再在项目根执行::
@@ -12,10 +12,12 @@
 - ``compound_list.tsv``：化合物全库名称。`<https://rest.kegg.jp/list/compound>`_
 - ``pathway_list.tsv``：通路名称，可选。`<https://rest.kegg.jp/list/pathway>`_
 
+默认只读取显式提供的本地文件，不会联网。需要联网时必须显式添加 ``--online``。
 也可以继续用 ``--compound-list``、``--pathway-list``、``--compound-pathway``、``--brite`` 分别指定。
 ``--batched`` 只补通路表和卡片里出现的化合物名称，不是全库。
 
-输出：kegg_pathway_names.tsv、kegg_pathway_class.tsv、kegg_compound_names.tsv、compound_pathway.tsv。
+名称表 kegg_pathway_names.tsv 和 kegg_compound_names.tsv 写入 src/tools/shared/pathway_resources/。
+分类表 kegg_pathway_class.tsv 和关联表 compound_pathway.tsv 保留在本目录。
 KEGG 数据仅供学术使用，遵守 KEGG 许可。
 """
 from __future__ import annotations
@@ -32,8 +34,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 INCOMING = HERE / "incoming"
 KEGG_REST = "https://rest.kegg.jp"
-DEFAULT_COMPOUND_PATHWAY = Path("/data3/chenyihang/massagent/agent_py_V2.0/database_file/compound_pathway.tsv")
-DEFAULT_BATCH_DIR = Path("/tmp/kegg_compound_batches")
+DEFAULT_BATCH_DIR = HERE / ".cache" / "kegg_compound_batches"
 BATCH_SIZE = 100
 _TAG_RE = re.compile(r"<[^>]+>")
 _MAP_RE = re.compile(r"(\d{5})")
@@ -51,23 +52,44 @@ _TOP_CATEGORY = {
 def _fetch(path: str, timeout: float = 600.0, attempts: int = 3) -> str:
     last: Exception | None = None
     for _ in range(attempts):
-        for scheme in ("https", "http"):
-            url = f"{scheme}://rest.kegg.jp/{path}"
-            try:
-                with urllib.request.urlopen(url, timeout=timeout) as resp:
-                    return resp.read().decode("utf-8")
-            except Exception as exc:  # noqa: BLE001 - try the other scheme
-                last = exc
+        url = f"{KEGG_REST}/{path}"
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as resp:
+                return resp.read().decode("utf-8")
+        except Exception as exc:  # noqa: BLE001 - retry only explicit HTTPS requests
+            last = exc
     raise RuntimeError(f"KEGG REST 不可达: {path}: {last}")
 
 
 def _write(name: str, body: str, source: str) -> Path:
-    out = HERE / name
+    # The name dictionaries are shared with CLI rendering. Keep this script standalone.
+    shared = HERE.parents[3] / "src/tools/shared/pathway_resources"
+    out = (shared if name in {"kegg_pathway_names.tsv", "kegg_compound_names.tsv"} else HERE) / name
     stamp = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d")
-    lines = [f"# source: {source}", f"# date: {stamp}"]
+    source_text = str(source).strip()
+    if source_text.startswith("copy of "):
+        source_text = source_text[8:].strip()
+    if source_text.startswith("/"):
+        source_text = f"local_file:{Path(source_text).name}"
+    lines = [f"# source: {source_text}", f"# date: {stamp}"]
     lines += [ln for ln in body.splitlines() if ln.strip() and not ln.startswith("#")]
-    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    temporary = out.with_suffix(out.suffix + ".tmp")
+    temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    temporary.replace(out)
     return out
+
+
+def _valid_compound_id(value: str) -> bool:
+    return re.fullmatch(r"C\d{5}", value) is not None
+
+
+def _valid_pathway_id(value: str) -> bool:
+    return re.fullmatch(r"map\d{5}", value) is not None
+
+
+def _count_rows(body: str) -> int:
+    return sum(1 for line in body.splitlines() if line.strip() and not line.startswith("#"))
 
 
 def _plain(text: str) -> str:
@@ -151,7 +173,7 @@ def _wanted_compounds(compound_pathway_body: str) -> list[str]:
     for card_file in sorted((HERE / "cards").glob("*.json")):
         for card in json.loads(card_file.read_text(encoding="utf-8")).get("cards") or []:
             ids.update(card.get("kegg_ids") or [])
-    return sorted(i for i in ids if i.startswith("C"))
+    return sorted(i for i in ids if _valid_compound_id(i))
 
 
 def _batch_path(batch_dir: Path, batch: list[str]) -> Path:
@@ -210,6 +232,11 @@ def _normalize_link(body: str) -> str:
         found = re.match(r"(?:map|ko|[a-z]{2,4})(\d{5})$", path)
         if not found:
             continue
+        cpd_id = cpd.removeprefix("cpd:")
+        if not _valid_compound_id(cpd_id):
+            continue
+        if not _valid_pathway_id(f"map{found.group(1)}"):
+            continue
         if not cpd.startswith("cpd:"):
             cpd = f"cpd:{cpd}"
         lines.append(f"{cpd}\tpath:map{found.group(1)}")
@@ -244,13 +271,13 @@ def install_from_downloads(directory: Path) -> dict[str, int]:
         counts["pathway_classes"] = _write_classes(rows, f"https://www.genome.jp/kegg-bin/download_htext?htext=br08901.keg (via {brite.name})")
     if pathways is not None:
         text = pathways.read_text(encoding="utf-8")
-        counts["pathway_names"] = len([ln for ln in text.splitlines() if ln.strip() and not ln.startswith("#")])
+        counts["pathway_names"] = _count_rows(text)
         _write("kegg_pathway_names.tsv", text, f"{KEGG_REST}/list/pathway (via {pathways.name})")
     if links is not None:
         body = _normalize_link(links.read_text(encoding="utf-8"))
         n_links = len([ln for ln in body.splitlines() if ln.strip()])
         if n_links < 1000:
-            print(f"警告: {links.name} 只有 {n_links} 条化合物–通路对应，没有覆盖现有的 compound_pathway.tsv。")
+            raise RuntimeError(f"{links.name} 只有 {n_links} 条化合物–通路对应，拒绝覆盖现有知识表。")
         else:
             counts["compound_pathway"] = n_links
             _write("compound_pathway.tsv", body, f"{KEGG_REST}/link/pathway/compound (via {links.name})")
@@ -258,11 +285,10 @@ def install_from_downloads(directory: Path) -> dict[str, int]:
         text = names.read_text(encoding="utf-8")
         n = len([ln for ln in text.splitlines() if "\t" in ln and not ln.startswith("#")])
         if n < 15000:
-            print(f"警告: 化合物名称只有 {n} 行，全库通常超过 15000 行。没有覆盖现有的 kegg_compound_names.tsv。")
+            raise RuntimeError(f"化合物名称只有 {n} 行，拒绝覆盖现有的 kegg_compound_names.tsv。")
         else:
             counts["compound_names"] = n
             _write("kegg_compound_names.tsv", text, f"{KEGG_REST}/list/compound (via {names.name})")
-            _print_gallates(text)
     _print_membership(counts)
     return counts
 
@@ -275,34 +301,9 @@ def _first_present(directory: Path, names: tuple[str, ...]) -> Path | None:
     return None
 
 
-def _print_gallates(text: str) -> None:
-    print("名称表中的酯型儿茶素：")
-    for ln in text.splitlines():
-        if re.search(r"gallocatechin gallate|catechin gallate|epicatechin gallate|epigallocatechin gallate", ln, re.I):
-            print(" ", ln.split("\t")[0], ln.split("\t", 1)[-1][:120])
-
-
 def _print_membership(counts: dict[str, int]) -> None:
-    if "compound_pathway" not in counts and "pathway_classes" not in counts:
-        return
-    classes: dict[str, str] = {}
-    class_path = HERE / "kegg_pathway_class.tsv"
-    if class_path.is_file():
-        for ln in class_path.read_text(encoding="utf-8").splitlines():
-            parts = ln.split("\t")
-            if len(parts) >= 2 and not ln.startswith("#"):
-                classes[parts[0]] = parts[1]
-    links: dict[str, list[str]] = {}
-    link_path = HERE / "compound_pathway.tsv"
-    if link_path.is_file():
-        for ln in link_path.read_text(encoding="utf-8").splitlines():
-            parts = ln.split("\t")
-            if len(parts) >= 2 and parts[0].startswith("cpd:"):
-                links.setdefault(parts[0].replace("cpd:", ""), []).append(parts[1].replace("path:", ""))
-    for cid in ("C01047", "C09731", "C22594", "C07480"):
-        maps = links.get(cid, [])
-        metabolic = [m for m in maps if classes.get(m) == "metabolism"]
-        print(f"  {cid}: 通路 {len(maps)} 条，其中代谢通路 {len(metabolic)} 条 {metabolic[:6]}")
+    if counts:
+        print("已更新 KEGG 表：" + ", ".join(f"{key}={value}" for key, value in sorted(counts.items())))
 
 
 def build(
@@ -312,21 +313,30 @@ def build(
     pathway_list: Path | None = None,
     batched: bool = False,
     batch_dir: Path = DEFAULT_BATCH_DIR,
+    online: bool = False,
 ) -> dict[str, int]:
-    """``compound_list``/``pathway_list`` 接受事先下载的 KEGG ``list`` 原文。"""
+    """从本地下载文件构建表；联网下载必须显式设置 ``online=True``。"""
     counts: dict[str, int] = {}
     if pathway_list and pathway_list.is_file():
         pathways, p_src = pathway_list.read_text(encoding="utf-8"), f"{KEGG_REST}/list/pathway (via {pathway_list.name})"
-    else:
+    elif online:
         pathways, p_src = _fetch("list/pathway"), f"{KEGG_REST}/list/pathway"
+    else:
+        raise FileNotFoundError("缺少 pathway_list。请提供本地文件，或显式指定 --online。")
     counts["pathway_names"] = len([ln for ln in pathways.splitlines() if ln.strip() and not ln.startswith("#")])
     _write("kegg_pathway_names.tsv", pathways, p_src)
 
-    src = compound_pathway or DEFAULT_COMPOUND_PATHWAY
-    if src.is_file():
+    src = compound_pathway
+    if src is not None and src.is_file():
         body, cp_src = src.read_text(encoding="utf-8"), f"copy of {src}"
-    else:
+    elif online:
         body, cp_src = _fetch("link/pathway/compound"), f"{KEGG_REST}/link/pathway/compound"
+    else:
+        raise FileNotFoundError("缺少 compound_pathway。请提供本地文件，或显式指定 --online。")
+    normalized = _normalize_link(body)
+    if not normalized:
+        raise ValueError("compound_pathway 没有有效的 cpd:Cxxxxx 到 path:mapxxxxx 记录")
+    body = normalized
     _write("compound_pathway.tsv", body, cp_src)
     counts["compound_pathway"] = len([ln for ln in body.splitlines() if ln.startswith("cpd:")])
 
@@ -337,9 +347,13 @@ def build(
         compounds = _fetch_batched(ids, batch_dir)
         c_src = (f"{KEGG_REST}/list/<ids> in batches of {BATCH_SIZE}; "
                  f"{len(ids)} compounds from compound_pathway.tsv and knowledge cards")
-    else:
+    elif online:
         compounds, c_src = _fetch("list/compound"), f"{KEGG_REST}/list/compound"
+    else:
+        raise FileNotFoundError("缺少 compound_list。请提供本地文件、使用 --batched，或显式指定 --online。")
     counts["compound_names"] = len([ln for ln in compounds.splitlines() if "\t" in ln])
+    if counts["compound_names"] == 0:
+        raise ValueError("compound_list 没有有效名称记录")
     _write("kegg_compound_names.tsv", compounds, c_src)
     return counts
 
@@ -354,6 +368,7 @@ def main() -> None:
     parser.add_argument("--pathway-list", type=Path, default=None)
     parser.add_argument("--batched", action="store_true")
     parser.add_argument("--batch-dir", type=Path, default=DEFAULT_BATCH_DIR)
+    parser.add_argument("--online", action="store_true", help="显式允许从 KEGG HTTPS 下载缺少的本地文件")
     args = parser.parse_args()
     if args.from_downloads:
         print(install_from_downloads(args.from_downloads))
@@ -370,7 +385,7 @@ def main() -> None:
             "链接和文件名见本模块开头的说明。"
         )
     print(build(args.compound_pathway, compound_list=args.compound_list, pathway_list=args.pathway_list,
-                batched=args.batched, batch_dir=args.batch_dir))
+                batched=args.batched, batch_dir=args.batch_dir, online=args.online))
 
 
 if __name__ == "__main__":

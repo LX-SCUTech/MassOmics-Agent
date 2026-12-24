@@ -1,23 +1,21 @@
-"""Canonical V4 semantic tool catalog loader."""
+"""Current module catalog for public tools."""
 
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 import importlib
 import inspect
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from src.runtime_identity import assert_runtime_unchanged
+from src.runtime_identity import assert_runtime_unchanged, read_runtime_source
 
 CATALOG_PATH = Path(__file__).with_name("tool_catalog.json")
 _SUPPORT_STATUSES = {"supported", "unsupported"}
-#: ``implementation_status``：已实现；已有真实可调用函数但结论受外部运行时限制的声明。
-#: ``not_implemented`` 的条目不得带有 ``mcp_tools``（不提供空壳入口）。
 _IMPLEMENTATION_STATUSES = {"implemented", "requires_external_runtime"}
 
-#: 条目级可选字段：旧条目不带这些字段时按默认值解释，因此旧目录读取保持兼容。
 _OPTIONAL_ENTRY_FIELDS = frozenset({
     "module",
     "submodule",
@@ -26,6 +24,7 @@ _OPTIONAL_ENTRY_FIELDS = frozenset({
     "requires_external_runtime",
     "required_parameters",
     "resource_parameters",
+    "output_filenames", "group_parameters", "primary_result", "result_views",
     "dispatch",
 })
 
@@ -60,15 +59,7 @@ def _validate_endpoint(endpoint: Any, context: str) -> None:
 
 
 def _validate_optional_entry_fields(entry: dict[str, Any], context: str) -> None:
-    """校验模块元数据字段；缺省字段不改变旧条目语义（旧目录读取兼容）。
-
-    - ``module`` / ``submodule``：字符串模块标识（如 ``03_statistics`` / ``univariate``）；
-    - ``implementation_status``：``implemented`` 或 ``requires_external_runtime``；
-    - ``entry_kind``：``legacy``（旧兼容入口）或 ``module_method``（五模块方法入口）；
-    - ``requires_external_runtime``：布尔，表示真实执行仍依赖 R/CLI/模型/数据库；
-    - ``required_parameters``：模块工具签名中所有无默认值的 MCP 参数名；
-    - ``module_methods``：``{"callable", "file"}`` 映射，callable 是当前可导入的真实函数。
-    """
+    """Validate metadata consumed by planning, execution and version checks."""
     for field in ("module", "submodule"):
         if field in entry:
             _require_string(entry[field], f"{context}.{field}")
@@ -77,8 +68,8 @@ def _validate_optional_entry_fields(entry: dict[str, Any], context: str) -> None
             raise ValueError(
                 f"{context}.implementation_status must be one of {sorted(_IMPLEMENTATION_STATUSES)}"
             )
-    if "entry_kind" in entry and entry["entry_kind"] not in {"legacy", "module_method"}:
-        raise ValueError(f"{context}.entry_kind must be legacy or module_method")
+    if entry.get("entry_kind") != "module_method":
+        raise ValueError(f"{context} requires a module method")
     if "requires_external_runtime" in entry:
         if not isinstance(entry["requires_external_runtime"], bool):
             raise ValueError(f"{context}.requires_external_runtime must be boolean")
@@ -90,6 +81,31 @@ def _validate_optional_entry_fields(entry: dict[str, Any], context: str) -> None
             or len(parameters) != len(set(parameters))
         ):
             raise ValueError(f"{context}.required_parameters must be a unique list of non-empty strings")
+    if "output_filenames" in entry:
+        files = entry["output_filenames"]
+        if not isinstance(files, dict) or entry["primary_output"]["parameter"] not in files:
+            raise ValueError(f"{context} missing primary output filename")
+        for parameter, filename in files.items():
+            _require_string(parameter, context)
+            _require_string(filename, context)
+            if Path(filename).name != filename or not filename.endswith(".csv"):
+                raise ValueError(f"{context} invalid output filename")
+        if len(set(files.values())) != len(files):
+            raise ValueError(f"{context} duplicate output filenames")
+    if "group_parameters" in entry:
+        pair = entry["group_parameters"]
+        if (not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(p, str) and p for p in pair)
+                or pair[0] == pair[1] or "rows" not in entry.get("required_parameters", [])):
+            raise ValueError(f"{context} invalid group parameters")
+    if "primary_result" in entry:
+        _require_string(entry["primary_result"], context)
+    if "result_views" in entry:
+        views = entry["result_views"]
+        if (not isinstance(views, dict) or not views
+                or entry.get("primary_result", "").split(".")[-1] not in views
+                or any(not isinstance(kind, str) or not kind for kind in views.values())
+                or len(set(views.values())) != len(views)):
+            raise ValueError(f"{context} invalid result views")
     if "resource_parameters" in entry:
         resources = entry["resource_parameters"]
         if (not isinstance(resources, list)
@@ -133,11 +149,30 @@ def _validate_dispatch(entry: dict[str, Any], context: str) -> None:
     seen = set()
     for index, route in enumerate(routes):
         label = f"{context}.dispatch.routes[{index}]"
-        required = {"when", "backend_tool", "legacy_tool", "implementation", "primary_input",
+        required = {"when", "backend_tool", "implementation", "primary_input",
                     "additional_inputs", "primary_output", "required_parameters",
                     "parameters_required", "resource_parameters"}
-        if not isinstance(route, dict) or set(route) != required:
+        optional = {"result_files", "candidate_source", "input_preparation", "runtime_requirements"}
+        if not isinstance(route, dict) or not required <= route.keys() <= required | optional:
             raise ValueError(f"{label} requires {sorted(required)}")
+        if "input_preparation" in route and route["input_preparation"] != "spectra_with_features":
+            raise ValueError(f"{label} unknown input preparation")
+        if "runtime_requirements" in route:
+            requirements = route["runtime_requirements"]
+            if not isinstance(requirements, list) or not requirements:
+                raise ValueError(f"{label} requires a list of runtime requirements")
+            for item in requirements:
+                _require_string(item, label)
+        if "candidate_source" in route:
+            _require_string(route["candidate_source"], f"{label}.candidate_source")
+        if "result_files" in route:
+            files = route["result_files"]
+            if not isinstance(files, dict) or set(files) != {"table", "summary"}:
+                raise ValueError(f"{label} requires table and summary filenames")
+            for key, filename in files.items():
+                _require_string(filename, key)
+                if Path(filename).name != filename:
+                    raise ValueError(f"{label} result filename must be local")
         when = route["when"]
         if (not isinstance(when, dict) or not set(when).issubset(selectors)
                 or any(not isinstance(value, (str, bool, int, float)) for value in when.values())):
@@ -146,8 +181,7 @@ def _validate_dispatch(entry: dict[str, Any], context: str) -> None:
         if key in seen:
             raise ValueError(f"{label} duplicates a dispatch route")
         seen.add(key)
-        for field in ("backend_tool", "legacy_tool"):
-            _require_string(route[field], f"{label}.{field}")
+        _require_string(route["backend_tool"], f"{label}.backend_tool")
         implementation = route["implementation"]
         if not isinstance(implementation, dict) or set(implementation) != {"module", "callable"}:
             raise ValueError(f"{label}.implementation requires module/callable")
@@ -172,9 +206,8 @@ def resolve_dispatch_route(entry: dict[str, Any], parameters: dict[str, Any] | N
 
     required_parameters are top-level frontdoor inputs. parameters_required and
     resource_parameters name fields in its nested producer ``parameters`` object.
-    Internal backend_tool/legacy_tool identities do not enable legacy MCP names.
+    Backend identity is separate from the public MCP name.
     """
-    from copy import deepcopy
 
     dispatch = entry.get("dispatch")
     if not dispatch:
@@ -230,7 +263,7 @@ def producer_parameter_contracts(entry: dict[str, Any], *, include_reserved: boo
     GNPS operations or ORA backends. Direct module methods cover pathway tools
     whose registered frontdoor forwards a generic ``parameters`` object.
     """
-    assert_runtime_unchanged()
+    assert_runtime_unchanged(observe_disk=False)
     routes = entry.get("dispatch", {}).get("routes")
     if routes is None:
         routes = []
@@ -243,8 +276,11 @@ def producer_parameter_contracts(entry: dict[str, Any], *, include_reserved: boo
     result = []
     for route in routes:
         implementation = route["implementation"]
-        supervised = entry["keyword"] in {"statistics_supervised_pls_da", "statistics_supervised_opls_da"}
         signature, parameters = _producer_parameters(implementation)
+        # A method may retain internal arguments excluded from the public interface.
+        module = importlib.import_module(implementation["module"])
+        internal = getattr(module, "INTERNAL_PARAMETERS", ())
+        parameters = {k: v for k, v in parameters.items() if k not in internal}
         endpoints = [route.get("primary_input", {}), route.get("primary_output", {}),
                      *(route.get("additional_inputs") or [])]
         reserved = {endpoint["parameter"].removeprefix("parameters.") for endpoint in endpoints
@@ -269,18 +305,12 @@ def producer_parameter_contracts(entry: dict[str, Any], *, include_reserved: boo
         result.append({"when": dict(route.get("when") or {}),
                        "producer": f"{implementation['module']}.{implementation['callable']}",
                        "parameters": fields, "reserved_parameters": sorted(reserved),
-                       "accepts_extra_parameters": not supervised and any(
+                       "accepts_extra_parameters": not hasattr(module, "FORWARDED_PARAMETERS") and any(
                            p.kind is inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())})
-        if supervised:
-            from src.tool_capabilities import capability_contract
-
-            adapter = importlib.import_module(implementation["module"])
-            result[-1]["conditions"] = {
-                "model_identity": adapter.METHOD,
-                "shared_capability": capability_contract("statistical_analysis_simca"),
-                "adapter_limitations": list(adapter.LIMITATIONS),
-                "resource_fields": "input_dir/output_dir/metadata_csv are outer arguments only",
-            }
+        if hasattr(module, "parameter_conditions"):
+            result[-1]["conditions"] = module.parameter_conditions()
+        if route.get("runtime_requirements"):
+            result[-1]["runtime_requirements"] = list(route["runtime_requirements"])
     return result
 
 
@@ -321,28 +351,15 @@ def required_producer_parameter_error(entry, arguments, *, outer, managed):
 
 
 def _validate_catalog(catalog: Any) -> None:
-    if not isinstance(catalog, dict) or set(catalog) != {"schema_version", "stages", "tools"}:
-        raise ValueError("catalog must contain schema_version, stages, and tools")
-    if catalog["schema_version"] != 1:
-        raise ValueError("unsupported tool catalog schema_version")
-    if not isinstance(catalog["stages"], dict) or not catalog["stages"]:
-        raise ValueError("catalog stages must be a non-empty object")
-    if not isinstance(catalog["tools"], list):
-        raise ValueError("catalog tools must be a list")
-
-    for stage, definition in catalog["stages"].items():
-        _require_string(stage, "stage key")
-        required = {"name_cn", "name_en", "mandatory", "mcp_category"}
-        if not isinstance(definition, dict) or set(definition) != required:
-            raise ValueError(f"stage {stage!r} must contain {sorted(required)}")
-        _require_string(definition["name_cn"], f"stage {stage}.name_cn")
-        _require_string(definition["name_en"], f"stage {stage}.name_en")
-        _require_string(definition["mcp_category"], f"stage {stage}.mcp_category")
-        if not isinstance(definition["mandatory"], bool):
-            raise ValueError(f"stage {stage}.mandatory must be boolean")
+    if not isinstance(catalog, dict) or set(catalog) != {"schema_version", "modules", "tools"}:
+        raise ValueError("catalog must contain schema_version, modules and tools")
+    if catalog["schema_version"] != 2 or not isinstance(catalog["tools"], list):
+        raise ValueError("invalid catalog version or tool list")
+    if not isinstance(catalog["modules"], dict) or not catalog["modules"]:
+        raise ValueError("missing module definitions")
 
     required_entry_fields = {
-        "keyword",
+        "keyword", "module", "module_methods", "implementation_status",
         "stage",
         "aliases",
         "support_status",
@@ -350,9 +367,6 @@ def _validate_catalog(catalog: Any) -> None:
         "primary_input",
         "primary_output",
     }
-    seen_keys: set[tuple[str, str]] = set()
-    seen_keywords: set[str] = set()
-    seen_names: set[tuple[str, str]] = set()
     for index, entry in enumerate(catalog["tools"]):
         context = f"tools[{index}]"
         allowed_entry_fields = required_entry_fields | {
@@ -369,24 +383,17 @@ def _validate_catalog(catalog: Any) -> None:
         _validate_dispatch(entry, context)
         _require_string(entry["keyword"], f"{context}.keyword")
         _require_string(entry["stage"], f"{context}.stage")
-        if entry["stage"] not in catalog["stages"]:
-            raise ValueError(f"{context} references unknown stage {entry['stage']!r}")
-        key = (entry["stage"], entry["keyword"])
-        if key in seen_keys or entry["keyword"] in seen_keywords:
-            raise ValueError(f"duplicate catalog keyword {entry['keyword']!r}")
-        seen_keys.add(key)
-        seen_keywords.add(entry["keyword"])
-
+        definition = catalog["modules"].get(entry["module"])
+        if not isinstance(definition, dict) or not isinstance(definition.get("categories"), dict):
+            raise ValueError(f"{context} unknown module {entry['module']}")
+        for key in ("name_cn", "name_en"):
+            _require_string(definition.get(key), key)
+        _require_string(definition["categories"].get(entry["stage"]), "MCP category")
         aliases = entry["aliases"]
         if not isinstance(aliases, list) or any(not isinstance(alias, str) or not alias for alias in aliases):
             raise ValueError(f"{context}.aliases must be a list of non-empty strings")
         if len(aliases) != len(set(aliases)):
             raise ValueError(f"{context}.aliases contains duplicates")
-        for name in [entry["keyword"], *aliases]:
-            name_key = (entry["stage"], name)
-            if name_key in seen_names:
-                raise ValueError(f"duplicate catalog keyword or alias {name!r} in {entry['stage']}")
-            seen_names.add(name_key)
         status = entry["support_status"]
         if status not in _SUPPORT_STATUSES:
             raise ValueError(f"{context}.support_status must be supported or unsupported")
@@ -397,6 +404,8 @@ def _validate_catalog(catalog: Any) -> None:
             raise ValueError(f"{context}.mcp_tools contains duplicates")
         if (status == "supported") != bool(tools):
             raise ValueError(f"{context} support_status does not match mcp_tools")
+        if len(tools) != 1 or set(tools) != set(entry["module_methods"]):
+            raise ValueError(f"{context} requires exactly one corresponding public method")
         _validate_endpoint(entry["primary_input"], f"{context}.primary_input")
         additional_inputs = entry.get("additional_inputs", [])
         if not isinstance(additional_inputs, list):
@@ -436,40 +445,91 @@ def _validate_catalog(catalog: Any) -> None:
                     raise ValueError(f"{context}.conditional_outputs.when values must be scalar")
 
 
-def load_tool_catalog(path: str | Path = CATALOG_PATH) -> dict[str, Any]:
-    """Load and validate a semantic catalog without consulting the MCP registry."""
-    assert_runtime_unchanged()
-    with Path(path).open(encoding="utf-8") as catalog_file:
-        catalog = json.load(catalog_file)
-    _validate_catalog(catalog)
-    assert_runtime_unchanged()
+def _usable_catalog(catalog):
+    """Exclude only identifiable invalid declarations, never pick a duplicate winner."""
+    import warnings
+    from collections import defaultdict
+
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("tools"), list):
+        raise ValueError("工具目录缺少工具列表")
+    _validate_catalog({**catalog, "tools": []})
+    owners = defaultdict(set)
+    usable = {}
+    for index, entry in enumerate(catalog["tools"]):
+        if isinstance(entry, dict):
+            for field in ("keyword", "aliases", "mcp_tools"):
+                value = entry.get(field)
+                for name in value if isinstance(value, list) else [value]:
+                    if isinstance(name, str) and name.strip():
+                        owners[name.strip().casefold()].add(index)
+        try:
+            if not isinstance(entry, dict):
+                raise ValueError("tool must be an object")
+            entry = dict(entry)
+            extras = entry.pop("additional_outputs", [])
+            _validate_catalog({**catalog, "tools": [entry]})
+            if not isinstance(extras, list):
+                warnings.warn(f"{entry['keyword']} 附加输出列表无效，停用附加输出", RuntimeWarning)
+                extras = []
+            for output in extras:
+                try:
+                    _validate_endpoint(output, "additional_outputs")
+                    if output["parameter"] in entry.get("resource_parameters", []):
+                        raise ValueError("output overlaps a resource")
+                except (ValueError, TypeError) as exc:
+                    warnings.warn(f"{entry['keyword']} 停用无效附加输出 {exc}", RuntimeWarning)
+                else:
+                    entry.setdefault("additional_outputs", []).append(output)
+            usable[index] = entry
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            warnings.warn(f"停用工具 tools[{index}] {exc}", RuntimeWarning)
+    for name, indices in owners.items():
+        if len(indices) > 1:
+            warnings.warn(f"名称 {name} 指向多个工具，停用 {sorted(indices)}", RuntimeWarning)
+            for index in indices:
+                usable.pop(index, None)
+    if not usable:
+        raise ValueError("工具目录中没有可可靠识别的工具")
+    return {**catalog, "tools": list(usable.values())}
+
+
+def read_disk_catalog(path: str | Path) -> dict[str, Any]:
+    """Web discovery observes the current files independently of an active run."""
+    return _usable_catalog(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def _protected_catalog(path):
+    assert_runtime_unchanged(observe_disk=False)
+    catalog = _usable_catalog(json.loads(read_runtime_source(Path(path)).decode("utf-8")))
+    assert_runtime_unchanged(observe_disk=False)
     return catalog
 
 
-TOOL_CATALOG = load_tool_catalog()
-STAGE_DEFINITIONS = TOOL_CATALOG["stages"]
+def load_tool_catalog(path: str | Path = CATALOG_PATH) -> dict[str, Any]:
+    if Path(path).resolve() != CATALOG_PATH.resolve():
+        return _protected_catalog(path)
+    assert_runtime_unchanged(observe_disk=False)
+    return deepcopy(_CATALOG_SNAPSHOT)
+
+
+_CATALOG_SNAPSHOT = _protected_catalog(CATALOG_PATH)
+TOOL_CATALOG = deepcopy(_CATALOG_SNAPSHOT)
+MODULE_DEFINITIONS = TOOL_CATALOG["modules"]
 CATALOG_ENTRIES = TOOL_CATALOG["tools"]
 
 
-def get_keywords() -> list[str]:
-    """Return legacy V4 keywords in catalog order; module methods use get_module_entries."""
-    return [entry["keyword"] for entry in CATALOG_ENTRIES if "module" not in entry]
+def tool_category(entry, modules=MODULE_DEFINITIONS):
+    return modules[entry["module"]]["categories"][entry["stage"]]
 
 
-def get_pipeline_stages() -> dict[str, dict[str, Any]]:
-    """Return the legacy V4 PIPELINE_STAGES public shape."""
-    pipeline_stages: dict[str, dict[str, Any]] = {}
-    for stage, definition in STAGE_DEFINITIONS.items():
-        pipeline_stages[stage] = {
-            "name_cn": definition["name_cn"],
-            "name_en": definition["name_en"],
-            "keywords": [
-                entry["keyword"] for entry in CATALOG_ENTRIES
-                if entry["stage"] == stage and "module" not in entry
-            ],
-            "mandatory": definition["mandatory"],
-        }
-    return pipeline_stages
+def candidate_source(record: dict[str, Any]) -> str | None:
+    """Identify candidate providers by the actual registered output type."""
+    labels = {route["candidate_source"] for entry in CATALOG_ENTRIES
+              if record.get("tool_name") in entry["mcp_tools"]
+              for route in entry.get("dispatch", {}).get("routes", [])
+              if route.get("candidate_source")
+              and route["primary_output"]["artifact_type"] in record.get("artifact_types", [])}
+    return next(iter(labels)) if len(labels) == 1 else None
 
 
 def get_catalog_entry(stage: str, keyword: str) -> dict[str, Any]:
@@ -494,7 +554,7 @@ def get_catalog_entry(stage: str, keyword: str) -> dict[str, Any]:
 def get_module_entries(module: str) -> list[dict[str, Any]]:
     """返回属于某个五模块条目（如 ``"03_statistics"``）的目录条目，顺序即目录顺序。
 
-    不带 ``module`` 字段的旧条目不会被归入任何模块，因此旧查询方式不变。
+    包含 00 数据转换。
     """
     return [entry for entry in CATALOG_ENTRIES if entry.get("module") == module]
 
@@ -509,24 +569,8 @@ def get_module_method(tool_name: str) -> dict[str, Any] | None:
 
 
 def get_implementation_status(tool_name: str) -> str:
-    """返回工具的实现状态；未声明时按 ``supported`` 与 ``unsupported`` 推断旧语义。"""
+    """返回已登记方法的实际实现状态。"""
     for entry in CATALOG_ENTRIES:
         if tool_name in entry["mcp_tools"]:
-            declared = entry.get("implementation_status")
-            if declared is not None:
-                return declared
-            return "implemented" if entry["support_status"] == "supported" else "not_implemented"
+            return entry["implementation_status"]
     raise KeyError(tool_name)
-
-
-def legacy_stage_keywords() -> dict[str, list[str]]:
-    """旧 stage→keywords 视图：只含**不带** ``module`` 的旧条目。
-
-    新模块条目不会混入旧的 ``PIPELINE_STAGES``/``KEYWORDS`` 公开形状，因此依赖旧形状的
-    读取方（``scripts/compat/paper_method_extractor_V4``）行为不变。
-    """
-    return {
-        stage: [entry["keyword"] for entry in CATALOG_ENTRIES
-                if entry["stage"] == stage and "module" not in entry]
-        for stage in STAGE_DEFINITIONS
-    }

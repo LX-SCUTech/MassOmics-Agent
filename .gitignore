@@ -1,5 +1,10 @@
 # 环境变量 - 包含 API Key，绝不能上传
 .env
+.env.*
+!.env.example
+
+# 本机 DeepSeek Harness 的外部配置引用，包含用户目录路径
+data/planning_model_config.json
 
 # Python
 __pycache__/
@@ -18,12 +23,6 @@ runtime/
 workspace/
 scientific_plots/
 web_frontend/data/*.sqlite3*
-temporary_script/validation/deps_*/
-temporary_script/validation/editable_*/
-temporary_script/validation/pytest_*/
-temporary_script/validation/clean_*/
-temporary_script/validation/wheelhouse_*/
-temporary_script/validation/r_*/
 *.backup*
 *.bak
 
@@ -53,10 +52,6 @@ receipts/
 .codex/
 temporary_script/
 web_frontend/data/userdbs/
-docs/plans/20261205-b-five-module-refactor-execution.md
-docs/plans/20261205-b-five-module-refactor.md
-docs/plans/20261205-b-module-contracts.md
-docs/plans/README.md
 
 # 不上传的内容
 database_file

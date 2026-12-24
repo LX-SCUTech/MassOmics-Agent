@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 import os
 import signal
 import threading
@@ -17,6 +18,8 @@ _cancel_events: Dict[str, asyncio.Event] = {}
 _thread_flags: Dict[str, threading.Event] = {}
 _session_pids: Dict[str, Set[int]] = {}
 _pid_lock = threading.Lock()
+_session_requests: dict[str, int] = {}
+_clearing: set[str] = set()
 
 
 class JobEvent(asyncio.Event):
@@ -25,6 +28,7 @@ class JobEvent(asyncio.Event):
     def __init__(self) -> None:
         super().__init__()
         self.workers: set[asyncio.Future] = set()
+        self.workspace_lock: ExitStack | None = None
 
     def hold_until_done(self, worker: asyncio.Future) -> None:
         self.workers.add(worker)
@@ -48,6 +52,27 @@ class JobAlreadyActive(RuntimeError):
         )
 
 
+@contextmanager
+def session_write_access(directory, *, session_id=None, command=False):
+    """Web requests share access. A separate abc_run process requires exclusive access."""
+    import fcntl
+
+    with ExitStack() as resources:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        resources.callback(os.close, fd)
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if command else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise JobAlreadyActive(session_id or directory.name) from exc
+        try:
+            yield
+        finally:
+            # A disconnected stream may still have a running child or worker.
+            event = _cancel_events.get(session_id)
+            if isinstance(event, JobEvent) and event.workspace_lock is None:
+                event.workspace_lock = resources.pop_all()
+
+
 def _job_lock() -> asyncio.Lock:
     global _lock
     if _lock is None:
@@ -64,6 +89,34 @@ def has_active_job(session_id: str) -> bool:
     return _has_active_job_locked(session_id)
 
 
+def job_is_cancelling(session_id: str) -> bool:
+    event = _cancel_events.get(session_id)
+    return event is not None and event.is_set()
+
+
+@asynccontextmanager
+async def session_request(session_id: str, *, exclusive: bool = False):
+    """保护请求到任务登记之间的空隙。删除和重置独占会话，不阻塞其他会话。"""
+    async with _job_lock():
+        if session_id in _clearing or (
+            exclusive and (has_active_job(session_id) or _session_requests.get(session_id))
+        ):
+            raise JobAlreadyActive(session_id)
+        if exclusive:
+            _clearing.add(session_id)
+        else:
+            _session_requests[session_id] = _session_requests.get(session_id, 0) + 1
+    try:
+        yield
+    finally:
+        if exclusive:
+            _clearing.remove(session_id)
+        elif _session_requests[session_id] == 1:
+            del _session_requests[session_id]
+        else:
+            _session_requests[session_id] -= 1
+
+
 def is_current_job(session_id: str, cancel_event: asyncio.Event | None) -> bool:
     """给定事件是否仍是该会话当前登记的任务。"""
     return cancel_event is not None and _cancel_events.get(session_id) is cancel_event
@@ -77,7 +130,7 @@ async def register_job(session_id: str) -> asyncio.Event:
     所属事件调用 :func:`clear_job` 后，才能登记下一次任务。
     """
     async with _job_lock():
-        if _has_active_job_locked(session_id):
+        if session_id in _clearing or _has_active_job_locked(session_id):
             raise JobAlreadyActive(session_id)
         ev = JobEvent()
         flag = threading.Event()
@@ -132,6 +185,8 @@ async def clear_job(session_id: str, cancel_event: asyncio.Event) -> bool:
 
         def release(_=None):
             if is_current_job(session_id, cancel_event):
+                if isinstance(cancel_event, JobEvent) and cancel_event.workspace_lock is not None:
+                    cancel_event.workspace_lock.close()
                 _cancel_events.pop(session_id, None)
                 _thread_flags.pop(session_id, None)
                 with _pid_lock:
@@ -216,7 +271,7 @@ async def run_bound_executor(
                 try:
                     result = task.result()
                 except BaseException as exc:  # noqa: BLE001
-                    if await should_stop() or "已终止" in str(exc):
+                    if is_cancelled(cancel_event) or await should_stop():
                         return True, exc
                     raise
                 if await should_stop():
@@ -277,16 +332,16 @@ def _kill_pid(pid: int, sig: signal.Signals) -> bool:
             return False
 
 
-def kill_process_group(pid: int) -> bool:
-    term_ok = _kill_pid(pid, signal.SIGTERM)
-    kill_ok = _kill_pid(pid, signal.SIGKILL)
-    return term_ok or kill_ok
+def kill_process_group(pid: int, *, force: bool = False) -> bool:
+    term_ok = _kill_pid(pid, signal.SIGKILL if force else signal.SIGTERM)
+    # 由持有进程句柄的执行器等待退出，并在超时后升级为强制停止。
+    return term_ok
 
 
 def kill_session_processes(session_id: str | None) -> int:
     """尽力杀掉该会话登记的子进程（含进程组）。返回尝试 kill 的数量。
 
-    先 SIGTERM 再立刻 SIGKILL，避免只发 TERM 后进程迟迟不退、前端终止卡住。
+    发出退出请求，子进程仍由启动它的执行器等待和回收。
     """
     if not session_id:
         return 0

@@ -14,6 +14,13 @@ def read_quality_summary(path: str | Path) -> dict:
         facts[name] = {"status": "observed", "value": value, "source": str(path),
                        "unit": unit, "method": method, "scope": "this tool execution"}
 
+    def ratio(name, numerator, total, values, method):
+        valid = 0 <= numerator <= total
+        values["fraction"] = numerator / total if valid and total else None
+        fact(name, values, "fraction", method)
+        if not valid:
+            facts[name].update(status="invalid", reason=f"计数不一致 {numerator}/{total}")
+
     number = r"([0-9]+(?:\.[0-9]+)?)"
     width = re.search(r"Peak width .*?quantiles:.*?50%=" + number, text)
     if width:
@@ -25,15 +32,15 @@ def read_quality_summary(path: str | Path) -> dict:
     paired = re.search(r"Features with matched MS2: (\d+) / (\d+)", text)
     if paired:
         matched, total = map(int, paired.groups())
-        fact("ms2_pairing_rate", {"matched_features": matched, "total_features": total,
-                                  "fraction": matched / total if total else None},
-             "fraction", "read feature/MS2 association numerator and denominator")
+        ratio("ms2_pairing_rate", matched, total,
+              {"matched_features": matched, "total_features": total},
+              "read feature/MS2 association numerator and denominator")
     filling = re.search(r"Gap-filling: (\d+)/(\d+) peaks filled", text)
     if filling:
         filled, total = map(int, filling.groups())
-        fact("gap_filling", {"filled_peaks": filled, "total_peaks": total,
-                             "fraction": filled / total if total else None},
-             "fraction", "read filled chromatographic peaks; not imputed matrix cells")
+        ratio("gap_filling", filled, total,
+              {"filled_peaks": filled, "total_peaks": total},
+              "read filled chromatographic peaks; not imputed matrix cells")
     rows = []
     for match in re.finditer(r"^\s+(.+?): peaks=(\d+)(?: median_width=" + number + r"s)?", text, re.M):
         rows.append({"file": match[1], "detected_peaks": int(match[2]),
@@ -44,3 +51,18 @@ def read_quality_summary(path: str | Path) -> dict:
     if warnings:
         fact("tool_quality_warnings", warnings, "messages", "read explicit tool warnings")
     return facts
+
+
+def collect_quality_summary(path, metrics, warnings):
+    """单来源保持原结构，同一指标有多个来源时逐份保存。"""
+    for name, fact in read_quality_summary(path).items():
+        if fact["status"] == "invalid":
+            warnings.append(f"{path} {name}: {fact['reason']}")
+        if name not in metrics:
+            metrics[name] = fact
+            continue
+        previous = metrics[name]
+        if not isinstance(previous, dict) or previous.get("status") != "multiple_sources":
+            previous = {"status": "multiple_sources", "observations": [previous]}
+            metrics[name] = previous
+        previous["observations"].append(fact)

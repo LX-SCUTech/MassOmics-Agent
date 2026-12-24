@@ -6,11 +6,7 @@ from typing import Any, Dict, List, Literal, Union
 
 
 def resolve_analysis_context(value: str | None = None, *, user_text: str = "") -> str:
-    """Resolve a host/user-held context; empty references alone never imply blind testing."""
-    if value is not None and str(value).strip():
-        context = str(value).strip().casefold()
-        if context != "expert":
-            return "expert"
+    """Only expert analysis is supported."""
     return "expert"
 
 # 显式分组要求的判定（单一来源，CLI/Web 共用）：
@@ -29,10 +25,10 @@ _MERGE_GROUP_PATTERNS = (
 
 
 def classify_group_requirement(text: str) -> str:
-    """从真实用户文本判定显式分组要求：``independent`` / ``merge`` / ``""``。
+    """从用户原文识别保留、合并或重命名分组的要求。
 
     - 否定式（"不合并"）优先判为 independent，避免把"不要合并"误读成合并要求；
-    - 空文本或未表达分组偏好时返回空串，由方法证据决定是否允许合并。
+    - 空文本或未表达分组偏好时返回空串。
     """
     compact = re.sub(r"\s+", "", text or "").casefold()
     if not compact:
@@ -42,7 +38,7 @@ def classify_group_requirement(text: str) -> str:
         any(re.sub(r"\s+", "", pattern).casefold() in compact for pattern in _INDEPENDENT_GROUP_PATTERNS)
         or re.search(r"(?:保持|保留)[^。；;\n]{0,12}(?:分组|组别|等级)[^。；;\n]{0,4}独立|(?:各|所有|每|五|5)组独立|donot(?:merge|combine)", compact)
     )
-    if explicit_independent:
+    if explicit_independent or re.search(r"(?:恢复|保留|保持|按)原(?:始)?分组|(?:不要|禁止|不得|取消)(?:合并|改名|重命名)", compact):
         return "independent"
     if preserve_labels and not re.search(r"(?:将|把|merge\s+).{1,30}(?:合并|merge)", text, re.I):
         return "independent"
@@ -51,9 +47,12 @@ def classify_group_requirement(text: str) -> str:
     clauses = re.split(r"[。；;.!?！？\n]", text or "")
     if any(re.search(r"(?:合并|合组).{0,24}(?:分析组|分组|等级|组别|一组)|"
                      r"(?:组别|等级|两组|分组).{0,24}合并|"
+                     r"(?:和|与|及|、|&).{1,20}合并|(?:merge|combine)\s+.+?\s+(?:and|with)\s+|"
                      r"合并\s*[A-Za-z0-9_.-]+\s*(?:和|与|及|、|&)\s*[A-Za-z0-9_.-]+",
-                     clause) for clause in clauses):
+                     clause, re.I) for clause in clauses):
         return "merge"
+    if re.search(r"重命名|改名|改称|更名|rename\b", text, re.I):
+        return "rename"
     return ""
 
 
@@ -115,6 +114,8 @@ class MethodTransformation(BaseModel):
 class MethodTrace(BaseModel):
     """Optional provenance shared by planning, execution, and reporting."""
 
+    user_constraints: str = ""
+    knowledge_brief: Dict[str, Any] = Field(default_factory=dict)
     applied_skill: str | None = None
     applied_skills: List[str] = Field(default_factory=list)
     planning_warnings: List[Dict[str, Any]] = Field(default_factory=list)
@@ -128,39 +129,90 @@ class MethodTrace(BaseModel):
     input_provenance: List[Dict[str, Any]] = Field(default_factory=list)
 
 
-class ReplanRecord(BaseModel):
-    """A single autonomous replanning decision, kept for audit A → B → C.
+def supervised_models(tools):
+    """Use the same catalog capabilities for route checks and review text."""
+    from src.tool_catalog import CATALOG_ENTRIES
+    from src.tool_capabilities import capability_contract
 
-    Populated by :meth:`Planner.replan_from_diagnostics`; the model may propose
-    reasons/plan changes, while diagnostic facts and version are program-owned.
-    """
-
-    version: int = Field(default=0, ge=0)
-    trigger_phase: str = ""
-    adopted_methods: List[str] = Field(default_factory=list)
-    diagnostic_facts: List[str] = Field(default_factory=list)
-    deferred_methods: List[str] = Field(default_factory=list)
-    unanswered_questions: List[str] = Field(default_factory=list)
-    plan_changes: List[str] = Field(default_factory=list)
-    reasons: List[str] = Field(default_factory=list)
-
-
-STAGED_EXECUTION_STRATEGY = "staged_autonomous_replanning"
+    return [capability_contract(entry["mcp_tools"][0])["model_scope"]
+            for entry in CATALOG_ENTRIES
+            if entry.get("support_status") == "supported" and entry.get("submodule") == "supervised"
+            and any(name in tools for name in [entry["keyword"], *entry["mcp_tools"]])]
 
 
 class SupervisedScope(BaseModel):
     include_pls_da: bool = True
     opls_da_mode: Literal["all_pairs", "selected_pairs", "none"] = "all_pairs"
     selected_pairs: List[tuple[str, str]] = Field(default_factory=list)
+    group_mapping: dict[str, str] = Field(default_factory=dict, description=(
+        "Only for explicit user requests to merge or rename full-model groups. "
+        "Map original biological group names to analysis labels. Other groups stay unchanged."))
 
     @model_validator(mode="after")
     def validate_pairs(self):
+        if self.group_mapping and not self.include_pls_da:
+            raise ValueError("分组映射仅用于全组监督模型")
+        if any(not name or name != name.strip() for pair in self.group_mapping.items() for name in pair):
+            raise ValueError("分组名称不能为空或带有首尾空白")
         if self.opls_da_mode == "selected_pairs" and not self.selected_pairs:
             raise ValueError("selected_pairs requires at least one group pair")
         for first, second in self.selected_pairs:
             if not first.strip() or not second.strip() or first == second:
                 raise ValueError("group pairs require distinct nonempty groups")
         return self
+
+    def analysis_groups(self, groups, controls=()):
+        """Resolve the reviewed mapping against observed biological groups."""
+        from src.tool_capabilities import parse_group_mapping
+
+        labels = parse_group_mapping(self.group_mapping, groups)
+        reserved = {"bk", "qc"} | {name.casefold() for name in controls}
+        if any(label.casefold() in reserved for label in self.group_mapping.values()):
+            raise ValueError("分析组名不能与 QC 或空白组重名")
+        result = list(dict.fromkeys(labels[group] for group in groups))
+        if self.group_mapping and len(result) < 2:
+            raise ValueError("映射后监督分析至少需要两个生物分组")
+        return result
+
+    def review_lines(self, tools):
+        models = supervised_models(tools)
+        lines = []
+        if "all_groups" in models:
+            lines.append("**PLS-DA** 全部生物组")
+        if "all_groups" in models and self.group_mapping:
+            labels = "、".join(f"{source} → {target}" for source, target in self.group_mapping.items())
+            lines.append(f"**PLS-DA 分组映射** {labels}。其余生物组保持原名。")
+        if "two_groups" in models and self.opls_da_mode == "all_pairs":
+            lines.append("**OPLS-DA** 全部生物组两两比较")
+        if "two_groups" in models and self.opls_da_mode == "selected_pairs":
+            lines.append("**OPLS-DA 原始组对** " + "、".join(f"{a} 与 {b}" for a, b in self.selected_pairs))
+        return lines
+
+
+ExecutionMode = Literal["choice", "sequential", "comparison"]
+
+
+def execution_mode(mode, module, tools, version):
+    """Before v2 only modules 00–02 treated sequential lists as alternatives."""
+    if version in (0, 1) and not module and isinstance(tools, list) and tools:
+        from plan.type_repair import find_entry
+
+        module = (find_entry(None, tools[0]) or {}).get("module")
+    if (version in (0, 1) and mode == "sequential" and isinstance(tools, list) and len(tools) > 1
+            and module in {"00_data_conversion", "01_ms_preprocessing", "02_pre_statistics"}):
+        return "choice"
+    return mode
+
+
+def tool_selection_markdown(mode: ExecutionMode, tools: list[str], *, version: int,
+                            allow_replacement: bool, selected_output_tool: str | None) -> tuple[str, str]:
+    """确认界面与存档共用已按计划版本解释的执行方式和实际替换许可。"""
+    label = {"choice": "从中选择一个", "comparison": "全部执行并对比", "sequential": "按顺序全部执行"}[mode]
+    selection = f"**{label}** " + "、".join(tools)
+    if version < 2:
+        return selection, ""
+    allowed = allow_replacement and not selected_output_tool and (mode == "choice" or len(tools) == 1)
+    return selection, "**失败后另找等效工具** " + ("允许" if allowed else "不允许")
 
 
 class PlanStep(BaseModel):
@@ -182,11 +234,11 @@ class PlanStep(BaseModel):
     output_filename: Union[str, List[str]] = ""
     tools: List[str] = Field(default_factory=list)
     expected_output: str = ""
-    mode: Literal["sequential", "comparison"] = "sequential"
+    mode: ExecutionMode = "sequential"
+    allow_replacement: bool = Field(default=False, strict=True, description="失败后是否允许 B 寻找计划外的等效工具")
     tool_parameters: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     selected_output_tool: str | None = None
     supervised_scope: SupervisedScope | None = None
-    trial: Dict[str, Any] | None = None
     quality_check: str = ""
     input_contract: ArtifactContract = Field(default_factory=ArtifactContract)
     output_contract: ArtifactContract = Field(default_factory=ArtifactContract)
@@ -240,164 +292,102 @@ class FigureRequirement(VisualizationItem):
     reason: str = ""
 
 
-class PlotSpec(BaseModel):
-    plot_id: str
-    chart_type: Literal["volcano", "scatter", "bar", "heatmap"]
-    source_step: int = 0
-    source_artifact: str
-    source_file: str = ""
-    field_mapping: Dict[str, str]
-    transforms: List[str] = Field(default_factory=list)
-    thresholds: Dict[str, float] = Field(default_factory=dict)
-    sort_by: str = ""
-    sort_order: Literal["asc", "desc"] = "asc"
-    limit: int | None = Field(default=None, ge=1, le=1000)
-    statistical_method: str = ""
-    output_file: str
-    title: str = ""
-    caption: str = ""
-    plot_config_hint: Dict[str, Any] = Field(default_factory=dict)
-    evidence_refs: List[EvidenceRef] = Field(default_factory=list)
-    confidence: float = Field(default=0.0, ge=0.0, le=1.0, description="Legacy field; not a scientific probability")
-    relevance_score: float = Field(default=0.0, ge=0.0, le=1.0)
-    evidence_status: Literal["unverified", "ok", "insufficient", "unavailable", "disabled"] = "unverified"
-    evidence_reason: str = ""
-
-    @field_validator("chart_type", mode="before")
-    @classmethod
-    def normalize_chart_type(cls, v):
-        """LLM 可能输出枚举外值（如通路气泡图 bubble），归一化到已支持类型。"""
-        if v in {"volcano", "scatter", "bar", "heatmap"}:
-            return v
-        raise ValueError(f"Unsupported chart_type: {v}")
-
-    @field_validator("plot_id", "source_artifact")
-    @classmethod
-    def required_name(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("plot_id and source_artifact must not be empty")
-        return v.strip()
-
-    @field_validator("output_file")
-    @classmethod
-    def safe_png_basename(cls, v: str) -> str:
-        import os
-
-        value = v.strip()
-        if not value or os.path.basename(value) != value or not value.lower().endswith(".png"):
-            raise ValueError("output_file must be a .png basename")
-        return value
-
-    @field_validator("source_file")
-    @classmethod
-    def safe_csv_basename(cls, v: str) -> str:
-        import os
-
-        value = v.strip()
-        if value and (os.path.basename(value) != value or not value.lower().endswith(".csv")):
-            raise ValueError("source_file must be a .csv basename")
-        return value
-
-
-class InterpretationItem(BaseModel):
-    """结果解读要点：针对哪个结果、关键判断标准与倾向性解读。"""
-    target: str = ""            # 指向某一步输出
-    criteria: str = ""          # 判断标准(如 VIP>1 & p<0.05)
-    note: str = ""              # 可能的解读方向或注意事项
-
-
-class ReportPlan(BaseModel):
-    """报告撰写方案：目标读者、章节结构、引用文献。"""
-    audience: str = ""
-    required_formats: List[Literal["markdown", "pdf"]] = Field(default_factory=lambda: ["markdown", "pdf"])
-    sections: List[str] = Field(default_factory=list)
-    references: List[str] = Field(default_factory=list)
-    decision_to_report: str = ""   # 从哪些结果引出哪些结论
-
-
 class UserFigureIntentSource(BaseModel):
     """Verbatim user input for resolving figure intent in chronological order."""
 
-    source: Literal["initial_prompt", "plan_review"]
+    source: Literal["initial_prompt", "user_description", "plan_review"]
     text: str
+
+    @classmethod
+    def initial(cls, goal: str, description: str):
+        return [cls(source=source, text=text) for source, text in (
+            ("initial_prompt", goal), ("user_description", description)
+        ) if text.strip()]
+
+    @property
+    def label(self) -> str:
+        return {"initial_prompt": "原始分析目标", "user_description": "数据描述",
+                "plan_review": "计划审阅"}[self.source]
+
+
+def require_current_route(document: dict) -> None:
+    """Check raw input before model parsing can discard retired instructions."""
+    # Ordinary routes previously included these empty markers and a default budget.
+    if (document.get("execution_strategy") or document.get("exploration_phase")
+            or document.get("replan_records") or document.get("replanning_budget", 3) != 3):
+        raise ValueError("旧分阶段计划只读，请重新生成并确认分析路线")
+    steps = document.get("steps")
+    if isinstance(steps, list) and any(isinstance(step, dict) and step.get("trial") is not None
+                                       for step in steps):
+        raise ValueError("旧试跑计划只读，请重新生成并确认分析路线")
+    if isinstance(steps, list) and any(isinstance(step, dict) and step.get("alternative_tools")
+                                       for step in steps):
+        raise ValueError("旧 alternative_tools 计划只读，请用正式候选工具重新确认路线")
 
 
 class PlanDocument(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def check_current_route(cls, data):
+        if isinstance(data, dict):
+            require_current_route(data)
+        return data
+
     goal: str
     constraints: List[str] = Field(default_factory=list)
     analysis_context: Literal["expert"] = "expert"
     steps: List[PlanStep] = Field(default_factory=list)
     user_figure_intent: List[UserFigureIntentSource] = Field(default_factory=list)
-    visualizations: List[VisualizationItem] = Field(default_factory=list)
     figure_hints: List[VisualizationItem] = Field(default_factory=list)
     figure_requirements: List[FigureRequirement] = Field(default_factory=list)
-    plot_specs: List[PlotSpec] = Field(default_factory=list)
-    interpretations: List[InterpretationItem] = Field(default_factory=list)
-    report: ReportPlan = Field(default_factory=ReportPlan)
     method_trace: MethodTrace = Field(default_factory=MethodTrace)
     risks: List[str] = Field(default_factory=list)
     assumptions: List[str] = Field(default_factory=list)
     references: List[str] = Field(default_factory=list)
-    # Optional staged execution contract. Empty/legacy plans remain one-shot.
-    execution_strategy: Literal["", "staged_autonomous_replanning"] = ""
-    exploration_phase: str = ""
-    replanning_budget: int = Field(default=3, ge=0, le=20)
     group_design_policy: Literal["", "preserve_input", "explicit_user_defined"] = "preserve_input"
     plan_version: int = Field(default=1, ge=1)
-    tool_selection_version: int = Field(default=0, ge=0, le=1)
-    # Audit trail of autonomous replanning decisions (empty for one-shot plans).
-    replan_records: List[ReplanRecord] = Field(default_factory=list)
-
-
-    def is_staged(self) -> bool:
-        """True only for an explicit staged plan with at least one phased step."""
-        return (self.execution_strategy == STAGED_EXECUTION_STRATEGY
-                and bool(self.ordered_phases()))
-
-    def ordered_phases(self) -> List[str]:
-        """Phase identifiers in plan order; ignores empty/legacy phase fields."""
-        phases: List[str] = []
-        for step in self.steps:
-            phase = (step.phase or "").strip()
-            if phase and phase not in phases:
-                phases.append(phase)
-        return phases
-
-    def steps_for_phases(self, phases) -> List[PlanStep]:
-        wanted = {str(phase).strip() for phase in (phases or []) if str(phase).strip()}
-        return [step for step in self.steps if (step.phase or "").strip() in wanted]
+    tool_selection_version: int = Field(default=0, ge=0, le=2)
 
     def to_json(self) -> str:
         return self.model_dump_json(indent=2)
 
     def to_markdown(self) -> str:
         """渲染为供评审/交付的 Markdown 计划文档。"""
-        md = [f"<!-- 分析计划 Plan (代谢组学智能体生成) -->",
-              f"# 代谢组学分析计划",
-              "", f"## 分析目标", "", self.goal, ""]
+        md = ["# 代谢组学分析计划", "", "## 分析目标", "", self.goal, ""]
 
         if self.user_figure_intent:
             md += ["## 用户原始要求与审阅意见", ""]
             for record in self.user_figure_intent:
-                label = "初始输入" if record.source == "initial_prompt" else "计划审阅"
+                label = record.label
                 md += [f"**{label}**", "", record.text, ""]
         if self.figure_hints:
             md += ["## Agent A 图件建议", ""]
             md.extend(f"- {hint.name}: {hint.description}" for hint in self.figure_hints)
             md.append("")
+        if self.constraints:
+            md += ["## 分析约束", ""] + [f"- {item}" for item in self.constraints] + [""]
         md += ["## 分析工作流", ""]
         for s in self.steps:
             md.append(f"### Step {s.step_number}: {s.description}")
             md.append("")
             if s.module:
                 md.append(f"- **模块**: {s.module}")
-            md.append(f"- **输入**: `{s.input_filename or '-'}`")
-            md.append(f"- **输出**: `{s.output_filename or '-'}`")
-            md.append(f"- **工具**: {', '.join(s.tools) or '-'}")
+            if s.depends_on:
+                md.append("- **依赖步骤** " + "、".join(map(str, s.depends_on)))
+            mode = execution_mode(s.mode, s.module, s.tools, self.tool_selection_version)
+            selection, replacement = tool_selection_markdown(
+                mode, s.tools, version=self.tool_selection_version,
+                allow_replacement=s.allow_replacement, selected_output_tool=s.selected_output_tool,
+            )
+            md.append(f"- {selection}")
+            scope = s.supervised_scope or SupervisedScope()
+            md.extend(f"- {line}" for line in scope.review_lines(s.tools))
             md.append(f"- **阶段**: {s.stage}")
             if s.phase:
                 md.append(f"- **执行轮次**: {s.phase}")
-            md.append(f"- **执行模式**: {s.mode}")
+            md.append(f"- **执行模式**: {mode}")
+            if replacement:
+                md.append(f"- {replacement}")
             if s.selected_output_tool:
                 md.append(f"- **选定输出工具**: {s.selected_output_tool}")
             md.append(f"- **预期结果**: {s.expected_output or '-'}")
@@ -419,47 +409,6 @@ class PlanDocument(BaseModel):
                     for item in s.parameter_evidence
                 ))
             md.append("")
-
-        if self.visualizations:
-            md += ["## 可视化方案", ""]
-            for v in self.visualizations:
-                src = f"(来源 Step{v.source_step})" if v.source_step else ""
-                md.append(f"- **{v.name or '图'}** {src}: {v.chart_type}"
-                          + (f" — {v.description}" if v.description else ""))
-            md.append("")
-
-        if self.plot_specs:
-            md += ["## 可执行科研作图", ""]
-            for plot in self.plot_specs:
-                md.append(
-                    f"- **{plot.plot_id}**: {plot.chart_type} <- "
-                    f"`{plot.source_artifact}` -> `{plot.output_file}`"
-                )
-                if plot.evidence_refs:
-                    md.append("  文献检索候选（尚未验证决策支持）: " + "；".join(
-                        f"[{ref.source_id}] {ref.source_path}" for ref in plot.evidence_refs
-                    ))
-                if plot.evidence_status != "unverified":
-                    md.append(f"  文献检索状态: {plot.evidence_status}"
-                              + (f" ({plot.evidence_reason})" if plot.evidence_reason else ""))
-            md.append("")
-
-        if self.interpretations:
-            md += ["## 结果解读要点", ""]
-            for it in self.interpretations:
-                line = f"- **{it.target or '-'}**: {it.criteria or ''}"
-                if it.note:
-                    line += f" | 解读: {it.note}"
-                md.append(line)
-            md.append("")
-
-        md += ["## 报告撰写方案", ""]
-        md.append(f"- **目标读者**: {self.report.audience or '-'}")
-        if self.report.sections:
-            md.append("- **章节结构**: " + "； ".join(self.report.sections))
-        if self.report.decision_to_report:
-            md.append(f"- **结论导出**: {self.report.decision_to_report}")
-        md.append("")
 
         if self.assumptions:
             md += ["## 假设", ""] + [f"- {a}" for a in self.assumptions] + [""]
@@ -487,55 +436,7 @@ class PlanDocument(BaseModel):
             md += ["## 风险", ""] + [f"- {r}" for r in self.risks] + [""]
         if self.references:
             md += ["## 参考文献", ""] + [f"- {r}" for r in self.references] + [""]
-        if self.execution_strategy:
-            md += ["## 自主分阶段执行", "", f"- **策略**: {self.execution_strategy}",
-                   f"- **探索阶段**: {self.exploration_phase or '-'}",
-                   f"- **重规划预算**: {self.replanning_budget}",
-                   f"- **分组策略**: {self.group_design_policy}", ""]
-        if self.replan_records:
-            md += ["## 自主重规划记录", ""]
-            for record in self.replan_records:
-                md.append(f"- **版本 {record.version}**（触发阶段: {record.trigger_phase or '-'}）")
-                for reason in record.reasons:
-                    md.append(f"  - 依据: {reason}")
-                for change in record.plan_changes:
-                    md.append(f"  - 变更: {change}")
-            md.append("")
         return "\n".join(md)
-
-    def __str__(self) -> str:
-        lines = [f"目标: {self.goal}", ""]
-        for s in self.steps:
-            lines.append(
-                f"步骤{s.step_number}: {s.description}\n"
-                f"    输入: {s.input_filename or '-'}\n"
-                f"    输出: {s.output_filename or '-'}\n"
-                f"    工具: {', '.join(s.tools) or '-'}\n"
-                f"    预期结果: {s.expected_output or '-'}"
-            )
-        if self.visualizations:
-            lines.append("\n可视化方案:")
-            lines += [f"  - {v.name} ({v.chart_type}, 来源Step{v.source_step})"
-                      for v in self.visualizations]
-        if self.interpretations:
-            lines.append("\n结果解读要点:")
-            lines += [f"  - {it.target}: {it.criteria}"
-                      for it in self.interpretations]
-        if self.report and (self.report.audience or self.report.sections):
-            lines.append("\n报告撰写方案:")
-            lines.append(f"  - 读者: {self.report.audience or '-'}")
-            if self.report.sections:
-                lines.append(f"  - 章节: {'; '.join(self.report.sections)}")
-        if self.assumptions:
-            lines.append("\n假设:")
-            lines += [f"  - {a}" for a in self.assumptions]
-        if self.risks:
-            lines.append("\n风险:")
-            lines += [f"  - {r}" for r in self.risks]
-        if self.references:
-            lines.append("\n参考文献:")
-            lines += [f"  - {r}" for r in self.references]
-        return "\n".join(lines)
 
 
 class LightweightPlanStep(BaseModel):
@@ -546,7 +447,8 @@ class LightweightPlanStep(BaseModel):
     reason: str = ""
     tool_candidates: List[str] = Field(default_factory=list)
     depends_on: List[int] = Field(default_factory=list)
-    mode: Literal["sequential", "comparison"] = "sequential"
+    mode: ExecutionMode = "sequential"
+    allow_replacement: bool = Field(default=False, strict=True, description="失败后是否允许 B 寻找计划外的等效工具")
     selected_output_tool: str | None = None
     supervised_scope: SupervisedScope | None = None
 
@@ -579,6 +481,7 @@ class LightweightRoute(BaseModel):
 
 
 class LightweightPlan(LightweightRoute):
-    """Only the host can attach the original user messages to the route."""
+    """Host view with the confirmed tool selection version and original user messages."""
 
+    tool_selection_version: int = Field(default=0, ge=0, le=2)
     user_figure_intent: List[UserFigureIntentSource] = Field(default_factory=list)

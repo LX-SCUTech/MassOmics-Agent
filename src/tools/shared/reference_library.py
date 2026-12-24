@@ -1,4 +1,4 @@
-"""多谱库清单（manifest）加载、过滤、去重与审计 helper（step10 谱库匹配）。
+"""多谱库清单（manifest）加载、过滤、去重与审计。
 
 清单契约（schema_version=1）::
 
@@ -39,8 +39,7 @@
   ``reference_provenance.csv`` / ``reference_library_duplicates.csv`` /
   ``reference_library_chemical_conflicts.csv``。
 
-本模块只依赖 stdlib + step10 的 ``_Spectrum`` / ``_parse_msp``（后者的 import 放在
-此模块顶层没有循环风险：step10 仅在运行期惰性 import 本模块）。
+本模块依赖标准库、共享 MSP 解析器和共享前体化学模块。
 """
 
 from __future__ import annotations
@@ -55,13 +54,13 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from src.tools.precursor_chemistry import (
+from src.tools.shared.precursor_chemistry import (
     parse_adduct,
     parse_formula,
     ppm_error,
     theoretical_precursor_mz,
 )
-from src.tools.step10_library_matching import _parse_msp
+from src.tools.shared.msp import _parse_msp
 
 _SUPPORTED_SCHEMA_VERSION = 1
 # 去重政策版本：v2 起去重键包含显式 formula/adduct，化学声明冲突不再合并为首条

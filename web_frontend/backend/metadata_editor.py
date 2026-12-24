@@ -11,9 +11,9 @@ from typing import Any
 
 import pandas as pd
 
-from agent_c.compat.metadata_roles import METADATA_ROLE_COL_ALIASES, METADATA_SAMPLE_COL_ALIASES, resolve_metadata_roles
+from src.metadata_roles import METADATA_ROLE_COL_ALIASES, METADATA_SAMPLE_COL_ALIASES, resolve_metadata_roles
 from web_frontend.backend.session_metadata import (
-    collect_input_sample_ids, infer_group_label, normalize_sample_key,
+    collect_input_sample_ids, infer_group_label, metadata_candidates, metadata_source, normalize_sample_key,
 )
 from web_frontend.backend.session_storage import session_input_lock, session_upload_dir
 
@@ -66,12 +66,12 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
                 row[col] = value
         role_col = next((names[a.casefold()] for a in METADATA_ROLE_COL_ALIASES
                          if a.casefold() in names), None)
-        if role_col:
-            frame = pd.DataFrame([{'Sample': sample, role_col: values[role_col]}])
-            roles, _, _ = resolve_metadata_roles(frame, [], sample_column='Sample', role_column=role_col)
-            row['SampleType'] = next(iter((roles or {}).values()), None) or values[role_col].lower()
-        else:
-            row['SampleType'] = ''
+        try:
+            roles, _, _ = resolve_metadata_roles(pd.DataFrame([row]))
+        except ValueError as exc:
+            raise MetadataEditorError(str(exc)) from exc
+        row['SampleType'] = next(iter((roles or {}).values()), None) or (
+            values[role_col].lower() if role_col else '')
         if 'is_qc' in row:
             row['is_qc'] = row['is_qc'].lower()
         normalized.append(row)
@@ -185,27 +185,47 @@ def resolve_metadata_source(value: str) -> Path:
     return path.resolve(strict=True)
 
 
-def get_metadata_editor_state(*, project_root: Path, storage_slug: str, paths=None) -> dict:
+def verify_saved_metadata(path: Path):
+    rows = _rows_from_frame(pd.read_csv(path, dtype=str, keep_default_na=False))
+    if _confirmation(path.parent).get("signature") != metadata_signature(rows):
+        raise MetadataEditorError("已确认的分组表发生变化，请核对后重新确认")
+
+
+def get_metadata_editor_state(*, project_root: Path, storage_slug: str, paths=None, selection=None) -> dict:
     upload = session_upload_dir(project_root, storage_slug)
     samples = collect_input_sample_ids(upload, paths=paths)
-    meta = upload / 'metadata.csv'
+    candidates = metadata_candidates(upload)
+    target = upload / 'metadata.csv'
     rows = []
     error = None
-    if meta.is_file():
+    if _marker_path(upload).is_symlink():
+        raise MetadataEditorError('样本表不属于当前会话，请重新导入')
+    try:
+        meta = metadata_source(upload, candidates, selection)
+    except ValueError as exc:
+        meta = None
+        error = str(exc)
+    if meta:
         try:
             rows = _rows_from_frame(pd.read_csv(meta, dtype=str, keep_default_na=False))
+            if not rows:
+                error = '样本表中没有样本记录，请重新选择'
         except Exception as exc:
             error = f'无法读取当前 metadata：{exc}'
-    if not rows:
+    rows_from_file = bool(rows)
+    if not rows and not error:
         rows = [{'Sample': name, 'Group': infer_group_label(name), 'SampleType': ''} for name in samples]
-    confirmation = _confirmation(upload)
-    state = _preview(rows, samples, source=confirmation.get('source', 'session' if meta.is_file() else 'inferred_preview'),
-                     source_path=confirmation.get('source_path'))
+    confirmation = _confirmation(upload) if meta == target else {}
+    selected = meta.relative_to(upload.resolve()).as_posix() if meta else None
+    state = _preview(rows, samples, source=confirmation.get('source', 'session' if meta else 'inferred_preview'),
+                     source_path=confirmation.get('source_path') or selected)
     if error:
         state['validation']['valid'] = False
         state['validation']['errors'].insert(0, error)
-    confirmed = bool(state['validation']['valid'] and confirmation.get('signature') == metadata_signature(state['rows']))
-    state.update(path=str(meta), exists=meta.is_file(), suggested_samples=samples,
+    confirmed = bool(meta == target and rows_from_file and state['validation']['valid']
+                     and confirmation.get('signature') == metadata_signature(state['rows']))
+    state.update(path=str(meta or target), exists=bool(meta), suggested_samples=samples,
+                 candidates=list(candidates), selected=selected,
                  confirmed=confirmed, user_locked=is_user_locked(upload),
                  status='confirmed' if confirmed else 'needs_review')
     if confirmed:
@@ -219,6 +239,31 @@ def require_confirmed_metadata(*, project_root: Path, storage_slug: str, paths=N
         details = state['validation']['errors']
         raise MetadataEditorError('请先导入、核对并确认样本分组与角色。' + ('；'.join(details) if details else '当前分组尚未确认或已发生变化'))
     return state
+
+
+def conversion_only(document: dict) -> bool:
+    from src.tool_catalog import CATALOG_ENTRIES
+
+    converters = {name for item in CATALOG_ENTRIES if item["module"] == "00_data_conversion"
+                  for name in (item["keyword"], *item["mcp_tools"])}
+    tools = {tool for step in document["steps"] for tool in step["tools"]}
+    return bool(tools) and tools <= converters
+
+
+def analysis_metadata_state(project_root, folder, slug, *, document=None, signature=None, paths=None):
+    """Use the same grouping requirements before Web and command-line execution."""
+    if document is not None and conversion_only(document):
+        return None
+    with session_input_lock(folder):
+        if not signature and not is_user_locked(folder) and not any(
+                p.is_file() and p.suffix.lower() in {".raw", ".mzml", ".mzxml"}
+                for base in (folder, folder / "raw") if base.is_dir() for p in base.iterdir()):
+            return None
+        state = require_confirmed_metadata(project_root=project_root, storage_slug=slug, paths=paths)
+        if document is not None and state["signature"] != signature:
+            from web_frontend.backend.plan_lock import ReviewedPlanError
+            raise ReviewedPlanError("计划未绑定当前分组，请在网页核对分组后重新生成并确认计划")
+        return state
 
 
 def _atomic_write(path: Path, content: bytes):
@@ -235,25 +280,34 @@ def _atomic_write(path: Path, content: bytes):
 
 
 def save_metadata_rows(*, project_root: Path, storage_slug: str, rows: list[dict[str, Any]],
-                       paths=None, align_to_inputs=True, user_locked=True, source='manual', source_path=None) -> dict:
+                       paths=None, source='manual', source_path=None) -> dict:
     upload = session_upload_dir(project_root, storage_slug)
     with session_input_lock(upload):
         samples = collect_input_sample_ids(upload, paths=paths)
-        validation = validate_metadata_rows(rows, samples if align_to_inputs else None)
+        validation = validate_metadata_rows(rows, samples)
         if not validation['valid']:
             raise MetadataEditorError('；'.join(validation['errors']))
         normalized = validation.pop('rows')
         signature = metadata_signature(normalized)
         meta, marker = upload / 'metadata.csv', _marker_path(upload)
+        if meta.is_symlink() or marker.is_symlink():
+            raise MetadataEditorError("分组表或确认记录指向其他位置，请重新导入")
         old_meta = meta.read_bytes() if meta.is_file() else None
         old_marker = marker.read_bytes() if marker.is_file() else None
+        if old_meta is not None and old_marker is None:
+            backup = upload / ('.metadata-original-' + hashlib.sha256(old_meta).hexdigest() + '.csv')
+            if backup.is_symlink():
+                raise MetadataEditorError("分组原件的保存位置异常，请核对当前会话")
+            if not backup.exists():
+                _atomic_write(backup, old_meta)
+            elif backup.read_bytes() != old_meta:
+                raise MetadataEditorError("分组原件备份内容不一致，请核对当前会话")
         previous = _confirmation(upload).get('signature')
         frame = pd.DataFrame(normalized, columns=_column_order(normalized))
         confirmation = {'source': source, 'source_path': source_path, 'signature': signature}
         try:
             _atomic_write(meta, frame.to_csv(index=False).encode('utf-8'))
-            if user_locked:
-                _atomic_write(marker, (json.dumps(confirmation, ensure_ascii=False) + '\n').encode())
+            _atomic_write(marker, (json.dumps(confirmation, ensure_ascii=False) + '\n').encode())
         except BaseException:
             if old_meta is None:
                 if meta.exists():

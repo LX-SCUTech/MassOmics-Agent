@@ -1,12 +1,10 @@
 # statistics / unsupervised（无监督降维与聚类）
 
-本目录提供 03 模块的**无监督**独立方法。每个文件是一个正式方法文件，
-彼此不互相调用，不经过综合统计入口（`statistical_analysis_*_impl`），
-**不触发 PLS/PLS-DA 或任何监督模型**，也**不做 HCA↔PCA 的捆绑执行**。
+PCA 与 HCA 可分别执行，均不调用监督模型。`pca.py::_fit_pca` 接收正整数分量请求，实际分量数按样本数、特征数与请求数的最小值截断。审计记录实际分量数和固定的完整 SVD 求解器。
 
 | 文件 | 方法 | 实现 |
 |---|---|---|
-| `pca.py` | 主成分分析（PCA） | sklearn `PCA`（`svd_solver="full"`），复用 step8 `_fit_pca` |
+| `pca.py` | 主成分分析（PCA） | sklearn `PCA`（`svd_solver="full"`），由 `unsupervised/pca.py` 独立执行 |
 | `hca.py` | 层次聚类（HCA） | `scipy.cluster.hierarchy.linkage + fcluster` |
 
 ## 调用签名

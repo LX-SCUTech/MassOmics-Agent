@@ -4,51 +4,14 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from urllib.parse import quote
 from typing import Any
 
-from agent_c.compat.active_artifacts import is_invalidated_artifact
-
-_SKIP_DIRS = {
-    "agent_c_output",
-    "edited_plots",
-    "merged_figures",
-    "_abc_handoff",
-    "_handoff_input",
-    "__pycache__",
-    ".git",
-    "_invalidated",
-}
-
-_PLOT_STEM_ALIASES = {
-    "pca_plot": "pca",
-    "plsda_plot": "plsda",
-    "oplsda_plot": "oplsda",
-    "oplsda_permutation": "oplsda_permutation",
-    "volcano_plot": "volcano",
-    "vip_scores": "vip",
-    "heatmap_top_vip": "heatmap_vip",
-}
-
-
-def _plot_semantic_key(stem: str) -> str:
-    s = stem.lower()
-    for prefix, key in sorted(_PLOT_STEM_ALIASES.items(), key=lambda item: len(item[0]), reverse=True):
-        if s == prefix or s.endswith(f"__{prefix}") or prefix in s:
-            return key
-    return s
-
-
-def _png_path_priority(rel: str) -> int:
-    score = 0
-    if rel.startswith("edited_plots/") or "_intent" in rel:
-        score += 100
-    if "statistical_results/" in rel:
-        score += 50
-    if rel.startswith("agent_c_output/"):
-        score += 5
-    if "/" not in rel:
-        score += 8
-    return score
+from src.active_artifacts import is_invalidated_artifact
+from agent_c.delivery_history import (
+    active_results_root, checked_facts, current_delivery, delivery_record,
+    latest_pdf, list_deliveries, prepare_reexport,
+)
 
 
 def _rel_to_session(root: Path, path: Path) -> str:
@@ -58,192 +21,61 @@ def _rel_to_session(root: Path, path: Path) -> str:
         return path.name
 
 
+def _flat_report(root: Path, parent: Path) -> Path | None:
+    report = parent / "agent_c_output" / "final_report.md"
+    if (report.is_file() and report.resolve() == report and report.is_relative_to(root)
+            and not is_invalidated_artifact(report)):
+        return report.parent
+    return None
+
+
 def find_agent_c_output_dir(results_dir: Path) -> Path | None:
-    direct = results_dir / "agent_c_output"
-    if (direct.is_dir() and (direct / "final_report.md").is_file()
-            and not is_invalidated_artifact(direct / "final_report.md")):
-        return direct
+    root = results_dir.resolve()
+    active = active_results_root(root).resolve()
+    base = active / "agent_c_output"
+    if base.resolve() != base:
+        raise ValueError("报告目录指向其他位置")
+    out = current_delivery(base)
+    if out:
+        report = out / "final_report.md"
+        if report.resolve() != report or is_invalidated_artifact(report):
+            raise ValueError("当前报告已失效或路径异常")
+        return out
+    if not (root / "agent_b_receipt.json").exists():
+        return _flat_report(root, active)
     return None
 
 
-def list_existing_result_pngs(
-    results_dir: Path,
-    *,
-    exclude_under: Path | None = None,
-) -> list[dict[str, Any]]:
-    """B 侧已产出的 PNG（供报告引用，不含 C 本轮 agent_c_output/figures）。"""
-    root = Path(results_dir)
-    if not root.is_dir():
-        return []
-    exclude = Path(exclude_under) if exclude_under else None
-    seen: set[str] = set()
-    by_semantic: dict[str, dict[str, Any]] = {}
-    from src.active_artifacts import current_artifact_filter
-    is_current = current_artifact_filter(root)
-    from agent_c.compat.active_artifacts import current_artifact_filter
-    is_current = current_artifact_filter(root)
-    for path in sorted(root.rglob("*.png")):
-        if not is_current(path):
-            continue
-        if any(part in _SKIP_DIRS for part in path.parts):
-            continue
-        if exclude:
-            try:
-                path.relative_to(exclude)
-                continue
-            except ValueError:
-                pass
-        rel = _rel_to_session(root, path)
-        if rel in seen:
-            continue
-        seen.add(rel)
-        item = {
-            "rel": rel,
-            "name": path.name,
-            "title": path.stem.replace("_", " "),
-            "source": "analysis_result",
-        }
-        sem = _plot_semantic_key(path.stem)
-        prev = by_semantic.get(sem)
-        if not prev or _png_path_priority(rel) > _png_path_priority(str(prev.get("rel") or "")):
-            by_semantic[sem] = item
-    out = list(by_semantic.values())
-    out.sort(key=lambda x: str(x.get("rel") or ""))
-    return out
-
-
-def preferred_png_for_plot_type(
-    results_root: Path,
-    plot_type: str,
-    *,
-    fallback: str | Path | None = None,
-) -> Path | None:
-    """优先 ``edited_plots/*_intent.png``，再回退 B 侧统计图或其它 PNG。"""
-    from agent_c.plotting.plot_edit_registry import get_plot_spec
-
-    spec = get_plot_spec(plot_type)
-    if not spec:
-        if fallback and Path(fallback).is_file() and not is_invalidated_artifact(fallback):
-            return Path(fallback).resolve()
-        return None
-
-    root = Path(results_root).resolve()
-    stem = spec.stem_prefix
-    candidates: list[Path] = [
-        root / "edited_plots" / f"{stem}_intent.png",
-        root / "edited_plots" / f"{stem}.png",
-    ]
-    for edited_dir in sorted(root.rglob("edited_plots")):
-        if not edited_dir.is_dir() or is_invalidated_artifact(edited_dir):
-            continue
-        candidates.extend(
-            [
-                edited_dir / f"{stem}_intent.png",
-                edited_dir / f"{stem}.png",
-            ]
-        )
-    if fallback:
-        candidates.append(Path(fallback))
-
-    sem = _plot_semantic_key(stem)
-    best_other: Path | None = None
-    best_score = -1
-    for item in list_existing_result_pngs(root, exclude_under=root / "agent_c_output"):
-        rel = str(item.get("rel") or "")
-        if _plot_semantic_key(Path(rel).stem) != sem:
-            continue
-        score = _png_path_priority(rel)
-        if score > best_score:
-            best_score = score
-            best_other = root / rel
-    if best_other:
-        candidates.append(best_other)
-
-    for path in candidates:
-        if path.is_file() and not is_invalidated_artifact(path):
-            return path.resolve()
-    return None
-
-
-def apply_preferred_png_to_figures(
-    figures: list[dict[str, Any]],
-    results_dir: str | Path,
-) -> None:
-    """就地更新每张方案图的 ``png``；``missing_data`` 仅在 CSV 齐备时才用 B 侧 PNG 挽救。"""
-    from agent_c.figure_data_narrative import plot_data_files_available
-
-    root = Path(results_dir)
-    for fig in figures:
-        plot_type = str(fig.get("plot_type") or "").strip()
-        if not plot_type:
-            continue
-        if fig.get("status") == "rendered" and fig.get("png") and Path(fig["png"]).is_file():
-            # The rendered image is the one whose data and QA were audited.
-            # A global preference must not replace it with another producer.
-            continue
-        if fig.get("source_step") or (fig.get("plot_config_hint") or {}).get("source_artifact") or fig.get("data_dir"):
-            # An explicit failed/missing source cannot be rescued by an image
-            # from an unrelated model merely because the plot type matches.
-            continue
-        if plot_type in {"heatmap_vip", "annotated_heatmap"}:
-            # Report assembly must retain the audited C image and its bound producer.
-            # A global legacy PNG lookup can otherwise undo numerical re-rendering.
-            continue
-        if fig.get("status") == "missing_data" and not plot_data_files_available(root, plot_type):
-            continue
-        preferred = preferred_png_for_plot_type(
-            root,
-            plot_type,
-            fallback=fig.get("png") or fig.get("existing_png"),
-        )
-        if not preferred:
-            continue
-        fig["png"] = str(preferred)
-        if fig.get("status") == "missing_data":
-            fig["status"] = "copied_existing"
-            fig["missing_reason"] = None
-
-
-def filter_existing_figures_for_report(
-    existing: list[dict[str, Any]],
-    *,
-    figures: list[dict[str, Any]],
-    results_dir: str | Path,
-) -> list[dict[str, Any]]:
-    """去掉已在 figures 中引用或与方案图语义重复的 B 侧 PNG。"""
-    from agent_c.plotting.plot_edit_registry import stem_prefix_for_plot_type
-
+def load_report_facts(results_dir: Path) -> dict[str, Any]:
+    """Load the current, verified scientific snapshot for a session or report directory."""
     root = Path(results_dir).resolve()
-    used_paths: set[Path] = set()
-    used_keys: set[str] = set()
-    for fig in figures:
-        plot_type = str(fig.get("plot_type") or "").strip()
-        if plot_type:
-            stem = stem_prefix_for_plot_type(plot_type)
-            if stem:
-                used_keys.add(_plot_semantic_key(stem))
-        for key in ("png", "existing_png"):
-            val = fig.get(key)
-            if not val:
-                continue
-            p = Path(val).resolve()
-            used_paths.add(p)
-            used_keys.add(_plot_semantic_key(p.stem))
-    out: list[dict[str, Any]] = []
-    for item in existing:
-        rel = str(item.get("rel") or "")
-        if not rel:
-            continue
-        p = (root / rel).resolve()
-        if p in used_paths:
-            continue
-        if _plot_semantic_key(p.stem) in used_keys:
-            continue
-        out.append(item)
-    return out
+    out = root if root.parent.name == "agent_c_output" else find_agent_c_output_dir(root)
+    if out and out.name != "agent_c_output":
+        out, manifest = delivery_record(out.parent, out.name)
+        return checked_facts(out, manifest)
+    if not out and ((root / "agent_b_receipt.json").exists()
+                    or (root / "agent_b_current.json").exists()):
+        raise FileNotFoundError("本次 B 运行没有已交付的科学事实文件")
+    path = (out or root) / "report_facts.json"
+    if not path.is_file() or path.is_symlink():
+        raise FileNotFoundError("没有可查看的 Agent C 报告")
+    facts = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(facts, dict) or facts.get("schema_version") != 2:
+        raise ValueError("Expected Agent C scientific snapshot v2")
+    return facts
 
 
-def _rewrite_markdown_images(md: str, *, session_id: str) -> str:
+def historical_report_dir(results_dir: Path) -> Path | None:
+    """Only explicit history requests may consult the old session-level manuscript."""
+    root = results_dir.resolve()
+    try:
+        active = active_results_root(root).resolve()
+    except (ValueError, FileNotFoundError):
+        active = root
+    return _flat_report(root, active) or _flat_report(root, root)
+
+
+def _rewrite_markdown_images(md: str, *, session_id: str, prefix="agent_c_output") -> str:
     """把报告内图片路径改成 workspace-file API URL。"""
 
     def _repl(match: re.Match) -> str:
@@ -252,7 +84,7 @@ def _rewrite_markdown_images(md: str, *, session_id: str) -> str:
         if src.startswith(("http://", "https://", "/api/")):
             return match.group(0)
         if src.startswith("figures/"):
-            rel = f"agent_c_output/{src}"
+            rel = f"{prefix}/{src}"
         else:
             rel = src.lstrip("/")
         url = f"/api/sessions/{session_id}/workspace-file?rel={rel}"
@@ -300,8 +132,20 @@ def _attach_figure_card_urls(cards: list[dict[str, Any]], *, session_id: str) ->
         item = dict(card)
         rel = str(item.get("rel") or "").strip()
         if rel:
-            item["image_url"] = f"/api/sessions/{session_id}/workspace-file?rel={rel}"
+            item["image_url"] = f"/api/sessions/{session_id}/workspace-file?rel={quote(rel)}"
         out.append(item)
+    return out
+
+
+def figure_interpretations_index(insights: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """figure_id → 逐图解读条目。"""
+    out: dict[str, dict[str, Any]] = {}
+    for item in insights.get("figure_interpretations") or []:
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get("figure_id") or "").strip()
+        if fid:
+            out[fid] = item
     return out
 
 
@@ -313,19 +157,29 @@ def _load_figure_cards_bundle(
     insights: dict[str, Any],
     zh: bool = True,
 ) -> tuple[str, list[dict[str, Any]]]:
-    from agent_c.figure_cards import build_figure_cards
+    from agent_c.figure_cards import _png_rel, build_figure_cards
     from agent_c.figure_ecb import ECB_LAYOUT_VERSION
-    from agent_c.report_insights import figure_interpretations_index
 
+    if manifest.get("report_layout") == "manuscript":
+        return "manuscript", []
     cards_path = out_dir / "figure_cards.json"
     if cards_path.is_file():
         try:
             raw = json.loads(cards_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("Invalid historical figure cards")
             layout = str(raw.get("layout") or "figure_first")
             version = int(raw.get("ecb_layout_version") or 0)
             cached = list(raw.get("figure_cards") or [])
-            if version >= ECB_LAYOUT_VERSION and cached:
-                return layout, cached
+            if cached and (version >= ECB_LAYOUT_VERSION or not manifest.get("report_figures")):
+                cards = []
+                for card in cached:
+                    if isinstance(card, dict):
+                        card.pop("image_url", None)
+                        card["rel"] = _png_rel(card, results_root, out_dir)
+                        cards.append(card)
+                if cards:
+                    return layout, cards
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             pass
 
@@ -336,61 +190,54 @@ def _load_figure_cards_bundle(
     insights_enabled = bool((manifest.get("report") or {}).get("insights_enabled"))
     figure_interp = figure_interpretations_index(insights)
 
-    rebuilt: list[dict[str, Any]] = []
-    for item in report_figures:
-        png = item.get("png")
-        fig = dict(item)
-        if png and not fig.get("rel"):
-            fig["png"] = png
-        rebuilt.append(fig)
-
     cards = build_figure_cards(
-        rebuilt,
-        figure_interp,
-        results_root=results_root,
-        zh=zh,
-        insights_enabled=insights_enabled,
+        report_figures, figure_interp, results_root=results_root, out_dir=out_dir,
+        zh=zh, insights_enabled=insights_enabled,
     )
-
-    def _card_key(source: dict[str, Any]) -> str:
-        png = str(source.get("png") or source.get("rel") or "")
-        return Path(png).name or str(source.get("figure_id") or "")
-
-    quality_by_key: dict[str, dict[str, Any]] = {}
-    for item in rebuilt:
-        extra = {
-            key: item.get(key)
-            for key in ("quality", "collision_audit", "panel_alignment", "facts", "missing_reason")
-            if item.get(key)
-        }
-        if extra:
-            quality_by_key[_card_key(item)] = extra
-    if quality_by_key:
-        for card in cards:
-            extra = quality_by_key.get(_card_key(card))
-            if not extra:
-                continue
-            for key, value in extra.items():
-                card.setdefault(key, value)
     return "figure_first", cards
 
 
-def load_report_bundle(*, session_id: str, results_dir: Path) -> dict[str, Any]:
-    root = Path(results_dir)
-    out_dir = find_agent_c_output_dir(root)
+def load_report_bundle(*, session_id: str, results_dir: Path, history: bool = False,
+                       version: str = "", snapshot_id: str = "") -> dict[str, Any]:
+    root = Path(results_dir).resolve()
+    if history and (version or snapshot_id):
+        raise ValueError("旧版报告不能指定新版快照")
+    if bool(version) != bool(snapshot_id):
+        raise ValueError("请选择完整的报告版本")
+    current = None
+    if version:
+        base = active_results_root(root) / "agent_c_output"
+        out_dir, selected = delivery_record(base, version)
+        if selected["snapshot_id"] != snapshot_id:
+            raise ValueError("所选报告与快照编号不一致")
+        try:
+            current = current_delivery(base)
+        except (OSError, ValueError):
+            # An explicit historical selection remains readable without a valid current pointer.
+            current = None
+    else:
+        out_dir = historical_report_dir(root) if history else find_agent_c_output_dir(root)
+        if not history:
+            current = out_dir
     if not out_dir:
         raise FileNotFoundError("未找到 agent_c_output/final_report.md")
 
     md_path = out_dir / "final_report.md"
     md_raw = md_path.read_text(encoding="utf-8")
-    md_for_api = _rewrite_markdown_images(md_raw, session_id=session_id)
+    md_for_api = _rewrite_markdown_images(md_raw, session_id=session_id, prefix=_rel_to_session(root, out_dir))
     for attachment in ("audit_report.md", "report_model.json"):
         if (out_dir / attachment).is_file():
             rel = _rel_to_session(root, out_dir / attachment)
             url = f"/api/sessions/{session_id}/workspace-file?rel={rel}"
             md_for_api = md_for_api.replace(f"]({attachment})", f"]({url})")
 
-    pdf_path = out_dir / "final_report.pdf"
+    original_pdf = out_dir / "final_report.pdf"
+    pdf_path = original_pdf
+    flat = out_dir.name == "agent_c_output"
+    historical = flat or out_dir != current
+    versions = [] if flat else list_deliveries(out_dir.parent)
+    for item in versions:
+        item["current"] = current is not None and item["version"] == current.name
     insights_path = out_dir / "report_insights.json"
     manifest_path = out_dir / "agent_c_manifest.json"
     insights: dict[str, Any] = {}
@@ -407,6 +254,7 @@ def load_report_bundle(*, session_id: str, results_dir: Path) -> dict[str, Any]:
             manifest = {}
 
     c_figures: list[dict[str, Any]] = []
+    page_errors = []
     figures_dir = (out_dir / "figures").resolve()
     manifest_figures = manifest.get("figures")
     if isinstance(manifest_figures, list):
@@ -432,6 +280,20 @@ def load_report_bundle(*, session_id: str, results_dir: Path) -> dict[str, Any]:
                     "source": "agent_c",
                     "status": figure.get("status"),
                 })
+                if figure.get("plot_type") in ("heatmap_differential", "heatmap_vip_complete") and (
+                        figure.get("pages") or isinstance(figure.get("transform"), dict)
+                        and figure["transform"].get("page_count")):
+                    from agent_c.runtime_publication import checked_pages
+
+                    try:
+                        pages = checked_pages(figure, out_dir)
+                        c_figures[-1]["pages"] = [
+                            {"page": p["page"], "n_rows": p["n_rows"],
+                             "rel": _rel_to_session(root, Path(p["formats"]["png"]))} for p in pages]
+                    except (ValueError, KeyError, TypeError, OSError, AttributeError) as exc:
+                        page_errors.append(f"{figure.get('figure_id')} 分页不可用，{exc}")
+            elif figure.get("pages"):
+                page_errors.append(f"{figure.get('figure_id')} 分页主图缺失")
     elif figures_dir.is_dir():
         # Legacy reports without a figure manifest retain their historical view.
         for png in sorted(figures_dir.glob("*.png")):
@@ -443,16 +305,44 @@ def load_report_bundle(*, session_id: str, results_dir: Path) -> dict[str, Any]:
                 }
             )
 
-    existing = []
+    facts = {}
+    facts_error = regenerate_error = copy_error = ""
     facts_path = out_dir / "report_facts.json"
-    facts = json.loads(facts_path.read_text(encoding="utf-8")) if facts_path.is_file() else {}
+    if flat:
+        if facts_path.is_file() and not facts_path.is_symlink():
+            try:
+                legacy = json.loads(facts_path.read_text(encoding="utf-8"))
+                if isinstance(legacy, dict):
+                    facts = legacy
+            except (OSError, ValueError):
+                facts_error = "旧版事实文件无法读取"
+    else:
+        try:
+            facts = checked_facts(out_dir, manifest)
+        except ValueError as exc:
+            facts_error = str(exc)
+        try:
+            pdf_path = latest_pdf(out_dir, manifest["snapshot_id"]) or original_pdf
+        except (OSError, ValueError) as exc:
+            copy_error = str(exc)
+        if not historical:
+            try:
+                prepare_reexport(out_dir.parent.parent, manifest["snapshot_id"])
+            except ValueError as exc:
+                regenerate_error = str(exc)
 
+    from agent_c.report_language import detect_language, normalize_language
+
+    try:
+        stored_language = normalize_language((manifest.get("report") or {}).get("language"))
+    except ValueError:
+        stored_language = None
     layout, figure_cards = _load_figure_cards_bundle(
         out_dir=out_dir,
         results_root=root,
         manifest=manifest,
         insights=insights,
-        zh=True,
+        zh=(stored_language or detect_language(md_raw)) != "en",
     )
     figure_cards = _attach_figure_card_urls(figure_cards, session_id=session_id)
     if manifest.get("report_layout") == "question_first":
@@ -466,14 +356,33 @@ def load_report_bundle(*, session_id: str, results_dir: Path) -> dict[str, Any]:
         prose_md, _ = split_markdown_figure_section(md_for_api)
         prose_html = markdown_to_html(prose_md)
 
+    downloads = {}
+    publication = manifest.get("publication") or {}
+    for kind, name in (("pdf", "Scientific_figures.pdf"), ("zip", "publication_figures.zip"),
+                       ("manifest", "publication_manifest.json")):
+        path = out_dir / "publication" / name
+        if publication.get(kind) and path.is_file() and path.resolve().is_relative_to(out_dir):
+            downloads[kind] = _rel_to_session(root, path)
     return {
         "session_id": session_id,
+        "historical": historical,
+        "version": None if flat else out_dir.name,
+        "versions": versions,
+        "facts_error": facts_error,
+        "regenerate_error": regenerate_error,
+        "copy_error": " · ".join(filter(None, [copy_error, *page_errors])),
+        "original_pdf_rel": (_rel_to_session(root, original_pdf)
+                             if original_pdf.is_file() and not original_pdf.is_symlink() else None),
+        "snapshot_id": manifest.get("snapshot_id"),
+        "publication": downloads,
+        "warnings": manifest.get("warnings", []),
+        "can_regenerate": not historical and not regenerate_error,
         "markdown": md_for_api,
         "html": markdown_to_html(md_for_api),
         "prose_html": prose_html,
         "layout": layout,
         "figure_cards": figure_cards,
-        "pdf_rel": _rel_to_session(root, pdf_path) if pdf_path.is_file() else None,
+        "pdf_rel": _rel_to_session(root, pdf_path) if pdf_path.is_file() and not pdf_path.is_symlink() else None,
         "insights_rel": _rel_to_session(root, insights_path) if insights_path.is_file() else None,
         "insights_summary": str(insights.get("summary") or "").strip(),
         "insights": {
@@ -494,19 +403,15 @@ def load_report_bundle(*, session_id: str, results_dir: Path) -> dict[str, Any]:
         "report_facts": facts,
         "n_rendered": manifest.get("n_rendered"),
         "figures": c_figures,
-        "existing_figures": existing,
+        "existing_figures": [],
         "report_rel": _rel_to_session(root, md_path),
         "output_dir_rel": _rel_to_session(root, out_dir),
     }
 
 
 __all__ = [
-    "apply_preferred_png_to_figures",
-    "filter_existing_figures_for_report",
     "find_agent_c_output_dir",
-    "list_existing_result_pngs",
     "load_report_bundle",
     "markdown_to_html",
-    "preferred_png_for_plot_type",
     "split_markdown_figure_section",
 ]

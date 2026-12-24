@@ -6,22 +6,20 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from web_frontend.backend.agent_intent import (
-    B_RERUN_RE,
     classify_frontend_intent,
     intent_text,
     looks_like_c_visual_request,
 )
-from web_frontend.backend.json_parse import extract_first_json_object
+from agent_c.plotting.json_parse import extract_first_json_object
 from web_frontend.backend.workflow import (
     AWAITING_APPROVAL,
     COMPLETED,
+    PARTIAL,
     EXECUTING,
-    FAILED,
     PLANNING,
     REPORTING,
     WAITING_INPUT,
     ChatAction,
-    is_plan_confirmation,
     normalize_status,
     route_chat_action,
 )
@@ -29,23 +27,22 @@ from web_frontend.backend.workflow import (
 RouterAction = Literal["plan", "execute", "report", "visual", "chat"]
 
 CONFIDENCE_FALLBACK = 0.7
-CONFIDENCE_CLARIFY_MAX = 0.85
 
 DEFAULT_CLARIFY_ZH = (
     "我不太确定您的目标。您是希望：\n"
     "① **重新跑分析**（Agent B，如 XCMS / mixOmics）\n"
     "② **写/更新报告或按方案出图**（Agent C）\n"
-    "③ **改图/拼图**（已完成分析后）\n"
+    "③ **改图/拼图**（请选择已有图件）\n"
     "请用一句话说明，例如「重跑 mixOmics」或「写报告」。"
 )
 
-ROUTER_SYSTEM = """你是 MassAgent 网页编排器的路由助手。根据用户消息和会话上下文，建议下一步应进入的动作。
+ROUTER_SYSTEM = """你是 MOA 网页编排器的路由助手。根据用户消息和会话上下文，建议下一步应进入的动作。
 
 动作含义（只输出 JSON，不要 markdown 代码块）：
 - plan：需要 Agent A 制定/修订 analysis_plan（新分析诉求、改方案、尚未确认计划）
 - execute：启动 Agent B 执行 MCP 分析（用户已确认计划，或明确「重新分析/重跑」且上下文允许）
 - report：Agent C 按已有结果出图/写 final_report（写报告、深度解读、按方案出图）
-- visual：改图/拼图/改 merged 图（仅当已有结果图或会话已完成）
+- visual：改图/拼图/改 merged 图（需有可用的目标图片）
 - chat：纯闲聊、概念问答、与流水线无关
 
 硬性提示：
@@ -100,6 +97,7 @@ class SessionRouterContext:
     n_result_files: int = 0
     plottable_types: list[str] = field(default_factory=list)
     frontend_intent: str = "chat"
+    results_error: str = ""
 
     def to_prompt_block(self) -> str:
         plottable = ", ".join(self.plottable_types[:8]) or "无"
@@ -108,7 +106,8 @@ class SessionRouterContext:
             f"has_analysis_plan={self.has_analysis_plan}\n"
             f"has_result_figures={self.has_result_figures}\n"
             f"n_result_files={self.n_result_files}\n"
-            f"plottable_types={plottable}\n"
+            f"result_table_kinds={plottable}\n"
+            f"results_error={self.results_error or '无'}\n"
             f"regex_intent={self.frontend_intent}\n"
         )
 
@@ -133,27 +132,27 @@ def build_session_router_context(
     """汇总路由 LLM 需要的会话事实（不编造）。"""
     from pathlib import Path
 
-    from web_frontend.backend.agent_c.results_inventory import inventory_results
-    from web_frontend.backend.agent_c.session_chat import find_session_plan
-    from web_frontend.backend.session_storage import session_upload_dir, session_work_dir
+    from agent_c.results_inventory import inventory_results
+    from web_frontend.backend.agent_c.session_chat import _active_results_root
+    from web_frontend.backend.session_storage import session_work_dir
 
     root = Path(project_root)
     output_root = session_work_dir(root, storage_slug)
-    upload_root = session_upload_dir(root, storage_slug)
-    plan = find_session_plan(output_root, upload_root)
-    # Upload and planning create the workspace before B publishes its receipts.
-    published = all((output_root / name).is_file() for name in ("plan_final.json", "artifact_manifest.json"))
-    inv = inventory_results(output_root) if published else {}
+    inv = {}
+    results_error = ""
+    try:
+        results_root = _active_results_root(output_root)
+        if all((results_root / name).is_file() for name in ("plan_final.json", "artifact_manifest.json")):
+            inv = inventory_results(results_root)
+    except (ValueError, OSError) as exc:
+        results_error = str(exc)
     return SessionRouterContext(
         workflow_status=normalize_status(workflow_status),
         has_result_figures=has_result_figures,
-        has_analysis_plan=plan is not None,
+        has_analysis_plan=(output_root / "analysis_plan.json").is_file() or bool(inv),
         n_result_files=len(inv.get("files") or []),
-        plottable_types=[
-            str(p.get("plot_type") or "")
-            for p in (inv.get("plottable") or [])
-            if p.get("plot_type")
-        ],
+        plottable_types=sorted({kind for table in inv.get("tables", []) for kind in table["kinds"]}),
+        results_error=results_error,
         frontend_intent=classify_frontend_intent(user_message),
     )
 
@@ -189,24 +188,6 @@ def suggest_action_with_llm(
     return parse_router_response(str(raw or ""))
 
 
-def _start_without_confirm(text: str) -> bool:
-    from web_frontend.backend.workflow import _START_WITHOUT_CONFIRM_RE
-
-    return bool(_START_WITHOUT_CONFIRM_RE.search(text))
-
-
-def context_allows_report_early(
-    st: str,
-    has_result_figures: bool,
-    user_message: str,
-) -> bool:
-    """尚无完整流程但已有结果文件时允许 C 写报告。"""
-    if has_result_figures or st in {COMPLETED, REPORTING, AWAITING_APPROVAL}:
-        return True
-    intent = classify_frontend_intent(user_message)
-    return intent == "c_report"
-
-
 def adjudicate_router_suggestion(
     router: RouterResult | None,
     *,
@@ -216,84 +197,28 @@ def adjudicate_router_suggestion(
     has_result_figures: bool,
 ) -> tuple[ChatAction, str | None]:
     """LLM 建议经状态机硬规则裁决；返回 (action, clarify_message)。"""
-    if router is None:
+    if router and router.suggested_action == "execute" and workflow_status == AWAITING_APPROVAL:
+        # 任何执行建议都以当前用户原话重新核对，不能把模型建议视为授权。
+        actual = route_chat_action(workflow_status, user_message, has_result_figures=has_result_figures)
+        if actual == "refuse_unconfirmed" or rule_action == "execute" and actual != "execute":
+            return "refuse_unconfirmed", None
+    if rule_action != "chat" or router is None or router.confidence < CONFIDENCE_FALLBACK:
         return rule_action, None
-
-    text = intent_text(user_message)
-    if workflow_status == AWAITING_APPROVAL and rule_action == "plan":
-        from web_frontend.backend.workflow import _CONFIRM_RE, _FIGURE_REVIEW_RE
-
-        if _FIGURE_REVIEW_RE.search(_CONFIRM_RE.sub("", text)):
-            return rule_action, None
-
-    # 安全网：规则层已明确的硬闸门，LLM 不可覆盖
-    if rule_action in {
-        "refuse_unconfirmed",
-        "refuse_visual_early",
-        "remind_confirm",
-        "remind_rerun",
-    }:
-        return rule_action, None
-    if rule_action == "execute" and (
-        B_RERUN_RE.search(text)
-        or _start_without_confirm(text)
-        or is_plan_confirmation(user_message)
-    ):
-        return "execute", None
-
-    if router.confidence < CONFIDENCE_FALLBACK:
-        return rule_action, None
-
-    if router.needs_clarification and router.confidence < CONFIDENCE_CLARIFY_MAX:
-        prompt = router.clarification_prompt.strip() or DEFAULT_CLARIFY_ZH
-        return "clarify", prompt
-
     st = normalize_status(workflow_status)
-    proposed = router.suggested_action
-
-    if proposed == "execute":
-        if st == AWAITING_APPROVAL:
-            if is_plan_confirmation(user_message):
-                return "execute", None
-            return "refuse_unconfirmed", None
-        if st == EXECUTING:
-            return "chat", None
-        if st in {WAITING_INPUT, PLANNING}:
-            return "refuse_unconfirmed", None
-        if st in {COMPLETED, FAILED, REPORTING}:
-            if (
-                B_RERUN_RE.search(text)
-                or _start_without_confirm(text)
-                or is_plan_confirmation(user_message)
-            ):
-                return "execute", None
-            return rule_action, None
-        return rule_action, None
-
-    if proposed == "visual":
-        if looks_like_c_visual_request(user_message):
-            if has_result_figures or st in {COMPLETED, REPORTING}:
-                return "visual", None
-            return "refuse_visual_early", None
-        return rule_action, None
-
-    if proposed == "report":
-        if st == EXECUTING:
-            return "chat", None
-        if st in {WAITING_INPUT, PLANNING, FAILED}:
-            if context_allows_report_early(st, has_result_figures, user_message):
-                return "report", None
-            return rule_action, None
-        return "report", None
-
-    if proposed == "plan":
-        if st == EXECUTING:
-            return "chat", None
-        return "plan", None
-
-    if proposed == "chat":
+    if st in {EXECUTING, REPORTING, PLANNING, "CANCELLING"}:
         return "chat", None
-
+    if router.needs_clarification:
+        return "clarify", router.clarification_prompt.strip() or DEFAULT_CLARIFY_ZH
+    proposed = router.suggested_action
+    # 模型只能建议，不能确认计划、启动执行或替换待审计划。
+    if proposed == "execute" or (st == AWAITING_APPROVAL and proposed in {"report", "plan"}):
+        return "clarify", DEFAULT_CLARIFY_ZH
+    if proposed == "visual" and has_result_figures and looks_like_c_visual_request(user_message):
+        return "visual", None
+    if proposed == "report" and st in {COMPLETED, PARTIAL}:
+        return "report", None
+    if proposed == "plan":
+        return "plan", None
     return rule_action, None
 
 
@@ -322,14 +247,21 @@ def resolve_chat_action(
         "final_action": rule_action,
     }
 
+    if rule_action == "clarify":
+        from web_frontend.backend.workflow import volcano_request
+        if volcano_request(user_message) == "clarify":
+            from agent_c.plotting.volcano_instruction import CLARIFY_MESSAGE
+            return "clarify", CLARIFY_MESSAGE, meta
+        return "clarify", "未启动分析。请说明您要修改计划、确认执行、重跑分析，还是仅询问当前计划。", meta
+
     enabled = llm_router_enabled() if use_llm_router is None else bool(use_llm_router)
     if not enabled:
         return rule_action, None, meta
 
-    # 规则层已给出明确动作时直接采用，不再调用 LLM 路由。
+    # 明确动作采用规则结果，不发送模型请求。
     # 「重新生成计划」「重新进行分析」「确认计划」等明确指令应在规则层立即返回，
     # 不应再等 LLM 路由（网络调用可能拖到一两分钟，页面看起来像卡住）。
-    if rule_action != "chat":
+    if rule_action != "chat" or normalize_status(workflow_status) in {PLANNING, EXECUTING, REPORTING, "CANCELLING"}:
         meta["router_skipped"] = True
         meta["router_skip_reason"] = "rule_action_determined"
         return rule_action, None, meta

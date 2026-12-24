@@ -1,27 +1,16 @@
-"""网页侧 Agent B：子进程调用 MassOmics-Agent-B 执行器（与 A/C 分离）。
-
-Legacy one-shot plans still run through ``execute_cli.py`` unchanged. Staged plans
-(``execution_strategy=staged_autonomous_replanning``) are executed by the shared
-``ActAgent`` inside the same subprocess, so Agent A replans autonomously from B's
-``scientific_diagnostic.json`` without intermediate user approval. The active
-knowledge policy defaults to ``generic_only``; application-literature plot styles
-are disabled in that mode and the policy is recorded for Agent C.
-"""
+"""网页端核验计划锁并管理共享 Agent B 执行子进程。"""
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
-from web_frontend.backend.agent_backends import (
-    massomics_b_available,
-    massomics_b_root,
-    massomics_root,
-)
 from web_frontend.backend.agent_jobs import (
+    JobEvent,
     is_cancelled,
     kill_process_group,
     register_process,
@@ -31,311 +20,447 @@ from web_frontend.backend.agent_jobs import (
 
 _EXECUTE_CLI = Path(__file__).resolve().parent / "execute_cli.py"
 
-DEFAULT_KNOWLEDGE_POLICY = "generic_only"
-KNOWLEDGE_POLICY_ENV = "MOA_KNOWLEDGE_POLICY"
-STAGED_EXECUTION_STRATEGY = "staged_autonomous_replanning"
+
+def _attempt_path(session, token):
+    from uuid import UUID
+
+    folder = session / "agent_b_attempts"
+    if not isinstance(token, str) or UUID(token).hex != token or folder.is_symlink():
+        raise ValueError("执行记录路径无效")
+    return folder / (token + ".json")
 
 
-def web_knowledge_policy() -> str:
-    """Same policy as Agent A/CLI: generic-only unless explicitly overridden."""
-    raw = (os.environ.get(KNOWLEDGE_POLICY_ENV) or "").strip()
-    return raw or DEFAULT_KNOWLEDGE_POLICY
+def _load(path):
+    if path.is_symlink():
+        raise ValueError("执行记录不能是符号链接")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"无法识别执行记录 {path.name}")
+    return value
 
 
-def literature_styles_enabled(policy: str | None = None) -> bool:
-    """Application-literature plot styling is disabled under generic-only."""
-    return (policy or web_knowledge_policy()).strip().casefold() != DEFAULT_KNOWLEDGE_POLICY
+def current_attempt(session):
+    pointer = session / "agent_b_current.json"
+    if not pointer.exists():
+        return None
+    token = _load(pointer).get("attempt_id")
+    record = _load(_attempt_path(session, token))
+    if record.get("attempt_id") != token or record.get("session") != str(session):
+        raise ValueError("执行记录与会话不匹配")
+    return record
 
 
-def _plan_is_staged(plan_path: Path) -> bool:
+def interrupted_attempt(session):
     try:
-        document = json.loads(plan_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    if not isinstance(document, dict):
-        return False
-    if str(document.get("execution_strategy") or "") != STAGED_EXECUTION_STRATEGY:
-        return False
-    return any(
-        str((step or {}).get("phase") or "").strip()
-        for step in (document.get("steps") or [])
-        if isinstance(step, dict)
-    )
+        attempt = current_attempt(session)
+        if attempt and attempt.get("status") in {"partial", "failed", "cancelled", "running"}:
+            return attempt
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        logging.getLogger(__name__).warning("本会话的执行记录暂不可用：%s", exc)
+    return None
 
 
-def _metadata_csv(upload_dir: str) -> str:
-    path = Path(upload_dir) / "metadata.csv"
-    return str(path.resolve()) if path.is_file() else ""
+def resume_option(session, review):
+    """Only the explicitly recorded attempt is eligible. Never search for a run."""
+    from src.run_directories import existing_run_directory
+
+    if not review:
+        return None
+    try:
+        attempt = interrupted_attempt(session)
+        if (not attempt or attempt["plan_sha256"] != review["sha256"]
+                or Path(attempt["plan_path"]).name != review["candidate"]):
+            return None
+        run = existing_run_directory(session, attempt["run_dir"])
+        if (run / "plan_confirmation.json").is_file():
+            return attempt["attempt_id"]
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        logging.getLogger(__name__).warning("无法读取本会话续跑记录：%s", exc)
+    return None
 
 
-def _b_data_dir(upload: Path) -> Path:
-    """转换工具只扫目录下的 *.raw，会话文件通常在 upload/raw/。"""
-    raw_dir = upload / "raw"
-    if raw_dir.is_dir() and (
-        any(raw_dir.glob("*.raw")) or any(raw_dir.glob("*.RAW"))
-    ):
-        return raw_dir
-    return upload
+def input_files(upload):
+    """Only user inputs, including the real sample table, belong to a run."""
+    for path in sorted(upload.iterdir()):
+        if path.name.startswith(".") or path.name in {"metadata.user_locked", "metadata_alignment_note.txt"}:
+            continue
+        if path.is_symlink():
+            raise ValueError("请将原始输入文件直接上传至本会话")
+        if path.is_dir():
+            yield from input_files(path)
+        elif path.is_file():
+            yield path
 
 
-def _record_knowledge_policy(outputspace: Path, policy: str) -> Path:
-    """Persist the active policy where Agent C reads the session results."""
-    path = outputspace / "knowledge_policy.json"
-    if path.is_file():
+def input_stamp(path):
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def input_snapshot(upload, cancelled=None, *, expected=None, stamps=None):
+    """Compare names first so incremental uploads need at most one full content check."""
+    import hashlib
+
+    files = {path.relative_to(upload).as_posix(): path for path in input_files(upload)}
+    if expected is not None and (not isinstance(expected, dict) or files.keys() != expected.keys()):
+        return None
+    result = {}
+    for name, path in files.items():
+        digest = hashlib.sha256()
+        before = input_stamp(path)
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                if cancelled and cancelled.is_set():
+                    raise InterruptedError("已取消输入核对")
+                digest.update(chunk)
+        if before != input_stamp(path):
+            raise ValueError("输入文件正在写入，完成后可继续")
+        if stamps is not None:
+            stamps[name] = before
+        result[name] = digest.hexdigest()
+    return result
+
+
+def _save_attempt(session, attempt, status, **fields):
+    from agent_b.plan_facts import _atomic_json
+    from datetime import datetime, timezone
+
+    attempt.update(status=status, updated_at=datetime.now(timezone.utc).isoformat(), **fields)
+    _atomic_json(_attempt_path(session, attempt["attempt_id"]), attempt)
+
+
+def _prepare_attempt(session, attempt, upload, plan, document, resume_from, files):
+    from src.run_directories import create_run_directory, existing_run_directory
+    from agent_b.plan_facts import _atomic_json
+    from plan.confirmation import plan_fingerprint, verify_confirmation
+    from web_frontend.backend.session_metadata import uploaded_metadata
+
+    record = _load(session / "analysis_plan.json")
+    from web_frontend.backend.metadata_editor import conversion_only
+    metadata = "" if conversion_only(document) else uploaded_metadata(upload)
+    if metadata and not Path(metadata).is_relative_to(upload):
+        raise ValueError("样本表必须来自本会话")
+    identity = dict(plan_path=str(plan), plan_fingerprint=plan_fingerprint(document),
+                    plan_sha256=record["plan_sha256"], revision=record.get("session_revision"),
+                    input_dir=str(upload), metadata=metadata, inputs=files)
+    if resume_from:
+        prior = interrupted_attempt(session)
+        if not prior or prior["attempt_id"] != resume_from:
+            raise ValueError("执行记录已经变化，请刷新会话，选择对应的任务")
+        if any(prior.get(k) != v for k, v in identity.items() if k != "revision"):
+            raise ValueError("原进度已保留。请恢复原计划、输入与样本表后继续，或确认新计划重新分析")
+        run = existing_run_directory(session, prior["run_dir"])
+        verify_confirmation(run, document)
+    else:
+        run = create_run_directory(session)
+    _save_attempt(session, attempt, "running", run_dir=str(run), resume_from=resume_from, **identity)
+    pointer = session / "agent_b_current.json"
+    current = {"attempt_id": attempt["attempt_id"]}
+    if pointer.exists():
         try:
-            recorded = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError("unreadable task knowledge policy") from exc
-        if not isinstance(recorded, dict) or recorded.get("knowledge_policy") not in {"generic_only", "legacy"}:
-            raise ValueError("invalid task knowledge policy")
-        return path
+            previous = _load(pointer)
+            if previous.get("last_valid"):
+                current["last_valid"] = previous["last_valid"]
+        except (ValueError, OSError) as exc:
+            logging.getLogger(__name__).warning("无法读取上一次执行指向：%s", exc)
+    _atomic_json(pointer, current)
+    return run
+
+
+def _read_result(session, attempt, code):
+    from agent_c.b_handoff import can_start_report, read_document
+    from plan.retrieval import KNOWLEDGE_POLICY_GENERIC_ONLY
+    from src.run_directories import existing_run_directory
+    from plan.confirmation import validate_plan_lock, verify_confirmation
+
+    run = existing_run_directory(session, attempt["run_dir"])
+    path = run / "execution_receipt.json"
+    if not path.is_file():
+        raise ValueError(f"本次执行尚未写完，进度已保留（退出码 {code}）")
+    execution = _load(path)
+    if execution.get("attempt_id") != attempt["attempt_id"] or execution.get("run_dir") != str(run):
+        raise ValueError("本次执行尚未更新核心回执，已保留原进度")
+    status = execution.get("status")
+    if status == "awaiting_confirmation" and code == 1 and execution.get("exit_code") == 3:
+        from plan.schema import PlanDocument
+
+        plan, document = validate_plan_lock(session)
+        if str(plan) != attempt["plan_path"] or verify_confirmation(run, document) != attempt["plan_fingerprint"]:
+            raise ValueError("原计划已经变更，请重新查看计划")
+        name = execution["revision_file"]
+        if Path(name).name != name or not name.startswith("plan_revision_") or not name.endswith(".json"):
+            raise ValueError("本次修订文件不属于当前运行")
+        from plan.confirmation import plan_fingerprint
+
+        payload = _load(run / name)
+        if plan_fingerprint(payload) != execution.get("revision_fingerprint"):
+            raise ValueError("修订计划与本次回执不一致")
+        draft = PlanDocument.model_validate(payload)
+        if draft.plan_version != document.get("plan_version", 1) + 1:
+            raise ValueError("修订版本与原计划不一致")
+        return {"draft": draft, "path": run / name}
+    partial = status == "partial"
+    if (status not in {"completed", "partial"} or code != (1 if partial else 0)
+            or execution.get("exit_code") != (3 if partial else 0)):
+        raise ValueError(execution.get("error") or f"本次执行未完成（退出码 {code}）")
+    plan, document = validate_plan_lock(session)
+    if str(plan) != attempt["plan_path"] or verify_confirmation(run, document) != attempt["plan_fingerprint"]:
+        raise ValueError("计划与执行记录不一致，请核对原计划")
+    stats = execution.get("stats")
+    stages = stats.get("total_stages") if isinstance(stats, dict) else None
+    if type(stages) is not int or stages < 1:
+        raise ValueError("缺少真实执行步数")
+    final = read_document(run, "plan_final.json")
+    if final.get("plan_fingerprint") != attempt["plan_fingerprint"]:
+        raise ValueError("最终执行记录与确认计划不一致")
+    read_document(run, "artifact_manifest.json")
+    if not can_start_report(execution):
+        raise ValueError(execution.get("report_error") or "没有可核验的分析结果")
+    return dict(agent="B", backend="massomics", status="partial" if partial else "success",
+                attempt_id=attempt["attempt_id"], had_tool_failure=partial,
+                plan_path=str(plan), results_dir=str(run), run_dir=str(run), code_root=str(_EXECUTE_CLI.parents[3]),
+                execution_receipt_path=str(path), plan_execution_path=str(run / "plan_confirmed.json"),
+                plan_final_path=str(run / "plan_final.json"), run_summary_path=str(run / "run_summary.json"),
+                knowledge_policy=KNOWLEDGE_POLICY_GENERIC_ONLY, error=execution.get("error"),
+                n_stages=stages, execution=execution)
+
+
+async def _publish(session, attempt, receipt):
+    from agent_b.plan_facts import _atomic_json
+    from datetime import datetime, timezone
+
+    receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
+    # Writes are independent. C already has the verified run, even during a storage outage.
+    warnings = {}
+    for path, payload in (
+        (_attempt_path(session, attempt["attempt_id"]), {**attempt, **receipt}),
+        (session / "agent_b_receipt.json", receipt),
+        (session / "agent_b_current.json", {
+            "attempt_id": attempt["attempt_id"],
+            "last_valid": {"attempt_id": attempt["attempt_id"], "run_dir": receipt["run_dir"]},
+        }),
+    ):
+        for retry in range(3):
+            try:
+                _atomic_json(path, payload)
+                break
+            except OSError as exc:
+                if retry == 2:
+                    warnings[path.name] = f"{path.name} 未能保存（{exc}），本次分析结果已核实，继续交给 C"
+                else:
+                    await asyncio.sleep(0.1)
+    return warnings
+
+
+async def _reap_process(proc, session_id):
     try:
-        path.write_text(
-            json.dumps(
-                {
-                    "knowledge_policy": policy,
-                    "memory_isolated": policy.strip().casefold() == DEFAULT_KNOWLEDGE_POLICY,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-    except OSError as exc:
-        raise RuntimeError(json.dumps({
-            "code": "knowledge_policy_write_failed",
-            "path": str(path),
-            "error_type": type(exc).__name__,
-            "message": str(exc),
-            "knowledge_policy": policy,
-        }, ensure_ascii=False)) from exc
-    return path
+        return await proc.wait()
+    finally:
+        if proc.returncode is not None:
+            unregister_process(session_id, proc.pid)
+
+
+async def _stop_process(proc, waiter):
+    # Drain unread pipe data even if the caller stopped consuming log lines.
+    kill_process_group(proc.pid)
+
+    async def finish():
+        if proc.stdout is not None:
+            while await proc.stdout.read(65536):
+                pass
+        await waiter
+
+    cleanup = asyncio.create_task(finish())
+    try:
+        await asyncio.wait_for(asyncio.shield(cleanup), timeout=3.0)
+    except asyncio.TimeoutError:
+        # 子进程的后代也可能持有输出管道。超时后清理整个独立进程组。
+        kill_process_group(proc.pid, force=True)
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        await asyncio.shield(cleanup)
 
 
 async def stream_massomics_b_execution(
     *,
     paths: dict[str, str],
     session_id: str,
-    project_root: Path | None = None,
     plan_path: str | Path | None = None,
     goal_text: str = "",
+    resume_attempt: str | None = None,
     cancel_event: Optional[asyncio.Event] = None,
     should_stop: Optional[Callable[[], Awaitable[bool]]] = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """按已确认的 ``plan_*.json`` 启动独立 B 进程，流式转发日志。"""
-    b_root = massomics_b_root(project_root)
-    if not massomics_b_available(project_root):
-        yield {
-            "error": (
-                "未找到 MassOmics Agent B 工作区（需要 src/executor.py 与 "
-                "src/massomics_adapter.py）。请在 MassOmics-Agent 仓库根启动网页，"
-                "或设置 WEB_MASSOMICS_B_ROOT。"
-            )
-        }
-        return
-
-    outputspace = Path(paths["outputspace"])
-    upload = Path(paths.get("upload") or paths.get("inputspace") or "")
-    resolved_plan = Path(plan_path).expanduser().resolve() if plan_path else None
+    from uuid import uuid4
+    from web_frontend.backend.session_storage import analysis_workspace
     from web_frontend.backend.plan_lock import validate_plan_lock
-    try:
-        plan_path, _confirmed_document = validate_plan_lock(outputspace)
-        if resolved_plan is not None and resolved_plan != plan_path:
-            raise ValueError("执行路径与用户确认的计划不一致，请重新确认")
-    except ValueError as error:
-        yield {"error": str(error)}
-        return
-
-    receipt_path = outputspace / "agent_b_receipt.json"
-    adapted_path = outputspace / "agent_b_adapted_plan.json"
-    metadata = _metadata_csv(str(upload))
-    data_dir = _b_data_dir(upload)
-    outputspace.mkdir(parents=True, exist_ok=True)
-
-    policy = web_knowledge_policy()
-    staged = _plan_is_staged(plan_path)
-    try:
-        policy_record = _record_knowledge_policy(outputspace, policy)
-    except RuntimeError as exc:
-        yield {"error": str(exc)}
-        return
-    if policy_record.is_file():
-        policy = json.loads(policy_record.read_text(encoding="utf-8"))["knowledge_policy"]
-    a_root = massomics_root(project_root)
-    yield {
-        "delta": (
-            "⚙️ **Agent B**：MassOmics 执行器（独立进程）\n"
-            f"- 工作区：`{b_root}`\n"
-            f"- 计划：`{plan_path.name}`\n"
-            f"- 数据：`{data_dir}`\n"
-            f"- 结果目录：`{outputspace}`\n"
-            f"- 知识策略：`{policy}`"
-            + ("（应用文献样式已禁用）" if not literature_styles_enabled(policy) else "")
-            + "\n"
-            f"- 执行方式：{'分阶段自主重规划（共享 ActAgent）' if staged else '一次性计划'}\n\n"
-        )
-    }
-
-    env = os.environ.copy()
-    # Keep b_root first so the B executor wins; append the A root as a fallback
-    # so the shared ActAgent/Planner package resolves in nested layouts.
-    env["PYTHONPATH"] = os.pathsep.join(
-        part for part in (str(b_root), str(a_root)) if part
-    )
-    env["MASSOMICS_B_ROOT"] = str(b_root)
-    env["WEB_MASSOMICS_B_ROOT"] = str(b_root)
-    env["WEB_MASSOMICS_ROOT"] = str(a_root)
-    env[KNOWLEDGE_POLICY_ENV] = policy
-    py_bin = str(Path(sys.executable).resolve().parent)
-    env["PATH"] = py_bin + os.pathsep + env.get("PATH", "")
-
-    command = [
-        sys.executable,
-        str(_EXECUTE_CLI),
-        "--plan",
-        str(plan_path),
-        "--data",
-        str(data_dir.resolve()),
-        "--outputspace",
-        str(outputspace.resolve()),
-        "--receipt",
-        str(receipt_path.resolve()),
-        "--adapted-plan",
-        str(adapted_path.resolve()),
-    ]
-    if metadata:
-        command.extend(["--metadata", metadata])
 
     async def stop_requested():
         return is_cancelled(cancel_event) or (should_stop is not None and await should_stop())
 
-    if await stop_requested():
-        yield {"cancelled": True}
-        return
-    proc = await asyncio.create_subprocess_exec(
-        *command,
-        cwd=str(b_root),
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-        start_new_session=True,
-    )
-    register_process(session_id, proc.pid)
-    cancelled = False
+    b_root = _EXECUTE_CLI.parents[3]
+    outputspace = Path(paths["outputspace"]).absolute()
+    attempt = {"attempt_id": uuid4().hex, "session": str(outputspace)}
+    started = False
+    finished = False
     try:
-        assert proc.stdout is not None
-        while True:
-            if await stop_requested():
-                cancelled = True
-                break
-            try:
-                line = await asyncio.wait_for(proc.stdout.readline(), timeout=0.4)
-            except asyncio.TimeoutError:
-                continue
-            if not line:
-                break
-            text = line.decode("utf-8", errors="replace")
-            if not text.endswith("\n"):
-                text += "\n"
-            yield {"delta": text}
+        from src.run_directories import existing_run_directory
+        from src.runtime_paths import resolve_runtime_paths
 
+        existing_run_directory(resolve_runtime_paths(b_root).outputspace, outputspace)
+        history = _attempt_path(outputspace, attempt["attempt_id"]).parent
+        history.mkdir(exist_ok=True)
+        _save_attempt(outputspace, attempt, "preparing", resume_from=resume_attempt)
+        started = True
+        upload, session = await asyncio.to_thread(analysis_workspace, b_root, outputspace.name)
+        if session != outputspace:
+            raise ValueError("会话已切换，请刷新后继续")
+        plan, document = validate_plan_lock(session)
+        if plan_path and Path(plan_path).resolve() != plan:
+            raise ValueError("执行路径与用户确认的计划不一致，请重新确认")
+
+        yield {"delta": (
+            "⚙️ **Agent B**：MassOmics 执行器（独立进程）\n"
+            f"- 网页会话目录：`{session}`\n- 计划：`{plan.name}`\n"
+            f"- 数据目录：`{upload}`\n- 正在核对本次输入…\n\n"
+        )}
+        stamps = {}
+        cancelled, files = await run_bound_executor(
+            lambda: input_snapshot(upload, cancel_event, stamps=stamps),
+            session_id=session_id, cancel_event=cancel_event, should_stop=stop_requested,
+        )
         if cancelled or await stop_requested():
-            kill_process_group(proc.pid)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except asyncio.TimeoutError:
-                proc.kill()
-            yield {"delta": "\n\n⚠️ **已终止**：Agent B 子进程已停止。\n"}
+            yield {"cancelled": True}
+            return
+        if not files:
+            raise ValueError("当前会话尚无输入文件，进度已保留，请在本会话补传原始数据")
+        attempt["input_stamps"] = stamps
+        run = _prepare_attempt(session, attempt, upload, plan, document, resume_attempt, files)
+        action = "继续上次" if resume_attempt else "新建"
+        yield {"delta": f"- {action} B 运行目录：`{run}`\n- 执行编号：`{attempt['attempt_id']}`\n\n"}
+        if await stop_requested():
             yield {"cancelled": True}
             return
 
-        returncode = await proc.wait()
-    finally:
-        if proc.returncode is None:
-            kill_process_group(proc.pid)
-        unregister_process(session_id, proc.pid)
-
-    receipt: dict[str, Any] = {}
-    if receipt_path.is_file():
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(b_root)
+        env["PATH"] = str(Path(sys.executable).resolve().parent) + os.pathsep + env.get("PATH", "")
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, str(_EXECUTE_CLI), "--plan", str(plan),
+            "--outputspace", str(session), "--attempt", attempt["attempt_id"],
+            cwd=str(b_root), env=env, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+        )
+        register_process(session_id, proc.pid)
+        waiter = asyncio.create_task(_reap_process(proc, session_id))
+        if isinstance(cancel_event, JobEvent):
+            cancel_event.hold_until_done(waiter)
+        cancelled = False
         try:
-            loaded = json.loads(receipt_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                receipt = loaded
-        except json.JSONDecodeError:
-            receipt = {}
+            assert proc.stdout is not None
+            while True:
+                if await stop_requested():
+                    cancelled = True
+                    break
+                try:
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=0.4)
+                except asyncio.TimeoutError:
+                    continue
+                if not line:
+                    break
+                yield {"delta": line.decode("utf-8", errors="replace").rstrip("\n") + "\n"}
+            while not cancelled and not waiter.done():
+                await asyncio.wait((waiter,), timeout=0.4)
+                cancelled = await stop_requested()
+            if not cancelled:
+                returncode = await asyncio.shield(waiter)
+        finally:
+            if not waiter.done():
+                await _stop_process(proc, waiter)
+        if cancelled or await stop_requested():
+            yield {"delta": "\n\n⚠️ **已终止**：Agent B 子进程已停止。\n"}
+            yield {"cancelled": True}
+            return
+        for retry in range(3):
+            try:
+                receipt = await asyncio.to_thread(_read_result, session, attempt, returncode)
+                break
+            except (OSError, ValueError):
+                if retry == 2:
+                    raise
+                await asyncio.sleep(0.1)
+        if await stop_requested():
+            yield {"cancelled": True}
+            return
+        if "draft" in receipt:
+            from web_frontend.backend.plan_lock import register_plan_candidate
 
-    if not receipt:
-        yield {"error": f"Agent B 未写入回执（退出码 {returncode}）"}
+            if validate_plan_lock(session) != (plan, document):
+                raise ValueError("计划已更新，请查看最新版本")
+            markdown = receipt["draft"].to_markdown()
+            register_plan_candidate(session, receipt["path"], markdown=markdown)
+            _save_attempt(session, attempt, "awaiting_confirmation", revision_file=str(receipt["path"]))
+            finished = True
+            yield {"plan_ready": True, "delta": "A 已调整未完成步骤。原运行已保留，请重新确认后开始新分析。\n" + markdown}
+            return
+        warnings = await _publish(session, attempt, receipt)
+        finished = True
+        for warning in warnings.values():
+            yield {"delta": f"⚠️ {warning}\n"}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if started:
+            finished = True
+            try:
+                _save_attempt(outputspace, attempt, "failed", error=str(exc))
+            except OSError as error:
+                yield {"delta": f"本次执行记录未写入：{error}\n"}
+        yield {"error": f"Agent B：{exc}"}
         return
+    finally:
+        if started and not finished:
+            _save_attempt(outputspace, attempt, "cancelled")
 
-    # B 的 mixOmics ggplot 不是文献图；generic_only 下禁用应用文献样式，
-    # 仅按通用绘图契约渲染可编辑 PNG。分阶段运行的产物在时间戳 run_dir 下。
-    use_literature = literature_styles_enabled(policy)
-    plot_root = Path(str(receipt.get("run_dir") or outputspace))
+    plot_root = run
     try:
         from web_frontend.backend.plot_edit_service import ensure_default_plot_configs
 
+        counts = {}
         cancelled, plots = await run_bound_executor(
             lambda: ensure_default_plot_configs(
-                plot_root,
+                plot_root, session_root=outputspace, counts=counts,
                 upload_dir=upload if upload.is_dir() else None,
                 goal_text=goal_text,
-                project_root=project_root,
-                use_literature=use_literature,
+                use_literature=True,
             ),
             session_id=session_id, cancel_event=cancel_event, should_stop=stop_requested,
         )
         if cancelled:
             yield {"cancelled": True}
             return
-        n_lit = len(plots)
-        if n_lit:
-            style = "文献样式" if use_literature else "通用样式（generic_only 已禁用应用文献样式）"
-            yield {"delta": f"📚 已按{style}首次渲染 {n_lit} 张结果图（Vega-Lite）。\n"}
+        if any(counts.values()):
+            yield {"delta": f"已新增 {len(plots)} 份配置、{counts['previews']} 份预览、{counts['images']} 张图片，"
+                            f"{counts['failed']} 项未完成。\n"}
     except Exception as exc:
-        yield {"delta": f"ℹ️ 首渲跳过：{exc}\n"}
+        yield {"delta": f"ℹ️ 未完成图件编辑资料准备：{exc}\n"}
 
-    had_failure = bool(receipt.get("had_tool_failure")) or returncode != 0
-    status = str(receipt.get("status") or ("failed" if had_failure else "success"))
-    run_dir_text = str(receipt.get("run_dir") or outputspace)
-    if had_failure:
-        err = str(receipt.get("error") or "").strip()
-        extra = f"：{err}" if err else f"（退出码 {returncode}）"
-        yield {
-            "delta": (
-                f"\n\n---\n⚠️ **Agent B 未完全成功**（status={status}）{extra}\n"
-                f"回执：`{receipt_path.name}`\n"
-            )
-        }
-        if not receipt.get("stages"):
-            yield {"error": err or f"Agent B 退出码 {returncode}"}
-            return
-        done: dict[str, Any] = {
-            "delta": f"部分阶段已写入 `{run_dir_text}`。\n",
-            "execute_done": True,
-            "had_tool_failure": True,
-            "agent_b_receipt": str(receipt_path),
-            "knowledge_policy": policy,
-        }
-        yield done
-        return
-
-    n_stages = int(receipt.get("n_stages") or 0)
+    partial = receipt["status"] == "partial"
+    if partial:
+        reason = receipt.get("error") or "部分步骤未完成"
+        message = f"⚠️ **Agent B 部分完成**：{reason}。仅交接已核验的结果。"
+    else:
+        message = f"🎉 **Agent B 执行完毕**（{receipt['n_stages']} 个步骤）。"
     yield {
-        "delta": (
-            f"\n\n---\n🎉 **Agent B 执行完毕**（{n_stages} 个阶段）。\n"
-            f"结果已写入 **{run_dir_text}/**。\n"
-        ),
+        "delta": f"\n\n---\n{message}\n结果已写入 **{plot_root}/**。\n",
         "execute_done": True,
-        "had_tool_failure": False,
-        "agent_b_receipt": str(receipt_path),
-        "knowledge_policy": policy,
+        "had_tool_failure": partial,
+        "agent_b_status": receipt["status"],
+        "run_dir": str(run),
+        "attempt_id": attempt["attempt_id"],
+        "agent_b_receipt": (None if "agent_b_receipt.json" in warnings
+                            else str(session / "agent_b_receipt.json")),
+        "knowledge_policy": receipt.get("knowledge_policy"),
     }
-
-
-__all__ = [
-    "DEFAULT_KNOWLEDGE_POLICY",
-    "literature_styles_enabled",
-    "stream_massomics_b_execution",
-    "web_knowledge_policy",
-]

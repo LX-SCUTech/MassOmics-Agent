@@ -4,7 +4,9 @@
 """
 from __future__ import annotations
 
+import hashlib
 import inspect
+import io
 import json
 import re
 from pathlib import Path
@@ -13,7 +15,6 @@ from typing import Any
 _IMG_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 _HEADING_RE = re.compile(r"^(#{1,4})\s+(.+)$")
 _BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
-_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$")
 _LIST_RE = re.compile(r"^[-*]\s+")
 _OL_RE = re.compile(r"^\d+[.)]\s+")
 
@@ -86,10 +87,6 @@ def _first_existing(paths: tuple[Path, ...]) -> Path | None:
     return None
 
 
-def _cjk_font() -> Path | None:
-    return _first_existing(_FONT_REGULAR)
-
-
 def _cjk_fonts() -> tuple[Path, Path | None]:
     regular = _first_existing(_FONT_REGULAR)
     if regular is None:
@@ -104,6 +101,30 @@ def _infer_results_dir(md_path: Path) -> Path:
     if md_path.parent.name == "agent_c_output":
         return md_path.parent.parent
     return md_path.parent
+
+
+def _checked_images(markdown: str, root: Path, figures: list[dict]) -> dict[str, bytes]:
+    """Keep the exact bytes verified against this delivery until embedding."""
+    images = {}
+    labels = {}
+    for row in figures:
+        rel = row.get("rel", "")
+        path = root / rel
+        if (path.parent != root / "figures" or path.suffix != ".png" or path.resolve() != path
+                or rel != path.relative_to(root).as_posix() or not path.is_file()
+                or rel in images or row.get("figure_id") in labels.values()):
+            raise PdfExportError(f"本版图件缺失、重复或路径异常：{rel}")
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != (row.get("sha256") or {}).get("png"):
+            raise PdfExportError(f"图片与本版清单不一致：{rel}")
+        images[rel] = data
+        labels[rel] = row["figure_id"]
+    references = _IMG_RE.findall(markdown)
+    if len(references) != sum(bool(_IMG_RE.fullmatch(line.strip())) for line in markdown.splitlines()):
+        raise PdfExportError("每张图需要单独占一行")
+    if len(references) != len(labels) or {rel: label for label, rel in references} != labels:
+        raise PdfExportError("正文的图片、图号或数量与本版清单不一致")
+    return images
 
 
 def resolve_report_image_path(
@@ -297,26 +318,26 @@ def _ecb_lines(key: str, block: dict[str, Any]) -> list[str]:
     return []
 
 
-def _parse_table_rows(rows: list[str]) -> tuple[list[list[str]], bool]:
-    """把 Markdown 表格行解析为二维文本，并判断是否存在表头。"""
-    parsed: list[list[str]] = []
-    sep_index: int | None = None
-    for raw in rows:
-        if _TABLE_SEP_RE.match(raw):
-            if sep_index is None and parsed:
-                sep_index = len(parsed)
-            continue
-        cells = [_strip_inline_md(c) for c in raw.strip().strip("|").split("|")]
-        if any(cells):
-            parsed.append(cells)
-    if not parsed:
-        return [], False
-    ncols = max(len(r) for r in parsed)
-    for row in parsed:
-        while len(row) < ncols:
-            row.append("")
-    has_header = sep_index is not None and sep_index > 0
-    return parsed, has_header
+def _markdown_tables(markdown: str) -> dict[int, tuple[int, list[list[str]]]]:
+    """Use the web viewer's parser and source line ranges, including escaped pipes."""
+    from markdown_it import MarkdownIt
+
+    tables = {}
+    rows = None
+    parser = MarkdownIt("commonmark", {"html": False, "breaks": True}).enable("table", "strikethrough")
+    for token in parser.parse(markdown):
+        if token.type == "table_open":
+            start, end = token.map
+            rows = []
+            tables[start] = (end, rows)
+        elif token.type == "table_close":
+            rows = None
+        elif rows is not None:
+            if token.type == "tr_open":
+                rows.append([])
+            elif token.type == "inline":
+                rows[-1].append("".join(child.content for child in token.children or []))
+    return tables
 
 
 class ReportPDF:
@@ -338,10 +359,6 @@ class ReportPDF:
         from agent_c.report_language import resolve_report_language
 
         self.language, self.language_source = resolve_report_language(original_goal=title, language=language)
-        if language is not None:
-            from agent_c.report_language import normalize_language
-
-            self.language = normalize_language(language) or self.language
         self.title = title or ("分析报告" if self.language == "zh" else "Analysis report")
         self.manuscript_style = (_is_reader_report_title(self.title) if manuscript_style is None else manuscript_style)
         self.summary = (summary or "").strip()
@@ -544,7 +561,7 @@ class ReportPDF:
         else:
             self.write_text(text, size=size, bold=True, line_h=line_h, color=_MUTED, after=1)
 
-    def image_size(self, img_path: Path, *, max_w: float | None = None,
+    def image_size(self, img_path: Path | io.BytesIO, *, max_w: float | None = None,
                    keep_with: float = 0.0) -> tuple[float, float]:
         """One geometry calculation for heading reservation and actual embedding."""
         from PIL import Image
@@ -564,7 +581,7 @@ class ReportPDF:
 
     def embed_image(
         self,
-        img_path: Path,
+        img_path: Path | io.BytesIO,
         *,
         max_w: float | None = None,
         keep_with: float = 0.0,
@@ -583,9 +600,10 @@ class ReportPDF:
         self.pdf.set_fill_color(*_WHITE)
         self.pdf.rect(x - 1.2, y - 1.2, w_mm + 2.4, h_mm + 2.4, style="DF")
         try:
-            self.pdf.image(str(img_path), x=x, y=y, w=w_mm, h=h_mm)
+            source = img_path if isinstance(img_path, io.BytesIO) else str(img_path)
+            self.pdf.image(source, x=x, y=y, w=w_mm, h=h_mm)
         except Exception as exc:
-            message = f"图无法嵌入: {img_path.name} ({exc})"
+            message = f"图无法嵌入: {getattr(img_path, 'name', '')} ({exc})"
             self._warn(message)
             self.write_text(f"[{message}]", size=9, color=_MUTED)
             return self.pdf.get_y()
@@ -693,13 +711,13 @@ class ReportPDF:
         else:
             label = rel or fid
             self._warn(f"缺图: {label}")
-            self.write_text(f"[缺图: {label}]", size=9, color=_MUTED)
+            self.write_text(f"[缺图: {label}]" if self.language == "zh" else f"[Missing image: {label}]", size=9, color=_MUTED)
         if lead:
             self.write_text(lead, size=9.5, line_h=5.2, after=1.2)
         if fields:
             field_lines = [f"{key}：{val}" for key, val in fields if val]
             if field_lines:
-                self._module_block("图注", field_lines, bar=_MUTED, fill=_WHITE, bullets=False)
+                self._module_block("图注" if self.language == "zh" else "Caption", field_lines, bar=_MUTED, fill=_WHITE, bullets=False)
         if notes:
             self.write_text(" ".join(notes), size=8.5, color=_MUTED, line_h=5.0, after=2)
         elif caption and not lead and not fields:
@@ -725,6 +743,8 @@ class ReportPDF:
         if j >= len(lines):
             return None
         nxt = lines[j].strip()
+        if re.match(r"^(?:Figure|图)\s*\d+", nxt, re.I):
+            return j, nxt
         if nxt.startswith(("#", "|", "-", "*", ">", "!", "`", "```")):
             return None
         h = self._text_height(nxt, self.usable, 5.2, size=10.5)
@@ -736,8 +756,9 @@ class ReportPDF:
         hit = self._next_caption_line(lines, start)
         if hit is None:
             return 0.0
-        _index, text = hit
-        return self._text_height(text, self.usable, 5.2, size=10.5) + 2
+        index, text = hit
+        return (self._text_height(_strip_inline_md(text), self.usable, 5.7, size=10.5)
+                + (index - start) * 1.6 + 2)
 
     def _heading_keep_height(self, lines: list[str], start: int) -> float:
         j = start
@@ -810,8 +831,7 @@ class ReportPDF:
         except Exception as exc:
             raise PdfTableError(f"表格渲染失败（{len(header) + len(rows)} 行）: {exc}") from exc
 
-    def _render_table(self, raw_rows: list[str]) -> None:
-        parsed, has_header = _parse_table_rows(raw_rows)
+    def _render_table(self, parsed: list[list[str]]) -> None:
         if not parsed:
             return
         ncols = max(len(row) for row in parsed)
@@ -822,8 +842,7 @@ class ReportPDF:
             wrapped.append(
                 [self._wrap_long_tokens(cell or " ", max(4.0, col_w - 2), size=8.5) for cell in row]
             )
-        header = wrapped[:1] if has_header else []
-        body = wrapped[1:] if has_header else wrapped
+        header, body = wrapped[:1], wrapped[1:]
         if not body:
             self._draw_table(header, [])
             return
@@ -875,27 +894,24 @@ class ReportPDF:
         results_dir: Path,
         figure_cards: list[dict[str, Any]] | None = None,
         image_layouts: dict[str, dict] | None = None,
+        checked_images: dict[str, bytes] | None = None,
     ) -> None:
+        def image_source(rel):
+            if checked_images is not None:
+                return io.BytesIO(checked_images[rel])
+            return resolve_report_image_path(rel, md_dir=md_dir, results_dir=results_dir)
+
         lines = (markdown or "").splitlines()
         cards = list(figure_cards or [])
         image_layouts = image_layouts or {}
-        table_buf: list[str] = []
+        tables = _markdown_tables(markdown) if "|" in markdown else {}
         i = 0
-
-        def flush_table() -> None:
-            rows = list(table_buf)
-            table_buf.clear()
-            if rows:
-                self._render_table(rows)
-
         while i < len(lines):
             line = lines[i].rstrip()
-            if line.strip().startswith("|"):
-                table_buf.append(line)
-                i += 1
+            if i in tables:
+                i, rows = tables[i]
+                self._render_table(rows)
                 continue
-            if table_buf:
-                flush_table()
 
             if not line.strip():
                 self.pdf.ln(1.6)
@@ -920,14 +936,14 @@ class ReportPDF:
                     )
                     i = (caption_hit[0] + 1) if caption_hit else i + 1
                     continue
-                img_path = resolve_report_image_path(rel, md_dir=md_dir, results_dir=results_dir)
+                img_path = image_source(rel)
                 if img_path:
                     keep = self._next_caption_height(lines, i + 1)
                     spec = image_layouts.get(rel) or {}
                     self.embed_image(img_path, max_w=spec.get("width_mm"), keep_with=keep)
                 else:
                     self._warn(f"缺图: {rel}")
-                    self.write_text(f"[缺图: {rel}]", size=9, color=_MUTED)
+                    self.write_text(f"[缺图: {rel}]" if self.language == "zh" else f"[Missing image: {rel}]", size=9, color=_MUTED)
                 i += 1
                 continue
 
@@ -939,7 +955,7 @@ class ReportPDF:
                     next_index += 1
                 next_image = _IMG_RE.search(lines[next_index]) if next_index < len(lines) else None
                 if next_image:
-                    path = resolve_report_image_path(next_image.group(2), md_dir=md_dir, results_dir=results_dir)
+                    path = image_source(next_image.group(2).strip())
                     if path:
                         spec = image_layouts.get(next_image.group(2).strip()) or {}
                         _, image_h = self.image_size(
@@ -982,12 +998,8 @@ class ReportPDF:
             self.write_text(_strip_inline_md(stripped), size=10.5, line_h=5.7)
             i += 1
 
-        if table_buf:
-            flush_table()
-        from web_frontend.backend.agent_c.lx_preserved_features import should_draw_separate_figure_cards
-
-        if cards and should_draw_separate_figure_cards(markdown):
-            self.section_title("图表解读")
+        if cards and "![" not in markdown:
+            self.section_title("图表解读" if self.language == "zh" else "Figure interpretations")
             for card in cards:
                 self.figure_card(card, md_dir=md_dir, results_dir=results_dir)
 
@@ -1032,6 +1044,7 @@ def markdown_to_pdf(
     language: str | None = None,
     manuscript_style: bool | None = None,
     image_layouts: dict[str, dict] | None = None,
+    figures: list[dict] | None = None,
 ) -> Path:
     dest = Path(pdf_path)
     md_dir = Path(resource_dir).resolve()
@@ -1039,7 +1052,7 @@ def markdown_to_pdf(
     title = _first_heading(markdown)
     cards: list[dict[str, Any]] = []
     insights: dict[str, Any] = {}
-    if use_sidecars and not _is_reader_report_title(title):
+    if figures is None and use_sidecars and not _is_reader_report_title(title):
         cards, insights = _load_sidecars(md_dir, markdown)
     summary = str(insights.get("summary") or "").strip()
 
@@ -1048,45 +1061,12 @@ def markdown_to_pdf(
     if summary:
         report.summary_banner()
     layout_options = {"image_layouts": image_layouts} if image_layouts else {}
+    if figures is not None:
+        layout_options["checked_images"] = _checked_images(markdown, md_dir, figures)
     report.markdown(markdown, md_dir=md_dir, results_dir=root, figure_cards=cards, **layout_options)
     if report.warnings:
         raise PdfExportError("PDF 导出存在未完成项：" + "；".join(report.warnings))
     return report.output(dest)
-
-
-def report_model_to_pdf(
-    model: Any,
-    pdf_path: str | Path | None = None,
-    *,
-    resource_dir: str | Path | None = None,
-    results_dir: str | Path | None = None,
-    markdown: str | None = None,
-) -> Path:
-    """由报告模型或已定稿的 Markdown 渲染 PDF，不读取磁盘 sidecar。"""
-    from agent_c.report_model import render_report_markdown
-
-    markdown = markdown if markdown is not None else render_report_markdown(model)
-    if pdf_path is None:
-        candidate = getattr(model, "pdf_path", None)
-        if candidate is None and isinstance(model, dict):
-            candidate = model.get("pdf_path")
-        if not candidate:
-            raise ValueError("report_model_to_pdf 需要 pdf_path 或 model.pdf_path")
-        pdf_path = candidate
-    root = Path(results_dir).resolve() if results_dir else Path.cwd()
-    md_dir = Path(resource_dir).resolve() if resource_dir else root / "agent_c_output"
-    return markdown_to_pdf(
-        markdown,
-        pdf_path,
-        resource_dir=md_dir,
-        results_dir=root,
-        use_sidecars=False,
-        image_layouts={u["image"]: u for u in (model.get("figure_layout") or {}).get("units", [])}
-        if isinstance(model, dict) else None,
-        language=model.get("language") if isinstance(model, dict) else getattr(model, "language", None),
-        manuscript_style=True if isinstance(model, dict)
-        and str(model.get("schema_version") or "").startswith("c-manuscript-report/") else None,
-    )
 
 
 __all__ = [
@@ -1095,6 +1075,5 @@ __all__ = [
     "ReportPDF",
     "markdown_file_to_pdf",
     "markdown_to_pdf",
-    "report_model_to_pdf",
     "resolve_report_image_path",
 ]

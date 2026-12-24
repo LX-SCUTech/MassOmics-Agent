@@ -1,30 +1,13 @@
-"""Shared geometry helpers for paper-grade PCA / PLS-DA score plots.
-
-The SIMCA- and ggplot-style score renderers on the Web and the standalone
-Agent C path both use these functions, so a score figure has one definition of
-the ellipse geometry, QC handling and explained-variance formatting.
-
-Scientific contract
--------------------
-* Ellipses are derived from the observed scores only.  A degenerate
-  (rank-deficient) covariance is reported as "no ellipse" instead of being
-  widened into a plausible-looking confidence region.
-* ``size_by`` is honoured only when the caller names a metadata column; a
-  numeric metadata column is never picked automatically.
-* No module here imports ``web_frontend``: the shared core has no web session
-  dependency.
-"""
+"""Shared score geometry, QC labels, figure export and VIP annotations."""
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-GRADE_ORDER = ["Supreme", "Premium", "Special", "Grade I", "Grade II"]
-FIVE_GRADE = frozenset(GRADE_ORDER)
-BK_DY_QC = frozenset({"BK", "DY", "QC"})
+import pandas as pd
 
 # ggsci NPG, the shared fixed order for grades/groups in composite figures.
 NPG_COLORS = (
@@ -37,22 +20,20 @@ NPG_COLORS = (
     "#91D1C2",
     "#DC0000",
 )
-GRADE_COLORS = {grade: NPG_COLORS[i] for i, grade in enumerate(GRADE_ORDER)}
-
-# QC / Blank / Pool roles never carry a biological group colour.  ``plot_theme``
-# uses this same predicate for palette assignment, so a sample classified as QC
-# for colouring is also treated as QC by the score styles.
-QC_ROLE_TOKENS = ("qc", "quality control", "quality_control", "blank", "pool", "混合质控")
+QC_ROLE_TOKENS = ("qc", "blank", "pool", "pooled qc", "quality control", "qualitycontrol", "混合质控", "质控")
 
 # Ellipse geometry is only reported for a level with a closed-form 2-D radius.
 DEFAULT_ELLIPSE_LEVEL = 0.95
 _ELLIPSE_EPSILON = 1e-12
 
 
-def is_qc_label(label: Any) -> bool:
-    """True when the score group label denotes QC/Blank/Pool rather than a group."""
-    text = str("" if label is None else label).strip().casefold()
-    return bool(text) and any(token in text for token in QC_ROLE_TOKENS)
+def is_qc_label(label: Any, roles: dict[str, str] | None = None) -> bool:
+    """Use explicit group roles first, then only recognized labels or numbered controls."""
+    role = roles.get(str(label)) if isinstance(roles, dict) else None
+    if role:
+        return role in {"qc", "blank"}
+    text = re.sub(r"[_ -]+", " ", str(label).casefold().strip())
+    return re.sub(r" ?\d+$", "", text) in QC_ROLE_TOKENS
 
 
 def ellipse_enabled(plot_config: dict[str, Any] | None) -> bool:
@@ -70,7 +51,7 @@ def ellipse_enabled(plot_config: dict[str, Any] | None) -> bool:
     return True
 
 
-def show_grid_enabled(plot_config: dict[str, Any] | None, *, default: bool) -> bool:
+def show_grid_enabled(plot_config: dict[str, Any] | None, *, default: bool = False) -> bool:
     """Explicit ``show_grid`` wins; otherwise the style default applies."""
     cfg = plot_config or {}
     value = cfg.get("show_grid")
@@ -190,17 +171,6 @@ def ellipse_polyline(
     return ellipse_polyline_from_params(params, n_points=n_points)
 
 
-def variance_fraction(value: Any) -> float | None:
-    """Explained variance as a fraction; accepts a percent value > 1.5 as percent."""
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(number) or number <= 0:
-        return None
-    return number / 100.0 if number > 1.5 else number
-
-
 def save_figure_png_svg(
     fig,
     png_path: str | Path,
@@ -222,22 +192,122 @@ def save_figure_png_svg(
     out = Path(png_path)
     report = export_matplotlib_figure(
         fig, out, dpi=dpi, bbox_inches=bbox_inches,
-        write_pdf=write_pdf, write_svg=write_svg,
+        write_pdf=write_pdf, write_svg=write_svg, copy_svg=True,
     )
-    source = report.get("svg")
-    if not source:
-        return None
-    svg = out.with_suffix(".svg")
-    svg.write_bytes(Path(source).read_bytes())
-    return svg
+    return Path(report["preview_svg"]) if write_svg else None
+
+
+def hide_isolates_enabled(plot_config: dict[str, Any] | None) -> bool:
+    cfg = plot_config or {}
+    if "hide_isolates" in cfg:
+        return bool(cfg["hide_isolates"])
+    marks = cfg.get("marks") if isinstance(cfg.get("marks"), dict) else {}
+    if "hide_isolates" in marks:
+        return bool(marks["hide_isolates"])
+    return True
+
+
+def direction_from_log2fc(value: Any) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "unknown"
+    if not math.isfinite(number) or number == 0:
+        return "unknown"
+    return "up" if number > 0 else "down"
+
+
+def _same_comparison(left: pd.DataFrame, right: pd.DataFrame) -> bool:
+    # Both files must declare the same comparison. Reject conflicting source
+    # identifiers, including IDs that differ only by a leading zero.
+    matched = False
+    for key in ("contrast_id", "comparison_id", "comparison", "contrast",
+                "source_id", "source", "source_step", "run_id", "feature_namespace",
+                "group_a", "group_b"):
+        if key not in left and key not in right:
+            continue
+        if key not in left or key not in right:
+            return False
+        a, b = left[key], right[key]
+        if (a.isna().any() or b.isna().any() or a.nunique() != 1 or b.nunique() != 1
+                or not a.iloc[0].strip() or a.iloc[0] != b.iloc[0]):
+            return False
+        if key in {"contrast_id", "comparison_id", "comparison", "contrast"}:
+            matched = True
+    return matched
+
+
+def join_vip_volcano(data_dir: str | Path) -> pd.DataFrame:
+    """A missing or ambiguous annotation never replaces an observed VIP score."""
+    import logging
+    from agent_c.plotting.plot_edit_registry import resolve_plot_data_file
+    from agent_c.plotting.volcano_data import normalize_volcano_columns
+
+    def features(path):
+        table = pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
+        keys = [k for k in ("Feature", "feature_id", "ID", "feature") if k in table]
+        if not keys or any(not table[k].equals(table[keys[0]]) for k in keys[1:]):
+            raise ValueError(f"{path.name} 缺少唯一的特征编号列")
+        ids = table[keys[0]].str.strip()
+        if ids.isna().any() or ids.eq("").any():
+            raise ValueError(f"{path.name} 缺少有效特征编号")
+        table["Feature"] = ids
+        return table
+
+    root = Path(data_dir)
+    vip_path = resolve_plot_data_file(root, "vip_scores.csv")
+    if vip_path is None or vip_path.is_symlink():
+        raise ValueError("缺少当前结果目录的 VIP 表")
+    raw = features(vip_path)
+    frame = normalize_volcano_columns(raw, explicit_y="VIP")
+    if "vip" not in frame:
+        raise ValueError("VIP 表缺少 VIP 列")
+    scores = pd.to_numeric(frame["vip"], errors="raise")
+    for key in ("VIP", "Vip"):
+        if key in raw:
+            other = pd.to_numeric(raw[key], errors="raise")
+            if not ((other == scores) | (other.isna() & scores.isna())).all():
+                raise ValueError("VIP 表内的分数列冲突")
+    frame["VIP"] = scores
+    if not scores.notna().any() or not np.isfinite(scores.dropna()).all():
+        raise ValueError("VIP 数值无效")
+    unique = not frame["Feature"].duplicated().any()
+    reason = "VIP 表内的方向" if "log2FC" in frame and unique else "未核实同一比较及唯一特征"
+    if not unique:
+        frame = frame.drop(columns=["log2FC", "log2fc", "log2FoldChange"], errors="ignore")
+    volcano = resolve_plot_data_file(root, "volcano_results.csv")
+    if unique and volcano and volcano != vip_path and not volcano.is_symlink():
+        try:
+            table = features(volcano)
+            if _same_comparison(frame, table) and not table["Feature"].duplicated().any():
+                table = normalize_volcano_columns(table, explicit_y="log2FC")
+                extra = [c for c in ("log2FC", "pvalue", "padj", "Significant", "mz", "rt_med")
+                         if c in table and c not in frame]
+                if extra:
+                    frame = frame.merge(table[["Feature", *extra]], on="Feature",
+                                        how="left", validate="one_to_one")
+                if "log2FC" in extra:
+                    reason = "同一比较下按唯一特征编号连接"
+        except (OSError, ValueError) as exc:
+            logging.getLogger(__name__).warning("无法核实 VIP 差异旁注，保留原始结果：%s", exc)
+    nodes_path = resolve_plot_data_file(root, "network_nodes.csv")
+    if nodes_path and not nodes_path.is_symlink() and unique:
+        nodes = pd.read_csv(nodes_path, dtype={"feature_id": str, "Feature": str, "node_id": str})
+        key = next((k for k in ("feature_id", "Feature", "node_id") if k in nodes), None)
+        extra = [c for c in ("precursor_mz", "rt", "chemical_category", "name") if c in nodes and c not in frame]
+        if key and extra and not nodes[key].duplicated().any():
+            table = nodes[[key, *extra]].rename(columns={key: "Feature"})
+            frame = frame.merge(table, on="Feature", how="left", validate="one_to_one")
+    frame.attrs["direction_reason"] = reason
+    return frame
 
 
 __all__ = [
-    "BK_DY_QC",
+    "hide_isolates_enabled",
+    "direction_from_log2fc",
+    "join_vip_volcano",
+
     "DEFAULT_ELLIPSE_LEVEL",
-    "FIVE_GRADE",
-    "GRADE_COLORS",
-    "GRADE_ORDER",
     "NPG_COLORS",
     "QC_ROLE_TOKENS",
     "chi_square_radius",
@@ -249,5 +319,4 @@ __all__ = [
     "is_qc_label",
     "save_figure_png_svg",
     "show_grid_enabled",
-    "variance_fraction",
 ]

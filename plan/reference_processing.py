@@ -9,6 +9,11 @@ import subprocess
 import time
 from pathlib import Path
 
+from plan.corpus_records import dois_in_text
+from plan.knowledge_service import (
+    append_reference_passages, read_reference, read_skill_index, reference_input, reference_paths,
+)
+
 
 def _hash(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -68,10 +73,15 @@ def _ocr(source, blocks, cache_dir=None):
         for raw in re.findall(r'!\[[^\]]*\]\(([^)]+)\)', block['text']):
             caption = next((b['text'] for b in reversed(blocks[max(0, index-2):index]) if b['kind'] == 'caption'), '')
             candidates.append((0 if re.search(r'LC.?MS|PLS|PCA|metabol|molecular network', caption, re.I) else 1, raw, caption))
+    if not candidates:
+        return []
     executable = shutil.which('tesseract')
     version = ''
     if executable:
-        version = subprocess.run([executable, '--version'], capture_output=True, text=True, timeout=5).stdout.splitlines()[0]
+        probe = subprocess.run([executable, '--version'], capture_output=True, text=True, timeout=5)
+        if probe.returncode or not probe.stdout.strip():
+            raise ValueError("OCR version unavailable")
+        version = probe.stdout.splitlines()[0]
     started, count, seen = time.monotonic(), 0, set()
     for _, raw, caption in sorted(candidates, key=lambda row: row[0]):
         if raw in seen:
@@ -112,18 +122,21 @@ def _ocr(source, blocks, cache_dir=None):
     return records
 
 
-def prepare_reference(path, *, goal='', data_desc='', max_chars=None, cache_dir=None):
+def prepare_reference(path, *, goal='', data_desc='', max_chars=None, cache_dir=None,
+                      run_dir=None, indexed=None):
     if max_chars is None:
         import config as cfg
         max_chars = cfg.MOA_REFERENCE_MAX_CHARS
     source = Path(path).expanduser()
     audit = {'source_path': str(source), 'budget_chars': max_chars, 'budget_is_tokens': False, 'model_context_limit': 'unknown', 'blocks': [], 'images': []}
     try:
-        content = source.read_text(encoding='utf-8', errors='replace')
-    except OSError as exc:
+        content, digest = read_reference(source)
+        if indexed is not None and indexed.get(str(source.resolve())) != digest:
+            raise ValueError("Source changed or absent from the run index")
+    except (OSError, RuntimeError, ValueError) as exc:
         audit.update(status='unreadable', reason=str(exc))
         return '', audit
-    audit.update(source_hash=_hash(source), input_chars=len(content), status='ok')
+    audit.update(source_hash=digest, input_chars=len(content), status='ok')
     blocks = _blocks(content)
     section, bibliography, admin = '', False, False
     for index, block in enumerate(blocks):
@@ -139,20 +152,25 @@ def prepare_reference(path, *, goal='', data_desc='', max_chars=None, cache_dir=
             action, reason = 'omitted_administrative', 'explicit administrative material'
         priority = _priority(block['text'], section, block['kind'], goal+' '+data_desc)
         block.update(block_id=f'b{index+1}', section=section, action=action, reason=reason, priority=priority)
-    images = _ocr(source, blocks, cache_dir)
+    try:
+        images = _ocr(source, blocks, cache_dir)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        images = [{'status': 'failed', 'reason': type(exc).__name__}]
     audit['images'] = images
-    # OCR text is ordinary source evidence and participates in the same budget.
+    # OCR is planning context only and counts toward the same budget.
     for index, row in enumerate(images):
         if row.get('status') == 'success' and row.get('text'):
             blocks.append({'block_id': f'ocr{index+1}', 'kind': 'ocr', 'section': row['caption'], 'line_start': None, 'line_end': None, 'text': f"OCR来源: {row['image_path']}\n方法: tesseract {row['version']} / eng\n{row['text']}", 'action': 'included', 'reason': 'local OCR, text only; image structure not interpreted', 'priority': 0})
     identities = []
     for block in blocks:
         if block['action'] == 'included' and block['kind'] != 'ocr':
-            identities.extend(re.findall(r'10\.\d{4,9}/[\w.\-]+', block['text']))
+            identities.extend(dois_in_text(block['text']))
     header = f"本地参考资料: {source}\n来源SHA256: {audit['source_hash']}\n"
     if identities:
         header += '正文DOI标识: ' + ' '.join(dict.fromkeys(identities)) + '\n'
-    remaining = max(0, max_chars-len(header))
+    if len(header) > max_chars:
+        header = ''
+    remaining = max_chars - len(header)
     chosen = {}
     for block in sorted(blocks, key=lambda item: (item['priority'], 0 if item['kind'] == 'caption' else 1)):
         if block['action'] != 'included':
@@ -164,38 +182,66 @@ def prepare_reference(path, *, goal='', data_desc='', max_chars=None, cache_dir=
             remaining -= len(rendered)
         else:
             block.update(action='truncated_budget', reason='whole block exceeds remaining reference character budget')
-    body = header + ''.join(chosen[block['block_id']] for block in blocks if block['block_id'] in chosen)
+    selected = [block for block in blocks if block['block_id'] in chosen]
+    if run_dir and selected:
+        try:
+            # OCR supports planning only. It has no verbatim source lines for C to cite.
+            append_reference_passages(run_dir, source, digest, [b for b in selected if b['kind'] != 'ocr'])
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as exc:
+            audit['ledger_error'] = type(exc).__name__
+            selected = []
+    body = header + ''.join(chosen[block['block_id']] for block in selected) if selected else ''
     audit['blocks'] = [{k:v for k,v in block.items() if k != 'text'} for block in blocks]
     audit['output_chars'] = len(body)
     return body, audit
 
 
-def prepare_references(references, *, goal='', data_desc='', max_chars=None, cache_dir=None):
+def prepare_references(references, *, goal='', data_desc='', max_chars=None, cache_dir=None,
+                       run_dir=None, warnings=None):
     if max_chars is None:
         import config as cfg
         max_chars = cfg.MOA_REFERENCE_MAX_CHARS
     if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
         raise ValueError('reference budget must be a positive integer')
-    text = (references or '').strip()
-    paths = list(dict.fromkeys(Path(match.rstrip('.。),）')) for match in re.findall(r'(/[^\s,;，；]+)', text) if Path(match.rstrip('.。),）')).suffix.lower() in {'.md','.markdown','.txt'}))
+    warnings = warnings if warnings is not None else []
+    references = reference_input(references)
+    text = references.notes.strip()
+    all_paths = reference_paths(references)
+    paths = [path for path in all_paths if path.suffix.lower() in {".md", ".markdown", ".txt", ".pdf"}]
+    if len(text) > max_chars:
+        warnings.append("参考说明超过长度限制，已截短")
+    text = text[:max_chars]
     if not paths:
         return text, []
-    # Allocate fairly; unused short-document shares can be used by longer files.
-    sizes = []
-    for path in paths:
+    indexed = None
+    if run_dir:
         try:
-            sizes.append(path.stat().st_size + 8000)
-        except OSError:
-            sizes.append(1000)
-    shares = [min(size, max_chars//len(paths)) for size in sizes]
-    spare = max_chars-sum(shares)
-    for index in sorted(range(len(paths)), key=lambda i: sizes[i], reverse=True):
-        extra = min(spare, max(0, sizes[index]-shares[index]))
-        shares[index] += extra
-        spare -= extra
-    prepared, audits = [], []
-    for path, share in zip(paths, shares):
-        body, audit = prepare_reference(path, goal=goal, data_desc=data_desc, max_chars=share, cache_dir=cache_dir)
-        prepared.append(body)
+            sources = read_skill_index(run_dir)['user_reference_sources']
+            indexed = {row['path']: row['sha256'] for row in sources}
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            warnings.append(f"文献索引不可用，跳过文件（{type(exc).__name__}）")
+            return text, []
+    prepared, audits = [text] if text else [], []
+    remaining = max_chars - len(text)
+    # Short documents release unused space. Reserve all separators inside the limit.
+    for i, path in enumerate(paths):
+        share = max(0, remaining // (len(paths) - i) - (2 if prepared else 0))
+        try:
+            body, audit = prepare_reference(path, goal=goal, data_desc=data_desc, max_chars=share,
+                                            cache_dir=cache_dir, run_dir=run_dir, indexed=indexed)
+        except Exception as exc:
+            # This boundary handles only the current optional document.
+            body, audit = '', dict(source_path=str(path), status='unreadable', reason=type(exc).__name__)
         audits.append(audit)
-    return text+'\n\n'+'\n\n'.join(prepared), audits
+        if audit['status'] != 'ok':
+            warnings.append(f"参考资料 {path.name} 读取失败，已跳过")
+        elif not body and not audit.get('ledger_error'):
+            warnings.append(f"参考资料 {path.name} 没有可用或符合长度限制的段落")
+        if audit.get('ledger_error'):
+            warnings.append(f"参考资料 {path.name} 登记失败（{audit['ledger_error']}），已跳过该文献")
+        if any(row.get('status') != 'success' for row in audit.get('images', [])):
+            warnings.append(f"参考资料 {path.name} 有图片未能识别，保留可用文字")
+        if body:
+            remaining -= len(body) + (2 if prepared else 0)
+            prepared.append(body)
+    return '\n\n'.join(prepared), audits

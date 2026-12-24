@@ -8,42 +8,35 @@ import hashlib
 import re
 from typing import Iterable
 
+from src.tool_catalog import CATALOG_ENTRIES
+from plan.corpus_records import _canonical_field_text, _has_multi_record_value, extract_explicit_identity
+from plan.rag_index import PARSER_VERSION, REQUIRED_DOMAINS
+from plan.source_review import contains_application_text
+
 
 ENTRY_HEADER = re.compile(r"(?m)^={10,}\s*([^\n=]+?)\s*={10,}\s*$")
-DOI_PATTERN = re.compile(r"\bDOI:\s*([^\s,;]+)", re.IGNORECASE)
-PMID_PATTERN = re.compile(r"\bPMID:\s*(\d+)", re.IGNORECASE)
 QUALITY_PATTERN = re.compile(
     r"quality_scores:\s*completeness=(\d+),\s*parameter_specificity=(\d+),\s*reproducibility=(\d+)",
     re.IGNORECASE,
 )
 RECIPE_SCORE_PATTERN = re.compile(r"overall_reproducibility_score:\s*(\d+)\s*/\s*100", re.IGNORECASE)
 
-PARSER_VERSION = "rag-corpus-v2.4.0"
+_TOOLS = {name.casefold(): (row["keyword"], row["stage"])
+          for row in CATALOG_ENTRIES if row["support_status"] == "supported"
+          for name in (row["keyword"], *row["aliases"])}
+_STAGES = {stage for _, stage in _TOOLS.values()}
 
 # Explicit declarations are classifications, never source-review approval.
 _METADATA_VALUES = {
-    "domain": {"workflow", "method_param", "figure_report"},
+    "domain": set(REQUIRED_DOMAINS),
     "platform": {"lcms", "gcms", "nmr", "unspecified"},
     "data_stage": {"raw", "converted", "peak_table", "annotated_table", "differential_table",
                    "msms_spectra", "analysis_results", "unspecified"},
-    "analysis_stage": {"data_conversion", "feature_detection", "redundant_filtering",
-                       "isotope_analysis", "peak_alignment", "missing_value_imputation",
-                       "batch_correction", "statistical_analysis", "network_analysis",
-                       "library_matching", "pathway_analysis", "enrichment_analysis", "unknown_identification", "annotation",
-                       "normalization", "quality_control", "reporting", "unspecified"},
+    "analysis_stage": _STAGES | {"unspecified"},
     "source_type": {"tool_reference", "method_general", "application_paper", "mixed", "unknown",
                     "guide", "paper_workflow", "figure_recipe", "reproduction_recipe",
                     "reproducibility_recipe"},
 }
-
-# Explicit identity fields for aggregate (dict-per-line) records. Free-prose DOIs
-# are deliberately excluded: a DOI inside a process description usually points at
-# a software release, not at the paper that produced the record.
-_AGGREGATE_DOI_KEYS = ("doi", "paper_doi", "source_doi", "publication_doi")
-_AGGREGATE_PMID_KEYS = ("pmid", "pubmed_id", "pubmed")
-_AGGREGATE_SOURCE_PAPER_KEYS = ("source_paper", "source_paper_reference", "paper_reference")
-_DOI_VALUE_PATTERN = re.compile(r"\b10\.\d+/[^\s,;\"'\)\]\}]+")
-
 
 @dataclass(frozen=True)
 class CorpusSource:
@@ -77,6 +70,7 @@ class CorpusChunk:
     source_identity_status: str = "unknown"
     source_line: int = 0
     source_span: str = ""
+    source_content_hash: str = ""
 
     def metadata(self, *, index_version: str) -> dict[str, str | int | bool]:
         value = asdict(self)
@@ -116,7 +110,7 @@ def normalize_source_path(path: str) -> str:
             normalized = normalized.rsplit("/", 1)[-1]
     if has_traversal:
         normalized = normalized.rsplit("/", 1)[-1]
-    return normalized.lstrip("./")
+    return normalized.removeprefix("./")
 
 
 def classify_domain(path: str) -> str:
@@ -130,33 +124,22 @@ def classify_domain(path: str) -> str:
 
 def classify_source_type(path: str) -> str:
     low = normalize_source_path(path).casefold()
-    if "figure_" in low:
+    if classify_domain(path) == "figure_report":
         return "figure_recipe"
     if "repro_recipes/" in low:
         return "reproducibility_recipe"
-    if "workflow" in low:
+    if "paper_workflows/" in low or "cleaned_workflows/" in low:
         return "paper_workflow"
-    if low.endswith(".md"):
-        return "guide"
-    return "tool_reference"
+    return "method_general"
 
 
 def classify_entry_source_type(text: str, path: str = "") -> str:
     """Classify one entry after parsing; identity alone never grants generic access."""
-    body = str(text or "")
-    low = body.casefold()
-    if re.search(r"\b(reproduction recipe|复现配方|按论文复现|paper-specific|论文专用)", low):
-        return "reproduction_recipe"
-    if re.search(r"\b(application paper|application study|patient samples|作者专用参数|样本组|结果计数)\b", low):
+    if contains_application_text(text):
         return "application_paper"
-    if re.search(r"\b(method general|general method|通用方法|算法说明|benchmark method)\b", low):
-        return "method_general"
-    base = classify_source_type(path)
-    if base == "tool_reference" and re.search(r"\b(samples?|patients?|cohort|differential metabolites?|fold change)\b", low):
+    if re.search(r"\b(?:patient[s]?|cohort)\b|样本组|结果计数", text, re.I):
         return "mixed"
-    if base == "tool_reference":
-        return "tool_reference"
-    return "unknown"
+    return classify_source_type(path)
 
 
 def classify_platform(text: str) -> str:
@@ -187,172 +170,39 @@ def classify_data_stage(text: str) -> str:
     return "unspecified"
 
 
-_STAGE_MARKERS = (
-    ("reporting", ("figure caption", "biological interpretation", "report writing", "reporting")),
-    ("peak_alignment", ("retention time alignment", "rt alignment", "peak alignment", "obiwarp", "centersample")),
-    ("feature_detection", ("peak detection", "feature detection", "centwave", "peak picking")),
-    ("batch_correction", ("batch correction", "batch effect", "signal drift", "waveica")),
-    ("missing_value_imputation", ("missing value", "imputation", "missforest")),
-    ("quality_control", ("quality control", "pooled qc", "qc sample", "rsd threshold")),
-    ("library_matching", ("library matching", "spectral matching", "cosine similarity", "spectral entropy")),
-    ("network_analysis", ("molecular networking", "fbmn", "molnetenhancer")),
-    ("pathway_analysis", ("pathway enrichment", "pathway analysis", "kegg enrichment", "mummichog")),
-    ("statistical_analysis", ("statistical analysis", "pca", "pls-da", "opls-da")),
-    ("annotation", ("metabolite annotation", "compound identification", "formula prediction")),
-    ("normalization", ("normalization", "normalisation", "qc-rlsc")),
-)
+_STAGE_MARKERS = {
+    "data_conversion": ("data conversion", "format conversion", "数据转换"),
+    "feature_detection": ("retention time alignment", "peak alignment", "peak detection",
+                          "feature detection", "peak picking", "centwave", "峰提取", "峰对齐"),
+    "differential_feature_extraction": ("differential feature selection", "差异特征筛选"),
+    "library_matching": ("library matching", "spectral matching", "metabolite annotation", "谱库匹配"),
+    "enrichment_analysis": ("pathway enrichment", "pathway analysis", "kegg enrichment", "通路富集"),
+    "statistical_analysis": ("statistical analysis", "batch correction", "signal drift",
+                             "missing value", "quality control", "pooled qc", "normalization", "统计分析"),
+}
 
 
 def classify_analysis_stage(text: str) -> str:
     low = text.casefold()
-    for stage, markers in _STAGE_MARKERS:
-        if any(marker in low for marker in markers):
+    for stage, markers in _STAGE_MARKERS.items():
+        if stage in _STAGES and any(marker in low for marker in markers):
             return stage
-    return "unspecified"
-
-
-def _path_contract(path: str) -> tuple[str, str]:
-    low = path.casefold()
-    if "biological_interpretation_guide" in low:
-        return "analysis_results", "reporting"
-    if "quality_control_standards" in low:
-        return "peak_table", "quality_control"
-    return "", ""
+    hits = {stage for name, (_, stage) in _TOOLS.items()
+            if name in low and re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", low)}
+    return hits.pop() if len(hits) == 1 else "unspecified"
 
 
 def extract_source_identity(text: str, fallback_path: str) -> str:
-    doi = DOI_PATTERN.search(text)
-    if doi:
-        value = doi.group(1).rstrip(".,;:)]}")
-        return f"DOI:{value}"
-    pmid = PMID_PATTERN.search(text)
-    if pmid:
-        return f"PMID:{pmid.group(1)}"
+    # A DOI in prose can identify another paper or a software release.
+    fields = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            fields.setdefault(key.strip().casefold(), []).append(value.strip())
+    identity, _ = extract_explicit_identity(fields)
+    if identity:
+        return identity
     return f"FILE:{normalize_source_path(fallback_path)}"
-
-
-def _coerce_field_value(value: object) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "True" if value else "False"
-    if isinstance(value, str):
-        return value.strip()
-    if isinstance(value, (int, float)):
-        return str(value)
-    if isinstance(value, (list, tuple)):
-        parts = [_coerce_field_value(item) for item in value]
-        return "; ".join(part for part in parts if part)
-    if isinstance(value, dict):
-        parts = []
-        for key, item in value.items():
-            rendered = _coerce_field_value(item)
-            if rendered:
-                parts.append(f"{key}={rendered}")
-        return "; ".join(parts)
-    return str(value).strip()
-
-
-def _canonical_field_text(fields: dict) -> str:
-    """Render a dict aggregate as deterministic ``key: value`` lines."""
-    lines = []
-    for key, value in fields.items():
-        rendered = _coerce_field_value(value)
-        if not rendered:
-            continue
-        lines.append(f"{str(key).strip()}: {rendered}")
-    return "\n".join(lines)
-
-
-def _dois_in(text: str) -> list[str]:
-    """Return structurally valid DOIs (``10.<digits>/<suffix>``) found in text.
-
-    Comparison is case-insensitive so ``10.1/ABC`` and ``10.1/abc`` collapse to a
-    single identifier; the first spelling encountered is kept for display.
-    """
-    found: list[str] = []
-    canonical: set[str] = set()
-    for match in _DOI_VALUE_PATTERN.finditer(text):
-        value = match.group(0).rstrip(".,;:)]}\"'")
-        lowered = value.casefold()
-        if value and lowered not in canonical:
-            canonical.add(lowered)
-            found.append(value)
-    return found
-
-
-_PMID_REFERENCE_PATTERN = re.compile(r"\bPMID[:\s]*(\d+)", re.IGNORECASE)
-_PMID_BARE_NUMBERS_PATTERN = re.compile(r"^[\d\s,;/&+]+$")
-
-
-def _pmids_in(text: str) -> list[str]:
-    """Return numeric PMIDs explicitly present in an identifier field.
-
-    Only ``PMID:<digits>`` tokens or a field that is entirely numeric (a bare
-    number or a separator-delimited numeric list) qualify, so a year embedded in
-    free text such as ``unknown 2020`` never becomes an identity.
-    """
-    found: list[str] = []
-    for match in _PMID_REFERENCE_PATTERN.finditer(text):
-        value = match.group(1)
-        if value not in found:
-            found.append(value)
-    if found:
-        return found
-    stripped = text.strip()
-    if stripped and _PMID_BARE_NUMBERS_PATTERN.match(stripped):
-        return list(dict.fromkeys(re.findall(r"\d+", stripped)))
-    return []
-
-
-def extract_explicit_identity(fields: dict) -> tuple[str, str]:
-    """Resolve an aggregate record identity from structurally valid explicit fields.
-
-    Returns ``(identity, status)`` with status in ``explicit``, ``unknown`` or
-    ``ambiguous``. Only DOIs matching ``10.<digits>/<suffix>`` and numeric PMIDs
-    are trusted; arbitrary text such as ``unknown`` or ``not available`` is never
-    promoted to an identity. Free-prose DOIs (e.g. software releases inside a
-    process description) are ignored.
-
-    DOI and PMID are two identifiers of one paper, not a conflict: co-identifiers
-    are accepted (DOI preferred), and only multiple *distinct* values within the
-    same namespace are ``ambiguous``. All explicit alias fields are scanned, and
-    DOI comparison is case-insensitive.
-    """
-    dois: list[str] = []
-    canonical_dois: set[str] = set()
-    pmids: list[str] = []
-    for key, raw_value in fields.items():
-        lowered_key = str(key).strip().casefold()
-        value = _coerce_field_value(raw_value)
-        if not value:
-            continue
-        if lowered_key in _AGGREGATE_DOI_KEYS or lowered_key in _AGGREGATE_SOURCE_PAPER_KEYS:
-            for doi in _dois_in(value):
-                canonical = doi.casefold()
-                if canonical not in canonical_dois:
-                    canonical_dois.add(canonical)
-                    dois.append(doi)
-        if lowered_key in _AGGREGATE_PMID_KEYS or lowered_key in _AGGREGATE_SOURCE_PAPER_KEYS:
-            for pmid in _pmids_in(value):
-                if pmid not in pmids:
-                    pmids.append(pmid)
-    if len(dois) > 1 or len(pmids) > 1:
-        return "", "ambiguous"
-    if len(dois) == 1:
-        return f"DOI:{dois[0]}", "explicit"
-    if len(pmids) == 1:
-        return f"PMID:{pmids[0]}", "explicit"
-    return "", "unknown"
-
-
-def _has_multi_record_value(fields: dict) -> bool:
-    for value in fields.values():
-        if isinstance(value, (list, tuple)):
-            records = [item for item in value if isinstance(item, dict)]
-            if len(records) > 1:
-                return True
-    return False
 
 
 def extract_quality_score(text: str, source_type: str) -> int:
@@ -441,7 +291,7 @@ def _header_entries(text: str, matches: list[re.Match]) -> list[_ParsedEntry]:
             index=len(entries),
             text=stripped,
             raw_text=raw,
-            start=match.start(),
+            start=match.start() + len(raw) - len(raw.lstrip()),
             end=end,
             line=text.count("\n", 0, match.start()) + 1,
         ))
@@ -449,14 +299,9 @@ def _header_entries(text: str, matches: list[re.Match]) -> list[_ParsedEntry]:
 
 
 def _aggregate_entries(text: str) -> list[_ParsedEntry] | None:
-    """Parse dict-per-line aggregates; return None when the file is not aggregate-like.
-
-    Detection is deliberately structural: any brace/list-shaped line marks the
-    file as aggregate-like even when no line is a valid dict, so malformed
-    records are quarantined instead of falling through to body-DOI extraction.
-    """
+    """Detect record-shaped data without treating Markdown links as lists."""
     lines = text.splitlines(keepends=True)
-    if not any(line.strip().startswith(("{", "[")) for line in lines):
+    if not any(re.match(r"\s*(?:\{|\[\s*\{)", line) for line in lines):
         return None
     entries: list[_ParsedEntry] = []
     offset = 0
@@ -531,13 +376,14 @@ def _semantic_entries(text: str) -> list[_ParsedEntry]:
 
 
 def _split_long(text: str, max_chars: int, overlap: int) -> list[str]:
+    return [part for _, part in _parts(text, max_chars, overlap)]
+
+
+def _parts(text: str, max_chars: int, overlap: int):
     if max_chars <= 0:
         raise ValueError("max_chars must be positive")
     if overlap < 0 or overlap >= max_chars:
         raise ValueError("overlap must satisfy 0 <= overlap < max_chars")
-    if len(text) <= max_chars:
-        return [text]
-    parts = []
     start = 0
     while start < len(text):
         end = min(start + max_chars, len(text))
@@ -546,39 +392,29 @@ def _split_long(text: str, max_chars: int, overlap: int) -> list[str]:
                            text.rfind(" ", start + max_chars // 2, end))
             if boundary > start:
                 end = boundary
-        parts.append(text[start:end].strip())
+        part = text[start:end].strip()
+        if part:
+            yield text.index(part, start, end), part
         if end >= len(text):
             break
         start = max(start + 1, end - overlap)
-    return [part for part in parts if part]
-
-
-def _file_identity(source_path: str, entry_id: str, *, is_aggregate: bool) -> str:
-    if is_aggregate:
-        return f"FILE:{source_path}#{entry_id[:16]}"
-    return f"FILE:{source_path}"
 
 
 def build_chunks(source: CorpusSource, *, max_chars: int = 1800, overlap: int = 150) -> list[CorpusChunk]:
-    if max_chars <= 0:
-        raise ValueError("max_chars must be positive")
-    if overlap < 0 or overlap >= max_chars:
-        raise ValueError("overlap must satisfy 0 <= overlap < max_chars")
     source_path = normalize_source_path(source.relative_path)
     domain = classify_domain(source_path)
-    source_type = classify_source_type(source_path)
+    source_hash = hashlib.sha256(source.text.encode()).hexdigest()
     chunks = []
     for entry in _semantic_entries(source.text):
         declared, metadata_reasons = _explicit_metadata(entry.text)
         entry_domain = declared.get("domain", domain)
-        entry_source_type = classify_entry_source_type(entry.text, source_path)
-        # Path-derived workflow/recipe classes remain legacy-compatible; semantic
-        # classification governs generic eligibility for otherwise generic files.
-        effective_source_type = source_type if source_type not in {"tool_reference", "guide"} else entry_source_type
-        effective_source_type = declared.get("source_type", effective_source_type)
+        inferred = classify_entry_source_type(entry.text, source_path)
+        effective_source_type = declared.get("source_type", inferred)
         quality = extract_quality_score(entry.text, effective_source_type)
         reasons = [*entry.quarantine_reasons, *metadata_reasons]
-        if effective_source_type in {"application_paper", "reproduction_recipe", "unknown", "mixed"}:
+        if inferred in {"application_paper", "reproducibility_recipe", "mixed"}:
+            reasons.append(f"source_{inferred}")
+        if effective_source_type in {"application_paper", "reproduction_recipe", "reproducibility_recipe", "unknown", "mixed"}:
             reasons.append(f"source_{effective_source_type}")
         if quality < 50:
             reasons.append("quality_below_50")
@@ -596,34 +432,30 @@ def build_chunks(source: CorpusSource, *, max_chars: int = 1800, overlap: int = 
         elif entry.explicit_identity:
             source_id = entry.explicit_identity
             identity_status = "explicit"
-        elif entry.identity_status == "quarantined":
-            source_id = _file_identity(source_path, entry_id, is_aggregate=entry.is_aggregate)
-            identity_status = "quarantined"
         elif entry.is_aggregate:
-            source_id = _file_identity(source_path, entry_id, is_aggregate=True)
-            identity_status = "unknown"
+            source_id = f"FILE:{source_path}#{entry_id[:16]}"
+            identity_status = entry.identity_status
         else:
             source_id = extract_source_identity(entry.text, source_path)
             identity_status = "explicit" if not source_id.startswith("FILE:") else "unknown"
         title = (
             _extract_field(entry.text, "paper_title")
             or _extract_field(entry.text, "title")
-            or source_path.rsplit("/", 1)[-1]
+            or ""
         )
         tool = _extract_field(entry.text, "related_tool") or _extract_field(entry.text, "tool")
-        if not tool:
-            if effective_source_type in {"tool_reference", "method_general", "paper_workflow"}:
-                tool = source_path.rsplit("/", 1)[-1].rsplit(".", 1)[0].removesuffix("_workflows")
-            else:
-                tool = "unspecified"
+        tool, stage = _TOOLS.get(tool.casefold(), ("unspecified", ""))
+        if stage and declared.get("analysis_stage") not in (None, "unspecified", stage):
+            reasons.append("tool_stage_conflict")
         figure_id = _extract_field(entry.text, "figure_id")
         evidence_kind = _classify_evidence_kind(entry.text, entry_domain, is_aggregate=entry.is_aggregate)
-        for chunk_index, text in enumerate(_split_long(entry.text, max_chars, overlap)):
-            path_data_stage, path_analysis_stage = _path_contract(source_path)
+        for chunk_index, (offset, text) in enumerate(_parts(entry.text, max_chars, overlap)):
+            start = entry.start if entry.is_aggregate else entry.start + offset
+            end = entry.end if entry.is_aggregate else start + len(text)
             local_platform = classify_platform(text)
-            local_data_stage = path_data_stage or classify_data_stage(text)
-            local_analysis_stage = path_analysis_stage or classify_analysis_stage(text)
-            identity = f"{source_path}|{entry.index}|{chunk_index}|{text}"
+            local_data_stage = classify_data_stage(text)
+            local_analysis_stage = stage or classify_analysis_stage(text)
+            identity = f"{source_hash}|{source_path}|{entry.index}|{chunk_index}|{text}"
             chunk_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
             content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
             chunks.append(CorpusChunk(
@@ -650,19 +482,13 @@ def build_chunks(source: CorpusSource, *, max_chars: int = 1800, overlap: int = 
                 parser_version=PARSER_VERSION,
                 evidence_kind=evidence_kind,
                 source_identity_status=identity_status,
-                source_line=entry.line,
-                source_span=f"{entry.start}-{entry.end}",
+                source_line=entry.line + (0 if entry.is_aggregate else entry.text.count("\n", 0, offset)),
+                source_span=f"{start}-{end}",
+                source_content_hash=source_hash,
             ))
     return chunks
 
 
 def deduplicate_chunks(chunks: Iterable[CorpusChunk]) -> list[CorpusChunk]:
-    best: dict[str, CorpusChunk] = {}
-    for chunk in chunks:
-        content_key = chunk.content_hash
-        current = best.get(content_key)
-        if current is None or (current.quarantined, -current.quality_score) > (
-            chunk.quarantined, -chunk.quality_score
-        ):
-            best[content_key] = chunk
-    return list(best.values())
+    """Deduplicate repeated ingestion only. Equal passages may have distinct reviews."""
+    return list({chunk.chunk_id: chunk for chunk in chunks}.values())

@@ -3,15 +3,15 @@
 本模块只提供两个纯函数，供 02 六步管线（qc_pipeline / batch_pipeline）与测试共同导入：
 
 - :func:`fit_qc_rlsc_on_log`：在 **ln 域** 逐特征拟合 QC 漂移曲线，返回全样本 trend 与 QC
-  趋势参考值 ``ref``。不做 log/exp、不做 I/O，非有限与非法条件一律 ``ValueError``。
+  趋势参考值 ``ref``。返回校正后的对数值和线性值，不做 I/O，非有限与非法条件一律 ``ValueError``。
 - :func:`batch_ratio_correct`：批内**正峰池化中位数**比例校正。参考中位数是全拟合样本正峰
   的池化中位数（不是“各批次中位数再取中位数”），乘以每批正值中位数之比，不加常数、不裁剪。
 
 科学口径（已裁定，无歧义）：
-- QC-RLSC 的拟合域是自然对数（``ln``），线性域的完整链由调用方完成：
+- QC-RLSC 的拟合域是自然对数（``ln``），调用方传入自然对数值：
   ``L = ln(P) -> trend, ref = fit_qc_rlsc_on_log(L, ...) -> P_corr = exp(L - trend + ref)``。
   本模块的 ``corrected_log == log_values - trend + ref``，``corrected_linear == exp(corrected_log)``。
-- ``frac`` 是 LOWESS 的样本比例参数（``frac_basis="engineering_default"``），是工程默认值，
+- ``frac`` 是 LOWESS 的样本比例参数，工程默认值为 0.67，
   **不是**从 R ``qcrlscR``（R ``loess``，默认 span 0.75 或最优 span）移植的参数；因此审计字段
   固定为 ``variant_not_equivalent``，不声称与任何 R 包逐位或分布等价。
 - ``ref`` 定义为 ``median(trend[qc])``（**趋势在 QC 处的中位数**），不是观测 QC 值的中位数。
@@ -28,12 +28,11 @@ from __future__ import annotations
 from typing import Mapping, Sequence
 
 import numpy as np
+import pandas as pd
 
 __all__ = ["fit_qc_rlsc_on_log", "batch_ratio_correct"]
 
 __version__ = "1.0.0"
-
-_AUDIT_VERSION = "shared_preprocessing_numerics/1"
 
 #: 审计口径标签：该实现是文档化的 LOWESS 变体，不与 R loess / qcrlscR 数值等价。
 VARIANT_TAG = "variant_not_equivalent"
@@ -87,6 +86,8 @@ def _as_t(t, n: int, name: str) -> np.ndarray:
 
 
 def _check_frac_it(frac, it) -> tuple[float, int]:
+    if isinstance(frac, bool) or not isinstance(frac, (int, float, np.integer, np.floating)):
+        raise ValueError("frac 必须是有限数值")
     frac = float(frac)
     # LOWESS 的 frac 是局部窗口占比：必须位于 (0, 1]。
     if not np.isfinite(frac) or not (0.0 < frac <= 1.0):
@@ -220,7 +221,7 @@ def fit_qc_rlsc_on_log(
             "fit_domain": "ln",
             "log_transform": LOG_TRANSFORM_TAG,
             "ref_definition": REF_DEFINITION_TAG,
-            "frac_basis": FRAC_BASIS_TAG,
+            "frac_basis": FRAC_BASIS_TAG if frac == 0.67 else "explicit",
             "smoother": "statsmodels.nonparametric.smoothers_lowess.lowess",
             "span_nodes": "qc_rows_only",
             "extrapolation": "none; endpoint hold via np.interp outside QC t range",
@@ -250,109 +251,29 @@ def batch_ratio_correct(
     values: np.ndarray,
     batch_ids: Sequence,
     *,
-    fit_sample_ids: Sequence[int] | str = "all",
-    fit_mask: np.ndarray | None = None,
     sample_ids: Mapping[int, object] | None = None,
 ) -> dict:
-    """批内正峰**池化中位数**比例校正（乘法，无截断、无加常数）。
+    """全部样本参与拟合。每个特征按池化中位数与批内中位数的比值校正。
 
-    对每个特征 ``f`` 和批次 ``b``（``b`` 的所有样本必须都在拟合样本集内）：
-
-    ``ref_f        = median(P[f, s] for s in fit_samples and P[f, s] > 0)``  （池化所有正拟合测值）
-    ``meas[f, b]   = median(P[f, s] for s in fit_samples with batch b and P[f, s] > 0)``
-    ``mult[f, b]   = ref_f / meas[f, b]``
-    ``P_corr[f, s] = P[f, s] * mult[f, batch(s)]``（``s`` in ``b``，含拟合集外的推断样本）
-
-    参考中位数**不是**“各批次中位数再取中位数”；不等批规模时两者数值不同（见测试）。
-
-    参数
-    ----
-    values : ndarray (n_samples, n_features) float
-        线性强度；必须全部有限，且拟合范围内的测值必须 ``> 0``（强校验，零/负直接报错）。
-    batch_ids : sequence of length n_samples
-        每个样本的批次标签；不得为缺失值（``None``/NaN/空串）。
-    fit_sample_ids : {"all"} | sequence[int], keyword-only, default "all"
-        拟合样本（“目标样本集”）：取中位数的范围。
-    fit_mask : ndarray (n_samples,) bool, keyword-only, optional
-        ``fit_sample_ids="all"`` 的等价布尔写法；与 ``fit_sample_ids`` 互斥。
-    sample_ids : Mapping[int, object], keyword-only, optional
-        行索引 → 外部样本名，仅用于审计输出 ``fit_sample_ids``/``inference_sample_ids``。
-
-    返回
-    ----
-    dict
-        ``corrected`` (n_samples, n_features)；
-        ``reference_median`` (n_features,)；``batch_median`` (n_batches, n_features)；
-        ``multiplier`` (n_batches, n_features)``；``batch_ids``（唯一批次，按首次出现顺序）；
-        ``fit_sample_ids``（拟合样本的索引或名称）、``inference_sample_ids``（拟合集外样本）；
-        ``fit_mask``；``parameters``（公式、池化口径、无裁剪/无加常数、无中心化）。
-
-    失败
-    ----
-    ValueError：形状/批次/拟合范围非法、拟合范围内非正值或非有限值、批次标签缺失、
-    某特征池化正测为空或非有限、某批某特征无正值、乘数非有限或非正、输出非有限或非正。
+    输入为样本 × 特征正值矩阵和逐样本批次标签。sample_ids 只用于审计显示。
+    返回校正矩阵、参考中位数、按 batch_ids 排列的批次中位数、乘数及方法记录。
     """
     method_name = "batch_ratio_correct"
     P = _as_finite_2d(values, f"{method_name}: values")
     n_samples, n_features = P.shape
-    if isinstance(fit_mask, np.ndarray) and fit_mask.dtype != np.bool_:
-        raise ValueError(f"{method_name}: fit_mask 必须是 bool 数组，实际 dtype={fit_mask.dtype}")
-
     labels = list(batch_ids)
     if len(labels) != n_samples:
         raise ValueError(
             f"{method_name}: batch_ids 长度 {len(labels)} 与样本数 {n_samples} 不一致"
         )
     for i, label in enumerate(labels):
-        missing = label is None
-        if not missing:
-            try:
-                missing = bool(label != label)  # NaN（float）或 pandas NA
-            except (TypeError, ValueError):
-                missing = False
-        if missing or (isinstance(label, str) and not label.strip()):
-            raise ValueError(f"{method_name}: 样本 {i} 的批次标签缺失；不推断批次")
+        if (not pd.api.types.is_scalar(label) or pd.isna(label)
+                or (isinstance(label, str) and not label.strip())):
+            raise ValueError(f"{method_name}: 样本 {i} 的批次标签缺失或非法")
+    if (P <= 0).any():
+        i, j = np.argwhere(P <= 0)[0]
+        raise ValueError(f"{method_name}: 测值必须严格为正，样本 {i} 特征列 {j} 的值 <= 0")
 
-    # ---- 拟合范围 ----
-    if fit_mask is not None:
-        if fit_sample_ids != "all":
-            raise ValueError(f"{method_name}: fit_mask 与 fit_sample_ids 互斥，只能给一个")
-        fit_flag = _as_mask(fit_mask, n_samples, f"{method_name}: fit_mask")
-    elif isinstance(fit_sample_ids, str):
-        if fit_sample_ids != "all":
-            raise ValueError(
-                f"{method_name}: fit_sample_ids 只接受 'all' 或索引序列，实际 {fit_sample_ids!r}"
-            )
-        fit_flag = np.ones(n_samples, dtype=bool)
-    else:
-        requested = list(fit_sample_ids)
-        if not requested:
-            raise ValueError(f"{method_name}: fit_sample_ids 不能为空")
-        bad = [s for s in requested if isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, np.integer))]
-        if bad:
-            raise ValueError(f"{method_name}: fit_sample_ids 必须为整数行索引，非法项 {bad[:5]}")
-        idx = np.asarray(requested, dtype=np.int64)
-        if ((idx < 0) | (idx >= n_samples)).any():
-            raise ValueError(f"{method_name}: fit_sample_ids 越界（样本数 {n_samples}）")
-        if np.unique(idx).size != idx.size:
-            raise ValueError(f"{method_name}: fit_sample_ids 存在重复索引")
-        fit_flag = np.zeros(n_samples, dtype=bool)
-        fit_flag[idx] = True
-
-    if not fit_flag.any():
-        raise ValueError(f"{method_name}: 拟合样本集为空")
-    fit_pos = np.flatnonzero(fit_flag)
-    P_fit = P[fit_pos]
-    if not (P_fit > 0).all():
-        bad_cells = np.argwhere(~(P_fit > 0))
-        i, j = (int(v) for v in bad_cells[0])
-        raise ValueError(
-            f"{method_name}: 拟合范围内存在 <= 0 的测值，首个 (样本 {int(fit_pos[i])}, 特征列 {j})"
-            f"={float(P_fit[i, j])!r}，共 {int(bad_cells.shape[0])} 个；"
-            "比例校正只接受正有限测值，不裁剪、不加常数"
-        )
-
-    # ---- 批次结构：每个批次必须完全落在拟合样本集内 ----
     unique_batches: list = []
     seen = set()
     for label in labels:
@@ -365,16 +286,7 @@ def batch_ratio_correct(
     for i, label in enumerate(labels):
         batch_of[i] = key_to_pos[(type(label).__name__, label)]
     members = [np.flatnonzero(batch_of == k) for k in range(len(unique_batches))]
-    for label, rows in zip(unique_batches, members):
-        outside = rows[~fit_flag[rows]]
-        if outside.size:
-            raise ValueError(
-                f"{method_name}: 批次 {label!r} 含拟合样本集外的样本 {outside.tolist()[:5]}；"
-                "每个批次必须完全位于拟合样本集内"
-            )
-
-    # ---- 池化参考中位数（所有正拟合测值；不是 batch median-of-medians） ----
-    reference = np.median(P_fit, axis=0)  # 拟合范围内全部 > 0，故池化正测 == 全部拟合测值
+    reference = np.median(P, axis=0)
     if not (np.isfinite(reference).all() and (reference > 0).all()):
         raise ValueError(f"{method_name}: 池化参考中位数非有限或非正")
 
@@ -399,21 +311,13 @@ def batch_ratio_correct(
     if not (np.isfinite(corrected).all() and (corrected > 0).all()):
         raise ValueError(f"{method_name}: 校正后存在非有限或非正值；拒绝输出")
 
-    def _names(rows: np.ndarray) -> list:
-        if sample_ids is None:
-            return [int(r) for r in rows]
-        return [sample_ids.get(int(r), int(r)) for r in rows]
-
-    inference_rows = np.flatnonzero(~fit_flag)
     return {
         "corrected": corrected,
         "reference_median": reference,
         "batch_median": batch_median,
         "multiplier": multiplier,
         "batch_ids": list(unique_batches),
-        "fit_sample_ids": _names(fit_pos),
-        "inference_sample_ids": _names(inference_rows),
-        "fit_mask": fit_flag.copy(),
+        "fit_sample_ids": [(sample_ids or {}).get(i, i) for i in range(n_samples)],
         "parameters": {
             "reference_definition": (
                 "median of all positive fit-sample measurements per feature (pooled), "
@@ -422,8 +326,7 @@ def batch_ratio_correct(
             "batch_median_definition": "median of per-batch measurements per feature (fit batches)",
             "multiplier_definition": "reference_median / batch_median",
             "formula": "P_corr[s in b] = P[s] * reference_median / batch_median[b]",
-            "fit_scope": "fit_sample_ids (default: all samples)",
-            "batch_scope": "every batch must lie fully inside the fit sample set",
+            "fit_scope": "all samples",
             "positive_validation": "strong: all fit-range values must be finite and > 0",
             "clipping": False,
             "constant_offset": False,

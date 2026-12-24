@@ -7,7 +7,10 @@ from collections.abc import Mapping
 
 import pandas as pd
 
-from src.table_contracts import _numeric, column_key, read_table, sample_name
+from src.metadata_roles import read_sample_sheet, resolve_metadata_roles
+from src.table_contracts import (
+    _numeric, check_rt_unit, check_sample_scope, column_key, read_table, sample_name, table_sha256,
+)
 
 SCHEMA_FILE = "quantitative_matrix.schema.json"
 
@@ -50,8 +53,26 @@ def _schema(value):
             raise MatrixContractError("quantitative_matrix 需要显式 matrix_schema", "mapping_required")
         raise MatrixContractError("matrix_schema 必须为 JSON 对象")
     result = dict(value)
-    if result.get("schema_version") != 1:
+    if type(result.get("schema_version")) is not int or result["schema_version"] != 1:
         raise MatrixContractError("matrix_schema.schema_version 必须为 1")
+    for key in ("feature_columns", "sample_columns", "metadata_columns"):
+        columns = result.get(key, [])
+        if not isinstance(columns, list) or not all(isinstance(c, str) and c.strip() for c in columns):
+            raise MatrixContractError(f"matrix_schema.{key} 必须是非空列名组成的列表")
+    for key in ("sample_id_column", "feature_id_column"):
+        column = result.get(key)
+        if column is not None and (not isinstance(column, str) or not column.strip()):
+            raise MatrixContractError(f"matrix_schema.{key} 必须是非空列名")
+    coordinates = result.get("coordinates")
+    if coordinates is not None:
+        if not isinstance(coordinates, Mapping):
+            raise MatrixContractError("matrix_schema.coordinates 必须为对象")
+        for key, column in coordinates.items():
+            if key not in {"mz", "rt", "rt_unit"} or (column is not None and (
+                    not isinstance(column, str) or not column.strip())):
+                raise MatrixContractError(f"matrix_schema.coordinates.{key} 无效")
+    if not isinstance(result.get("provenance", {}), Mapping):
+        raise MatrixContractError("matrix_schema.provenance 必须为对象")
     return result
 
 
@@ -113,14 +134,14 @@ def normalize_quantitative_matrix(frame, matrix_schema, metadata=None):
         clinical = pd.DataFrame()
         attributes = frame[[id_column, *meta_columns]].rename(columns={id_column: "feature_id"})
     normalized_samples = [sample_name(s) for s in samples]
-    if len(set(normalized_samples)) != len(samples):
+    if not all(normalized_samples) or len(set(normalized_samples)) != len(samples):
         raise MatrixContractError("去除已知文件后缀后样本 ID 冲突")
     if any(c in {"feature_id", "mz", "rt_med"} for c in normalized_samples):
         raise MatrixContractError("样本名与规范属性字段冲突")
     roles = schema.get("feature_roles")
     if not isinstance(roles, Mapping) or set(roles) != set(features):
         raise MatrixContractError("feature_roles 必须为每个真实 feature ID 明确角色", "mapping_required")
-    if any(role not in {"measurement", "internal_standard"} for role in roles.values()):
+    if any(role not in ("measurement", "internal_standard") for role in roles.values()):
         raise MatrixContractError("feature_roles 只接受 measurement/internal_standard")
     selected = [i for i, f in enumerate(features) if roles[f] == "measurement"]
     if not selected:
@@ -129,8 +150,6 @@ def normalize_quantitative_matrix(frame, matrix_schema, metadata=None):
     values.columns = normalized_samples
     values.insert(0, "feature_id", features)
     if coordinates:
-        if set(coordinates) - {"mz", "rt", "rt_unit"}:
-            raise MatrixContractError("coordinates 有未知字段")
         for key, canonical in (("mz", "mz"), ("rt", "rt_med")):
             if coordinates.get(key):
                 numeric = _numeric(frame[coordinates[key]], coordinates[key])
@@ -140,20 +159,16 @@ def normalize_quantitative_matrix(frame, matrix_schema, metadata=None):
                     unit = coordinates.get("rt_unit")
                     if unit not in {"seconds", "minutes"}:
                         raise MatrixContractError("RT 单位必须明确为 seconds/minutes")
+                    check_rt_unit(coordinates[key], [unit == "minutes"])
                     numeric = numeric * (60 if unit == "minutes" else 1)
                 values[canonical] = numeric.to_numpy()
     if metadata is not None:
-        sample_col = next((c for c in metadata if column_key(c) in {"sample", "sample_id"}), None)
-        if sample_col is None:
-            raise MatrixContractError("metadata 缺少 Sample/sample_id")
-        metadata_ids = _ids(metadata[sample_col], "metadata sample_id")
-        normalized_metadata = [sample_name(s) for s in metadata_ids]
-        if len(set(normalized_metadata)) != len(normalized_metadata):
-            raise MatrixContractError("metadata 样本规范化后重复")
-        missing_samples = set(normalized_samples) - set(normalized_metadata)
-        extra_samples = set(normalized_metadata) - set(normalized_samples)
-        if missing_samples or extra_samples:
-            raise MatrixContractError(f"metadata 样本不一致: missing={sorted(missing_samples)}, extra={sorted(extra_samples)}")
+        try:
+            _, sample_col, _ = resolve_metadata_roles(metadata)
+            normalized_metadata = metadata[sample_col].map(sample_name).tolist()
+            check_sample_scope(normalized_samples, normalized_metadata)
+        except ValueError as exc:
+            raise MatrixContractError(f"metadata 样本不一致: {exc}") from exc
     result = values.iloc[selected].reset_index(drop=True)
     result = result[["feature_id", *[c for c in ("mz", "rt_med") if c in result], *normalized_samples]]
     details = {"matrix_schema": schema, "sample_metadata": clinical,
@@ -162,6 +177,27 @@ def normalize_quantitative_matrix(frame, matrix_schema, metadata=None):
                                                          if roles[f] == "internal_standard"]].reset_index(drop=True),
                "source_feature_count": len(features), "coordinate_availability": {k: k in result for k in ("mz", "rt_med")}}
     return result, normalized_samples, details
+
+
+_TABLE_NAMES = ("feature_table.csv", "feature_table_filtered_imputed.csv")
+
+
+def require_unmapped_table(source):
+    root = Path(source)
+    if ((root.parent if root.is_file() else root) / SCHEMA_FILE).is_file():
+        raise MatrixContractError("输入已声明 quantitative_matrix，请使用支持此映射的工具并明确 input_type")
+
+
+def quantitative_table_path(source):
+    root = Path(source)
+    if not root.is_dir():
+        return root
+    candidates = [root / name for name in _TABLE_NAMES if (root / name).is_file()]
+    if not candidates:
+        raise MatrixContractError(f"定量矩阵尚不存在，请明确指定文件: {root}")
+    if len(candidates) > 1 and table_sha256(candidates[0]) != table_sha256(candidates[1]):
+        raise MatrixContractError("目录存在不同的定量矩阵，请明确指定输入文件")
+    return candidates[0]
 
 
 def resolve_quantitative_matrix(input_path, matrix_schema=None, metadata_path=None):
@@ -173,44 +209,38 @@ def resolve_quantitative_matrix(input_path, matrix_schema=None, metadata_path=No
     if explicit is not None and stored is not None and explicit != stored:
         raise MatrixContractError("显式 matrix_schema 与伴随映射冲突")
     schema = explicit if explicit is not None else stored
-    if root.is_dir():
-        candidates = [root / name for name in ("feature_table.csv", "feature_table_filtered_imputed.csv") if (root / name).is_file()]
-        if not candidates:
-            raise FileNotFoundError(f"定量矩阵尚不存在: {root}")
-        root = candidates[0]
-    # Validate the header first; mapped IDs need not have a standard header.
-    frame = read_table(root)
+    root = quantitative_table_path(root)
     mapping = _schema(schema)
     id_col = mapping.get("sample_id_column") or mapping.get("feature_id_column")
-    if id_col in frame:
-        import csv
-        with root.open(encoding="utf-8-sig") as handle:
-            header = handle.readline()
-        sep = max((",", "\t", ";"), key=lambda s: len(next(csv.reader([header], delimiter=s))))
-        # Ratio matrices can contain very small fractions. The default parser
-        # truncates decimal strings near 1e-16 absolute; retain round-trip floats
-        # locally without changing the stricter peak-table reader contract.
-        frame = pd.read_csv(root, sep=sep, encoding="utf-8-sig", dtype={id_col: str},
-                            float_precision="round_trip")
-        frame.columns = [str(c).strip().lstrip("\ufeff") for c in frame.columns]
-    metadata = read_table(metadata_path) if metadata_path else None
+    frame = read_table(root, text_columns=[id_col])
+    metadata = read_sample_sheet(metadata_path)[0] if metadata_path else None
     result, samples, details = normalize_quantitative_matrix(frame, mapping, metadata)
     details["source_path"] = str(root.resolve())
-    from src.measurement_provenance import load_feature_views, normalize_feature_entity
+    from src.measurement_provenance import load_feature_views, normalize_feature_entity, select_table_view
+
+    declared = load_feature_views(parent, strict=True, allow_metadata_only=True)
+    bound = root
+    if declared and root.name in _TABLE_NAMES:
+        # Only the two canonical aliases may refer to the same registered copy.
+        other = next(parent / name for name in _TABLE_NAMES if name != root.name)
+        registered = {Path(v["path"]).resolve() for v in declared if v.get("path")}
+        if root.resolve() not in registered and other.resolve() in registered:
+            if not other.is_file() or table_sha256(root) != table_sha256(other):
+                raise MatrixContractError("定量矩阵副本与登记表内容不一致")
+            bound = other
     views = []
-    for view in load_feature_views(parent):
-        path = Path(view["path"]) if view.get("path") else None
-        if (path is None or path.resolve() == root.resolve()
-                or (path.is_file() and path.parent.resolve() == parent.resolve()
-                    and path.read_bytes() == root.read_bytes())):
-            views.append(view)
-    namespaces = {v["feature_namespace"] for v in views if v.get("feature_namespace")}
-    if len(namespaces) > 1:
-        raise MatrixContractError("定量矩阵绑定了相互矛盾的 feature namespaces")
-    details["feature_namespace"] = next(iter(namespaces)) if namespaces else "feature-space:" + str(root.resolve())
+    if declared:
+        try:
+            view = select_table_view(bound, declared)
+            check_sample_scope(samples, view_ids=view.get("sample_ids", []))
+        except ValueError as exc:
+            raise MatrixContractError(str(exc)) from exc
+        if view.get("feature_ids") != result.feature_id.tolist() or not view.get("feature_namespace"):
+            raise MatrixContractError("定量矩阵与来源记录的 feature_ids 或 feature_namespace 不一致")
+        views.append(view)
+    details["feature_namespace"] = views[0]["feature_namespace"] if views else "feature-space:" + str(root.resolve())
+    details["bound_path"] = str(bound.resolve())
     provenance = mapping.get("provenance") or {}
-    if not isinstance(provenance, Mapping):
-        raise MatrixContractError("matrix_schema provenance 必须为对象")
     for field in ("quantity", "intensity_scale", "feature_entity"):
         known = [v[field] for v in views if field in v and v[field] not in (None, "unknown")]
         if field in provenance:

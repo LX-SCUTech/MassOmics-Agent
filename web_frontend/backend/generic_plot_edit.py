@@ -1,53 +1,32 @@
 """通用 Agent 改图：对无语义数据源的 PNG，基于 .editable.json + PIL 标题叠加。"""
 from __future__ import annotations
-import sys
-from pathlib import Path
-if str(Path(__file__).resolve().parents[2]) not in sys.path:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-
-
+import base64
 import json
 import re
-import uuid
 from pathlib import Path
 from typing import Any
 
-from agent_c.compat.platform_utils import normalize_display_path
+from src.platform_utils import normalize_display_path
 
 from web_frontend.backend.anti_hallucination import (
     GENERIC_PLOT_EDIT_SYSTEM_GUARD,
     messages_with_system,
 )
-from web_frontend.backend.export.editable_export import (
-    build_editable_metadata,
-    editable_json_path,
+from web_frontend.backend.image_edits import (
+    decode_png, publish_edit, read_edit, png_data_uri,
 )
-from web_frontend.backend.json_parse import extract_first_json_object
+from agent_c.plotting.json_parse import extract_first_json_object
 from web_frontend.backend.session_storage import edited_plots_dir, session_work_dir
 from web_frontend.backend.plot_versioning import (
     canonical_plot_base,
     find_effective_plot_rel,
     stable_intent_filename,
-    write_current_pointer,
 )
 from web_frontend.backend.web_llm import WebLLMClient
 
 
 class GenericPlotEditError(Exception):
     pass
-
-
-def _load_editable_meta(png: Path) -> dict[str, Any]:
-    sidecar = editable_json_path(png)
-    if sidecar.is_file():
-        try:
-            data = json.loads(sidecar.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except json.JSONDecodeError:
-            pass
-    return build_editable_metadata(png, title=png.stem.replace("_", " "))
 
 
 def _heuristic_title_patch(instruction: str) -> dict[str, Any] | None:
@@ -70,35 +49,6 @@ def _heuristic_title_patch(instruction: str) -> dict[str, Any] | None:
     return None
 
 
-def _heuristic_font_size_patch(
-    instruction: str,
-    current_size: int,
-) -> dict[str, Any] | None:
-    text = (instruction or "").strip()
-    if not text:
-        return None
-    cur = max(12, min(72, int(current_size or 28)))
-    m = re.search(
-        r"(?:标题)?(?:的)?(?:字号|字体大小|字体)?(?:再)?(?:放大|增大|增加|加大|加)\s*(\d+)",
-        text,
-    )
-    if m:
-        return {"title_size": min(72, cur + int(m.group(1)))}
-    m = re.search(
-        r"(?:标题)?(?:的)?(?:字号|字体大小|字体)?(?:再)?(?:缩小|减小|减少|减)\s*(\d+)",
-        text,
-    )
-    if m:
-        return {"title_size": max(12, cur - int(m.group(1)))}
-    m = re.search(
-        r"(?:标题)?(?:字号|字体大小|字体)\s*(?:改成|改为|设为|设置成|设置为|=|:|：)\s*(\d+)",
-        text,
-    )
-    if m:
-        return {"title_size": max(12, min(72, int(m.group(1))))}
-    return None
-
-
 def parse_generic_edit_instruction(
     *,
     instruction: str,
@@ -113,11 +63,17 @@ def parse_generic_edit_instruction(
     if is_redraw_only_request(instruction):
         return {}
 
-    cur_size = int(current_meta.get("title_size") or 28)
-    font_patch = _heuristic_font_size_patch(instruction, cur_size)
+    from .plot_edit_agent import font_change, single_font_change
+    current_meta = {k:current_meta[k] for k in ("title","title_size","title_color","title_position") if k in current_meta}
+    font = font_change(instruction, {"title":current_meta.get("title_size",28)})
+    if font and "title" not in font:
+        raise GenericPlotEditError("普通图片仅支持修改标题，请使用手动编辑处理其他标注")
+    font_patch = {"title_size":font["title"]} if font else {}
     title_patch = _heuristic_title_patch(instruction)
-    if font_patch and not title_patch:
+    if font_patch and not title_patch and single_font_change(instruction):
         return font_patch
+    if title_patch and not font_patch and single_font_change(instruction):
+        return title_patch
 
     prompt = f"""你是图表样式编辑助手。根据用户要求，输出对可编辑图元数据的 JSON patch。
 只输出一个 JSON 对象，不要 markdown。
@@ -132,10 +88,9 @@ def parse_generic_edit_instruction(
 可修改字段（只返回需要改的键）:
 {{
   "title": "新标题",
-  "title_position": "top-center|top-left|top-right|custom",
+  "title_position": "top-center|top-left|top-right",
   "title_color": "#RRGGBB",
-  "title_size": 28,
-  "title_align": "left|center|right"
+  "title_size": 28
 }}
 
 规则:
@@ -173,60 +128,10 @@ def parse_generic_edit_instruction(
     if not patch or not isinstance(patch, dict):
         if heuristic:
             return heuristic
-        raise GenericPlotEditError(f"无法解析 Agent 返回：{raw[:400]}")
+        raise GenericPlotEditError("无法解析模型返回的改图设置，请重试")
     if font_patch and not title_patch:
-        patch.pop("title", None)
-        patch["title_size"] = font_patch["title_size"]
-    elif title_patch and "title" not in patch:
-        patch["title"] = title_patch["title"]
-    return patch
-
-
-def _draw_title_on_image(
-    source: Path,
-    target: Path,
-    *,
-    title: str,
-    title_color: str = "#111827",
-    title_size: int = 28,
-    title_position: str = "top-center",
-) -> None:
-    from PIL import Image, ImageDraw, ImageFont
-
-    image = Image.open(source).convert("RGBA")
-    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    try:
-        font = ImageFont.truetype("DejaVuSans-Bold.ttf", title_size)
-    except OSError:
-        try:
-            font = ImageFont.truetype("Arial.ttf", title_size)
-        except OSError:
-            font = ImageFont.load_default()
-
-    bbox = draw.textbbox((0, 0), title, font=font)
-    text_w = bbox[2] - bbox[0]
-    text_h = bbox[3] - bbox[1]
-    margin_x = max(12, image.width // 40)
-    margin_y = max(10, image.height // 50)
-    if title_position == "top-left":
-        x = margin_x
-    elif title_position == "top-right":
-        x = max(margin_x, image.width - text_w - margin_x)
-    else:
-        x = max(margin_x, (image.width - text_w) // 2)
-    y = margin_y
-
-    # 半透明白底，避免标题看不清
-    pad = 6
-    draw.rectangle(
-        [x - pad, y - pad, x + text_w + pad, y + text_h + pad],
-        fill=(255, 255, 255, 180),
-    )
-    draw.text((x, y), title, fill=title_color, font=font)
-    composed = Image.alpha_composite(image, overlay).convert("RGB")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    composed.save(target, format="PNG")
+        patch.pop("title",None)
+    return {**patch, **font_patch, **(title_patch or {})}
 
 
 def apply_generic_plot_edit(
@@ -249,22 +154,26 @@ def apply_generic_plot_edit(
     if not source.is_file() or source.suffix.lower() != ".png":
         raise GenericPlotEditError(f"找不到 PNG：{source_rel}")
 
-    current = _load_editable_meta(source)
-    # 也尝试从同名 plot_config 继承标题（语义改图产物）
-    cfg_sidecar = source.with_name(source.stem + ".plot_config.json")
-    if cfg_sidecar.is_file():
-        try:
-            cfg = json.loads(cfg_sidecar.read_text(encoding="utf-8"))
-            if isinstance(cfg, dict):
-                if cfg.get("title") and not current.get("title"):
-                    current["title"] = cfg["title"]
-                fs = cfg.get("font_size")
-                if isinstance(fs, dict) and fs.get("title") and not current.get("title_size"):
-                    current["title_size"] = int(fs["title"])
-                if cfg.get("source_rel") and not current.get("source_rel"):
-                    current["source_rel"] = cfg["source_rel"]
-        except Exception:
-            pass
+    from agent_c.plotting.annotations import compose_layers, title_layer, validate_layers
+    from fastapi import HTTPException
+    try:
+        info = read_edit(output_root, source)
+    except HTTPException as ex:
+        raise GenericPlotEditError(ex.detail) from ex
+    if info["kind"] == "plotly":
+        raise GenericPlotEditError("请从 Plotly 编辑器继续修改此版本")
+    current = info.get("record") or {}
+    if current and not current.get("base_png"):
+        raise GenericPlotEditError("旧版记录没有可核验底图，请选择原图")
+    objects = current.get("objects", [])
+    old = next((o for o in objects if o["type"]=="title"), {})
+    if old:
+        current.update(title=old["text"],title_color=old.get("fill"),title_position=old.get("titlePosition"),
+                       title_size=old.get("fontSize"))
+    cfg = source.with_suffix(".plot_config.json")
+    if cfg.is_file() and not current:
+        current = json.loads(cfg.read_text(encoding="utf-8"))
+        current["title_size"] = (current.get("font_size") or {}).get("title")
 
     patch = parse_generic_edit_instruction(
         instruction=instruction,
@@ -273,63 +182,29 @@ def apply_generic_plot_edit(
         model=model,
     )
 
-    title = str(patch.get("title") or current.get("title") or source.stem.replace("_", " "))
+    title = str(patch.get("title") or current.get("title") or Path(eff.get("original_rel") or use_rel).stem.replace("_", " "))
     title_position = str(patch.get("title_position") or current.get("title_position") or "top-center")
     title_color = str(patch.get("title_color") or current.get("title_color") or "#111827")
     title_size = int(patch.get("title_size") or current.get("title_size") or 28)
     title_size = max(12, min(72, title_size))
 
-    edit_dir = edited_plots_dir(output_root)
     base = eff.get("base") or canonical_plot_base(use_rel)
-    out_name = filename or stable_intent_filename(base or source.stem)
-    stem = Path(out_name).stem
-    target = edit_dir / f"{stem}.png"
-    # 稳定 intent 名覆盖写，避免 hash 分叉
-
-    # 连续改图：叠字必须画在「干净原图」上，避免在已烧录标题的 intent 上再叠一层
-    preserved = str(
-        current.get("source_rel")
-        or eff.get("original_rel")
-        or use_rel
-    )
-    draw_base = source
-    clean = (output_root / preserved).resolve()
+    preserved = eff.get("original_rel") or use_rel
+    unsupported = set(patch) - {"title", "title_color", "title_size", "title_position"}
+    if title_position not in {"top-left","top-center","top-right"}:
+        raise GenericPlotEditError("不支持该标题位置")
+    raw_url = current.get("base_png") or png_data_uri(source)
+    raw, (width,height) = decode_png(raw_url)
+    layer = title_layer(width,title,title_size,title_color,title_position,old)
+    if old and "title_position" not in patch:
+        for key in ("x","y","align","width"):
+            if key in old:
+                layer[key] = old[key]
+    layers = [layer if obj is old else obj for obj in objects] if old else [*objects, layer]
     try:
-        clean.relative_to(output_root)
-        if clean.is_file() and clean.suffix.lower() == ".png":
-            draw_base = clean
-    except ValueError:
-        pass
-
-    _draw_title_on_image(
-        draw_base,
-        target,
-        title=title,
-        title_color=title_color,
-        title_size=title_size,
-        title_position=title_position,
-    )
-
-    meta = build_editable_metadata(
-        target,
-        title=title,
-        title_position=title_position,
-        width=current.get("width"),
-        height=current.get("height"),
-        objects=current.get("objects") if isinstance(current.get("objects"), list) else [],
-    )
-    meta["source_rel"] = preserved
-    meta["title_color"] = title_color
-    meta["title_size"] = title_size
-    meta["title_align"] = patch.get("title_align") or current.get("title_align") or "center"
-    meta["last_instruction"] = instruction
-    meta["edit_mode"] = "generic"
-    sidecar = editable_json_path(target)
-    sidecar.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    rel_png = target.relative_to(output_root).as_posix()
-    if base:
-        write_current_pointer(output_root, base, rel_png)
+        validate_layers(layers)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise GenericPlotEditError(f"图层数据无效：{exc}") from exc
 
     before_keys = {
         "title": current.get("title"),
@@ -348,14 +223,17 @@ def apply_generic_plot_edit(
         for k in before_keys
         if before_keys[k] != after_keys[k]
     }
-    config_diff = {
-        "changed": changed,
-        "added": {},
-        "removed": {},
-        "summary": "；".join(f"{k}: {v['from']!r} → {v['to']!r}" for k, v in changed.items())
-        or "无字段变化",
-    }
-
+    if not any(key in changed for key in patch):
+        raise GenericPlotEditError("标题未发生变化，保留当前版本")
+    rendered = compose_layers(raw, layers)
+    url = "data:image/png;base64," + base64.b64encode(rendered).decode()
+    state = dict(version=2, title=title,title_size=title_size,title_color=title_color,
+                 title_position=title_position, width=width,height=height,objects=layers,
+                 base_png=raw_url, last_instruction=instruction,edit_mode="generic")
+    target,sidecar = publish_edit(output_root,edited_plots_dir(output_root),source,
+                                  Path(filename or stable_intent_filename(base)).stem,url,state,"editable")
+    rel_png = target.relative_to(output_root).as_posix()
+    config_diff = dict(changed=changed, added={}, removed={}, summary="已更新标题")
     stat = target.stat()
     return {
         "file": {
@@ -373,6 +251,7 @@ def apply_generic_plot_edit(
         "plot_type": "generic",
         "edit_mode": "generic",
         "agent_patch": patch,
+        "visual_warnings": ["未支持的修改：" + "、".join(sorted(unsupported))] if unsupported else [],
         "config_diff": config_diff,
     }
 

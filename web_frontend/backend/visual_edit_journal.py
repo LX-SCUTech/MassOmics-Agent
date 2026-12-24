@@ -1,4 +1,4 @@
-"""可逆操作日志（JSONL + jsonpatch）。"""
+"""记录已保存的图件版本、实际修改和参考来源。"""
 from __future__ import annotations
 
 import hashlib
@@ -7,10 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-try:
-    import jsonpatch
-except ImportError:
-    jsonpatch = None  # type: ignore
+from .plot_theme import diff_plot_config
 
 
 def _hash_obj(obj: Any) -> str:
@@ -32,27 +29,19 @@ def append_journal_event(
     user_instruction: str = "",
     evidence_refs: list[dict[str, Any]] | None = None,
     validation: dict[str, Any] | None = None,
+    input_files: list[str],
     output_files: list[str] | None = None,
 ) -> Path:
     path = journal_path_for_output(output_root, subdir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    forward = []
-    reverse = []
-    if jsonpatch is not None:
-        try:
-            forward = jsonpatch.make_patch(before, after).patch
-            reverse = jsonpatch.make_patch(after, before).patch
-        except Exception:
-            forward = []
-            reverse = []
     event = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "type": event_type,
         "instruction": (user_instruction or "")[:2000],
         "before_hash": _hash_obj(before),
         "after_hash": _hash_obj(after),
-        "forward_patch": forward,
-        "reverse_patch": reverse,
+        "input_files": input_files,
+        "changes": diff_plot_config(before, after),
         "evidence_refs": evidence_refs or [],
         "validation": validation or {},
         "output_files": output_files or [],
@@ -62,10 +51,13 @@ def append_journal_event(
     return path
 
 
-def apply_reverse_patch(config: dict[str, Any], reverse_patch: list[dict[str, Any]]) -> dict[str, Any]:
-    if jsonpatch is None or not reverse_patch:
-        return dict(config)
+def record_edit(result, **details):
+    """An optional audit failure must not undo a published revision."""
+    warnings = result.setdefault("visual_warnings", [])
     try:
-        return jsonpatch.apply_patch(config, reverse_patch, in_place=False)
-    except Exception:
-        return dict(config)
+        path = append_journal_event(**details, evidence_refs=result.get("evidence_refs") or [],
+                                    validation={"warnings":list(warnings)},
+                                    output_files=[result["file"]["name"]])
+        result["journal"] = str(path.relative_to(details["output_root"]))
+    except (ValueError, TypeError, OSError) as exc:
+        warnings.append(f"图片已保存，编辑日志写入失败（{type(exc).__name__}）")

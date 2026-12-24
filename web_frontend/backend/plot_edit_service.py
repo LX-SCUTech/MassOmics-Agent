@@ -1,28 +1,23 @@
-"""Web 端 Agent 改图服务：解析意图 → 合并 plot_config → matplotlib 重绘。"""
+"""Web 端 Agent 改图服务：核验来源、准备预览、发布独立版本。"""
 from __future__ import annotations
 
-import sys
 from pathlib import Path
-if str(Path(__file__).resolve().parents[2]) not in sys.path:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-
+import tempfile
+import hashlib
 import json
-import re
+import logging
+import os
 import uuid
 from typing import Any
 
 import pandas as pd
 
-from agent_c.compat.platform_utils import normalize_display_path
+from src.platform_utils import normalize_display_path
 
-from web_frontend.backend.plot_edit_agent import parse_plot_edit_instruction
+from web_frontend.backend.plot_edit_agent import parse_plot_edit_instruction, requests_literature_style
 from web_frontend.backend.plot_edit_registry import (
-    PLOT_STEM_ALIASES,
     extract_plot_edit_tasks,
-    find_ready_data_dir,
     get_plot_spec,
-    is_agent_plot_editable_stem,
     is_redraw_only_request,
     list_editable_plots,
     plot_spec_data_ready,
@@ -30,45 +25,33 @@ from web_frontend.backend.plot_edit_registry import (
     resolve_plot_data_file,
     resolve_plot_source_rel,
 )
-from web_frontend.backend.plot_renderer import (
-    build_echarts_bar,
-    build_echarts_histogram,
-    build_echarts_option,
-    build_echarts_volcano,
-    load_scores_and_groups,
-    render_cosine_hist_png,
-    render_degree_hist_png,
-    render_family_size_png,
-    render_heatmap_vip_png,
-    render_network_topology_png,
-    render_score_plot_png,
-    render_vip_bar_png,
-    render_volcano_plot_png,
-    save_plot_sidecars,
-    _family_size_payload,
-)
-from web_frontend.backend.literature_figure_style import build_initial_plot_config
+from agent_c.plotting.plot_renderer import load_scores_and_groups, _family_size_payload
+from agent_c.plotting.vip_direction import render_vip_bar_png
+from agent_c.report_edits import edit_digest
+from .image_edits import read_edit
+from .gallery import require_current_images
+from .plot_versioning import current_files
+from agent_c.plotting.literature_figure_style import build_initial_plot_config
 from web_frontend.backend.plot_theme import (
     diff_plot_config,
     merge_plot_config,
     normalize_plot_config,
     plot_config_path_for_png,
 )
-from web_frontend.backend.session_metadata import list_metadata_columns, resolve_metadata_csv
+from web_frontend.backend.session_metadata import list_metadata_columns, uploaded_metadata
 from web_frontend.backend.session_storage import edited_plots_dir, session_upload_dir, session_work_dir
 from web_frontend.backend.plot_versioning import (
     canonical_plot_base,
     find_effective_plot_rel,
-    find_original_plot_rel,
     stable_intent_filename,
+    file_digest, retry_io,
     write_current_pointer,
 )
 from web_frontend.backend.semantic_plot_renderer import (
     build_vegalite_spec,
-    is_vl_convert_available,
     write_semantic_metadata_files,
     write_semantic_outputs,
-    write_svg_sidecar,
+    svg_path_for_png, write_svg_sidecar, attach_score_preview,
 )
 
 
@@ -76,253 +59,356 @@ class PlotEditError(Exception):
     pass
 
 
-_PUBLICATION_PLOT_TYPES = {"pca", "plsda", "oplsda", "annotated_network", "chemical_class_bar"}
+_PUBLICATION_PLOT_TYPES = {"pca", "plsda"}
 
 
 def _prefer_publication_config(plot_type: str, config: dict[str, Any]) -> dict[str, Any]:
-    """得分图和网络/分类图的 PNG 使用师兄 publication matplotlib 的默认版式。"""
-    if plot_type in {"vip_bar", "heatmap_vip"} and config.get("publication_style") is not False:
-        config = dict(config)
+    """仅在首次创建编辑配置时补全缺失项。"""
+    from agent_c.plotting.plot_theme import publication_config
+
+    if plot_type == "heatmap_vip" and config.get("publication_style") is not False:
         config.setdefault("display_top_n", 30)
-        if plot_type == "heatmap_vip":
-            config.setdefault("cmap", "RdBu_r")
-        return config
+        if not config.get("cmap"):
+            config["cmap"] = "RdBu_r"
     if plot_type not in _PUBLICATION_PLOT_TYPES or config.get("publication_style") is False:
         return config
-    from agent_c.publication_defaults import publication_config
+    return publication_config(plot_type, config)
 
-    published = publication_config(plot_type)
-    for key in (
-        "title",
-        "palette",
-        "colors",
-        "color_by",
-        "color_type",
-        "source_rel",
-        "literature_style",
-        "components",
-        "font_size",
+
+def _existing_style(kind, config):
+    """Preserve score files from before layouts were recorded."""
+    if kind in _PUBLICATION_PLOT_TYPES and not any(
+        key in config for key in ("score_style", "publication_style", "score_region")
     ):
-        value = config.get(key)
-        if value not in (None, "", [], {}):
-            published[key] = value
-    return published
+        return {**config, "score_style": "simca"}
+    return config
+
+
+def _score_metadata(upload_dir: Path) -> Path | None:
+    source = uploaded_metadata(upload_dir)
+    return Path(source) if source else None
+
+
+def _plot_metadata(kind, upload_dir, data_dir, config):
+    if kind == "hca_heatmap" and "table_companion" in config:
+        return data_dir / "metadata.csv" if config["table_companion"] == "metadata.csv" else None
+    if kind in {"pca", "plsda", "heatmap_vip", "hca_heatmap"}:
+        return _score_metadata(upload_dir)
+    return None
+
+
+def plot_evidence_run(output_root: Path, source_rel: str) -> Path | None:
+    """用已发布回执和原图共同确定运行，不能用会话根的规划账本替代。"""
+    from agent_c.delivery_history import active_results_root
+    from src.active_artifacts import is_invalidated_artifact
+    from web_frontend.backend.image_edits import editable_json_path
+    from web_frontend.backend.plot_versioning import _recorded_source
+    from web_frontend.backend.session_storage import EDITED_PLOTS_SUBDIR
+
+    try:
+        root = output_root.resolve()
+        run = active_results_root(root)
+        if run != root and run.parent != root:
+            return None
+        if not all((run / name).is_file() and not (run / name).is_symlink()
+                   for name in ("plan_final.json", "artifact_manifest.json")):
+            return None
+        rel = Path(source_rel)
+        if rel.is_absolute() or ".." in rel.parts:
+            return None
+        source = root / rel
+        if source.resolve() != source or not source.is_file():
+            return None
+        if rel.parts[0] == EDITED_PLOTS_SUBDIR:
+            if any(path.is_symlink() for path in (source.with_suffix(".plot_config.json"),
+                                                  editable_json_path(source), source.with_suffix(".plotly.json"))):
+                return None
+            original = _recorded_source(root, source_rel)
+            if not isinstance(original, str) or not original:
+                return None
+            rel = Path(original)
+            if rel.is_absolute() or ".." in rel.parts or rel.suffix.lower() != ".png" or rel.parts[0] == EDITED_PLOTS_SUBDIR:
+                return None
+            source = root / rel
+        if (source.is_relative_to(run) and source.resolve() == source and source.is_file()
+                and not is_invalidated_artifact(source)):
+            return run
+    except (OSError, ValueError, TypeError, RuntimeError, PlotEditError, KeyError, IndexError) as exc:
+        logging.getLogger(__name__).warning("无法核验原图所属运行（%s），跳过文献建议", type(exc).__name__)
+    return None
+
+
+def requested_plot_style(root: Path, sources: list[str], topic: str, instruction: str, goal_text="") -> dict:
+    """只在明确要求借鉴论文且全部原图属于同一次发布时检索。"""
+    from agent_c.plotting.literature_plot_knowledge import env_enabled, match_plot_literature
+    from src.run_directories import existing_run_directory
+    from .analysis_intent import mask_visual_text
+
+    query = mask_visual_text(instruction)
+    if not env_enabled() or not requests_literature_style(query):
+        return {}
+    runs = {plot_evidence_run(root, source) for source in sources}
+    if len(runs) != 1 or None in runs:
+        return {"warnings": ["无法确认原图属于同一次运行，跳过文献建议。"]}
+    run = runs.pop()
+    try:
+        existing_run_directory(root, run)
+        writable = os.access(run, os.W_OK)
+    except (OSError, ValueError):
+        writable = False
+    try:
+        payload = match_plot_literature(results_dir=run, refresh=writable, goal_text=goal_text or "",
+                                        plot_type=topic, instruction=query)
+    except Exception as exc:
+        payload = {"warnings": [f"本地绘图文献不可用（{type(exc).__name__}）。"]}
+    if writable:
+        warnings = payload.setdefault("warnings", [])
+        try:
+            from agent_c.plotting.paper_visuals import visual_guidance
+
+            payload["text"] = visual_guidance(run, topic, query, warnings, local_text=payload.get("text", ""))
+        except Exception as exc:
+            warnings.append(f"论文原图参考不可用（{type(exc).__name__}），保留本地建议。")
+    return payload
 
 
 def ensure_default_plot_configs(
     directory: str | Path,
     *,
+    session_root: Path | None = None,
+    counts: dict | None = None,
     upload_dir: str | Path | None = None,
     goal_text: str = "",
     use_literature: bool = True,
-    project_root: str | Path | None = None,
 ) -> list[Path]:
     """为可语义编辑的 PNG 补写 plot_config / Vega-Lite / SVG sidecar。
 
     递归扫描子目录（如 fbmn/、ms2lda_results/），跳过 edited_plots / merged_figures。
 
-    首次写 sidecar 时套用文献/发表级样式（``goal_text`` 提供匹配上下文）；
+    首次创建时只在明确要求参考文献风格时记录匹配资料。
     已存在的 sidecar 视为用户已确认的样式，不再覆盖。
     """
     from web_frontend.backend.session_storage import EDITED_PLOTS_SUBDIR, MERGED_FIGURES_SUBDIR
 
-    root = Path(directory)
+    root = Path(directory).resolve()
+    session_root = (session_root or root).resolve()
+    if root != session_root and root.parent != session_root:
+        raise ValueError("运行目录不属于当前会话")
+    if counts is None:
+        counts = {}
+    counts.update(configs=0, previews=0, images=0, failed=0)
+    from .plot_session_goal import run_goal_text
+    goal_text = run_goal_text(root) or run_goal_text(None, goal_text)
+    use_literature = use_literature and requests_literature_style(goal_text)
     if not root.is_dir():
         return []
-    written: list[Path] = []
+    created: list[Path] = []
     upload = Path(upload_dir) if upload_dir else None
-    metadata_csv = None
-    if upload is not None:
-        try:
-            metadata_csv = resolve_metadata_csv(upload)
-        except Exception:
-            metadata_csv = None
 
     png_files = []
-    for png in sorted(root.rglob("*.png")):
+    for png in sorted(current_files(root, "*.png")):
         try:
             rel_parts = png.relative_to(root).parts
         except ValueError:
             continue
         if rel_parts and rel_parts[0] in {EDITED_PLOTS_SUBDIR, MERGED_FIGURES_SUBDIR}:
             continue
-        if png.stem.endswith("_edited") or png.stem.startswith("tmp_"):
+        if "agent_c_output" in rel_parts or png.stem.endswith("_edited") or png.stem.startswith("tmp_"):
             continue
         png_files.append(png)
 
     for png in png_files:
-        stem = png.stem
-        if not is_agent_plot_editable_stem(stem):
-            continue
-        plot_type = plot_type_from_stem(stem)
-        if not plot_type:
-            continue
-        spec = get_plot_spec(plot_type)
-        if not spec:
-            continue
-        data_root = png.parent
-        if not plot_spec_data_ready(data_root, spec):
-            continue
-
-        config_path = Path(plot_config_path_for_png(str(png)))
-        color_keys: list[str] = []
         try:
-            if upload is not None:
-                color_keys = _color_keys_for_plot(plot_type, data_root, upload)
-            elif plot_type == "volcano":
-                color_keys = [
-                    "upregulated",
-                    "downregulated",
-                    "nonsignificant",
-                    "threshold_color",
-                ]
-            elif plot_type == "family_size":
-                nodes = resolve_plot_data_file(data_root, "network_nodes.csv")
-                labels, _, _ = _family_size_payload(nodes) if nodes else ([], [], [])
-                color_keys = labels
-            elif plot_type in ("degree_hist", "cosine_hist", "precursor_mass_diff", "pearson_hist"):
-                color_keys = ["histogram_color", "threshold_color", "median_color", "scatter_color"]
-            elif plot_type == "vip_bar":
-                color_keys = ["bar_color"]
-            elif plot_type == "mass2motif_fragments":
-                color_keys = ["fragment_color"]
-            elif plot_type == "annotation_propagation":
-                color_keys = ["direct", "propagated", "unknown"]
-            elif plot_type == "kegg_barplot":
-                color_keys = ["bar_color"]
-            elif plot_type == "network_topology":
-                color_keys = _topology_family_keys(data_root)
-        except Exception:
-            color_keys = []
+            stem = png.stem
+            plot_type = plot_type_from_stem(stem, png.parent)
+            if not plot_type:
+                continue
+            spec = get_plot_spec(plot_type)
+            if not spec:
+                continue
+            data_root = png.parent
+            if not plot_spec_data_ready(data_root, spec, source_stem=stem):
+                continue
 
-        existing = None
-        if config_path.is_file():
+            config_path = Path(plot_config_path_for_png(str(png)))
+            color_keys: list[str] = []
+            score_config = {}
             try:
-                existing = json.loads(config_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                existing = None
-        if isinstance(existing, dict):
-            config = normalize_plot_config(
-                existing,
-                plot_type=plot_type,
-                color_keys=color_keys,
-            )
-            lit = existing.get("literature_style")
-            if isinstance(lit, dict):
-                config["literature_style"] = lit
-        else:
-            config, _style = build_initial_plot_config(
-                plot_type=plot_type,
-                color_keys=color_keys,
-                goal_text=goal_text,
-                project_root=Path(project_root) if project_root else None,
-                use_literature=use_literature,
-            )
-        try:
-            config["source_rel"] = png.relative_to(root).as_posix()
-        except ValueError:
-            config["source_rel"] = png.name
-        config = _prefer_publication_config(plot_type, config)
-        try:
-            vega_spec = build_vegalite_spec(
-                plot_type=plot_type,
-                data_dir=data_root,
-                metadata_csv=metadata_csv if plot_type in {"pca", "plsda"} else None,
-                plot_config=config,
-            )
-        except Exception:
-            # 数据不齐时至少写 plot_config，便于前端打开后再报错
-            if not config_path.is_file():
-                config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-                written.append(config_path)
-            continue
+                if upload is not None:
+                    color_keys = _color_keys_for_plot(plot_type, data_root, upload, score_config)
+                elif plot_type == "volcano":
+                    color_keys = [
+                        "upregulated",
+                        "downregulated",
+                        "nonsignificant",
+                        "threshold_color",
+                    ]
+                elif plot_type == "family_size":
+                    nodes = resolve_plot_data_file(data_root, "network_nodes.csv")
+                    labels, _, _ = _family_size_payload(nodes) if nodes else ([], [], [])
+                    color_keys = labels
+                elif plot_type in ("degree_hist", "cosine_hist", "precursor_mass_diff", "pearson_hist"):
+                    color_keys = ["histogram_color", "threshold_color", "median_color", "scatter_color"]
+                elif plot_type == "vip_bar":
+                    color_keys = ["bar_color"]
+                elif plot_type == "mass2motif_fragments":
+                    color_keys = ["fragment_color"]
+                elif plot_type == "annotation_propagation":
+                    color_keys = ["direct", "propagated", "unknown"]
+                elif plot_type == "kegg_barplot":
+                    color_keys = ["bar_color"]
+                elif plot_type == "network_topology":
+                    color_keys = _topology_family_keys(data_root)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("未获取 %s 的调色选项：%s",png,exc)
+                color_keys = []
 
-        upload_root = upload if upload is not None else data_root
-
-        def _png_renderer(target: Path, *, ptype: str = plot_type, ddir: Path = data_root, cfg: dict = config) -> None:
-            _render_and_build_echarts(
-                plot_type=ptype,
-                data_dir=ddir,
-                upload_dir=upload_root,
-                plot_config=cfg,
-                output_path=target,
-            )
-
-        try:
-            write_semantic_outputs(
-                png_path=png,
-                plot_config=config,
-                vega_spec=vega_spec,
-                source_rel=config.get("source_rel"),
-                png_renderer=_png_renderer,
-            )
-        except Exception:
-            write_semantic_metadata_files(
-                png_path=png,
-                plot_config=config,
-                vega_spec=vega_spec,
-                source_rel=config.get("source_rel"),
-            )
-            write_svg_sidecar(vega_spec, png)
-        written.append(config_path)
-
-    # vip_scores.csv 存在但无 PNG 时，生成可 SVG 编辑的 VIP 柱状图
-    for vip_csv in root.rglob("vip_scores.csv"):
-        if any(part in {EDITED_PLOTS_SUBDIR, MERGED_FIGURES_SUBDIR} for part in vip_csv.parts):
-            continue
-        vip_png = vip_csv.with_name("vip_scores.png")
-        if vip_csv.is_file() and not vip_png.is_file():
-            try:
-                config, _ = build_initial_plot_config(
-                    plot_type="vip_bar",
-                    color_keys=["bar_color"],
+            if config_path.is_file():
+                try:
+                    existing = _load_existing_config(png) or {}
+                    if score_config.get("_score_roles") and not existing.get("color_by"):
+                        existing["_score_roles"] = score_config["_score_roles"]
+                    config = normalize_plot_config(_existing_style(plot_type, existing or {}), plot_type=plot_type, color_keys=color_keys)
+                except (OSError, ValueError, PlotEditError) as exc:
+                    counts["failed"] += 1
+                    logging.getLogger(__name__).warning("保留原图，无法读取 %s 的配置：%s", png, exc)
+                    continue
+            else:
+                config, _style = build_initial_plot_config(
+                    results_dir=plot_evidence_run(root, png.relative_to(root).as_posix()) if use_literature else None,
+                    normalize_config=normalize_plot_config,
+                    plan_hint={"_score_roles": score_config["_score_roles"]} if score_config.get("_score_roles") else None,
+                    plot_type=plot_type,
+                    color_keys=color_keys,
                     goal_text=goal_text,
-                    project_root=Path(project_root) if project_root else None,
                     use_literature=use_literature,
                 )
-                config["source_rel"] = vip_png.name
+                config = _prefer_publication_config(plot_type, config)
+            config["source_rel"] = png.relative_to(session_root).as_posix()
+            config["source_sha256"] = file_digest(png)
+            try:
+                vega_spec = build_vegalite_spec(
+                    plot_type=plot_type,
+                    data_dir=data_root,
+                    metadata_csv=_score_metadata(upload) if upload and plot_type in {"pca", "plsda", "heatmap_vip"} else None,
+                    plot_config=config,
+                )
+            except Exception as exc:
+                counts["failed"] += 1
+                logging.getLogger(__name__).warning("无法准备 %s 的编辑预览：%s", png, exc)
+                try:
+                    with config_path.open("x", encoding="utf-8") as stream:
+                        json.dump(config, stream, ensure_ascii=False, indent=2)
+                except FileExistsError:
+                    pass  # 已有配置由原写入方保留。
+                else:
+                    created.append(config_path)
+                continue
+
+            # 初始化只补齐缺失的编辑资料，原始图件、已有配置及已保存预览均保持原样。
+            write_semantic_metadata_files(
+                png_path=png, plot_config=config, vega_spec=vega_spec,
+                source_rel=config["source_rel"], missing_only=True, created=created,
+            )
+            if not svg_path_for_png(png).exists() and plot_type not in {
+                    "pca", "plsda", "oplsda_permutation", "feature_group_plot", "ordered_group_trend", "class_subset_bar"}:
+                write_svg_sidecar(vega_spec, png, missing_only=True)
+
+        except Exception as exc:
+            counts["failed"] += 1
+            logging.getLogger(__name__).warning("未能为 %s 准备编辑资料：%s", png, exc)
+
+    # vip_scores.csv 存在但无 PNG 时，生成可 SVG 编辑的 VIP 柱状图
+    for vip_csv in current_files(root, "vip_scores.csv"):
+        if any(part in {EDITED_PLOTS_SUBDIR, MERGED_FIGURES_SUBDIR, "agent_c_output"} for part in vip_csv.parts):
+            continue
+        vip_png = vip_csv.with_name("vip_scores.png")
+        if vip_csv.is_file() and not vip_png.exists():
+            try:
+                table_digest = file_digest(vip_csv)
+                existing = _load_existing_config(vip_png)
+                if existing is None:
+                    config, _ = build_initial_plot_config(
+                        results_dir=plot_evidence_run(root, vip_csv.relative_to(root).as_posix()) if use_literature else None,
+                        normalize_config=normalize_plot_config,
+                        plot_type="vip_bar",
+                        color_keys=["bar_color"],
+                        goal_text=goal_text,
+                        use_literature=use_literature,
+                    )
+                else:
+                    config = normalize_plot_config(existing, plot_type="vip_bar", color_keys=["bar_color"])
+                config["source_rel"] = vip_png.relative_to(session_root).as_posix()
                 vega_spec = build_vegalite_spec(
                     plot_type="vip_bar",
                     data_dir=vip_csv.parent,
                     metadata_csv=None,
                     plot_config=config,
                 )
-                write_semantic_outputs(
-                    png_path=vip_png,
-                    plot_config=config,
-                    vega_spec=vega_spec,
-                    source_rel=vip_png.name,
-                )
-                written.append(Path(plot_config_path_for_png(str(vip_png))))
-            except Exception:
-                pass
+                import vl_convert as vlc
+
+                image = vlc.vegalite_to_png(json.dumps(vega_spec, ensure_ascii=False, allow_nan=False), scale=2)
+                if file_digest(vip_csv) != table_digest:
+                    raise PlotEditError("补画期间结果表已改变")
+                config.update(generated_from={"file": vip_csv.name, "sha256": table_digest},
+                              image_sha256={"png": hashlib.sha256(image).hexdigest()})
+                if not svg_path_for_png(vip_png).exists():
+                    vector = write_svg_sidecar(vega_spec, vip_png, missing_only=True)
+                    if vector:
+                        config["image_sha256"]["svg"] = file_digest(vector)
+                config["record_sha256"] = edit_digest(config)
+                write_semantic_metadata_files(png_path=vip_png, plot_config=config, vega_spec=vega_spec,
+                                              source_rel=config["source_rel"], missing_only=True, created=created)
+                with vip_png.open("xb") as stream:
+                    stream.write(image)
+                counts["images"] += 1
+            except Exception as exc:
+                counts["failed"] += 1
+                logging.getLogger(__name__).warning("无法为 %s 生成 VIP 图：%s", vip_csv, exc)
+    # 配置和预览逐个关闭后即登记，后续预览或 PNG 失败也保留已完成项。
+    written = [path for path in created if path.name.endswith(".plot_config.json")]
+    counts["previews"] = sum(path.name.endswith(".vl.json") for path in created)
+    counts["configs"] = len(written)
     return written
 
 
-def _load_existing_config(png_path: Path) -> dict[str, Any] | None:
+def _load_existing_config(png_path: Path, root: Path | None = None) -> dict[str, Any] | None:
     sidecar = Path(plot_config_path_for_png(png_path))
+    if sidecar.is_symlink():
+        raise PlotEditError("图件配置路径异常")
     if not sidecar.is_file():
+        if png_path.parent.name.startswith("revision-semantic-"):
+            raise PlotEditError("缺少本版图件配置")
+        if root:
+            from .gallery import confirmed_binding
+            return confirmed_binding(root, png_path)
         return None
     try:
         data = json.loads(sidecar.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except json.JSONDecodeError:
-        return None
-
-
-def _resolve_output_png(
-    output_root: Path,
-    source: Path,
-    filename: str | None,
-    *,
-    overwrite: bool = False,
-) -> Path:
-    edit_dir = edited_plots_dir(output_root)
-    stem = Path(filename or f"{source.stem}_edited.png").stem
-    target = edit_dir / f"{stem}.png"
-    if target.exists() and not overwrite:
-        target = edit_dir / f"{stem}_{uuid.uuid4().hex[:8]}.png"
-    return target
+        if not isinstance(data, dict):
+            raise PlotEditError(f"图片配置损坏：{sidecar.name}")
+        if root:
+            rel = png_path.relative_to(root)
+            if png_path.parent.name.startswith("revision-semantic-"):
+                if (data.get("record_sha256") != edit_digest(data) or data.get("image_rel") != rel.as_posix()
+                        or data.get("image_sha256") != file_digest(png_path)):
+                    raise PlotEditError("编辑图片与记录不一致")
+            elif rel.parts[0] == "edited_plots":
+                if not data.get("source_rel"):
+                    raise PlotEditError("旧编辑记录没有可核实的原图")
+            elif data.get("source_rel"):
+                old = data["source_rel"]
+                if old not in (rel.as_posix(), Path(*rel.parts[1:]).as_posix(), png_path.name):
+                    raise PlotEditError("原图与记录来源不一致")
+                data["source_rel"] = rel.as_posix()
+            original = root / (data.get("source_rel") or rel)
+            if original.resolve() != original or not original.is_relative_to(root):
+                raise PlotEditError("原图来源超出当前会话")
+            if data.get("source_sha256") and file_digest(original) != data["source_sha256"]:
+                raise PlotEditError("原图已改变，请重新选择")
+        return data
+    except json.JSONDecodeError as exc:
+        raise PlotEditError(f"图片配置损坏：{sidecar.name}") from exc
 
 
 def _validated_source(
@@ -336,10 +422,13 @@ def _validated_source(
         direct = (output_root / rel).resolve()
         try:
             direct.relative_to(output_root.resolve())
-            if direct.is_file() and direct.suffix.lower() == ".png":
-                return direct
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise PlotEditError("只能编辑本会话的图片") from exc
+        if direct.is_file() and direct.suffix.lower() == ".png":
+            require_current_images(output_root, [rel])
+            return direct
+    if "/" in rel:
+        raise PlotEditError(f"找不到指定路径的原图：{rel}")
     try:
         # 已定位到具体文件时不要再用 instruction 别名重解析，避免跳回分析原图
         canonical = resolve_plot_source_rel(
@@ -349,6 +438,7 @@ def _validated_source(
         )
     except ValueError as exc:
         raise PlotEditError(str(exc)) from exc
+    require_current_images(output_root, [canonical])
     source = (output_root / canonical).resolve()
     try:
         source.relative_to(output_root.resolve())
@@ -369,13 +459,46 @@ def _resolve_source_and_data_dir(
     original_rel = (existing_config or {}).get("source_rel")
     if isinstance(original_rel, str) and original_rel.strip():
         original = (output_root / original_rel.strip().lstrip("/")).resolve()
-        try:
-            original.relative_to(output_root)
-        except ValueError:
-            original = source
-        if original.is_file():
-            return source, original.parent
+        if not original.is_relative_to(output_root.resolve()) or not original.is_file():
+            raise PlotEditError(f"找不到当前图片记录的原始来源：{original_rel}")
+        if original.suffix.lower() != ".png":
+            raise PlotEditError("当前图片记录的来源不是 PNG")
+        if (existing_config or {}).get("data_dir") and existing_config["data_dir"] != original.parent.relative_to(output_root).as_posix():
+            from .gallery import confirmed_binding
+            bound = confirmed_binding(output_root, original)
+            if (not bound or bound["data_dir"] != existing_config["data_dir"]
+                    or bound["plot_type"] != existing_config.get("plot_type")
+                    or bound.get("table_companion") != existing_config.get("table_companion")
+                    or (bound.get("source_file") and bound["source_file"] != existing_config.get("source_file", "heatmap_top_vip_matrix.csv"))):
+                raise PlotEditError("无法核对当前交付图件的输入表")
+            return source, output_root / bound["data_dir"]
+        return source, original.parent
     return source, source.parent
+
+
+class SemanticUnavailable(PlotEditError):
+    """The selected file has no semantic editing support."""
+
+
+def _apply_display_patch(current, patch, plot_type, data_dir, upload_dir):
+    from .visual_validation import check_colors
+
+    patch = dict(patch)
+    warnings = []
+    mapping = {k: v for k, v in patch.items() if k not in ("palette", "colors")}
+    mapped = merge_plot_config(current, mapping) if mapping else dict(current)
+    keys = _color_keys_for_plot(plot_type, data_dir, upload_dir, mapped)
+    scores = plot_type in {"pca", "plsda"}
+    check_colors(patch, set(keys) if keys or scores else None, warnings)
+    if scores and any(mapped.get(k) != current.get(k) for k in ("color_by", "cluster", "color_type")):
+        current = {**current, "palette": {}}
+    updated = merge_plot_config(current, patch)
+    if scores:
+        for key in ("color_by", "color_type", "cluster", "_score_roles"):
+            if key in mapped:
+                updated[key] = mapped[key]
+    config = normalize_plot_config(updated, plot_type=plot_type, color_keys=keys)
+    return config, keys, patch, warnings
 
 
 def get_semantic_plot_payload(
@@ -384,51 +507,59 @@ def get_semantic_plot_payload(
     storage_slug: str,
     source_rel: str,
     plot_config_patch: dict[str, Any] | None = None,
+    include_preview: bool = True,
 ) -> dict[str, Any]:
     """Load normalized semantic config and a self-contained Vega-Lite spec."""
     output_root = session_work_dir(project_root, storage_slug).resolve()
     canonical_rel = resolve_plot_source_rel(output_root, source_rel)
     initial_source = _validated_source(output_root, canonical_rel)
-    existing = _load_existing_config(initial_source)
+    if read_edit(output_root, initial_source)["kind"]:
+        raise SemanticUnavailable("手工图层请从原编辑器继续修改")
+    existing = _load_existing_config(initial_source, output_root)
     source, data_dir = _resolve_source_and_data_dir(output_root, canonical_rel, existing)
-    plot_type = plot_type_from_stem(source.stem)
-    if plot_type is None and existing:
-        plot_type = str(existing.get("plot_type") or "") or None
-    if plot_type is None or not get_plot_spec(plot_type):
-        raise PlotEditError(f"暂不支持语义编辑：{source.name}")
+    original_stem = Path((existing or {}).get("source_rel") or source.name).stem
+    plot_type = (existing or {}).get("plot_type") if (existing or {}).get("data_dir") else plot_type_from_stem(original_stem, data_dir) or (existing or {}).get("plot_type")
+    spec = get_plot_spec(plot_type) if isinstance(plot_type, str) else None
+    if not spec or not plot_spec_data_ready(data_dir, spec, source_stem=original_stem, config=existing):
+        raise SemanticUnavailable(f"暂不支持语义编辑：{source.name}")
 
     upload_dir = session_upload_dir(project_root, storage_slug)
-    color_keys = _color_keys_for_plot(plot_type, data_dir, upload_dir, existing if isinstance(existing, dict) else None)
-    config = normalize_plot_config(existing, plot_type=plot_type, color_keys=color_keys)
-    if plot_config_patch:
-        config = merge_plot_config(config, plot_config_patch)
-        color_keys = _color_keys_for_plot(plot_type, data_dir, upload_dir, config)
-        config = normalize_plot_config(config, plot_type=plot_type, color_keys=color_keys)
-    else:
-        color_keys = _color_keys_for_plot(plot_type, data_dir, upload_dir, config)
-        config = normalize_plot_config(config, plot_type=plot_type, color_keys=color_keys)
+    existing = existing or {}
+    color_keys = _color_keys_for_plot(plot_type, data_dir, upload_dir, existing)
+    config = normalize_plot_config(_existing_style(plot_type, existing or {}), plot_type=plot_type, color_keys=color_keys)
+    config, color_keys, _, warnings = _apply_display_patch(
+        config, plot_config_patch or {}, plot_type, data_dir, upload_dir
+    )
 
     metadata_csv = None
     metadata_columns: list[dict[str, Any]] = []
     color_by_columns: list[str] = []
-    if plot_type in {"pca", "plsda"}:
-        metadata_csv = resolve_metadata_csv(upload_dir)
-        try:
+    if plot_type in {"pca", "plsda", "heatmap_vip", "hca_heatmap"}:
+        metadata_csv = _plot_metadata(plot_type, upload_dir, data_dir, config)
+        if metadata_csv and plot_type in {"pca", "plsda"}:
             metadata_columns = list_metadata_columns(metadata_csv)
-        except Exception:
-            metadata_columns = []
     elif plot_type == "network_topology":
         color_by_columns = _topology_color_by_columns(data_dir)
+    inputs = _inputs(data_dir, spec, config, metadata_csv)
     vega_spec = build_vegalite_spec(
         plot_type=plot_type,
         data_dir=data_dir,
         metadata_csv=metadata_csv,
         plot_config=config,
     )
+    if include_preview:
+        attach_score_preview(vega_spec, config, data_dir=data_dir, metadata_csv=metadata_csv)
+    if inputs != _inputs(data_dir, spec, config, metadata_csv):
+        raise PlotEditError("预览过程中数据发生变化，请刷新")
+    config["_preview_inputs"] = inputs
+    config["_preview_image"] = file_digest(initial_source)
+    if "preview_svg" in (vega_spec.get("usermeta") or {}):
+        del vega_spec["usermeta"]["preview_svg"]
     return {
         "source_rel": canonical_rel,
         "plot_type": plot_type,
         "color_keys": color_keys,
+        "visual_warnings": warnings,
         "plot_config": config,
         "vega_spec": vega_spec,
         "metadata_columns": metadata_columns,
@@ -438,7 +569,7 @@ def get_semantic_plot_payload(
 
 def _topology_color_by_columns(data_dir: Path) -> list[str]:
     """拓扑图可选着色列（layout + 可 join 的节点属性）。"""
-    from web_frontend.backend.semantic_plot_renderer import (
+    from agent_c.plotting.semantic_plot_renderer import (
         _join_topology_node_attrs,
         _network_layout_frame,
     )
@@ -446,8 +577,9 @@ def _topology_color_by_columns(data_dir: Path) -> list[str]:
     try:
         layout = _network_layout_frame(data_dir, {})
         layout = _join_topology_node_attrs(data_dir, layout)
-    except Exception:
-        return ["family"]
+    except (ValueError, OSError, KeyError) as exc:
+        logging.getLogger(__name__).warning("网络节点着色选项不可用：%s", exc)
+        return []
     preferred = (
         "family",
         "chemical_category",
@@ -469,7 +601,7 @@ def _topology_color_by_columns(data_dir: Path) -> list[str]:
         if name.lower().endswith("_id"):
             continue
         found.append(name)
-    return found or ["family"]
+    return found
 
 
 def _topology_family_keys(data_dir: Path) -> list[str]:
@@ -496,7 +628,7 @@ def _color_keys_for_plot(
     plot_config: dict[str, Any] | None = None,
 ) -> list[str]:
     if plot_type in ("pca", "plsda"):
-        from web_frontend.backend.plot_renderer import score_color_meta
+        from agent_c.plotting.plot_renderer import score_color_meta
 
         spec = get_plot_spec(plot_type)
         if not spec:
@@ -504,7 +636,7 @@ def _color_keys_for_plot(
         scores_path = resolve_plot_data_file(data_dir, spec.data_files[0]) or (
             data_dir / spec.data_files[0]
         )
-        metadata_csv = resolve_metadata_csv(upload_dir)
+        metadata_csv = _score_metadata(upload_dir)
         cfg = dict(plot_config) if isinstance(plot_config, dict) else {}
         _, groups, _, _ = load_scores_and_groups(scores_path, metadata_csv, plot_config=cfg)
         # 回写解析后的 color_by / color_type
@@ -512,6 +644,7 @@ def _color_keys_for_plot(
             plot_config["color_by"] = cfg.get("color_by", plot_config.get("color_by"))
             plot_config["color_type"] = cfg.get("color_type", plot_config.get("color_type"))
             plot_config["cluster"] = cfg.get("cluster")
+            plot_config["_score_roles"] = cfg.get("_score_roles", {})
         _legend, color_type = score_color_meta(cfg)
         if color_type == "quantitative":
             return []
@@ -538,7 +671,7 @@ def _color_keys_for_plot(
         return labels
     if plot_type in ("degree_hist", "cosine_hist", "precursor_mass_diff", "pearson_hist"):
         return ["histogram_color", "threshold_color", "median_color", "scatter_color"]
-    if plot_type == "vip_bar":
+    if plot_type in {"vip_bar", "rf_importance"}:
         return ["bar_color"]
     if plot_type == "mass2motif_overview":
         return []
@@ -549,7 +682,7 @@ def _color_keys_for_plot(
     if plot_type in ("chemical_class_distribution", "family_chemical_consensus"):
         try:
             counts = None
-            from web_frontend.backend.semantic_plot_renderer import _chemical_category_counts
+            from agent_c.plotting.semantic_plot_renderer import _chemical_category_counts
 
             if plot_type == "chemical_class_distribution":
                 counts = _chemical_category_counts(data_dir)
@@ -560,7 +693,8 @@ def _color_keys_for_plot(
             frame = pd.read_csv(path)
             if "chemical_category" in frame.columns:
                 return list(dict.fromkeys(str(v) for v in frame["chemical_category"].fillna("unknown")))
-        except Exception:
+        except (OSError, ValueError, KeyError) as exc:
+            logging.getLogger(__name__).warning("%s 调色选项不可用：%s", plot_type, exc)
             return []
         return []
     if plot_type == "annotation_propagation":
@@ -577,7 +711,8 @@ def _color_keys_for_plot(
             frame = pd.read_csv(path)
             if "group" in frame.columns:
                 return list(dict.fromkeys(str(v) for v in frame["group"].tolist()))
-        except Exception:
+        except (OSError, ValueError, KeyError) as exc:
+            logging.getLogger(__name__).warning("%s 调色选项不可用：%s", plot_type, exc)
             return []
         return []
     if plot_type == "mass2motif_network":
@@ -590,7 +725,7 @@ def _color_keys_for_plot(
         return ["outlier", "normal", "threshold_color"]
     if plot_type in ("roc_auc_hist", "log2fc_hist"):
         return ["histogram_color", "threshold_color", "median_color"]
-    if plot_type == "plsda_permutation":
+    if plot_type in {"plsda_permutation", "oplsda_permutation"}:
         return ["r2_color", "q2_color"]
     if plot_type == "significance_venn":
         try:
@@ -603,7 +738,8 @@ def _color_keys_for_plot(
             if "intersection" in frame.columns:
                 sets = [s for s in dict.fromkeys(frame["intersection"].fillna("").astype(str)) if s]
                 return sets
-        except Exception:
+        except (OSError, ValueError, KeyError) as exc:
+            logging.getLogger(__name__).warning("%s 调色选项不可用：%s", plot_type, exc)
             return []
         return []
     if plot_type in {"constituent_bar", "bioactivity_bar"}:
@@ -613,7 +749,7 @@ def _color_keys_for_plot(
         path = resolve_plot_data_file(data_dir, filename)
         if path is None:
             return []
-        frame = pd.read_csv(path)
+        frame = pd.read_csv(path, dtype=str, keep_default_na=False)
         if "grade" in frame.columns:
             return list(dict.fromkeys(str(v) for v in frame["grade"].tolist()))
         return []
@@ -621,7 +757,7 @@ def _color_keys_for_plot(
         path = resolve_plot_data_file(data_dir, "sensory_scores.csv")
         if path is None:
             return []
-        frame = pd.read_csv(path)
+        frame = pd.read_csv(path, dtype=str, keep_default_na=False)
         if "attribute" in frame.columns:
             return list(dict.fromkeys(str(v) for v in frame["attribute"].tolist()))
         return []
@@ -630,181 +766,124 @@ def _color_keys_for_plot(
     return []
 
 
-def _render_and_build_echarts(
-    *,
-    plot_type: str,
-    data_dir: Path,
-    upload_dir: Path,
-    plot_config: dict[str, Any],
-    output_path: Path,
-) -> dict[str, Any]:
-    spec = get_plot_spec(plot_type)
-    if not spec:
-        raise PlotEditError(f"未知图类型: {plot_type}")
+def _inputs(data_dir, spec, config, metadata=None):
+    names = set(spec.data_files)
+    if spec.plot_type == "relative_abundance_heatmap":
+        from agent_c.plotting.table_plots import abundance_source
+        config["source_file"] = abundance_source(data_dir, config).name
+        names = {config["source_file"]}
+    extras = {
+        "correlation_heatmap": ["correlation_pvalue.csv"] if config.get("table_companion", True) else [],
+        "network_topology": ["network_nodes.csv", "network_edges.csv", "enhanced_nodes.csv"],
+        "mass2motif_network": ["motif_network_display.json"],
+        "vip_bar": ["vip_scores_matrix.csv", "volcano_data.csv", "vip_selected_features.csv"],
+        "pca": ["pca_explained_variance.csv"],
+        "plsda": ["plsda_explained_variance.csv"],
+        "feature_group_plot": ["metadata.csv", "vip_scores.csv"],
+        "ordered_group_trend": ["metadata.csv", "vip_scores.csv"],
+        "class_subset_bar": ["vip_scores.csv", "differential_metabolites_abundance.csv"],
+    }
+    names.update(extras.get(spec.plot_type, ()))
+    if spec.plot_type == "plsda" and config.get("model_metric_sources"):
+        from agent_c.plotting.plot_edit_registry import get_plot_spec as core_spec
+        names.update(core_spec("plsda_model_metrics").data_files)
+    if spec.plot_type == "rf_importance" and config.get("source_file") not in (None, *spec.data_files):
+        raise PlotEditError("随机森林图必须使用登记的特征重要性表")
+    if spec.plot_type == "heatmap_vip":
+        from agent_c.plotting.plot_edit_registry import heatmap_matrix_name
+        matrix = heatmap_matrix_name(config.get("source_file"))
+        names = {matrix, "method_audit.json"}
+        if matrix == "heatmap_top_vip_matrix.csv":
+            names.add("vip_scores.csv")
+        else:
+            from agent_c.plotting.heatmap_data import differential_companions
+            names.update(differential_companions(data_dir))
+    files = [resolve_plot_data_file(data_dir, name) for name in sorted(names)]
+    files.extend(data_dir / name for name in names if (data_dir / name).is_file())
+    result = {}
+    for path in files:
+        if path:
+            if path.resolve() != path or path.parent != data_dir:
+                raise PlotEditError("数据表不属于原图所在目录")
+            result[path.name] = file_digest(path)
+    if metadata:
+        result["@metadata"] = file_digest(Path(metadata))
+    return result
 
-    if plot_type in ("pca", "plsda"):
-        scores_path = data_dir / spec.data_files[0]
-        metadata_csv = resolve_metadata_csv(upload_dir)
-        scores, groups, samples, axis_names = load_scores_and_groups(
-            scores_path, metadata_csv, plot_config=plot_config
-        )
-        render_score_plot_png(
-            scores=scores,
-            groups=groups,
-            sample_names=samples,
-            axis_names=axis_names,
-            plot_config=plot_config,
-            output_path=output_path,
-            data_dir=data_dir,
-        )
-        return build_echarts_option(
-            scores=scores,
-            groups=groups,
-            sample_names=samples,
-            axis_names=axis_names,
-            plot_config=plot_config,
-        )
 
-    if plot_type == "volcano":
-        volcano_csv = resolve_plot_data_file(data_dir, spec.data_files[0])
-        if volcano_csv is None:
-            raise PlotEditError("缺少 volcano_results.csv")
-        if volcano_csv.name == "volcano_results.csv":
-            render_volcano_plot_png(volcano_csv, plot_config, output_path)
-            return build_echarts_volcano(volcano_csv, plot_config)
-        # Agent B 变体表列名不同，matplotlib 回退不适用：复制原图保底
-        return _copy_source_png_fallback(plot_type, data_dir, output_path)
+def _publish_version(root, source, name, base, config, spec, instruction, data_dir, inputs, metadata):
+    from PIL import Image
+    from xml.etree import ElementTree
 
-    if plot_type == "family_size":
-        nodes_csv = resolve_plot_data_file(data_dir, "network_nodes.csv")
-        if nodes_csv is None:
-            raise PlotEditError("缺少 network_nodes.csv / fbmn_nodes.csv")
-        labels, sizes, colors = _family_size_payload(nodes_csv)
-        palette = plot_config.get("palette") or {}
-        for i, label in enumerate(labels):
-            if label in palette:
-                colors[i] = palette[label]
-        render_family_size_png(nodes_csv, plot_config, output_path)
-        return build_echarts_bar(labels, sizes, colors, plot_config)
-
-    if plot_type == "degree_hist":
-        nodes_csv = resolve_plot_data_file(data_dir, "network_nodes.csv")
-        if nodes_csv is None:
-            raise PlotEditError("缺少 network_nodes.csv / fbmn_nodes.csv")
-        render_degree_hist_png(nodes_csv, plot_config, output_path)
-        df = pd.read_csv(nodes_csv)
-        degrees = df["degree"].dropna().astype(float).tolist() if "degree" in df.columns else [1.0] * len(df)
-        avg = float(sum(degrees) / len(degrees)) if degrees else 0.0
-        return build_echarts_histogram(
-            degrees,
-            plot_config,
-            x_name="Degree",
-            vlines=[(avg, "Mean", plot_config.get("colors", {}).get("threshold_color", "#d62728"))],
-        )
-
-    if plot_type == "cosine_hist":
-        edges_csv = resolve_plot_data_file(data_dir, "network_edges.csv")
-        if edges_csv is None:
-            raise PlotEditError("缺少 network_edges.csv / fbmn_edges.csv")
-        render_cosine_hist_png(edges_csv, plot_config, output_path)
-        df = pd.read_csv(edges_csv)
-        cosines = df["cosine"].dropna().astype(float).tolist()
-        import numpy as np
-
-        median = float(np.median(cosines)) if cosines else 0.0
-        return build_echarts_histogram(
-            cosines,
-            plot_config,
-            x_name="Cosine",
-            vlines=[
-                (0.7, "Threshold", plot_config.get("colors", {}).get("threshold_color", "#d62728")),
-                (median, "Median", plot_config.get("colors", {}).get("median_color", "#ff7f0e")),
-            ],
-        )
-
-    if plot_type == "vip_bar":
-        render_vip_bar_png(data_dir, plot_config, output_path)
-        return {}
-
-    if plot_type == "heatmap_vip":
-        metadata_csv = resolve_metadata_csv(upload_dir)
-        render_heatmap_vip_png(
-            data_dir,
-            plot_config,
-            output_path,
-            metadata_csv=metadata_csv,
-        )
-        return {}
-
-    if plot_type == "network_topology":
-        render_network_topology_png(data_dir, plot_config, output_path)
-        return {}
-
-    if plot_type == "fbmn_group_intensity":
-        from src.tools._shared import _plot_fbmn_group_intensity
-        from web_frontend.backend.plot_renderer import _networkx_from_tables
-
-        graph = _networkx_from_tables(data_dir)
-        title = str(plot_config.get("title") or "FBMN — Group Intensity Comparison")
-        _plot_fbmn_group_intensity(graph, output_path, title=title)
-        return {}
-
-    if plot_type == "precursor_mass_diff":
-        # PNG 由 vl-convert / 原图回退；此处仅返回空 echarts（语义预览走 Vega）
-        import shutil
-
-        source_png = data_dir / "precursor_mass_diff.png"
-        if source_png.is_file() and source_png.resolve() != output_path.resolve():
-            shutil.copy2(source_png, output_path)
-        elif not output_path.is_file():
-            raise PlotEditError("缺少 vl-convert 且无法回退渲染: precursor_mass_diff")
-        return {}
-
-    from web_frontend.backend.agent_c.interpretive_plots import INTERPRETIVE_PLOT_TYPES, render_interpretive_plot
-    from web_frontend.backend.agent_c.tea_paper_plots import TEA_PAPER_PLOT_TYPES, render_tea_paper_plot
-
-    if plot_type in INTERPRETIVE_PLOT_TYPES:
-        render_interpretive_plot(plot_type, data_dir, output_path, plot_config)
-        return {}
-
-    if plot_type in TEA_PAPER_PLOT_TYPES:
+    folder = edited_plots_dir(root)
+    if folder.resolve() != folder:
+        raise PlotEditError("改图目录异常")
+    final = folder / ("revision-semantic-" + uuid.uuid4().hex)
+    target = final / (Path(name).stem + ".png")
+    original_rel = source.relative_to(root).as_posix()
+    original_digest = file_digest(source)
+    rel = target.relative_to(root).as_posix()
+    warnings = []
+    with tempfile.TemporaryDirectory(prefix=".draft-", dir=folder) as temp:
+        draft = Path(temp) / final.name
+        draft.mkdir()
+        image = draft / target.name
+        def write():
+            return write_semantic_outputs(
+                png_path=image, plot_config=config, vega_spec=spec, instruction=instruction,
+                data_dir=data_dir, metadata_csv=metadata,
+                source_rel=original_rel, png_renderer=lambda path: render_vip_bar_png(data_dir, config, path))
+        cfg, vega, svg, _ = retry_io(write)
+        if svg is None and image.with_suffix(".svg").exists():
+            image.with_suffix(".svg").rename(Path(temp) / "incomplete.svg")
+        with Image.open(image, formats=["PNG"]) as check:
+            check.load()
+        if svg:
+            try:
+                if not ElementTree.parse(svg).getroot().tag.endswith("svg"):
+                    raise ValueError("生成的 SVG 无效")
+            except (ElementTree.ParseError, ValueError, OSError) as exc:
+                if svg.exists():
+                    svg.rename(Path(temp) / "invalid.svg")
+                svg = None
+                warnings.append(f"PNG 已保存，SVG 未通过检查（{exc}）")
+        else:
+            warnings.append("PNG 已保存，本次未生成 SVG")
+        kind = config["plot_type"]
+        if kind == "heatmap_vip":
+            rows = (spec.get("data") or {}).get("values", [])
+            labels = list(dict.fromkeys(row["feature"] for row in rows if "feature" in row))
+            pd.DataFrame({"feature": labels}).to_csv(draft / "heatmap_features.csv", index=False)
+            samples = {r["sample"]: r.get("group") for r in rows if "sample" in r}
+            pd.DataFrame({"sample": list(samples), "group": list(samples.values())}).to_csv(
+                draft / "heatmap_samples.csv", index=False)
+        if (file_digest(source) != original_digest
+                or inputs != _inputs(data_dir, get_plot_spec(kind), config, metadata)):
+            raise PlotEditError("原图或数据在出图期间发生变化，请重新预览")
+        record = json.loads(cfg.read_text(encoding="utf-8"))
+        from agent_c.plotting.journal_export import JOURNAL_DPI
+        record.update(version=2, image_rel=rel, source_sha256=original_digest,
+                      image_sha256=file_digest(image), input_sha256=inputs,
+                      data_dir=data_dir.relative_to(root).as_posix(),
+                      svg_sha256=file_digest(svg) if svg else None,
+                      export_dpi=JOURNAL_DPI)
+        record["record_sha256"] = edit_digest(record)
+        retry_io(lambda: cfg.write_text(json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2),
+                                         encoding="utf-8"))
+        for audit in draft.glob("*.json"):
+            if audit in (cfg, vega):
+                continue
+            raw = audit.read_text(encoding="utf-8")
+            if str(draft) in raw:
+                audit.write_text(raw.replace(str(draft), str(final)), encoding="utf-8")
+        require_current_images(root, [source.relative_to(root).as_posix()])
+        retry_io(lambda: draft.rename(final))
         try:
-            render_tea_paper_plot(
-                plot_type,
-                data_dir,
-                output_path,
-                plot_config,
-                metadata_csv=resolve_metadata_csv(upload_dir),
-            )
-            return {}
+            write_current_pointer(root, base, rel)
         except Exception:
-            return _copy_source_png_fallback(plot_type, data_dir, output_path)
-
-    # 其余语义图（vip / heatmap / topology / Agent B step8 变体）：
-    # 无 matplotlib 回退实现时复制原图，保证 vl-convert 缺失也不中断改图
-    return _copy_source_png_fallback(plot_type, data_dir, output_path)
-
-
-def _copy_source_png_fallback(
-    plot_type: str,
-    data_dir: Path,
-    output_path: Path,
-) -> dict[str, Any]:
-    import shutil
-
-    candidates: list[str] = []
-    spec = get_plot_spec(plot_type)
-    if spec:
-        candidates.append(spec.stem_prefix)
-    candidates.extend(stem for stem, ptype in PLOT_STEM_ALIASES.items() if ptype == plot_type)
-    for stem in candidates:
-        source_png = data_dir / f"{stem}.png"
-        if source_png.is_file() and source_png.resolve() != output_path.resolve():
-            shutil.copy2(source_png, output_path)
-            return {}
-    if output_path.is_file():
-        return {}
-    raise PlotEditError(f"缺少 vl-convert 且无法回退渲染: {plot_type}")
+            final.rename(draft)
+            raise
+    return target, final / cfg.name, final / vega.name, final / svg.name if svg else None, warnings
 
 
 def apply_plot_config(
@@ -818,27 +897,31 @@ def apply_plot_config(
     filename: str | None = None,
     overwrite_intent: bool = True,
 ) -> dict[str, Any]:
-    """语义重绘。默认写入稳定的 ``{base}_intent.png`` 并更新 current 指针，支持连续改图。"""
+    """语义重绘。各版独立保存 ``{base}_intent.png`` 并更新 current 指针，支持连续改图。"""
     output_root = session_work_dir(project_root, storage_slug).resolve()
     # 1) 先按用户/LLM 提示定位「逻辑图」，并升到当前生效版
     try:
         requested_rel = resolve_plot_source_rel(
             output_root, source_rel, hint_message=instruction
         )
-    except ValueError:
-        requested_rel = str(source_rel or "").strip().lstrip("/")
+    except ValueError as exc:
+        raise PlotEditError(str(exc)) from exc
 
     info = find_effective_plot_rel(output_root, requested_rel)
     base = info.get("base") or canonical_plot_base(requested_rel)
     effective_rel = info.get("effective_rel") or requested_rel
-    original_rel = info.get("original_rel") or find_original_plot_rel(output_root, base)
+    original_rel = info.get("original_rel")
 
     # 连续改图：从 effective（intent/edited）读 config；数据目录仍回原始分析图
     edit_source_rel = effective_rel or requested_rel
     initial_source = _validated_source(
         output_root, edit_source_rel, hint_message=None
     )
-    base_existing = _load_existing_config(initial_source)
+    if read_edit(output_root, initial_source)["kind"]:
+        raise SemanticUnavailable("手工图层请从原编辑器继续修改")
+    if "_preview_image" in plot_config_patch and plot_config_patch["_preview_image"] != file_digest(initial_source):
+        raise PlotEditError("预览后当前图片已切换，请重新预览")
+    base_existing = _load_existing_config(initial_source, output_root)
 
     # data_dir：优先 config.source_rel / original_rel
     data_anchor = (
@@ -850,41 +933,37 @@ def apply_plot_config(
         output_root, data_anchor, base_existing
     )
 
-    stem_for_type = Path(original_rel or edit_source_rel).stem
+    stem_for_type = Path(data_anchor).stem
     stem_for_type = canonical_plot_base(stem_for_type) or stem_for_type
     existing_plot_type = str((base_existing or {}).get("plot_type") or "")
-    plot_type = plot_type_from_stem(stem_for_type) or existing_plot_type
+    plot_type = existing_plot_type if (base_existing or {}).get("data_dir") else plot_type_from_stem(stem_for_type, data_dir) or existing_plot_type
     spec = get_plot_spec(plot_type or "")
     if spec is None:
         raise PlotEditError(
             f"暂不支持语义重绘：{initial_source.name}。"
             "请使用 Agent 通用改图（标题/字号/颜色）。"
         )
-    if not plot_spec_data_ready(data_dir, spec):
-        located = find_ready_data_dir(output_root, spec)
-        if located is not None:
-            data_dir = located
+    if not plot_spec_data_ready(data_dir, spec, source_stem=stem_for_type, config=base_existing):
+        raise PlotEditError(f"{initial_source.name} 缺少配套数据或无法保持原图形式，请使用通用改图。")
 
     upload_dir = session_upload_dir(project_root, storage_slug)
-    color_keys = _color_keys_for_plot(
-        plot_type, data_dir, upload_dir, base_existing if isinstance(base_existing, dict) else None
-    )
+    base_existing = base_existing or {}
+    color_keys = _color_keys_for_plot(plot_type, data_dir, upload_dir, base_existing)
 
-    before_cfg = normalize_plot_config(base_existing, plot_type=plot_type, color_keys=color_keys)
-    merged = merge_plot_config(before_cfg, plot_config_patch)
-    color_keys = _color_keys_for_plot(plot_type, data_dir, upload_dir, merged)
-    merged = normalize_plot_config(merged, plot_type=plot_type, color_keys=color_keys)
+    before_cfg = normalize_plot_config(_existing_style(plot_type, base_existing), plot_type=plot_type, color_keys=color_keys)
+    merged, _, applied, color_warnings = _apply_display_patch(
+        before_cfg, plot_config_patch, plot_type, data_dir, upload_dir
+    )
     config_diff = diff_plot_config(before_cfg, merged)
 
+    if instruction and not any(config_diff[key] for key in ("changed", "added", "removed")) and not is_redraw_only_request(instruction) and "重绘" not in instruction:
+        raise PlotEditError("当前设置与要求一致，未生成重复版本。" + " ".join(color_warnings))
     out_name = filename or stable_intent_filename(base or stem_for_type)
-    # 稳定 intent 名默认覆盖，避免 hash 分叉
-    overwrite = bool(overwrite_intent) and (
-        out_name.endswith("_intent.png") or "intent" in Path(out_name).stem
-    )
-    target_png = _resolve_output_png(
-        output_root, initial_source, out_name, overwrite=overwrite
-    )
-    metadata_csv = resolve_metadata_csv(upload_dir) if plot_type in {"pca", "plsda"} else None
+    metadata_csv = _plot_metadata(plot_type, upload_dir, data_dir, merged)
+    inputs = _inputs(data_dir, spec, merged, metadata_csv)
+    for previous in (plot_config_patch.get("_preview_inputs"), base_existing.get("input_sha256")):
+        if previous is not None and previous != inputs:
+            raise PlotEditError("数据表或样本分组已改变，请从原图重新预览")
     vega_spec = build_vegalite_spec(
         plot_type=plot_type,
         data_dir=data_dir,
@@ -892,34 +971,11 @@ def apply_plot_config(
         plot_config=merged,
     )
 
-    def _render_png_fallback(path: Path) -> None:
-        _render_and_build_echarts(
-            plot_type=plot_type,
-            data_dir=data_dir,
-            upload_dir=upload_dir,
-            plot_config=merged,
-            output_path=path,
-        )
-
-    preserved_source = str(
-        (base_existing or {}).get("source_rel")
-        or original_rel
-        or data_anchor
-    )
-    config_path, vega_path, svg_path, _ = write_semantic_outputs(
-        png_path=target_png,
-        plot_config=merged,
-        vega_spec=vega_spec,
-        instruction=instruction,
-        source_rel=preserved_source,
-        png_renderer=_render_png_fallback,
-    )
-
+    preserved_source = source.relative_to(output_root).as_posix()
+    target_png, config_path, vega_path, svg_path, warnings = _publish_version(
+        output_root, source, out_name, base, merged, vega_spec, instruction, data_dir, inputs, metadata_csv)
     stat = target_png.stat()
     rel_png = target_png.relative_to(output_root).as_posix()
-    if base:
-        write_current_pointer(output_root, base, rel_png)
-
     result = {
         "file": {
             "name": rel_png,
@@ -940,7 +996,10 @@ def apply_plot_config(
         "plot_base": base,
         "plot_type": plot_type,
         "config_diff": config_diff,
+        "visual_warnings": warnings + color_warnings,
     }
+    if instruction:
+        result["agent_patch"] = {k: v for k, v in applied.items() if not k.startswith("_")}
     if svg_path is not None:
         result["svg"] = {
             "name": svg_path.relative_to(output_root).as_posix(),
@@ -960,6 +1019,9 @@ def agent_apply_plot_edit(
     model: str | None = None,
     filename: str | None = None,
     goal_text: str | None = None,
+    score_style: str | None = None,
+    preview_image: str | None = None,
+    preview_inputs: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     output_root = session_work_dir(project_root, storage_slug).resolve()
     try:
@@ -968,23 +1030,8 @@ def agent_apply_plot_edit(
             source_rel,
             hint_message=instruction,
         )
-    except ValueError:
-        # 允许任意输出 PNG（通用改图）
-        candidate = (output_root / source_rel).resolve()
-        try:
-            candidate.relative_to(output_root)
-        except ValueError as exc:
-            raise PlotEditError(f"无法定位图片：{source_rel}") from exc
-        if not candidate.is_file():
-            # bare filename search
-            matches = list(output_root.rglob(Path(source_rel).name))
-            matches = [m for m in matches if m.suffix.lower() == ".png"]
-            if not matches:
-                raise PlotEditError(f"无法定位图片：{source_rel}")
-            matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-            canonical_rel = matches[0].relative_to(output_root).as_posix()
-        else:
-            canonical_rel = candidate.relative_to(output_root).as_posix()
+    except ValueError as exc:
+        raise PlotEditError(str(exc)) from exc
 
     # 连续改图：解析当前生效版（intent/edited），而非总是原图
     eff = find_effective_plot_rel(output_root, canonical_rel)
@@ -993,94 +1040,68 @@ def agent_apply_plot_edit(
     base = eff.get("base") or canonical_plot_base(canonical_rel)
 
     source = _validated_source(output_root, canonical_rel, hint_message=instruction)
-    existing = _load_existing_config(source)
-    type_stem = canonical_plot_base(Path(eff.get("original_rel") or canonical_rel).stem)
-    plot_type = (
-        plot_type_from_stem(type_stem)
-        or plot_type_from_stem(source.stem)
-        or str((existing or {}).get("plot_type") or "")
-    )
+    existing = _load_existing_config(source, output_root)
     upload_dir = session_upload_dir(project_root, storage_slug)
     data_anchor = str((existing or {}).get("source_rel") or "").strip() or (
         eff.get("original_rel") or canonical_rel
     )
     _, data_dir = _resolve_source_and_data_dir(output_root, data_anchor, existing)
 
+    type_stem = canonical_plot_base(Path(data_anchor).stem)
+    plot_type = (
+        plot_type_from_stem(type_stem, data_dir)
+        or plot_type_from_stem(source.stem, data_dir)
+        or str((existing or {}).get("plot_type") or "")
+    )
+    if (existing or {}).get("data_dir"):
+        plot_type = existing["plot_type"]
     # 语义改图：有 PlotSpec 且数据齐全
     spec = get_plot_spec(plot_type) if plot_type else None
-    if spec and not plot_spec_data_ready(data_dir, spec):
-        located = find_ready_data_dir(output_root, spec)
-        if located is not None:
-            data_dir = located
-    can_semantic = bool(spec and plot_spec_data_ready(data_dir, spec))
+    can_semantic = bool(not read_edit(output_root, source)["kind"] and spec and plot_spec_data_ready(data_dir, spec, source_stem=type_stem, config=existing))
+    if plot_type == "volcano" and not can_semantic:
+        from agent_c.plotting.volcano_instruction import reference_lines_from_text
+        from web_frontend.backend.analysis_intent import split_title_instruction
+        try:
+            references = reference_lines_from_text(split_title_instruction(instruction)[1])
+        except ValueError as exc:
+            raise PlotEditError(str(exc)) from exc
+        if references:
+            raise PlotEditError("添加参考线需要原图对应的统计表，当前图件未修改")
+    if score_style and (not can_semantic or plot_type not in {"pca", "plsda"}):
+        raise PlotEditError("所选得分图风格需要可重绘的 PCA 或 PLS-DA 数据")
     if is_redraw_only_request(instruction) and not can_semantic:
         raise PlotEditError(
-            f"{source.name} 没有配套数据表，不能用当前作图工具重绘"
+            f"{source.name} 缺少配套数据或当前工具无法保持原图形式，不能直接重绘"
         )
     if can_semantic:
         color_keys = _color_keys_for_plot(
             plot_type, data_dir, upload_dir, existing if isinstance(existing, dict) else None
         )
-        current = normalize_plot_config(existing, plot_type=plot_type, color_keys=color_keys)
+        current = normalize_plot_config(_existing_style(plot_type, existing or {}), plot_type=plot_type, color_keys=color_keys)
         metadata_columns: list[str] = []
         if plot_type in {"pca", "plsda"}:
-            try:
-                metadata_columns = [
-                    str(c["name"]) for c in list_metadata_columns(resolve_metadata_csv(upload_dir))
-                ]
-            except Exception:
-                metadata_columns = []
-        from web_frontend.backend.literature_evidence import (
-            collect_evidence_cards,
-            evidence_cards_to_markdown,
-            suggest_soft_style_patch,
-        )
-        from web_frontend.backend.literature_plot_knowledge import (
-            load_sticky_literature_skills,
-            match_plot_literature,
-        )
-        from web_frontend.backend.visual_edit_journal import append_journal_event
-        from web_frontend.backend.visual_ir import attach_evidence, figure_ir_from_config
+            metadata_path = _score_metadata(upload_dir)
+            if metadata_path:
+                metadata_columns = [str(c["name"]) for c in list_metadata_columns(metadata_path)]
+        from web_frontend.backend.visual_edit_journal import record_edit
+        from .visual_ir import evidence_refs
+        from .analysis_intent import parse_analysis_intent
         from web_frontend.backend.visual_validation import validate_plot_patch
 
-        lit_style = (current.get("literature_style") or {}) if isinstance(current, dict) else {}
-        sticky_skill_ids = list(
-            dict.fromkeys(
-                [str(s) for s in (lit_style.get("matched") or []) if s]
-                + load_sticky_literature_skills(output_root)
-            )
-        )
-
-        evidence_cards = collect_evidence_cards(
-            plot_type=plot_type,
-            goal_text=goal_text or "",
-            instruction=instruction,
-            project_root=project_root,
-            sticky_skill_ids=sticky_skill_ids,
-        )
-        figure_ir = attach_evidence(
-            figure_ir_from_config(
-                plot_type=plot_type,
-                source_rel=canonical_rel,
-                plot_config=current,
-                data_dir=str(data_dir),
-                goal_text=goal_text or "",
-            ),
-            evidence_cards,
-        )
-        lit_payload = match_plot_literature(
-            goal_text=goal_text or "",
-            plot_type=plot_type,
-            instruction=instruction,
-            source_rel=canonical_rel,
-            project_root=project_root,
-            sticky_skill_ids=sticky_skill_ids,
-        )
-        evidence_md = evidence_cards_to_markdown(evidence_cards)
-        literature_context = "\n\n".join(
-            p for p in (evidence_md, str(lit_payload.get("text") or "")) if p.strip()
-        )
+        from .plot_session_goal import image_goal_text
+        goal_text = image_goal_text(output_root, canonical_rel, instruction)
+        # 老图配置可能含已失效的手册摘录，不向模型再次注入。
+        current.pop("literature_style", None)
+        lit_payload = requested_plot_style(output_root, [canonical_rel, data_anchor], plot_type, instruction, goal_text)
+        evidence_cards = lit_payload.get("cards", [])
+        refs = evidence_refs(evidence_cards)
+        intent = parse_analysis_intent(instruction, plot_type=plot_type, metadata_columns=metadata_columns)
+        if plot_type in {"pca", "plsda"} and intent.get("color_by") and not intent.get("errors"):
+            mapped = merge_plot_config(current, intent)
+            color_keys = _color_keys_for_plot(plot_type, data_dir, upload_dir, mapped)
+        literature_context = lit_payload.get("text")
         patch = parse_plot_edit_instruction(
+            intent=intent,
             instruction=instruction,
             plot_type=plot_type,
             color_keys=color_keys,
@@ -1089,90 +1110,45 @@ def agent_apply_plot_edit(
             metadata_columns=metadata_columns,
             literature_context=literature_context or None,
         )
-        from web_frontend.backend.plot_theme import merge_plot_config, sanitize_volcano_plot_patch
-
-        soft_patch, soft_warn = suggest_soft_style_patch(
-            plot_type,
-            evidence_cards,
-            metadata_columns=metadata_columns,
-        )
-        if plot_type == "volcano":
-            soft_patch = sanitize_volcano_plot_patch(soft_patch)
-        if soft_patch:
-            patch = merge_plot_config(current, {**soft_patch, **patch})
-        visual_warnings: list[str] = list(soft_warn)
+        # 文献作为模型参考，不能把整张示例图的分组、标题等设置合入本图。
+        visual_warnings = list(patch.pop("_warnings", [])) + list(lit_payload.get("warnings") or [])
 
         validation = validate_plot_patch(
-            patch=patch,
-            current_config=current,
-            color_keys=color_keys,
-            metadata_columns=metadata_columns,
-            evidence_cards=evidence_cards,
-            user_instruction=instruction,
-            plot_type=plot_type,
+            patch=patch, intent=intent, user_instruction=instruction, plot_type=plot_type,
         )
-        if validation.get("errors"):
-            raise PlotEditError("；".join(validation["errors"]))
-        accepted_patch = dict(validation.get("accepted_patch") or patch)
-        if plot_type in {"pca", "plsda"} and score_style:
-            accepted_patch["score_style"] = "ggplot" if score_style == "ggplot2" else score_style
+        accepted_patch = validation["accepted_patch"]
+        if score_style:
+            from agent_c.plotting.plot_theme import normalize_score_style
+            accepted_patch["score_style"] = normalize_score_style(score_style)
         visual_warnings.extend(list(validation.get("warnings") or []))
-        from web_frontend.backend.agent_c.figure_engine.edit_scope import (
-            classify_plot_patch,
-            columns_allow_threshold,
-            stale_threshold_mentions,
-        )
+        from web_frontend.backend.agent_c.figure_engine.edit_scope import classify_plot_patch
 
-        edit_scope = classify_plot_patch(accepted_patch)
-        if edit_scope["kind"] == "analysis":
-            allowed, note = columns_allow_threshold(data_dir, plot_type)
-            if not allowed:
-                raise PlotEditError(note)
-            visual_warnings.append(note)
-            report = output_root / "agent_c_output" / "final_report.md"
-            if report.is_file():
-                stale = stale_threshold_mentions(
-                    report.read_text(encoding="utf-8", errors="ignore"),
-                    (current or {}).get("thresholds") if isinstance(current, dict) else {},
-                    accepted_patch.get("thresholds") if isinstance(accepted_patch.get("thresholds"), dict) else {},
-                )
-                if stale:
-                    visual_warnings.append("报告里仍使用旧阈值：" + "；".join(stale[:5]))
-
+        if not accepted_patch and not is_redraw_only_request(instruction):
+            raise PlotEditError("没有可以应用的改动。" + " ".join(visual_warnings))
         out_name = filename or stable_intent_filename(base or type_stem or source.stem)
+        checked_patch = dict(accepted_patch)
+        if preview_image is not None:
+            checked_patch["_preview_image"] = preview_image
+        if preview_inputs is not None:
+            checked_patch["_preview_inputs"] = preview_inputs
         result = apply_plot_config(
             project_root=project_root,
             session_id=session_id,
             storage_slug=storage_slug,
             source_rel=canonical_rel,
-            plot_config_patch=accepted_patch,
+            plot_config_patch=checked_patch,
             instruction=instruction,
             filename=out_name,
             overwrite_intent=True,
         )
-        result["agent_patch"] = accepted_patch
         result["edit_mode"] = "semantic"
-        result["edit_scope"] = edit_scope
+        result["edit_scope"] = classify_plot_patch(result.get("agent_patch"))
         result["recompute"] = False
-        result["visual_ir"] = figure_ir
-        result["evidence_refs"] = figure_ir.get("evidence_refs") or []
-        result["visual_warnings"] = visual_warnings
-        if lit_payload.get("matched"):
-            result["literature_skills"] = lit_payload.get("matched")
-            result["literature_hints"] = lit_payload.get("hints") or []
+        result["evidence_refs"] = refs
+        result["visual_warnings"].extend(visual_warnings)
         after_cfg = (result.get("plot_config") or {}).get("data") or {}
-        journal_path = append_journal_event(
-            output_root=output_root,
-            subdir="edited_plots",
-            event_type="plot_edit",
-            before=current,
-            after=after_cfg if isinstance(after_cfg, dict) else {},
-            user_instruction=instruction,
-            evidence_refs=result["evidence_refs"],
-            validation={"warnings": visual_warnings},
-            output_files=[(result.get("file") or {}).get("name")],
-        )
-        result["journal"] = str(journal_path.relative_to(output_root))
+        record_edit(result,output_root=output_root,subdir="edited_plots",event_type="plot_edit",
+                    before=current, after=after_cfg, input_files=[canonical_rel], user_instruction=instruction)
         return result
 
     # 通用改图：任意结果 PNG（标题/字号/颜色）
@@ -1212,231 +1188,3 @@ def resolve_chat_plot_edit_tasks(
             "或在消息中指明图名/文件名（如 PCA、余弦分布、chemical_class_distribution.png）。"
         )
     return tasks, plots
-
-
-def apply_analysis_intent_after_tool(
-    *,
-    project_root: Path,
-    session_id: str,
-    storage_slug: str,
-    user_message: str,
-    tool_name: str | None = None,
-    output_dir: str | Path | None = None,
-) -> list[dict[str, Any]]:
-    """任意出图工具成功后，按用户分析意图确定性重绘相关图（不依赖二次 LLM）。"""
-    from web_frontend.backend.analysis_intent import (
-        DEFAULT_COLORING_STEMS,
-        default_stems_for_tool,
-        describe_intent,
-        has_analysis_plot_intent,
-        parse_analysis_intent,
-    )
-
-    text = (user_message or "").strip()
-    if not text or not has_analysis_plot_intent(text):
-        return []
-
-    upload_dir = session_upload_dir(project_root, storage_slug)
-    try:
-        metadata_csv = resolve_metadata_csv(upload_dir)
-        metadata_columns = [str(c["name"]) for c in list_metadata_columns(metadata_csv)]
-    except Exception:
-        metadata_csv = None
-        metadata_columns = []
-
-    intent = parse_analysis_intent(
-        text,
-        metadata_columns=metadata_columns,
-        metadata_csv=str(metadata_csv) if metadata_csv else None,
-    )
-    if not intent:
-        return []
-
-    # 缺列等硬错误：直接返回引导，不落盘半成品
-    if intent.get("errors"):
-        return [
-            {
-                "error": err,
-                "stem": "color_by",
-                "analysis_intent": describe_intent(intent),
-            }
-            for err in intent["errors"]
-        ]
-
-    # scores 类：再次确认 metadata 列（与 build 校验双保险）
-    topology_keys = {"family", "degree", "chemical_category", "log2FC", "Cluster"}
-    wanted = str(intent.get("color_by") or "").strip()
-    if (
-        not intent.get("cluster")
-        and wanted
-        and wanted not in topology_keys
-        and metadata_columns
-        and any(
-            s in (intent.get("targets") or intent.get("target_stems") or DEFAULT_COLORING_STEMS)
-            for s in ("pca_plot", "plsda_plot")
-        )
-    ):
-        from web_frontend.backend.session_metadata import match_color_by_column
-
-        matched = match_color_by_column(
-            wanted,
-            metadata_csv,
-            columns=metadata_columns,
-            fallback=False,
-        )
-        if not matched:
-            available = ", ".join(metadata_columns)
-            return [
-                {
-                    "error": (
-                        f"metadata 中不存在「{wanted}」列，无法按该字段着色。"
-                        f"可用列：{available}"
-                    ),
-                    "stem": "color_by",
-                    "analysis_intent": describe_intent(intent),
-                }
-            ]
-        intent["color_by"] = matched
-
-    output_root = session_work_dir(project_root, storage_slug).resolve()
-    search_roots: list[Path] = []
-    if output_dir:
-        search_roots.append(Path(output_dir))
-    tool = tool_name or ""
-    if "mixomics" in tool or tool == "statistical_analysis_mixomics":
-        search_roots.extend(
-            [output_root / "statistical_results", output_root / "mixomics_results"]
-        )
-    if "molecular_networking" in tool or "network" in tool:
-        search_roots.append(output_root / "molecular_network_results")
-    if "kegg" in tool:
-        search_roots.append(output_root / "kegg_enrichment_results")
-    if "ms2lda" in tool:
-        search_roots.extend(
-            [
-                output_root / "ms2lda_results",
-                output_root / "molecular_network_results" / "ms2lda",
-            ]
-        )
-    search_roots.append(output_root)
-
-    stems = (
-        intent.get("targets")
-        or intent.get("target_stems")
-        or default_stems_for_tool(tool)
-        or list(DEFAULT_COLORING_STEMS)
-    )
-    patch_keys = {
-        "color_by",
-        "color_type",
-        "cluster",
-        "thresholds",
-        "color_channel",
-        "marks",
-        "facet",
-        "size_by",
-    }
-    patch = {k: v for k, v in intent.items() if k in patch_keys and v is not None}
-
-    results: list[dict[str, Any]] = []
-    for stem in stems:
-        # 按图类型裁剪 patch：PCA/PLS 才吃 color_by；火山才吃 thresholds
-        stem_patch = dict(patch)
-        if stem == "volcano_plot":
-            for k in ("color_by", "color_type", "cluster", "facet", "size_by"):
-                stem_patch.pop(k, None)
-            # 显式只要火山 / 指定对比时：即使只有默认阈值也重绘，避免被 color_by 裁空后跳过
-            if not stem_patch and (
-                intent.get("thresholds")
-                or intent.get("contrast")
-                or stem in (intent.get("targets") or intent.get("target_stems") or [])
-            ):
-                thr = intent.get("thresholds") if isinstance(intent.get("thresholds"), dict) else {}
-                stem_patch = {
-                    "thresholds": {
-                        "p": float(thr["p"]) if thr.get("p") is not None else 0.05,
-                        "log2fc": float(thr["log2fc"]) if thr.get("log2fc") is not None else 1.0,
-                    }
-                }
-        elif stem in ("pca_plot", "plsda_plot"):
-            stem_patch.pop("thresholds", None)
-            stem_patch.pop("color_channel", None)
-        else:
-            # 其它图族：保留通道/阈值，去掉 scores 专用字段
-            if "color_by" in stem_patch and stem_patch.get("color_by") not in {
-                "family",
-                "degree",
-                "chemical_category",
-                "log2FC",
-                "Cluster",
-            }:
-                # metadata 列着色主要对 scores 有意义
-                pass
-        if not stem_patch:
-            continue
-
-        rel_candidates: list[str] = []
-        for root in search_roots:
-            if not root.is_dir():
-                continue
-            png = root / f"{stem}.png"
-            if png.is_file():
-                try:
-                    rel_candidates.append(png.relative_to(output_root).as_posix())
-                    break
-                except ValueError:
-                    pass
-            matches = list(root.rglob(f"{stem}.png"))
-            matches = [p for p in matches if "edited_plots" not in p.parts]
-            matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-            for png in matches[:1]:
-                try:
-                    rel_candidates.append(png.relative_to(output_root).as_posix())
-                    break
-                except ValueError:
-                    pass
-            if rel_candidates:
-                break
-        for rel in rel_candidates:
-            try:
-                result = apply_plot_config(
-                    project_root=project_root,
-                    session_id=session_id,
-                    storage_slug=storage_slug,
-                    source_rel=rel,
-                    plot_config_patch=stem_patch,
-                    instruction=text,
-                    filename=f"{stem}_intent.png",
-                )
-                result["edit_mode"] = "semantic"
-                result["analysis_intent"] = describe_intent(intent)
-                result["stem"] = stem
-                if result.get("file", {}).get("name") and stem:
-                    write_current_pointer(
-                        output_root,
-                        canonical_plot_base(stem) or stem,
-                        result["file"]["name"],
-                    )
-                results.append(result)
-            except Exception as exc:
-                results.append({"error": str(exc), "source_rel": rel, "stem": stem})
-    return results
-
-
-def apply_analysis_coloring_after_stats(
-    *,
-    project_root: Path,
-    session_id: str,
-    storage_slug: str,
-    user_message: str,
-    statistical_dir: str | Path | None = None,
-) -> list[dict[str, Any]]:
-    """兼容旧调用：统计后意图重绘。"""
-    return apply_analysis_intent_after_tool(
-        project_root=project_root,
-        session_id=session_id,
-        storage_slug=storage_slug,
-        user_message=user_message,
-        tool_name="statistical_analysis_mixomics",
-        output_dir=statistical_dir,
-    )

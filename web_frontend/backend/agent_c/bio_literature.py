@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
-import html
 import json
 import math
 import os
@@ -26,15 +25,17 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
+from src.paper_search import EPMC_URL, clean as _clean, parse_records
 from web_frontend.backend.agent_c.bio_knowledge import (
     detect_matrices,
+    knowledge_warnings,
     kegg_membership,
     match_cards,
     normalize_name,
 )
 from web_frontend.backend.agent_c.bio_targets import build_bio_targets
 
-EPMC_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+
 ESEARCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 EFETCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 EVIDENCE_DIRNAME = "bio_evidence"
@@ -50,22 +51,25 @@ _STEREO_DISPLAY = re.compile(r"^(?:\([+\-±]\)-|\(\s*[RSrs]\s*\)-|DL-|dl-|[LD]-)
 
 def resolve_mode(results_dir: str | Path, mode: str | None = None) -> str:
     chosen = (mode or os.getenv("MASSAGENT_BIO_RAG") or "online").strip().lower()
-    if chosen not in {"online", "offline", "off"}:
+    aliases = {"off": "off", "none": "off", "disabled": "off",
+               "online": "online", "offline": "offline"}
+    if chosen not in aliases:
         chosen = "online"
     try:
         policy = json.loads((Path(results_dir) / "knowledge_policy.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         policy = {}
-    return chosen
+    requested = policy.get("bio_rag_mode") or policy.get("literature_mode")
+    if isinstance(requested, str) and not mode and not os.getenv("MASSAGENT_BIO_RAG"):
+        chosen = requested.strip().lower()
+    if chosen in {"generic_only", "benchmark_blind"}:
+        # Historical policy values are recorded as warnings by the caller. They no
+        # longer silently change the evidence contract.
+        return "offline" if chosen == "benchmark_blind" else "off"
+    return aliases.get(chosen, "online")
 
 
 # ---------------------------------------------------------------- HTTP clients
-def _clean(text: Any) -> str:
-    s = html.unescape(str(text or ""))
-    s = re.sub(r"<[^>]+>", " ", s)
-    return re.sub(r"\s+", " ", s).strip()
-
-
 _NCBI_LOCK = threading.Lock()
 _NCBI_LAST = [0.0]
 _NCBI_INTERVAL = 0.4  # E-utilities allow 3 requests/s without an API key
@@ -96,23 +100,7 @@ def search_europepmc(query: str, *, page_size: int = PAGE_SIZE, timeout: float =
     data = json.loads(_get(EPMC_URL, {
         "query": query, "format": "json", "pageSize": page_size, "resultType": "core",
     }, timeout))
-    out = []
-    for r in (data.get("resultList") or {}).get("result") or []:
-        abstract = _clean(r.get("abstractText"))
-        if not abstract:
-            continue
-        journal = ((r.get("journalInfo") or {}).get("journal") or {})
-        out.append({
-            "pmid": str(r.get("pmid") or ""),
-            "doi": str(r.get("doi") or ""),
-            "title": _clean(r.get("title")),
-            "abstract": abstract,
-            "year": str(r.get("pubYear") or ""),
-            "journal": journal.get("isoabbreviation") or journal.get("title") or r.get("journalTitle") or "",
-            "authors": _clean(r.get("authorString"))[:160],
-            "source": "europepmc",
-        })
-    return out
+    return parse_records(data)
 
 
 def search_pubmed(query: str, *, retmax: int = PAGE_SIZE, timeout: float = 20.0) -> list[dict[str, Any]]:
@@ -376,7 +364,7 @@ def _record_key(rec: dict[str, Any]) -> str:
 
 
 def _fingerprint(pack: dict[str, Any]) -> str:
-    core = {k: pack.get(k) for k in ("result_facts", "cards", "kegg", "literature", "identity_status",
+    core = {k: pack.get(k) for k in ("objective", "result_facts", "cards", "kegg", "literature", "identity_status",
                                     "pathway_graphs", "annotation_candidates", "annotation_conflicts",
                                     "statistics_status", "pathway_comparisons", "enrichment_outcomes")}
     return hashlib.sha256(json.dumps(core, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
@@ -396,17 +384,28 @@ def build_bio_evidence(
     metadata_csv: str | Path | None = None,
     mode: str | None = None,
     fetcher: Fetcher | None = None,
+    snapshot: dict[str, Any] | None = None,
+    reference_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble R/C/K/L evidence and write ``bio_evidence/bio_evidence.json``."""
     results = Path(results_dir)
     evidence_dir = Path(out_dir) / EVIDENCE_DIRNAME
     evidence_dir.mkdir(parents=True, exist_ok=True)
     mode_eff = resolve_mode(results, mode)
-    targets = build_bio_targets(results, metadata_csv=metadata_csv)
+    targets = build_bio_targets(results, metadata_csv=metadata_csv, snapshot=snapshot)
     matrices = detect_matrices(study_text(plan, goal_text))
     no_identity = targets["identity_status"] == "no_identity"
     entities = targets["entities"]
-    warnings: list[str] = []
+    warnings: list[str] = list(knowledge_warnings())
+    policy_path = results / "knowledge_policy.json"
+    if policy_path.is_file():
+        try:
+            policy = json.loads(policy_path.read_text(encoding="utf-8"))
+            legacy = policy.get("analysis_context")
+            if legacy in {"benchmark_blind", "generic_only"}:
+                warnings.append(f"旧知识策略 {legacy} 已记录，但不改变新版证据交接")
+        except (OSError, ValueError, TypeError):
+            warnings.append("knowledge_policy.json 无法读取，使用显式模式")
 
     if mode_eff == "generic_only":
         cards_raw = [c for c in match_cards(entities, [], has_pathways=bool(targets["pathways"]))
@@ -434,11 +433,31 @@ def build_bio_evidence(
 
     queries: list[dict[str, Any]] = []
     literature: list[dict[str, Any]] = []
+    shared_records = []
+    for passage in reference_records or []:
+        if not isinstance(passage, dict):
+            continue
+        title = str(passage.get("title") or "").strip()
+        snippet = str(passage.get("excerpt") or passage.get("snippet") or "").strip()
+        if not title or not snippet:
+            continue
+        shared_records.append({
+            "id": str(passage.get("id") or f"L{len(shared_records) + 1}"),
+            "pmid": passage.get("pmid", ""), "doi": passage.get("doi", ""),
+            "title": title, "year": passage.get("year", ""),
+            "journal": passage.get("journal", ""), "authors": passage.get("authors", ""),
+            "source": "shared_reference_ledger", "snippet": snippet, "score": None,
+            "matched_entities": [], "role": "matrix_context",
+            "evidence_type": "verified_passage", "relation": "background", "queries": [],
+        })
+    literature.extend(shared_records[:MAX_LITERATURE])
     if mode_eff in {"online", "offline"}:
         queries = build_queries({"entities": entities}, matrices)
         payloads, fetch_warn = fetch_queries(queries, evidence_dir, mode=mode_eff, fetcher=fetcher)
         warnings += fetch_warn
-        by_key: dict[str, dict[str, Any]] = {}
+        by_key: dict[str, dict[str, Any]] = {
+            _record_key(item): item for item in literature
+        }
         for q in queries:
             payload = payloads.get(q["qid"]) or {}
             q["status"] = payload.get("status", "")
@@ -478,6 +497,7 @@ def build_bio_evidence(
         "matrices": matrices,
         "identity_status": targets["identity_status"],
         "identity_gap": targets["identity_gap"],
+        "objective": targets["objective"],
         "design": targets["design"],
         "entities": entities,
         "pathways": targets["pathways"],
@@ -488,6 +508,7 @@ def build_bio_evidence(
         "annotation_candidates": targets.get("annotation_candidates", []),
         "annotation_conflicts": targets.get("annotation_conflicts", []),
         "statistics_status": targets.get("statistics_status", {}),
+        "grouping_status": targets.get("grouping_status", {}),
         "pathway_comparisons": targets.get("pathway_comparisons", []),
         "enrichment_outcomes": targets.get("enrichment_outcomes", []),
         "cards": cards,

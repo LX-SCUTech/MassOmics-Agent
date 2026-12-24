@@ -1,11 +1,19 @@
-# C-stage report backend
+# 网页端 Agent C
 
-`bio_targets.py` reads current B artifacts and constructs citable result facts.
-Enrichment significance and reaction-graph topology/network results retain separate roles.
-Graph result rows require consistent audit evidence; model direction does not establish sample flux.
-Consensus candidate rows retain tool-specific scores, original MSI and conflict evidence.
-`bio_interpretation.py` carries these facts into the interpretation evidence pack.
-`bio_literature.py` persists the graph/candidate/conflict records and analysis states;
-its evidence fingerprint includes these fields. Candidate conflicts remain scoped
-to their namespace, comparison, attempt and producer directory.
-`report_audit.py` records analysis boundaries and renders factual report sections.
+本目录保存网页端会话适配层和模块命令行入口。分析执行、B 结果读取、出图和报告生成由项目顶层的 `agent_c` 包提供，本目录不另写一套 C 执行器。
+
+网页聊天由 `web_frontend.backend.webapp` 调用 `session_chat.stream_session_agent_c`。它按会话回执选择 B 的运行目录，确认新版 `plan_final.json` 和 `artifact_manifest.json` 存在后，再调用共享的 `agent_c.runner.run_agent_c`。用户重写报告时可复用当前已交付图件，明确要求重新出图时则重新执行出图。
+
+从 MOA 项目根目录运行共享核心命令行时，需要指定 B 的运行目录：
+
+```bash
+python -m agent_c --results-dir /path/to/B-run
+```
+
+网页端命令行入口也复用核心命令行，并可通过会话目录名或短 ID 选择当前会话：
+
+```bash
+python -m web_frontend.backend.agent_c --project-root /path/to/MOA --session SESSION_ID
+```
+
+本目录还保存生物学知识、文献和解释模块。新版 Agent C 在生成报告时会先把 B 的正式产物整理为生物学证据包，再将经过引用、实体和措辞校验的生物学解释交给统一报告写作流程。生物学增强失败时会记录警告并继续使用核心事实生成报告，不会把背景知识写成实验结果。

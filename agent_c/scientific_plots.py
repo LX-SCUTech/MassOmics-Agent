@@ -37,12 +37,11 @@
 
 * 完整网络始终绘制全部节点与边；``checks["all_nodes_drawn"]``、
   ``network["n_nodes"]``/``n_edges``/``node_ids`` 与 ``network_nodes.csv`` 一致，
-  版面选择不删节点、不改坐标、不截断边。
+  保留完整节点及连线，坐标缺失时重新计算布局并记录。
 * ``focus_metric=auto|degree|annotation|vip`` 与 ``focus_top_n``（或显式 ``focus_nodes``
   列表）选出确定性重点节点。排序键逐字记录在 ``network["focus"]["sort_key"]``，完整
   排名表在 ``network["focus"]["records"]``。``auto`` 先注释后边度数；``degree`` 仅按
-  边度数；``annotation`` 先注释后 VIP；``vip`` 需要真实 ``vip`` 列，缺失时记录
-  limitation 并退回 ``auto``，不编造 VIP。``focus_top_n=0`` 表示不设重点，但完整网络
+  边度数；``annotation`` 先注释后 VIP；``vip`` 需要真实 ``vip`` 列，缺失时报告实际可用数量。``focus_top_n=0`` 表示不设重点，但完整网络
   与结构仍按度数顺序取候选。
 * 代表结构只取重点节点里能通过 RDKit 解析的真实 SMILES；缺 SMILES 或无法解析的节点
   只写入 limitation，不生成占位结构。结构条目保留 ``node_id``/``smiles``/
@@ -267,7 +266,7 @@ def _panel_alignment_audit(
             matplotlib_layout_manifest,
         )
     except ImportError as exc:  # pragma: no cover - dependency absence path
-        return None, {"applicable": False, "verdict": "NOT AUDITABLE",
+        return None, {"applicable": True, "auditable": False, "verdict": "NOT AUDITABLE",
                       "reason": f"panel auditor unavailable: {exc}"}
     try:
         manifest = matplotlib_layout_manifest(
@@ -278,7 +277,7 @@ def _panel_alignment_audit(
         )
         report = audit_layout_manifest(manifest)
     except Exception as exc:
-        return None, {"applicable": False, "verdict": "NOT AUDITABLE",
+        return None, {"applicable": True, "auditable": False, "verdict": "NOT AUDITABLE",
                       "reason": f"panel audit could not run: {exc}"}
     report["axes_exempted"] = [str(axis.get_gid() or axis.get_label() or "?") for axis in axes
                                if axis.get_visible() is False]
@@ -497,13 +496,14 @@ def _source_evidence_group(source: Any) -> str:
 
 
 def _fallback_positions(node_ids: list[str]) -> dict[str, tuple[float, float]]:
+    """为缺少坐标的节点生成确定性位置，不移动已有布局中的节点。"""
     total = len(node_ids)
     return {
         str(node_id): (
-            float(math.cos(2.0 * math.pi * i / total)),
-            float(math.sin(2.0 * math.pi * i / total)),
+            float(math.cos(2.0 * math.pi * index / total)),
+            float(math.sin(2.0 * math.pi * index / total)),
         )
-        for i, node_id in enumerate(node_ids)
+        for index, node_id in enumerate(node_ids)
     }
 
 
@@ -531,24 +531,6 @@ def _empty_selection_result(
     facts = [f"No {plot_type} data rows were provided; empty-selection panel rendered."]
     limitations = [message]
     return _finalize(plot_type, png_path, svg, facts, limitations, semantic_audit, pdf)
-
-
-# Paper Fig. 4B (Food Chem X 2026, 10.1016/j.fochx.2026.103843): 920 features,
-# 330 MS2 identifications, 12 groups. Slice labels were read from the published pie.
-_PAPER_FIG4B_COUNTS: tuple[tuple[str, int], ...] = (
-    ("Other", 76),
-    ("Catechins and derivatives", 51),
-    ("Phenolic acid and derivatives", 40),
-    ("Flavonol glycosides", 27),
-    ("Flavonoid glycosides", 26),
-    ("Alkaloids", 25),
-    ("Amino acids", 24),
-    ("Flavonoids", 24),
-    ("Flavone glycosides", 20),
-    ("Aromatic glycosides", 7),
-    ("Fatty acids", 7),
-    ("Tannins", 3),
-)
 
 
 # --------------------------------------------------------------------------- chemical_class_bar
@@ -981,17 +963,14 @@ def _build_feature_annotations(frame: pd.DataFrame) -> dict[str, dict[str, Any]]
         if status not in {"annotated", "unannotated"}:
             status = "annotated" if name and name != feature_id else "unknown"
         candidate_count = _to_int(rec.get("candidate_count"))
-        if status == "unannotated":
-            # 显式未注释：候选数 0 是真实计数，不抬升为 1，避免 candidate_rows 虚增。
-            candidate_count = 0 if candidate_count is None or candidate_count < 0 else candidate_count
-        elif candidate_count is None or candidate_count < 1:
-            candidate_count = 1
+        if candidate_count is not None and candidate_count < 0:
+            raise ValueError(f"Negative candidate_count for {feature_id}")
         annotations[feature_id] = {
             "feature_id": feature_id,
             "compound_name": _clean_text(rec.get("compound_name"), feature_id),
             "vip": _to_float(rec.get("VIP")),
             "annotation_source": _clean_text(rec.get("annotation_source"), ""),
-            "candidate_count": int(candidate_count),
+            "candidate_count": candidate_count,
             "annotation_status": status,
             "is_annotated": status == "annotated",
         }
@@ -1018,7 +997,7 @@ def _heatmap_row_label(feature_id: str, annotation: dict[str, Any] | None, mode:
     vip = annotation["vip"] if annotation else None
     vip_text = f"{vip:.3f}" if vip is not None else "NA"
     label = f"{feature_id} | {name} (VIP={vip_text})"
-    if annotation and annotation["candidate_count"] > 1:
+    if annotation and (annotation["candidate_count"] or 0) > 1:
         label += f" [+{annotation['candidate_count'] - 1} cand.]"
     return label
 
@@ -1237,6 +1216,7 @@ def _draw_heatmap_page(
     sample_group_bar: bool,
     row_label_mode: str = "annotated",
     language: str = "en",
+    layout_scale: float = 1.,
 ) -> dict[str, Any]:
     """绘制单页热图；只改显示行集合与版式，不改写矩阵数值或其他页的判定。
 
@@ -1271,6 +1251,8 @@ def _draw_heatmap_page(
     else:
         row_height_in = max(0.30, 0.20 * max_label_lines)
 
+    heat_width_in *= layout_scale
+    row_height_in *= layout_scale
     # 小行数紧凑页放不下旋转长色标标签，改为页内水平色标；完整标签文本仍保留。
     colorbar_horizontal = False
     if compact:
@@ -1514,6 +1496,9 @@ def render_annotated_heatmap(
     data_dir: Path,
     output_path: Path,
     plot_config: dict[str, Any],
+    *,
+    reviewed=None,
+    attempt=1,
 ) -> dict[str, Any]:
     cfg = dict(plot_config or {})
     root = Path(data_dir)
@@ -1585,7 +1570,7 @@ def render_annotated_heatmap(
         limitations,
     )
     annotations = _build_feature_annotations(annotations_frame)
-    ambiguous = sum(1 for rec in annotations.values() if rec["candidate_count"] > 1)
+    ambiguous = sum(1 for rec in annotations.values() if (rec["candidate_count"] or 0) > 1)
     missing_annotations = [fid for fid in feature_ids if fid not in annotations]
     if missing_annotations:
         limitations.append(
@@ -1710,8 +1695,9 @@ def render_annotated_heatmap(
             pl.text("display_value_provided", language)
         ))
 
-    display_top_n = _to_int(cfg.get("display_top_n"))
-    if "display_top_n" in cfg and display_top_n is None:
+    complete = cfg.get("display_top_n") == "all"
+    display_top_n = None if complete else _to_int(cfg.get("display_top_n"))
+    if not complete and "display_top_n" in cfg and display_top_n is None:
         raise ValueError(f"display_top_n must be a positive integer, got {cfg.get('display_top_n')!r}.")
     if display_top_n is not None and display_top_n < 1:
         raise ValueError(f"display_top_n must be a positive integer, got {display_top_n!r}.")
@@ -1739,12 +1725,15 @@ def render_annotated_heatmap(
         page_size_source = "none"
     auto_page_applied = page_size_source == "auto_default"
 
-    def _vip_sort_key(index: int):
-        vip_value = annotations.get(feature_ids[index], {}).get("vip")
-        return (vip_value is None, -(vip_value or 0.0), feature_ids[index])
-
+    ranked = []
     if display_top_n is not None:
-        top_indices = set(sorted(range(n_rows), key=_vip_sort_key)[:display_top_n])
+        ranked = [i for i, fid in enumerate(feature_ids) if annotations.get(fid, {}).get("vip") is not None]
+        if len(ranked) < min(display_top_n, n_rows):
+            raise ValueError(f"Requested VIP Top {display_top_n}, only {len(ranked)} of {n_rows} rows have VIP")
+        if len(ranked) != n_rows:
+            limitations.append(f"VIP ranking covers {len(ranked)} of {n_rows} rows with measured VIP.")
+        ranked.sort(key=lambda i: (-annotations[feature_ids[i]]["vip"], feature_ids[i]))
+        top_indices = set(ranked[:display_top_n])
         main_indices = [index for index in global_order if index in top_indices]
     elif page_size is not None:
         main_indices = global_order[:page_size]
@@ -1778,14 +1767,47 @@ def render_annotated_heatmap(
             sample_group_bar=sample_group_bar,
             row_label_mode=row_label_mode,
             language=language,
+            layout_scale=1 + .12 * (attempt - 1),
         )
+
+    if reviewed is not None:
+        if not complete or cfg.get("annotation_scope") != "all_selected":
+            raise ValueError("完整 VIP 分页需要所有入选特征")
+        # Freeze the global scale before drawing any slice, including one-sided data.
+        if vmin is None:
+            vmin = data_min
+        if vmax is None:
+            vmax = data_max
+        if vmin == vmax:
+            vmax += max(.01, abs(vmin) * .01)
+        pages = []
+        plan = page_plan or [(1, global_order)]
+        for number, indices in plan:
+            image = png_path if number == 1 else png_path.parent / f"page_{number:03d}" / png_path.name
+            ids = [feature_ids[i] for i in indices]
+            if number in reviewed:
+                if reviewed[number][2] != ids:
+                    raise ValueError("VIP 热图重试时行序变化，需要重新审核")
+            else:
+                heading = pl.page_title(title, page=number, total=len(plan), rows=len(ids),
+                                        language=language) if len(plan) > 1 else title
+                _render_page(indices, image, draw_tree=len(plan) == 1, page_title=heading)
+            pages.append(dict(page=number, feature_ids=ids, n_rows=len(ids),
+                              rel=image.relative_to(png_path.parent).as_posix()))
+        view = dict(features=pages[0]["n_rows"], total_selected=n_rows, collection_features=n_rows,
+                    sample_ids=display_samples, samples=len(display_samples), row_order=ordered_ids_all,
+                    row_clustering=cluster_info["applied"], cluster_method=cluster_method,
+                    color_scale=[vmin, vmax], colormap=cmap, colorbar_label=colorbar_label)
+        if len(pages) > 1:
+            view.update(page_count=len(pages), pages=pages)
+        return view
 
     total_pages = len(page_plan)
     # Top-N 主图标题必须显式写出显示行数与完整选集行数；默认可读性分页同样要
     # 在标题里说明主图只是第 1/N 页，避免读者把首页误当作完整选集。
     if display_top_n is not None:
         main_title = pl.text(
-            "heatmap_top_n_title", language, title=title, shown=len(main_indices), total=n_rows
+            "heatmap_top_n_title", language, title=title, shown=len(main_indices), total=len(ranked)
         )
     elif auto_page_applied:
         main_title = pl.page_scope_note(
@@ -1843,6 +1865,7 @@ def render_annotated_heatmap(
         "row_label": row_label_mode,
         "sample_group_bar": sample_group_bar and bool(display_samples),
         "total_selected_rows": n_rows,
+        "rows_with_vip_for_ranking": len(ranked) if display_top_n is not None else None,
         "main_page_rows": len(ordered_ids),
         "main_page_feature_ids": list(ordered_ids),
         "main_page_title": main_title,
@@ -1857,7 +1880,7 @@ def render_annotated_heatmap(
     }
     if display_top_n is not None:
         facts.append(
-            f"Main view shows the Top {len(ordered_ids)} of {n_rows} selected features by VIP "
+            f"Main view shows the Top {len(ordered_ids)} of {len(ranked)} VIP-ranked features by VIP "
             "(stable feature_id tie-break); the full selected matrix is retained unchanged."
         )
     if auto_page_applied:
@@ -1993,7 +2016,7 @@ def render_annotated_heatmap(
             "missing_feature_ids": missing_annotations[:20],
             "candidate_rows": candidate_rows,
             "ambiguous_candidate_counts": {
-                fid: rec["candidate_count"] for fid, rec in annotations.items() if rec["candidate_count"] > 1
+                fid: rec["candidate_count"] for fid, rec in annotations.items() if (rec["candidate_count"] or 0) > 1
             } if evidence["status"] == "observed" else None,
         },
         "checks": {"unique_feature_rows": len(ordered_ids) == len(set(ordered_ids))},
@@ -2084,7 +2107,6 @@ def _select_focus_nodes(
             "falling back to deterministic 'auto' ranking without inventing VIP values."
         )
         metric = "auto"
-
     records: list[dict[str, Any]] = []
     for index, node_id in enumerate(node_ids):
         row = nodes.iloc[index]

@@ -1,7 +1,7 @@
 """Deterministic publication exporter for the *current* Agent C run.
 
-``export_publication(figures, output_dir, metadata_csv)`` consumes the actual
-render dictionaries produced by ``agent_c.figure_pipeline.render_jobs`` and
+``export_publication`` receives reviewed figures and a separate list of
+omitted requests from ``agent_c.scientific_manuscript.deliver`` and
 packages only what was rendered in this call under ``<output_dir>/publication``:
 
 * ``index.html``             - escaped figure cards with captions/facts/pages
@@ -24,22 +24,14 @@ from __future__ import annotations
 import hashlib
 import html
 import json
-import math
 import re
 import shutil
 import zipfile
 from pathlib import Path
 
-RENDERED_STATUSES = {"rendered", "copied_existing"}
+RENDERED_STATUSES = {"rendered"}
 SCIENTIFIC_TYPES = {"hca_dendrogram", "annotated_heatmap", "annotated_network", "chemical_class_bar"}
 DATA_SUFFIXES = {".csv", ".tsv", ".json"}
-COMPOSITE_BASES = ("Figure_1_publication_overview", "Figure_2_candidate_heatmap")
-COMPOSITE_CAPTION = (
-    "Composite statistical overview rendered from this run's validated data views. "
-    "Descriptive score contours and displayed-subset clustering only; no refitting."
-)
-FALLBACK_PALETTE = ["#149A77", "#4275B5", "#C84949", "#DEA62C", "#42AFC2", "#946BA7", "#7A5CA8", "#5A8A5A"]
-
 # Explicit allow-list of scientific-view tables; avoids copying unrelated files.
 BASE_VIEW_FILES = {"data_audit.json"}
 TYPE_VIEW_FILES = {
@@ -165,19 +157,6 @@ def _setting_values(fig: dict, key: str) -> list:
     return values
 
 
-def _setting(fig: dict, key: str, default=None):
-    values = _setting_values(fig, key)
-    return values[0] if values else default
-
-
-def _provenance(fig: dict):
-    for key in ("results_dir", "source_run", "analysis_dir", "analysis_provenance", "stats_dir"):
-        value = _setting(fig, key)
-        if value:
-            return str(value)
-    return None
-
-
 def _figure_pdf(fig: dict):
     png = Path(fig["png"]) if fig.get("png") else None
     quality = fig.get("quality") if isinstance(fig.get("quality"), dict) else {}
@@ -189,6 +168,80 @@ def _figure_pdf(fig: dict):
         if candidate and Path(candidate).is_file():
             return Path(candidate)
     return None
+
+
+def checked_evidence_data(fig, root):
+    """Only the recorded companion of this reviewed figure can be copied."""
+    if fig.get("renderer") != "evidence":
+        return None
+    main = Path(fig["rel"])
+    data = main.with_suffix(".csv")
+    root = Path(root).resolve()
+    view = fig["transform"]
+    path = root / data
+    if (main.parent != Path("figures") or main.suffix != ".png"
+            or Path(fig["png"]).resolve() != root / main
+            or view.get("data_file") != data.as_posix()
+            or path.is_symlink() or path.parent.is_symlink() or not path.is_file()
+            or _sha256(path) != view.get("data_sha256")):
+        raise ValueError("随图数据缺失、已更改或与原图不匹配，请重新作图")
+    return path
+
+
+def checked_pages(fig, root):
+    """Validate the new C page set against its reviewed originals, including the main page."""
+    if fig.get("plot_type") not in ("heatmap_differential", "heatmap_vip_complete"):
+        return []
+    view = fig["transform"]
+    pages = fig.get("pages", [])
+    if not pages and "page_count" not in view:
+        if fig["plot_type"] == "heatmap_vip_complete" and (
+                view.get("features") != view.get("total_selected") or fig.get("display_top_n") != "all"):
+            raise ValueError("完整 VIP 热图缺少分页")
+        return []
+    if (not isinstance(pages, list) or len(pages) < 2 or len(pages) != view.get("page_count")
+            or len(fig.get("page_reviews", [])) != len(pages) - 1):
+        raise ValueError("热图分页记录或审核记录不完整")
+    from agent_c.evidence_figures import visual_passed
+
+    directory = Path(root).resolve() / "figures"
+    seen = set()
+    records = []
+    main = Path(fig["rel"])
+    if (main.parent != Path("figures") or main.suffix != ".png" or directory.is_symlink()
+            or Path(fig["png"]).resolve() != directory / main.name):
+        raise ValueError("分页主图不属于当前交付目录")
+    for number, item in enumerate(pages, 1):
+        ids = item["feature_ids"]
+        quality = fig["quality"] if number == 1 else fig["page_reviews"][number - 2]
+        geometry = quality.get("geometry", {})
+        if (item["page"] != number or not isinstance(ids, list) or not ids or len(ids) != item["n_rows"]
+                or not visual_passed(quality.get("visual")) or geometry.get("auditable") is not True
+                or geometry.get("fail") != 0):
+            raise ValueError(f"热图第 {number} 页数据或审核记录无效")
+        seen.update(ids)
+        rel = main if number == 1 else main.with_name(f"{main.stem}_page_{number:03d}.png")
+        if item["rel"] != rel.as_posix():
+            raise ValueError(f"热图第 {number} 页路径与图号不符")
+        formats = {}
+        for ext in ("png", "svg", "pdf"):
+            path = (directory / rel.name).with_suffix("." + ext)
+            if path.is_symlink() or not path.is_file() or _sha256(path) != item["sha256"].get(ext):
+                raise ValueError(f"热图第 {number} 页 {ext} 缺失或已变更，请重新作图")
+            formats[ext] = str(path)
+        records.append(dict(item, formats=formats, structured=True))
+    if fig["plot_type"] == "heatmap_vip_complete" and (
+            fig.get("display_top_n") != "all" or view.get("annotation_scope") != "all_selected"
+            or view.get("row_order") != [fid for p in pages for fid in p["feature_ids"]]):
+        raise ValueError("VIP 热图分页与完整选集行序不符")
+    total = view["total_selected"]
+    limit = fig["display_top_n"]
+    expected = total if limit == "all" else min(limit, total)
+    if (len(seen) != expected or sum(p["n_rows"] for p in pages) != expected
+            or view.get("collection_features") != expected or view["features"] != pages[0]["n_rows"]
+            or pages[0]["sha256"] != fig["sha256"]):
+        raise ValueError("热图分页存在重复、遗漏或与主图不一致")
+    return records
 
 
 def _declared_pages(fig: dict) -> list:
@@ -279,372 +332,6 @@ def _declared_data_names(fig: dict) -> set:
     return names
 
 
-def _samples_csv(path) -> set:
-    import pandas as pd
-
-    frame = pd.read_csv(path, dtype=str)
-    for column in ("Sample", "sample", "File Name", "filename"):
-        if column in frame.columns:
-            return {str(v) for v in frame[column].dropna()}
-    return {str(v) for v in frame.iloc[:, 0].dropna()}
-
-
-def _is_all_selected_vip(fig: dict) -> bool:
-    """Compatibility name: eligible declared VIP-only or joint complete view."""
-    if str(fig.get("plot_type")) != "annotated_heatmap":
-        return False
-    scopes = [str(v).strip().lower() for v in _setting_values(fig, "annotation_scope")]
-    selections = [str(v).strip().lower() for v in _setting_values(fig, "selection")]
-    if not scopes or any(scope != "all_selected" for scope in scopes):
-        return False
-    if not selections or any(selection not in {"vip_only", "joint"} for selection in selections) or len(set(selections)) != 1:
-        return False
-    return True
-
-
-# ---------------------------------------------------------------------------
-# composite prerequisites
-# ---------------------------------------------------------------------------
-def _same_source(pca_fig: dict, pls_fig: dict, pca_dir, pls_dir) -> bool:
-    if pca_dir.resolve() == pls_dir.resolve():
-        return True
-    pca_prov, pls_prov = _provenance(pca_fig), _provenance(pls_fig)
-    return bool(pca_prov and pca_prov == pls_prov)
-
-
-def _selection_file_ok(heat_fig: dict, pls_dir) -> bool:
-    values = _setting_values(heat_fig, "selection_file")
-    if not values:
-        return False
-    selection = str(_setting(heat_fig, "selection") or "")
-    filename = {"vip_only": "vip_selected_features.csv", "joint": "statistical_analysis_simca_differential.csv"}.get(selection)
-    if filename is None:
-        return False
-    expected = (pls_dir / filename).resolve()
-    for value in values:
-        declared = Path(str(value))
-        if declared.is_absolute():
-            if declared.resolve() != expected:
-                return False
-        else:
-            if (pls_dir / declared).resolve() != expected:
-                return False
-    return expected.is_file()
-
-
-def _selection_path(heat_fig: dict, pls_dir) -> Path:
-    value = Path(str(_setting(heat_fig, "selection_file")))
-    return value if value.is_absolute() else pls_dir / value
-
-
-def _hca_input_ok(hca_fig: dict, pca_dir) -> bool:
-    values = _setting_values(hca_fig, "input")
-    if not values:
-        return False
-    declared = Path(str(values[0]))
-    resolved = declared.resolve() if declared.is_absolute() else (pca_dir / declared)
-    if not resolved.is_file():
-        return False
-    return resolved.resolve() == (pca_dir / "pca_scores.csv").resolve()
-
-
-def _threshold_ok(heat_fig: dict):
-    values = _setting_values(heat_fig, "vip_threshold")
-    if not values:
-        return True, None
-    thresholds = []
-    for value in values:
-        try:
-            numeric = float(value)
-        except (TypeError, ValueError):
-            return False, f"heatmap vip_threshold {value!r} is not numeric"
-        if not math.isfinite(numeric) or numeric <= 0:
-            return False, "vip_threshold must be a finite positive value"
-        thresholds.append(numeric)
-    if any(abs(value - thresholds[0]) > 1e-9 for value in thresholds):
-        return False, "conflicting vip_threshold declarations"
-    return True, None
-
-
-def _select_composite_sources(rendered: list) -> dict:
-    pca = [f for f in rendered if str(f.get("plot_type")) == "pca"]
-    pls = [f for f in rendered if str(f.get("plot_type")) == "plsda"]
-    hca = [f for f in rendered if str(f.get("plot_type")) == "hca_dendrogram"]
-    heat = [f for f in rendered if _is_all_selected_vip(f)]
-
-    problems = []
-    if len(pca) != 1:
-        problems.append(f"need exactly one PCA figure, found {len(pca)}")
-    if len(pls) != 1:
-        problems.append(f"need exactly one PLS-DA figure, found {len(pls)}")
-    if len(hca) != 1:
-        problems.append(f"need exactly one HCA dendrogram, found {len(hca)}")
-    if len(heat) != 1:
-        problems.append(f"need exactly one annotated_heatmap with selection=vip_only or joint, found {len(heat)}")
-    if problems:
-        return {"status": "not_applicable", "reason": "; ".join(problems)}
-
-    for figure in (pca[0], pls[0]):
-        config = _plot_config(figure)
-        if config.get("publication_style") is False:
-            return {"status": "not_applicable", "reason": "publication_style was explicitly disabled"}
-        if config.get("components", [1, 2]) != [1, 2]:
-            return {"status": "not_applicable", "reason": "score components differ from the overview's PC1/PC2"}
-
-    dirs = {"pca": _data_dir(pca[0]), "pls": _data_dir(pls[0]), "hca": _data_dir(hca[0]), "heat": _data_dir(heat[0])}
-    for label, directory in (
-        ("PCA", dirs["pca"]),
-        ("PLS-DA", dirs["pls"]),
-        ("HCA", dirs["hca"]),
-        ("VIP heatmap", dirs["heat"]),
-    ):
-        if directory is None:
-            problems.append(f"{label} figure has no readable data_dir")
-    if problems:
-        return {"status": "not_applicable", "reason": "; ".join(problems)}
-
-    required = {
-        "pca": ["pca_scores.csv"],
-        "pls": ["plsda_scores.csv", "plsda_permutation.csv", "plsda_metrics.csv"],
-        "hca": ["hca_linkage.csv", "hca_samples.csv"],
-        "heat": ["annotated_abundance.csv", "feature_annotations.csv", "sample_annotations.csv"],
-    }
-    for key, names in required.items():
-        missing = [n for n in names if not (dirs[key] / n).is_file()]
-        if missing:
-            problems.append(f"{key} data_dir {dirs[key]} missing {', '.join(missing)}")
-    if problems:
-        return {"status": "not_applicable", "reason": "; ".join(problems)}
-
-    if not _same_source(pca[0], pls[0], dirs["pca"], dirs["pls"]):
-        problems.append(
-            "PCA and PLS-DA figures do not share the same analysis source (data_dir or recorded analysis provenance)"
-        )
-    if not _selection_file_ok(heat[0], dirs["pls"]):
-        problems.append(
-            "heatmap data_audit.selection_file does not resolve to the declared VIP-only/joint table in the chosen PLS data_dir"
-        )
-    if not _hca_input_ok(hca[0], dirs["pca"]):
-        problems.append("HCA data_audit.input does not resolve inside the chosen PCA data_dir")
-    hca_components = str(_setting(hca[0], "components_used") or "").strip().lower()
-    hca_method = str(_setting(hca[0], "method") or "").strip().lower()
-    hca_metric = str(_setting(hca[0], "metric") or "").strip().lower()
-    if not hca_components.isdigit() or int(hca_components) < 1 or not hca_method or not hca_metric:
-        problems.append("HCA must declare positive components_used, method and metric for its caption")
-    heat_transform = str(_setting(heat[0], "transform") or "").strip().lower()
-    heat_row_scale = str(_setting(heat[0], "row_scale") or "").strip().lower()
-    if (heat_transform, heat_row_scale) != ("log2p1", "zscore"):
-        problems.append(
-            "heatmap must declare transform=log2p1 and row_scale=zscore to match the reused renderer's caption"
-        )
-    threshold_ok, threshold_reason = _threshold_ok(heat[0])
-    if not threshold_ok:
-        problems.append(threshold_reason)
-    if problems:
-        return {"status": "not_applicable", "reason": "; ".join(problems)}
-
-    try:
-        heat_samples = _samples_csv(dirs["heat"] / "sample_annotations.csv")
-        pls_samples = _samples_csv(dirs["pls"] / "plsda_scores.csv")
-        hca_samples = _samples_csv(dirs["hca"] / "hca_samples.csv")
-        pca_samples = _samples_csv(dirs["pca"] / "pca_scores.csv")
-    except Exception as exc:  # pragma: no cover - defensive
-        return {"status": "not_applicable", "reason": f"could not read score/sample tables: {exc}"}
-    if not heat_samples or not pls_samples or not hca_samples or not pca_samples:
-        return {"status": "not_applicable", "reason": "empty sample scope in composite sources"}
-    if heat_samples != pls_samples:
-        return {
-            "status": "not_applicable",
-            "reason": "VIP heatmap biological sample scope differs from the PLS-DA scope",
-        }
-    if heat_samples != hca_samples:
-        return {"status": "not_applicable", "reason": "HCA sample scope differs from the VIP heatmap scope"}
-    if not heat_samples.issubset(pca_samples):
-        return {"status": "not_applicable", "reason": "VIP heatmap samples are not a subset of the PCA sample scope"}
-
-    return {
-        "status": "ok",
-        "figures": {"pca": pca[0], "pls": pls[0], "hca": hca[0], "heat": heat[0]},
-        "dirs": dirs,
-        "samples": sorted(heat_samples),
-    }
-
-
-def _composite_palette(figures: list, groups: dict) -> dict:
-    needed = {str(g) for g in groups.values()}
-    palette: dict = {}
-    for fig in figures:
-        stored = _plot_config(fig).get("palette")
-        if isinstance(stored, dict):
-            palette.update({str(k): str(v) for k, v in stored.items()})
-    if needed <= set(palette):
-        return palette
-    try:
-        from agent_c.plotting.plot_theme import DEFAULT_PALETTE
-
-        pool = list(DEFAULT_PALETTE)
-    except Exception:
-        pool = list(FALLBACK_PALETTE)
-    if not pool:
-        pool = list(FALLBACK_PALETTE)
-    for i, group in enumerate(sorted(needed - set(palette))):
-        palette[group] = pool[i % len(pool)]
-    return palette
-
-
-def _scores_loader():
-    """Lazy import point for the shared score reader (patchable in tests)."""
-    from agent_c.plotting.plot_renderer import load_scores_and_groups
-
-    return load_scores_and_groups
-
-
-def _composite_renderer():
-    """Lazy import point for the five-panel renderer (patchable in tests)."""
-    from agent_c.publication_bundle import render_statistical_figures
-
-    return render_statistical_figures
-
-
-def _export_composite(rendered: list, figures_dir: Path, metadata_csv, *, language="en") -> dict:
-    selected = _select_composite_sources(rendered)
-    if selected.get("status") != "ok":
-        return {
-            "status": selected.get("status", "not_applicable"),
-            "reason": selected.get("reason"),
-            "outputs": [],
-            "sources": {},
-        }
-
-    import pandas as pd
-
-    dirs = selected["dirs"]
-    try:
-        matrix = pd.read_csv(dirs["heat"] / "annotated_abundance.csv", dtype={"feature_id": str}).set_index(
-            "feature_id"
-        )
-    except Exception as exc:
-        return {
-            "status": "not_applicable",
-            "reason": f"cannot read annotated abundance matrix: {exc}",
-            "outputs": [],
-            "sources": {},
-        }
-    if len(matrix) == 0:
-        return {
-            "status": "skipped",
-            "reason": "all_selected heatmap contains zero selected features",
-            "outputs": [],
-            "sources": {},
-        }
-    try:
-        table = pd.read_csv(_selection_path(selected["figures"]["heat"], dirs["pls"]), dtype={"feature_id": str})
-        expected_ids = table["feature_id"].astype(str)
-        if expected_ids.duplicated().any() or matrix.index.duplicated().any() or set(matrix.index) != set(expected_ids):
-            raise ValueError("heatmap feature IDs differ from the declared complete selection")
-    except (OSError, ValueError, KeyError) as exc:
-        return {"status": "not_applicable", "reason": str(exc), "outputs": [], "sources": {}}
-
-    try:
-        annotations = pd.read_csv(dirs["heat"] / "feature_annotations.csv", dtype={"feature_id": str})
-        samples = pd.read_csv(dirs["heat"] / "sample_annotations.csv", dtype=str)
-        perm = pd.read_csv(dirs["pls"] / "plsda_permutation.csv")
-        metrics = pd.read_csv(dirs["pls"] / "plsda_metrics.csv")
-        hca_samples = pd.read_csv(dirs["hca"] / "hca_samples.csv")
-        tree = pd.read_csv(dirs["hca"] / "hca_linkage.csv").to_numpy(float)
-    except Exception as exc:
-        return {
-            "status": "not_applicable",
-            "reason": f"cannot read composite source tables: {exc}",
-            "outputs": [],
-            "sources": {},
-        }
-
-    group_column = "Group" if "Group" in samples.columns else samples.columns[-1]
-    groups = {str(s): str(g) for s, g in zip(samples["Sample"], samples[group_column])}
-    palette = _composite_palette(
-        [selected["figures"]["pca"], selected["figures"]["pls"], selected["figures"]["heat"]], groups
-    )
-    metadata = (
-        metadata_csv if metadata_csv and Path(metadata_csv).is_file() else dirs["heat"] / "sample_annotations.csv"
-    )
-    try:
-        loader = _scores_loader()
-        pca_values = loader(dirs["pca"] / "pca_scores.csv", metadata, plot_config={"color_by": "OriginalGroup"})
-        pls_values = loader(dirs["pls"] / "plsda_scores.csv", metadata, plot_config={"color_by": "Group"})
-    except Exception as exc:
-        return {"status": "not_applicable", "reason": f"cannot load score views: {exc}", "outputs": [], "sources": {}}
-
-    sources = {
-        "pca_scores": _abs(dirs["pca"] / "pca_scores.csv"),
-        "plsda_scores": _abs(dirs["pls"] / "plsda_scores.csv"),
-        "plsda_permutation": _abs(dirs["pls"] / "plsda_permutation.csv"),
-        "plsda_metrics": _abs(dirs["pls"] / "plsda_metrics.csv"),
-        ("vip_selected_features" if _setting(selected["figures"]["heat"], "selection") == "vip_only" else "joint_selected_features"): _abs(_selection_path(selected["figures"]["heat"], dirs["pls"])),
-        "hca_linkage": _abs(dirs["hca"] / "hca_linkage.csv"),
-        "hca_samples": _abs(dirs["hca"] / "hca_samples.csv"),
-        "annotated_abundance": _abs(dirs["heat"] / "annotated_abundance.csv"),
-        "feature_annotations": _abs(dirs["heat"] / "feature_annotations.csv"),
-        "sample_annotations": _abs(dirs["heat"] / "sample_annotations.csv"),
-    }
-    try:
-        renderer = _composite_renderer()
-        threshold = _setting(selected["figures"]["heat"], "vip_threshold")
-        threshold = float(threshold) if threshold is not None else None
-        hca_audit = _data_audit(selected["figures"]["hca"])
-        hca_label = f"{str(hca_audit['method']).title()} / {hca_audit['metric']} (PC1–PC{hca_audit['components_used']})"
-        ordinal = 1
-        while True:
-            render_dir = figures_dir / f"composite_{ordinal:03d}"
-            try:
-                render_dir.mkdir()
-                break
-            except FileExistsError:
-                ordinal += 1
-        renderer(
-            render_dir,
-            pca_values,
-            pls_values,
-            matrix,
-            annotations,
-            groups,
-            palette,
-            perm,
-            metrics,
-            hca_samples,
-            tree,
-            vip_threshold=threshold,
-            selection=_setting(selected["figures"]["heat"], "selection"),
-            hca_label=hca_label,
-            language=language,
-        )
-    except Exception as exc:
-        return {"status": "failed", "reason": f"composite render failed: {exc}", "outputs": [], "sources": sources}
-
-    expected = [render_dir / f"{base}.{ext}" for base in COMPOSITE_BASES for ext in ("png", "svg", "pdf")]
-    missing = [path.name for path in expected if not path.is_file()]
-    outputs = [f"figures/{render_dir.name}/{path.name}" for path in expected if path.is_file()]
-    if missing:
-        return {
-            "status": "failed",
-            "reason": "renderer did not produce all six outputs: " + ", ".join(missing),
-            "outputs": outputs,
-            "sources": sources,
-        }
-    return {
-        "status": "rendered",
-        "reason": None,
-        "outputs": outputs,
-        "sources": sources,
-        "n_features": int(len(matrix)),
-        "n_samples": len(groups),
-        "sample_scope": selected["samples"],
-    }
-
-
-# ---------------------------------------------------------------------------
-# PDF merge
-# ---------------------------------------------------------------------------
 def _pdf_module():
     try:
         import pymupdf  # type: ignore
@@ -665,34 +352,51 @@ def _merge_pdfs(items: list, target: Path) -> dict:
     fitz = _pdf_module()
     if fitz is None:
         return {"status": "unavailable", "reason": "PyMuPDF not installed", "pages": 0, "problems": []}
-    document = fitz.open()
-    toc = []
-    problems = []
-    for label, path in items:
-        try:
-            with fitz.open(path) as panel:
-                toc.append([1, _slugify(label, fallback="panel"), len(document) + 1])
-                document.insert_pdf(panel)
-        except Exception as exc:  # pragma: no cover - defensive
-            problems.append(f"{path}: {exc}")
-    if not toc:
-        document.close()
-        return {
-            "status": "error",
-            "reason": "; ".join(problems) or "no readable PDF panels",
-            "pages": 0,
-            "problems": problems,
-        }
+    toc, problems = [], []
+    expected = 0
     try:
-        document.set_toc(toc)
-        document.save(target)
-    except Exception as exc:  # pragma: no cover - defensive
-        document.close()
+        with fitz.open() as document:
+            for label, path, *extra in items:
+                try:
+                    with fitz.open(path) as panel, fitz.open() as staged:
+                        if not panel.is_pdf or not len(panel):
+                            raise ValueError("not a readable PDF")
+                        count = len(panel)
+                        caption = extra[0] if extra else ""
+                        if caption:
+                            # Keep the original vector page intact and add a caption below it.
+                            for number, page in enumerate(panel):
+                                w, h = page.rect.width, page.rect.height
+                                width = max(w, 480)
+                                sheet = staged.new_page(width=width, height=h + 96)
+                                sheet.show_pdf_page(fitz.Rect(0, 0, width, h), panel, number)
+                                room, _ = sheet.insert_htmlbox(
+                                    fitz.Rect(16, h + 6, width - 16, h + 90), html.escape(caption))
+                                if room < 0:
+                                    raise ValueError("caption did not fit")
+                        else:
+                            staged.insert_pdf(panel)
+                        document.insert_pdf(staged)
+                except Exception as exc:
+                    if len(document) != expected:
+                        raise ValueError("incomplete PDF insertion") from exc
+                    problems.append(f"{path}: {exc}")
+                    continue
+                if len(document) != expected + count:
+                    raise ValueError("unexpected PDF page count")
+                toc.append([1, str(label), expected + 1])
+                expected += count
+            if not toc:
+                raise ValueError("no readable PDF panels")
+            document.set_toc(toc)
+            document.save(target)
+        with fitz.open(target) as saved:
+            if len(saved) != expected or saved.get_toc() != toc:
+                raise ValueError("PDF page or bookmark mismatch")
+    except Exception as exc:
         return {"status": "error", "reason": str(exc), "pages": 0, "problems": problems}
-    page_count = len(document)
-    document.close()
-    status = "written" if not problems else "partial"
-    return {"status": status, "reason": "; ".join(problems) or None, "pages": page_count, "problems": problems}
+    return {"status": "partial" if problems else "written", "reason": "; ".join(problems) or None,
+            "pages": expected, "problems": problems}
 
 
 # ---------------------------------------------------------------------------
@@ -705,6 +409,8 @@ def _write_index(publication: Path, entries: list, limitations: list, pdf_rel, z
         title = html.escape(str(entry.get("figure_id") or entry.get("plot_type") or "figure"))
         if zh and title.startswith("Figure "):
             title = "图" + title[7:]
+        if entry.get("title"):
+            title += " · " + html.escape(str(entry["title"]))
         links = " · ".join(
             f'<a href="{html.escape(entry["dest"][fmt], quote=True)}">{fmt.upper()}</a>'
             for fmt in ("png", "svg", "pdf")
@@ -742,6 +448,7 @@ def _write_index(publication: Path, entries: list, limitations: list, pdf_rel, z
     pdf_link = (
         f'<a href="{html.escape(str(pdf_rel), quote=True)}">Complete PDF</a>' if pdf_rel else "Complete PDF unavailable"
     )
+    zip_link = f'<a href="{html.escape(zip_name, quote=True)}">ZIP bundle</a> · ' if zip_name else ""
     document = (
         '<!doctype html><html lang="en"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -751,7 +458,7 @@ def _write_index(publication: Path, entries: list, limitations: list, pdf_rel, z
         "border:1px solid #ddd;border-radius:8px}h2{font-size:18px}img{display:block;width:100%;"
         "height:auto}.meta{color:#4e5a63;font-size:14px;margin:6px 0}a{color:#176985}</style>"
         "<h1>Scientific figure publication</h1>"
-        f'<p>{pdf_link} · <a href="{html.escape(zip_name, quote=True)}">ZIP bundle</a> · '
+        f'<p>{pdf_link} · {zip_link}'
         '<a href="publication_manifest.json">Manifest</a></p>'
         f"{limits_block}{''.join(cards)}</html>"
     )
@@ -771,13 +478,19 @@ def _write_index(publication: Path, entries: list, limitations: list, pdf_rel, z
 # ---------------------------------------------------------------------------
 # entry point
 # ---------------------------------------------------------------------------
-def export_publication(figures, output_dir, metadata_csv=None, *, language="en", figure_language="en") -> dict:
+def export_publication(figures, output_dir, *, language="en", omitted=(), facts=None) -> dict:
     """Package the current run's rendered figures.  See module docstring."""
     figure_list = [f for f in (figures or []) if isinstance(f, dict)]
     rendered = [f for f in figure_list if _is_packaged(f)]
+    not_applicable = list(omitted)
     output_root = Path(output_dir)
     publication = output_root / "publication"
 
+    facts = facts or {}
+    composite = dict(facts.get("composition") or {"status": "not_requested"})
+    composite.update(outputs=[], sources={})
+    if any(f.get("plot_type") == "paper_figure" and not _is_packaged(f) for f in figure_list):
+        composite.update(status="missing", reason="Reviewed composite image missing")
     zeros = {
         "packaged_figures": 0,
         "independent_figures": 0,
@@ -789,7 +502,7 @@ def export_publication(figures, output_dir, metadata_csv=None, *, language="en",
     }
     if not rendered:
         return {
-            "status": "skipped",
+            "status": "partial" if figure_list else "skipped",
             "reason": "no rendered figures in this run",
             "output_dir": _abs(publication),
             "index": None,
@@ -798,9 +511,10 @@ def export_publication(figures, output_dir, metadata_csv=None, *, language="en",
             "zip": None,
             "manifest": None,
             "figures": [],
+            "not_applicable_figures": not_applicable,
             "data_files": [],
             "pages": [],
-            "composite": {"status": "not_applicable", "reason": "no rendered figures", "outputs": [], "sources": {}},
+            "composite": composite,
             "counts": dict(zeros),
             "limitations": [],
             "missing_formats": [],
@@ -830,7 +544,6 @@ def export_publication(figures, output_dir, metadata_csv=None, *, language="en",
     rendered_ids = {id(fig) for fig in rendered}
     from agent_c.figure_checklist import is_observed_score_inapplicable
 
-    not_applicable = []
     for fig in figure_list:
         if id(fig) in rendered_ids:
             continue
@@ -847,13 +560,14 @@ def export_publication(figures, output_dir, metadata_csv=None, *, language="en",
         ordinal += 1
         figure_id = str(fig.get("figure_id") or fig.get("plot_type") or f"figure_{ordinal}")
         slug = _slugify(figure_id, fallback=f"figure_{ordinal}")
+        verified = checked_pages(fig, output_root)
         dest: dict = {}
         source: dict = {}
         formats: list = []
         missing: list = []
 
         for fmt in ("png", "svg"):
-            src = fig.get(fmt)
+            src = verified[0]["formats"][fmt] if verified else fig.get(fmt)
             if src and Path(src).is_file():
                 name = _unique_name(used, f"{ordinal:03d}_{slug}.{fmt}")
                 shutil.copy2(src, figures_dir / name)
@@ -864,24 +578,28 @@ def export_publication(figures, output_dir, metadata_csv=None, *, language="en",
             else:
                 missing.append(fmt)
 
-        pdf = _figure_pdf(fig)
+        pdf = Path(verified[0]["formats"]["pdf"]) if verified else _figure_pdf(fig)
         if pdf is not None:
             name = _unique_name(used, f"{ordinal:03d}_{slug}.pdf")
             shutil.copy2(pdf, figures_dir / name)
             dest["pdf"] = f"figures/{name}"
             source["pdf"] = _abs(pdf)
             formats.append("pdf")
-            pdf_items.append((figure_id, figures_dir / name))
+            label = f"{figure_id} · 1/{len(verified)}" if verified else figure_id
+            pdf_items.append((label, figures_dir / name, fig.get("caption")))
             _archive(f"figures/{name}", figures_dir / name, "figure", _abs(pdf), figure_id)
         else:
             missing.append("pdf")
             limitations.append(f"{figure_id}: final PDF missing; vector review unavailable")
 
         page_records = []
-        for page in _declared_pages(fig):
+        for page in verified or _declared_pages(fig):
             page_dest: dict = {}
             page_missing = []
             for ext in ("png", "svg", "pdf"):
+                if verified and page["page"] == 1:
+                    page_dest[ext] = dest[ext]
+                    continue
                 declared = page["formats"].get(ext)
                 resolved = _declared_path(fig, declared)
                 if resolved is not None:
@@ -890,7 +608,16 @@ def export_publication(figures, output_dir, metadata_csv=None, *, language="en",
                     page_dest[ext] = f"figures/{pname}"
                     _archive(f"figures/{pname}", figures_dir / pname, "page", _abs(resolved), figure_id)
                     if ext == "pdf":
-                        pdf_items.append((f"{figure_id} page {page['page']}", figures_dir / pname))
+                        if verified:
+                            marker = f"{figure_id} · {page['page']}/{len(verified)}"
+                            rows = page["n_rows"]
+                            total = fig["transform"]["total_selected"]
+                            caption = (f"图{figure_id.removeprefix('Figure ')} · 第 {page['page']}/{len(verified)} 页"
+                                       f" · 本页展示 {rows} 个特征，共入选 {total} 个" if language == "zh" else
+                                       f"{marker} · {rows} features on this page, {total} selected")
+                            pdf_items.append((marker, figures_dir / pname, caption))
+                        else:
+                            pdf_items.append((f"{figure_id} page {page['page']}", figures_dir / pname))
                 else:
                     page_missing.append(ext)
             record = {
@@ -900,6 +627,9 @@ def export_publication(figures, output_dir, metadata_csv=None, *, language="en",
                 "dest": page_dest,
                 "missing_formats": page_missing,
             }
+            if verified:
+                record["sha256"] = page["sha256"]
+                record["quality"] = fig["quality"] if page["page"] == 1 else fig["page_reviews"][page["page"] - 2]
             page_records.append(record)
             page_entries.append(
                 {
@@ -920,8 +650,10 @@ def export_publication(figures, output_dir, metadata_csv=None, *, language="en",
         entries.append(
             {
                 "figure_id": figure_id,
+                **{k: fig[k] for k in ("title", "request", "inputs", "owners", "transform", "quality",
+                                       "input_sources", "attempts", "purpose", "sha256", "reused_from") if k in fig},
                 "plot_type": fig.get("plot_type"),
-                "origin": "rendered",
+                "origin": "composite" if fig.get("plot_type") == "paper_figure" else "rendered",
                 "status": fig.get("status"),
                 "data_dir": _abs(fig["data_dir"]) if _data_dir(fig) else None,
                 "source": source,
@@ -934,12 +666,18 @@ def export_publication(figures, output_dir, metadata_csv=None, *, language="en",
             }
         )
 
+        if fig.get("plot_type") == "paper_figure":
+            entries[-1].update(panels=fig["panels"], layout=fig["layout"])
+
     # Include per-figure configuration/audits and explicitly declared focus tables.
     # They live beside PNGs, not in the scientific data view directory.
     for fig in rendered:
         png = Path(fig["png"])
         declared = [png.with_suffix(".plot_config.json"), png.with_suffix(".render_audit.json"),
                     png.with_suffix(".language_audit.json")]
+        evidence_data = checked_evidence_data(fig, output_root)
+        if evidence_data:
+            declared.append(evidence_data)
         for key in ("focus_nodes_csv", "focus_edges_csv"):
             value = _outputs(fig).get(key)
             if value:
@@ -949,6 +687,8 @@ def export_publication(figures, output_dir, metadata_csv=None, *, language="en",
                 continue
             name = _unique_name(used, f"{ordinal + len(data_files) + 1:03d}_{_slugify(src.name)}")
             shutil.copy2(src, data_dir / name)
+            if src == evidence_data and _sha256(data_dir / name) != fig["transform"]["data_sha256"]:
+                raise ValueError("随图数据在打包时发生变化")
             arc, source = f"data/{name}", _abs(src)
             copied_sources[source] = arc
             data_files.append({"source": source, "dest": arc, "sha256": _sha256(src)})
@@ -975,14 +715,16 @@ def export_publication(figures, output_dir, metadata_csv=None, *, language="en",
             data_files.append({"source": key, "dest": arc, "sha256": _sha256(src)})
             _archive(arc, data_dir / dest_name, "data", key, fig.get("figure_id"))
 
-    composite = _export_composite(rendered, figures_dir, metadata_csv, language=figure_language)
-    if composite.get("status") == "rendered":
-        for rel in composite.get("outputs", []):
-            path = publication / rel
-            if path.suffix.lower() == ".pdf" and path.is_file():
-                pdf_items.append(("Composite statistical overview", path))
-    elif composite.get("status") == "failed":
-        limitations.append(f"composite five-panel figure failed: {composite.get('reason')}")
+    # C's reviewed groups already have their own files, PDF pages and archive entries.
+    groups = [e for e in entries if e["origin"] == "composite"]
+    if groups and composite["status"] != "missing":
+        composite.update(status="rendered", outputs=[p for g in groups for p in g["dest"].values()],
+                         sources={g["figure_id"]: g["panels"] for g in groups},
+                         layouts={g["figure_id"]: g["layout"] for g in groups})
+    elif composite["status"] == "rendered":
+        composite.update(status="missing", reason="No reviewed composite file")
+    if composite["status"] in {"missing", "failed"}:
+        limitations.append(f"Composition: {composite.get('reason') or composite['status']}")
 
     pdf_target = publication / "Scientific_figures.pdf"
     pdf_result = _merge_pdfs(pdf_items, pdf_target)
@@ -996,35 +738,6 @@ def export_publication(figures, output_dir, metadata_csv=None, *, language="en",
         pdf_abs = _abs(pdf_target)
         for problem in pdf_result.get("problems") or []:
             limitations.append(f"PDF panel skipped: {problem}")
-
-    if composite.get("status") == "rendered":
-        composite_entries: list = []
-        for rel in composite.get("outputs", []):
-            path = publication / rel
-            base = path.stem
-            ext = path.suffix.lstrip(".").lower()
-            entry = next((e for e in composite_entries if e["figure_id"] == base), None)
-            if entry is None:
-                entry = {
-                    "figure_id": base,
-                    "plot_type": "statistical_overview",
-                    "origin": "composite",
-                    "status": "rendered",
-                    "data_dir": None,
-                    "source": {},
-                    "dest": {},
-                    "formats": [],
-                    "missing_formats": [],
-                    "pages": [],
-                    "caption": ("本次已验证数据视图生成的统计总览。得分轮廓与展示子集聚类均为描述性；未重新拟合模型。"
-                                if language == "zh" else COMPOSITE_CAPTION),
-                    "facts": [],
-                }
-                composite_entries.append(entry)
-            entry["dest"][ext] = rel
-            entry["formats"].append(ext)
-            _archive(rel, path, "composite", None, base)
-        entries.extend(composite_entries)
 
     index_path = _write_index(publication, entries, limitations, pdf_rel, "publication_figures.zip", language=language)
     manifest_path = publication / "publication_manifest.json"
@@ -1065,21 +778,32 @@ def export_publication(figures, output_dir, metadata_csv=None, *, language="en",
         "data_files": data_files,
         "pages": page_entries,
         "composite": composite,
-        "composite_prerequisites": (
-            "one PCA + one PLS-DA from the same analysis source, one HCA with declared method/metric/components "
-            "whose declared input is in the chosen PCA dir, and one annotated_heatmap with "
-            "selection=vip_only or joint, log2p1/zscore and a selection_file resolving to "
-            "its declared selection table in the chosen PLS dir; heat, PLS and HCA sample scopes must match"
-        ),
+        "snapshot_id": facts.get("snapshot_id"),
+        "user_figure_intent": facts.get("user_figure_intent", []),
+        "failed": facts.get("failed", []),
+        "review_required": facts.get("review_required", []),
+        "models": facts.get("models", []),
         "limitations": limitations,
         "missing_formats": missing_formats,
         "zip_entries": zip_entries,
     }
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
 
-    with zipfile.ZipFile(publication / "publication_figures.zip", "w", compression=zipfile.ZIP_DEFLATED) as writer:
-        for item in archive:
-            if item["path"].is_file():
+    temporary = publication / "publication_figures.zip.tmp"
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as writer:
+            for item in archive:
                 writer.write(item["path"], item["arcname"])
-
+        with zipfile.ZipFile(temporary) as reader:
+            names = reader.namelist()
+            if (names != [e["dest"] for e in zip_entries] or len(names) != len(set(names))
+                    or reader.testzip() or reader.read("publication_manifest.json") != manifest_path.read_bytes()):
+                raise ValueError("ZIP contents differ from publication manifest")
+        temporary.replace(manifest["zip"])
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
+        limitations.append(f"ZIP unavailable: {exc}")
+        manifest.update(status="partial", reason="; ".join(limitations), zip=None, zip_entries=[])
+        counts["zip_entries"] = 0
+        _write_index(publication, entries, limitations, pdf_rel, "", language=language)
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return manifest

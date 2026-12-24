@@ -2,8 +2,7 @@
 
 本文件只注册实现，不复制六步流程，也不创建运行目录。
 
-``output_dir`` 是 ``src.run_directories`` 已分配的运行目录：生产者对非空目录直接
-``ValueError``（不复用一次运行），对不存在的嵌套路径交给官方分配器按北京时间时间戳分配。
+``output_dir`` 必须指向调用方已创建的空目录。目录缺失、非空或目标为文件、符号链接时直接报错，不另选位置。
 
 本模块接受外部传入的 ``mcp`` 实例，不导入 ``server``，因此不存在注册→服务器循环依赖。
 """
@@ -17,7 +16,7 @@ from pydantic import Field
 from src.mcp_server.registrations._result import tool_payload
 
 
-def register_pre_statistics(mcp) -> list[str]:
+def register_pre_statistics(mcp) -> None:
     """把 02 固定六步入口注册到给定 FastMCP 实例。"""
 
     @mcp.tool(
@@ -28,7 +27,8 @@ def register_pre_statistics(mcp) -> list[str]:
     六步顺序固定、每步只用一个方法；任一步非 success 时不发布消费者视图。
     QC < 3、缺/重复进样序、QC 未覆盖首尾、多批次 → 第 3 步 blocked（不跨批拟合）。
     input_dir 必须是上游特征表目录/文件且不能是另一次 02 的输出；
-    output_dir 必须是 src.run_directories 分配的空运行目录（非空即拒绝）。
+    空白只参与背景比过滤（默认开启，阈值 2.0）。没有空白时记录未执行。
+    output_dir 必须指向调用方已创建的空目录。目录缺失、非空或目标为文件、符号链接时直接报错，不另选位置。
     本工具只说明 Python 函数已可调用，不声明外部后端已实际执行。""",
     )
     async def pre_statistics_qc_pipeline_tool(
@@ -53,6 +53,8 @@ def register_pre_statistics(mcp) -> list[str]:
         batch_column: str | None = None,
         role_column: str | None = None,
         pca_n_components: int = 2,
+        background_ratio_filter: Annotated[bool, Field(strict=True)] = True,
+        blank_ratio_threshold: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)] = 2.0,
     ) -> str:
         from src.tools.pre_statistics.qc_pipeline import run_qc_pipeline
 
@@ -78,6 +80,8 @@ def register_pre_statistics(mcp) -> list[str]:
             batch_column=batch_column,
             role_column=role_column,
             pca_n_components=pca_n_components,
+            background_ratio_filter=background_ratio_filter,
+            blank_ratio_threshold=blank_ratio_threshold,
         )
         return tool_payload(
             "pre_statistics_qc_pipeline",
@@ -92,7 +96,8 @@ def register_pre_statistics(mcp) -> list[str]:
     明确不执行漂移/批次校正 → 唯一一次 log2 → UV/Auto 标度化 → PCA 距离异常复核。
     不要求 QC、进样序或批次；仍要求 metadata 明确标识 biological/QC/blank 角色。
     六步全部成功才发布线性表、模型表和视图元数据，并记录未执行两类校正。
-    output_dir 必须是新分配的空运行目录。""",
+    空白只参与背景比过滤（默认开启，阈值 2.0）。没有空白时记录未执行。
+    output_dir 必须指向调用方已创建的空目录。目录缺失、非空或目标为文件、符号链接时直接报错，不另选位置。""",
     )
     async def pre_statistics_general_pipeline_tool(
         input_dir: str,
@@ -111,6 +116,8 @@ def register_pre_statistics(mcp) -> list[str]:
         exclude_constant_features: bool = False,
         role_column: str | None = None,
         pca_n_components: int = 2,
+        background_ratio_filter: Annotated[bool, Field(strict=True)] = True,
+        blank_ratio_threshold: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)] = 2.0,
     ) -> str:
         from src.tools.pre_statistics.general_pipeline import run_general_pipeline
 
@@ -122,6 +129,8 @@ def register_pre_statistics(mcp) -> list[str]:
             knn_neighbors=knn_neighbors, missing_value_policy=missing_value_policy,
             exclude_constant_features=exclude_constant_features, role_column=role_column,
             pca_n_components=pca_n_components,
+            background_ratio_filter=background_ratio_filter,
+            blank_ratio_threshold=blank_ratio_threshold,
         )
         return tool_payload(
             "pre_statistics_general_pipeline", _narrow_pipeline_result(result),
@@ -136,7 +145,8 @@ def register_pre_statistics(mcp) -> list[str]:
     第 3 步需要 batch_column、可核验的 batch_effect_evidence；multiplicative 还需要
     group_column 以核验批次与分组不完全混杂。batch_effect_assumption="none_declared" 时
     第 3 步 not_applicable，整体不冒充六步成功。缺批次/混杂 → blocked。
-    output_dir 必须是 src.run_directories 分配的空运行目录（非空即拒绝）。
+    空白只参与背景比过滤（默认开启，阈值 2.0）。没有空白时记录未执行。
+    output_dir 必须指向调用方已创建的空目录。目录缺失、非空或目标为文件、符号链接时直接报错，不另选位置。
     本工具只说明 Python 函数已可调用，不声明外部后端已实际执行。""",
     )
     async def pre_statistics_batch_pipeline_tool(
@@ -161,6 +171,8 @@ def register_pre_statistics(mcp) -> list[str]:
         exclude_constant_features: bool = False,
         role_column: str | None = None,
         pca_n_components: int = 2,
+        background_ratio_filter: Annotated[bool, Field(strict=True)] = True,
+        blank_ratio_threshold: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)] = 2.0,
     ) -> str:
         from src.tools.pre_statistics.batch_pipeline import run_batch_pipeline
 
@@ -186,18 +198,14 @@ def register_pre_statistics(mcp) -> list[str]:
             exclude_constant_features=exclude_constant_features,
             role_column=role_column,
             pca_n_components=pca_n_components,
+            background_ratio_filter=background_ratio_filter,
+            blank_ratio_threshold=blank_ratio_threshold,
         )
         return tool_payload(
             "pre_statistics_batch_pipeline",
             _narrow_pipeline_result(result),
             extra={"recipe_identity": "batch_ratio_v1", "external_runtime": "python_only"},
         )
-
-    return [
-        "pre_statistics_qc_pipeline",
-        "pre_statistics_general_pipeline",
-        "pre_statistics_batch_pipeline",
-    ]
 
 
 def _narrow_pipeline_result(result: Any) -> Any:

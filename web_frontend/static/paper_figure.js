@@ -9,6 +9,7 @@
   let preview = byId("paperPreview");
   const draft = byId("paperDraft");
   const rows = new Map();
+  const unavailable = new Set();
   const panels = new Map();
   let dragged, pendingPreview;
   const download = byId("paperDownload");
@@ -16,6 +17,10 @@
   const status = byId("paperStatus");
   let sessionId, files, request, timer, url, revision = 0, saving = false;
   let selected = [];
+  let panelTextPolicy = "unify";
+  let crops = new Map(), recipeFont = 8;
+  const lastFull = "grid2_last_full";
+  const editNote = byId("paperEditNote");
   let customLabels = new Map(), previewHash = "", history = [], zoom = 100, opening = 0;
   let previewBlob, pngSnapshot;
   const controls = [...byId("paperControls").querySelectorAll("select, input")];
@@ -40,7 +45,7 @@
   const png = byId("paperPng");
 
   function remember() {
-    const entry = JSON.stringify([selected, [...customLabels], controls.map(el => el.value), annotations]);
+    const entry = JSON.stringify([selected, [...customLabels], controls.map(el => el.value), annotations, [...crops], panelTextPolicy]);
     if (entry !== history.at(-1)) {
       history.push(entry);
       if (history.length > 60) history.shift();
@@ -51,7 +56,9 @@
   function undoLayout() {
     if (saving || history.length < 2) return;
     history.pop();
-    const [sources, labels, values, texts] = JSON.parse(history.at(-1));
+    const [sources, labels, values, texts, cropEntries, textPolicy] = JSON.parse(history.at(-1));
+    crops = new Map(cropEntries);
+    panelTextPolicy = textPolicy || "unify";
     annotations = texts;
     activeText = Math.min(activeText, annotations.length - 1);
     drawTextEditor();
@@ -76,6 +83,7 @@
   }
 
   function clearPreview() {
+    editNote.hidden = true;
     clearTimeout(timer);
     pendingPreview = null;
     draft.hidden = true;
@@ -94,31 +102,43 @@
   function payload() {
     return {
       sources: selected.slice(),
-      cols: Number(byId("paperCols").value) || null,
-      font_pt: Number(byId("paperSize").value),
+      cols: byId("paperCols").value === lastFull ? (selected.length === 2 ? 1 : 2) : Number(byId("paperCols").value) || null,
+      panel_layout: byId("paperCols").value === lastFull ? lastFull : "grid",
+      panel_text_policy: panelTextPolicy,
+      panel_top_crop: Object.fromEntries(selected.filter(name => crops.get(name)).map(name => [name, crops.get(name)])),
+      hide_panel_titles: byId("paperTitles").value === "hide",
+      panel_label_pt: panelTextPolicy === "unify" ? Number(byId("paperNumberSize").value) || null : null,
+      panel_body_pt: byId("paperSize").valueAsNumber || null,
+      panel_title_pt: byId("paperTitleSize").valueAsNumber || null,
+      font_pt: recipeFont,
       font_family: byId("paperFont").value,
       label_mode: labelMode.value,
       custom_labels: labelMode.value === "custom"
         ? Object.fromEntries(selected.filter(name => customLabels.has(name)).map(name => [name, customLabels.get(name)]))
         : undefined,
-      label_font_size: Number(byId("paperSize").value) * 300 / 72,
+      label_font_size: Number(byId("paperNumberSize").value) * 300 / 72,
       annotations: structuredClone(annotations),
       preserve_sources: selected.slice(),
       gap: gap.value !== "" ? Math.round(Number(gap.value) * 300 / 25.4) : undefined,
     };
   }
 
+  let editorView = null;
   async function post(body, persist, signal) {
+    if (editorView !== activeView) throw new DOMException("Session changed", "AbortError");
     const query = new URLSearchParams({ save: String(persist) });
     if (persist && previewHash) query.set("preview_hash", previewHash);
-    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/paper-figure?${query}`, {
+    const res = await sessionFetch(`/api/sessions/${encodeURIComponent(sessionId)}/paper-figure?${query}`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body), signal,
     });
     if (!res.ok) {
       const detail = (await res.json().catch(() => ({}))).detail;
       const error = new Error(typeof detail === "string" ? detail : t("err.requestFailed", { status: res.status }));
-      error.status = res.status;
+      if (res.headers.get("X-MOA-Conflict") === "sources" && Array.isArray(detail?.unavailable)) {
+        error.unavailable = detail.unavailable;
+      }
+      error.previewChanged = res.headers.get("X-MOA-Conflict") === "preview";
       throw error;
     }
     return res;
@@ -137,7 +157,7 @@
     draft.style.setProperty("--panel-width", cellPercent + "%");
     draft.style.setProperty("--panel-height", (cellPercent * 1.3) + "cqw");
     draft.style.fontFamily = fonts[body.font_family];
-    const pt = body.label_font_size == null ? body.font_pt + 1 : body.label_font_size * 72 / 300;
+    const pt = body.panel_label_pt ?? (body.label_font_size == null ? body.font_pt + 1 : body.label_font_size * 72 / 300);
     draft.style.setProperty("--label-size", (pt / innerWidth * 100) + "cqw");
     for (const [name, panel] of panels) {
       if (!selected.includes(name)) {
@@ -156,6 +176,12 @@
         panel.append(document.createElement("b"), img);
         panels.set(name, panel);
       }
+      const full = body.panel_layout === lastFull && i === count - 1;
+      panel.style.flexBasis = full ? "100%" : "";
+      panel.lastElementChild.style.maxHeight = full ? "130cqw" : "";
+      if (body.panel_layout === lastFull && count > 2 && count % 2 === 0 && i === count - 2) {
+        panel.style.marginInline = "auto";
+      } else panel.style.marginInline = "";
       const label = panel.firstElementChild;
       label.hidden = body.label_mode === "none";
       label.textContent = body.custom_labels?.[name] ?? automaticLabel(i, body.label_mode);
@@ -303,6 +329,14 @@
   textLayer.addEventListener("pointerup", finishTextDrag);
   textLayer.addEventListener("pointercancel", finishTextDrag);
 
+  function showUnavailable(names) {
+    clearPreview();
+    names.forEach(name => unavailable.add(name));
+    sourceSearch.value = "";
+    drawList();
+    status.textContent = t("paper.unavailable");
+  }
+
   async function renderLatestPreview() {
     if (request || !pendingPreview) return;
     const { body, seq, notice } = pendingPreview;
@@ -313,7 +347,7 @@
     try {
       const res = await post(body, false, controller.signal);
       const blob = await res.blob();
-      if (seq !== revision || currentSessionId !== sessionId) return;
+      if (editorView !== activeView || seq !== revision || currentSessionId !== sessionId) return;
       // Decode offscreen so a subsequent edit cannot interrupt this image's
       // decoder and hold the next network request behind it.
       request = null;
@@ -321,7 +355,7 @@
       candidateUrl = URL.createObjectURL(blob);
       next.src = candidateUrl;
       await next.decode();
-      if (seq !== revision || currentSessionId !== sessionId) return;
+      if (editorView !== activeView || seq !== revision || currentSessionId !== sessionId) return;
       preview.replaceWith(next);
       preview = next;
       previewHash = res.headers.get("X-Preview-Hash");
@@ -333,10 +367,30 @@
       download.href = url;
       save.disabled = false;
       drawTextLayer();
+      const edits = JSON.parse(res.headers.get("X-Panel-Edits") || "[]");
+      const notes = edits.map((edit, i) => {
+        const changes = [];
+        if (body.panel_body_pt) changes.push(t(edit.body_size ? "paper.bodyChanged" : "paper.bodyUnchanged"));
+        if (body.panel_body_pt && edit.overall_body_consistency !== "verified") {
+          changes.push(edit.body_consistency === "editable_text_exact"
+            ? t("paper.bodyConsistencyReview", {size: body.panel_body_pt})
+            : t("paper.bodyConsistencyUnknown"));
+        }
+        if (body.hide_panel_titles) changes.push(t(edit.titles ? "paper.titleHidden" : "paper.titleUnchanged"));
+        else if (body.panel_title_pt) changes.push(t(edit.title_size ? "paper.titleChanged" : "paper.titleUnchanged"));
+        if (edit.source_ppi != null && edit.source_ppi < 300) changes.push(t("paper.lowResolution") + " " + edit.source_ppi + " PPI");
+        return changes.length ? t("paper.panel", { n: i + 1 }) + " · " + changes.join(" · ") : "";
+      }).filter(Boolean);
+      if (Object.keys(body.panel_top_crop).length) notes.push(t("paper.cropNotice"));
+      editNote.textContent = notes.join("\n");
+      editNote.hidden = !notes.length;
       const description = t("paper.ready", { count: body.sources.length });
       status.textContent = notice ? notice + " " + description : description;
     } catch (err) {
-      if (seq === revision && err.name !== "AbortError") status.textContent = err.message;
+      if (seq === revision && editorView === activeView && err.name !== "AbortError") {
+        if (err.unavailable) showUnavailable(err.unavailable);
+        else status.textContent = err.message;
+      }
     } finally {
       if (candidateUrl) URL.revokeObjectURL(candidateUrl);
       if (request === controller) {
@@ -351,8 +405,18 @@
     byId("paperAddText").disabled = saving || annotations.length >= 30 || !selected.length;
     const body = payload();
     byId("paperEmpty").hidden = selected.length !== 0;
+    byId("paperTitleSize").disabled = saving || body.hide_panel_titles;
+    for (const id of ["paperSize", "paperTitleSize"]) {
+      const field = byId(id);
+      field.required = panelTextPolicy === "unify";
+      field.placeholder = field.required ? "" : t("paper.original");
+    }
     status.textContent = "";
     if (!selected.length) return;
+    if (selected.some(name => unavailable.has(name))) {
+      status.textContent = t("paper.unavailable");
+      return;
+    }
     if (selected.length > 12) {
       status.textContent = t("paper.tooMany");
       return;
@@ -361,7 +425,15 @@
       status.textContent = t("paper.spacingInvalid");
       return;
     }
-    if (!byId("paperSize").checkValidity() || body.font_pt < 6 || body.font_pt > 14) {
+    if (!byId("paperNumberSize").checkValidity()) {
+      status.textContent = t("paper.numberSize") + " (6–36)";
+      return;
+    }
+    if (list.querySelector(".paper-crop input:invalid")) {
+      status.textContent = t("paper.cropInvalid");
+      return;
+    }
+    if (!byId("paperSize").checkValidity() || !byId("paperTitleSize").checkValidity()) {
       status.textContent = t("paper.sizeInvalid");
       return;
     }
@@ -387,11 +459,15 @@
     const query = sourceSearch.value.trim().toLocaleLowerCase();
     let visible = 0;
     for (const [name, entry] of rows) {
-      const matches = name.toLocaleLowerCase().includes(query);
+      const matches = unavailable.has(name) || [name, ...Object.values(galleryLabels(name))].join(" ").toLocaleLowerCase().includes(query);
       entry.row.hidden = !matches;
       if (matches) visible += 1;
     }
     selectionCount.textContent = t("paper.selectedCount", { count: selected.length });
+    for (const section of list.querySelectorAll(".gallery-category, .gallery-type")) {
+      section.hidden = !section.querySelector(".paper-source:not([hidden])");
+      if (query && !section.hidden && section.tagName === "DETAILS") section.open = true;
+    }
     noSources.hidden = visible > 0;
   }
 
@@ -406,9 +482,11 @@
       refresh();
     }
     const names = [...selected, ...files.filter(name => !selected.includes(name))];
-    const container = list.childElementCount ? list : document.createDocumentFragment();
-    let cursor = container.firstElementChild;
-    for (const [index, name] of names.entries()) {
+    const container = document.createDocumentFragment();
+    const panels = document.createElement("div");
+    container.append(panels);
+    const slots = gallerySections(container, names.slice(selected.length), closedCategories(list));
+    for (const [index, name] of [...selected, ...slots.keys()].entries()) {
       const i = index < selected.length ? index : -1;
       let entry = rows.get(name);
       if (!entry) {
@@ -437,20 +515,19 @@
         rows.set(name, entry);
       }
       const { row, check, thumb, title } = entry;
-      if (row !== cursor) container.insertBefore(row, cursor);
-      cursor = row.nextElementSibling;
-      if (name === focusRel) check.focus({ preventScroll: true });
+      (i < 0 ? slots.get(name) : panels).append(row);
       row.classList.toggle("is-selected", i >= 0);
-      check.disabled = saving || (i < 0 && selected.length >= 12);
+      const blocked = unavailable.has(name);
+      check.disabled = saving || (i < 0 && (blocked || selected.length >= 12));
       // Unselected rows never need editing controls. Keep the entire gallery
       // and its decoded thumbnails intact during ordinary layout changes.
-      const state = i < 0 ? "off" : JSON.stringify([i, i === selected.length - 1, saving,
-        labelMode.value === "custom", customLabels.get(name)]);
+      const state = i < 0 ? "off" + blocked : JSON.stringify([blocked, i, i === selected.length - 1, saving,
+        labelMode.value === "custom", customLabels.get(name), crops.get(name)]);
       if (entry.state === state) continue;
       entry.state = state;
       check.checked = i >= 0;
       thumb.draggable = i >= 0 && !saving;
-      title.textContent = (i < 0 ? "" : (i + 1) + ". ") + name.split("/").pop();
+      title.textContent = (i < 0 ? "" : (i + 1) + ". ") + [blocked && t("paper.removeSource"), galleryLabels(name).title, name.split("/").pop()].filter(Boolean).join(" · ");
       if (name.includes("/")) {
         const folder = document.createElement("small");
         folder.className = "paper-source-path";
@@ -461,6 +538,20 @@
       thumb.ondragstart = thumb.ondragend = row.ondragover = row.ondragleave = row.ondrop = null;
       thumb.title = "";
       if (i >= 0) {
+        const crop = document.createElement("label");
+        crop.className = "paper-crop";
+        crop.textContent = t("paper.crop");
+        const percentage = document.createElement("input");
+        Object.assign(percentage, { type: "number", min: "0", max: "30", step: "any",
+          value: crops.get(name) ?? 0, disabled: saving });
+        percentage.setAttribute("aria-label", t("paper.crop") + " " + name);
+        percentage.oninput = () => {
+          crops.set(name, percentage.valueAsNumber || 0);
+          refresh("", true);
+        };
+        percentage.onchange = remember;
+        crop.append(percentage);
+        row.append(crop);
         thumb.title = t("paper.drag");
         thumb.ondragstart = event => {
           dragged = name;
@@ -515,7 +606,8 @@
         }
       }
     }
-    if (container !== list) list.append(container);
+    list.replaceChildren(container);
+    rows.get(focusRel)?.check.focus({ preventScroll: true });
     updateSourceView();
   }
 
@@ -539,7 +631,15 @@
       }
       select.value = String(cols);
     }
-    byId("paperSize").value = opt.font_pt ?? 8;
+    if (opt.panel_layout === lastFull) byId("paperCols").value = lastFull;
+    crops = new Map(Object.entries(opt.panel_top_crop || {}));
+    recipeFont = opt.font_pt ?? 8;
+    panelTextPolicy = opt.panel_text_policy === "unify" ? "unify" : "preserve";
+    byId("paperSize").value = opt.panel_body_pt ?? opt.panel_font_pt ?? (panelTextPolicy === "unify" ? 8 : "");
+    byId("paperTitleSize").value = opt.panel_title_pt ?? opt.panel_font_pt ?? (panelTextPolicy === "unify" ? 11 : "");
+    byId("paperTitles").value = opt.hide_panel_titles ? "hide" : "show";
+    byId("paperNumberSize").value = opt.panel_label_pt ?? (opt.label_font_size == null
+      ? (panelTextPolicy === "unify" ? 8 : recipeFont + 1) : Math.max(6, Math.min(36, opt.label_font_size * 72 / 300)));
     byId("paperFont").value = opt.font_family || "sans";
     const mode = (canvas ? opt.labels : opt.label_mode) || "upper";
     const overrides = (canvas ? opt.customLabels : opt.custom_labels) || {};
@@ -573,13 +673,24 @@
   }
 
   window.openPaperFigureEditor = async (rel = null, { asPanel = false } = {}) => {
-    if (!currentSessionId || isSharedView || saving) return;
+    if (!currentSessionId || sessionLocked() || isSharedView || saving) return;
     const token = ++opening;
+    const view = editorView = activeView;
     const owner = currentSessionId;
     sessionId = owner;
+    unavailable.clear();
     sourceSearch.value = "";
     resetEditorView();
-    files = paperSourceFiles.slice();
+    let vectors = {};
+    try {
+      const response = await sessionFetch(`/api/sessions/${encodeURIComponent(owner)}/paper-figure/vectors`);
+      if (!response.ok) throw new Error(String(response.status));
+      vectors = await response.json();
+    } catch (error) {
+      console.warn("Vector pairing unavailable", error);
+    }
+    if (view !== activeView || token !== opening || owner !== currentSessionId) return;
+    files = [...new Set(paperSourceFiles.map(name => vectors[name] || name))];
     selected = [];
     customLabels = new Map();
     annotations = [];
@@ -589,12 +700,19 @@
     byId("paperImportNote").hidden = true;
     dialog.querySelector("[data-recipe-option]")?.remove();
     byId("paperCols").value = "";
+    crops.clear();
+    recipeFont = 8;
+    panelTextPolicy = "unify";
     byId("paperSize").value = 8;
+    byId("paperTitleSize").value = 11;
+    byId("paperTitles").value = "show";
+    byId("paperNumberSize").value = 8;
     byId("paperFont").value = "sans";
     labelMode.value = "upper";
     gap.value = "";
     setZoom(100);
     if (asPanel && rel) {
+      rel = vectors[rel] || rel;
       selected = [rel];
       if (!files.includes(rel)) files.push(rel);
     } else if (rel) {
@@ -602,10 +720,10 @@
         const res = await fetch(workspaceFileUrl(owner, rel.replace(/\.(svg|png)$/i, ".merge.json")));
         if (!res.ok) throw new Error(t("image.mergeAgentNeedSidecar"));
         const recipe = await res.json();
-        if (token !== opening || owner !== currentSessionId) return;
+        if (view !== activeView || token !== opening || owner !== currentSessionId) return;
         loadRecipe(recipe);
       } catch (err) {
-        if (token === opening && owner === currentSessionId) setStatus(err.message);
+        if (view === activeView && token === opening && owner === currentSessionId) setStatus(err.message);
         return;
       }
     }
@@ -694,6 +812,11 @@
   window.MassI18n.onLangChange(updateSourceView);
   byId("openPaperFigure").onclick = () => window.openPaperFigureEditor();
   byId("paperControls").addEventListener("input", event => {
+    if (panelTextPolicy !== "unify" && ["paperNumberSize", "paperSize", "paperTitleSize"].includes(event.target.id)) {
+      panelTextPolicy = "unify";
+      if (event.target.id !== "paperSize") byId("paperSize").value ||= "8";
+      if (event.target.id !== "paperTitleSize") byId("paperTitleSize").value ||= "11";
+    }
     if (event.target === labelMode) drawList();
     refresh("", event.target.tagName === "INPUT");
   });
@@ -723,6 +846,8 @@
   save.onclick = async () => {
     if (save.disabled || !url || sessionId !== currentSessionId) return;
     const body = payload();
+    const view = editorView;
+    if (view !== activeView) return;
     const owner = sessionId;
     let savedName;
     saving = true;
@@ -734,23 +859,21 @@
     drawTextLayer();
     drawList();
     try {
-      const snapshot = await renderPreviewPng();
-      body.preview_png = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(new Error(t("paper.pngFailed")));
-        reader.readAsDataURL(snapshot);
-      });
+      Object.assign(body, {model: getEffectiveModelId()}, getClientLlmPayload());
       const data = await (await post(body, true)).json();
+      if (view !== activeView) return;
       savedName = data.file.name;
       dialog.close();
     } catch (err) {
-      if (err.status === 409 && dialog.open) refresh(t("paper.changed"));
+      if (view !== activeView) return;
+      if (err.unavailable && dialog.open) showUnavailable(err.unavailable);
+      else if (err.previewChanged && dialog.open) refresh(t("paper.changed"));
       else if (dialog.open) status.textContent = err.message;
       else setStatus(err.message);
     } finally {
       saving = byId("paperClose").disabled = false;
       controls.forEach(el => { el.disabled = false; });
+      byId("paperTitleSize").disabled = byId("paperTitles").value === "hide";
       drawTextEditor();
       drawTextLayer();
       undo.disabled = history.length < 2;

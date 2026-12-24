@@ -1,4 +1,4 @@
-"""Deterministic PlotSpec contracts derived from registered MCP tool outputs."""
+"""Verify score cohorts and permutation tables. Legacy figure planning remains isolated."""
 
 from __future__ import annotations
 
@@ -185,14 +185,16 @@ def pca_requested_scope(item: dict[str, Any]) -> dict[str, Any]:
     """Extract a bounded display cohort request, never choose model parameters."""
     hint = item.get("plot_config_hint") or item.get("plot_config") or {}
     structured = hint.get("pca_sample_scope", item.get("pca_sample_scope"))
-    text = " ".join(str(item.get(key) or "") for key in
-                    ("name", "title", "description", "theme", "purpose"))
-    token = r"(?:QC|质控样本)"
-    only_pattern = rf"(?:仅|只(?:显示|使用)?|only\s+)\s*{token}|QC[ -]only"
-    optional_pattern = rf"(?:无需|不要求|不必)\s*(?:含|包含|包括)\s*{token}"
+    text = "\n".join(str(item.get(key) or "") for key in
+                    ("name", "title", "description", "theme", "purpose", "request"))
+    token = r"(?:QC(?![a-z])|质控样本|质控(?=$|[\s，。；、]))"
+    only_pattern = (rf"(?:(?:仅|只)\s*(?:显示|使用|保留|含|包含|包括)?|only\s+(?:includ(?:e|ing)\s+)?)"
+                    rf"\s*{token}(?!\s*(?:和|及|与|、|\+|and\b))|QC[ -]only\b")
+    optional_pattern = (rf"(?:无需|无须|不要求|不必|不需要)\s*(?:含|包含|包括)\s*{token}"
+                        rf"|(?:not required to|no need to)\s+include\s+{token}")
     text = re.sub(optional_pattern, "", text, flags=re.I)
     exclude_pattern = rf"(?:(?:不|未)(?:含|包括|包含)|排除|without\s+|not\s+includ(?:e|ing)\s+|exclud(?:e|ing)\s+)\s*{token}"
-    def positive_match(pattern):
+    def positive_match(pattern, content):
         # Negation belongs to the local claim, not an earlier clause or a
         # statement about excluding biological/blank samples. Descriptive
         # phrases such as 不同等级/非挥发性 are not cohort negations.
@@ -200,18 +202,18 @@ def pca_requested_scope(item: dict[str, Any]) -> dict[str, Any]:
                     r"未(?!注释|知|检出|测)|并非|不是|无需|无须|避免|防止|禁止|拒绝)"
                     r"(?:(?!生物|样本|空白|分组|标签|监督|模型|QC|"
                     r"\b(?:samples?|blank|biological)\b)[^。；;，,\n]){0,16}$")
-        for match in re.finditer(pattern, text, re.I):
-            prefix = re.split(r"[。；;，,\n]", text[:match.start()])[-1]
+        for match in re.finditer(pattern, content, re.I):
+            prefix = re.split(r"[。；;，,\n]", content[:match.start()])[-1]
             if not re.search(negation, prefix, re.I) and not re.search(r"非\s*$", prefix):
                 return True
         return False
 
-    only = positive_match(only_pattern)
-    excluded = positive_match(exclude_pattern)
+    only = positive_match(only_pattern, text)
+    excluded = positive_match(exclude_pattern, text)
     remaining = re.sub(only_pattern + "|" + exclude_pattern, "", text, flags=re.I)
-    included = re.search(rf"(?:含|包含|包括|including\s+|include\s+|with\s+)\s*{token}", remaining, re.I)
+    included = positive_match(rf"(?:含|包含|包括|including\s+|include\s+|with\s+)\s*{token}", remaining)
     choices = ({"qc_only"} if only else set()) | ({"sample"} if excluded else set())
-    if included and not only:
+    if included:
         choices.add("sample_qc")
     inferred = next(iter(choices)) if len(choices) == 1 else None
     if structured is not None:
@@ -294,6 +296,22 @@ def require_pca_score_scope(scope: str | None, roles: list[str | None], *, sourc
                          f"source={source}. Missing roles remain unknown; no samples are synthesized or silently filtered.")
 
 
+def check_pca_view(item, roles, *, source, single):
+    """Validate just this panel against its measured rows and axes."""
+    request = item.get("request")
+    if request:
+        # A generated title cannot cancel an explicit user requirement.
+        require_pca_score_scope(pca_requested_scope({"request": request})["scope"], roles, source=source)
+        item = {k: v for k, v in item.items() if k != "request"}
+    require_pca_score_scope(pca_requested_scope(item)["scope"], roles, source=source)
+    if single:
+        text = "\n".join((str(request or ""), str(item.get("title") or ""), str(item.get("purpose") or "")))
+        axis = r"二维|(?<![a-z0-9])(?:2[- ]?d|two[- ]dimensional|pc\s*2)(?![a-z0-9])"
+        text = re.sub(rf"(?:不用|不必|不需要|无需|不要|无须|without|no)\s*(?:{axis})", "", text, flags=re.I)
+        if re.search(axis, text, re.I):
+            raise ValueError("本次 PCA 只有 PC1，无法提供所要求的二维得分图或 PC2")
+
+
 def normalize_visualization_method_identities(document: dict[str, Any], *, strict: bool = True,
                                              producer_facts=None) -> dict[str, Any]:
     """Resolve generic supervised views only when their actual method is unique."""
@@ -342,199 +360,4 @@ def normalize_visualization_method_identities(document: dict[str, Any], *, stric
                 if kind in {"oplsda", "plsda"} and intent == "permutation" and not re.search(r"score|得分", text, re.I):
                     kind += "_permutation"
                 item[chart_key] = kind
-    return compiled
-
-_TOOL_PLOT_TEMPLATES: dict[str, list[dict[str, Any]]] = {
-    "statistics_unsupervised_pca": [{
-        "name": "pca_scores", "chart_type": "scatter", "source_file": "scores.csv",
-        "field_mapping": {"x": "PC1", "y": "PC2"}, "transforms": [], "thresholds": {},
-        "statistical_method": "PCA", "title": "PCA Scores Plot",
-        "caption": "Sample scores from the independent PCA producer.",
-    }],
-    "statistical_analysis_mixomics": [{
-        "name": "mixomics_pca",
-        "chart_type": "scatter",
-        "source_file": "pca_scores.csv",
-        "field_mapping": {"x": "PC1", "y": "PC2"},
-        "transforms": [],
-        "thresholds": {},
-        "statistical_method": "PCA",
-        "title": "PCA Scores Plot",
-        "caption": "PCA sample scores generated by statistical_analysis_mixomics.",
-    }],
-    "statistical_analysis_dl": [{
-        "name": "dl_feature_importance",
-        "chart_type": "bar",
-        "source_file": "statistical_analysis_dl_result.csv",
-        "field_mapping": {"x": "feature_id", "y": "importance"},
-        "transforms": [],
-        "thresholds": {},
-        "statistical_method": "Tree-based feature importance",
-        "sort_by": "importance",
-        "sort_order": "desc",
-        "limit": 20,
-        "title": "Top 20 Feature Importance",
-        "caption": "Top features ranked by the registered tree model importance output.",
-    }],
-}
-
-
-
-def plot_spec_type(item: dict[str, Any]) -> str:
-    """Resolve only known semantic contracts; a generic scatter is ambiguous."""
-    chart = item.get("chart_type")
-    method = str(item.get("statistical_method") or "").lower().replace("-", "")
-    source = item.get("source_file")
-    if chart == "scatter":
-        for kind, filename in (("pca", "pca_scores.csv"), ("plsda", "plsda_scores.csv"),
-                               ("oplsda", "oplsda_scores.csv")):
-            if (source == filename or (kind == "pca" and source == "scores.csv" and method == "pca")) and method in {"", kind}:
-                return kind
-        return ""
-    if chart == "bar":
-        return "rf_importance" if (item.get("field_mapping") or {}).get("y") == "importance" else ""
-    return {"volcano": "volcano", "heatmap": "heatmap_vip"}.get(str(chart), "")
-
-
-def _requested_kind(item: dict[str, Any]) -> str:
-    text = " ".join(str(item.get(k) or "") for k in ("name", "chart_type", "description")).lower()
-    if any(kind in text for kind in ("annotated_heatmap", "hca_dendrogram", "annotated_network", "chemical_class_bar")):
-        return "scientific_view"
-    for words, kind in ((('pca', '主成分'), 'pca'), (('volcano', '火山'), 'volcano'),
-                        (('heatmap', '热图'), 'heatmap_vip'), (('importance', '重要性'), 'rf_importance')):
-        if any(word in text for word in words):
-            return kind
-    return ""
-
-
-def _mixomics_templates(requests: list[dict[str, Any]], params: dict[str, Any]) -> list[dict[str, Any]]:
-    templates = list(_TOOL_PLOT_TEMPLATES["statistical_analysis_mixomics"])
-    kinds = {_requested_kind(item) for item in requests}
-    if "volcano" in kinds:
-        use_fdr = params.get("use_fdr", True)
-        column = "padj" if use_fdr else "pvalue"
-        templates.append({
-            "name": "mixomics_volcano", "chart_type": "volcano", "source_file": "volcano_results.csv",
-            "field_mapping": {"x": "log2FC", "y": column}, "transforms": ["y=-log10(y)"],
-            "thresholds": {"padj" if use_fdr else "p": params.get("padj_threshold" if use_fdr else "pvalue_threshold", .05),
-                           "log2fc": params.get("log2fc_threshold", .58)},
-            "statistical_method": "Welch t-test; BH-FDR" if use_fdr else "Welch t-test",
-            "title": "Differential features", "caption": "Thresholds match the executed statistical parameters.",
-        })
-    heatmap_requests = [item for item in requests if _requested_kind(item) == "heatmap_vip"]
-    for index, request in enumerate(heatmap_requests):
-        hint = copy.deepcopy(request.get("plot_config_hint") or {})
-        selection = hint.get("selection")
-        text = " ".join(str(request.get(key) or "") for key in ("name", "description"))
-        differential = (selection == "joint" if selection is not None else
-                        "差异" in text or "differential" in text.lower())
-        templates.append({
-            "name": "mixomics_heatmap" + (f"_{index + 1}" if index else ""), "chart_type": "heatmap",
-            "source_file": hint.get("source_file") or (
-                "heatmap_differential_matrix.csv" if differential else "heatmap_top_vip_matrix.csv"),
-            # 热图数据是宽矩阵（行=特征、列=样本、值=强度）；绘图契约要求声明三个角色，
-            # 缺任何一个都会让 adapt_plot_specs 拒绝整份计划（历史 bug：此处曾是空 dict）。
-            "field_mapping": {"row": "feature_id", "column": "sample", "value": "intensity"},
-            "transforms": [], "thresholds": {},
-            "statistical_method": "Differential features" if differential else "Top VIP features",
-            "title": "Differential feature heatmap" if differential else "Top VIP feature heatmap",
-            "caption": "Rows are the selected feature IDs; columns are samples.",
-            "plot_config_hint": hint,
-        })
-    return [t for t in templates if not requests or plot_spec_type(t) in kinds]
-
-def _names(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    return []
-
-
-def _safe_id(value: str) -> str:
-    return re.sub(r"[^a-z0-9_]+", "_", value.lower()).strip("_")
-
-
-def _published_artifact(step: dict[str, Any], tool: str) -> str:
-    outputs = _names(step.get("output_filename"))
-    output = outputs[0] if outputs else f"step_{int(step.get('step_number') or 0)}_output"
-    if step.get("mode", "sequential") != "comparison":
-        return output
-    entry = get_catalog_entry(str(step.get("stage") or ""), tool)
-    return f"{output}#{entry['keyword']}"
-
-
-def compile_registered_plot_specs(document: dict[str, Any]) -> dict[str, Any]:
-    """Replace LLM-authored PlotSpecs with templates backed by real tool outputs."""
-    # Conflicts remain visible for validate_figure_dependencies to return to A.
-    # Compilation only fills generic, unambiguous presentation identities.
-    compiled = normalize_visualization_method_identities(document, strict=False)
-    specs: list[dict[str, Any]] = []
-    for position, step in enumerate(compiled.get("steps") or [], start=1):
-        if not isinstance(step, dict):
-            continue
-        tools = _names(step.get("tools"))
-        if step.get("mode", "sequential") != "comparison":
-            tools = tools[-1:]
-        step_number = int(step.get("step_number") or position)
-        for tool in tools:
-            try:
-                entry = get_catalog_entry(str(step.get("stage") or ""), tool)
-            except KeyError:
-                continue
-            mcp_tools = entry.get("mcp_tools") or []
-            if not mcp_tools:
-                continue
-            mcp_tool = str(mcp_tools[0])
-            requests = [v for v in compiled.get("visualizations", [])
-                        if isinstance(v, dict) and int(v.get("source_step") or step_number) == step_number]
-            params = (step.get("tool_parameters") or {}).get(tool, {})
-            templates = (_mixomics_templates(requests, params) if mcp_tool == "statistical_analysis_mixomics"
-                         else _TOOL_PLOT_TEMPLATES.get(mcp_tool, []))
-            if mcp_tool == "statistics_differential_selection":
-                templates = []
-                if any(_requested_kind(request) == "volcano" for request in requests):
-                    use_fdr = params.get("use_fdr", True)
-                    column = "padj" if use_fdr else "pvalue"
-                    thresholds = {"padj" if use_fdr else "p": params.get(
-                        "padj_threshold" if use_fdr else "pvalue_threshold", .05)}
-                    if params.get("use_fc_threshold", True):
-                        thresholds["log2fc"] = params.get("log2fc_threshold", .58)
-                    templates = [{
-                        "name": "differential_volcano", "chart_type": "volcano",
-                        "source_file": "differential_selection_statistics.csv",
-                        "field_mapping": {"x": "fc", "y": column},
-                        "transforms": ["y=-log10(y)"],
-                        "thresholds": thresholds,
-                        "statistical_method": str(params.get("test_method", "")),
-                        "title": "Differential features",
-                        "caption": "Thresholds match the executed differential-selection parameters.",
-                    }]
-            if mcp_tool in _CURRENT_SUPERVISED_MODELS:
-                heatmaps = [request for request in requests if _requested_kind(request) == "heatmap_vip"]
-                nested = params.get("parameters") or {}
-                templates = _mixomics_templates(heatmaps, nested) if heatmaps else []
-                templates = [copy.deepcopy(item) for item in templates]
-                for item in templates:
-                    item["name"] = item["name"].replace("mixomics", _CURRENT_SUPERVISED_MODELS[mcp_tool])
-            if mcp_tool == "statistical_analysis_simca" and params.get("model_type") == "plsda":
-                templates = _mixomics_templates(requests, params)
-                templates = [copy.deepcopy(item) for item in templates]
-                for item in templates:
-                    item["name"] = item["name"].replace("mixomics", "ropls")
-                    item["caption"] = item.get("caption", "").replace("statistical_analysis_mixomics", "statistical_analysis_simca (R/ropls)")
-            for template in templates:
-                name = str(template["name"])
-                spec = copy.deepcopy(template)
-                spec.pop("name", None)
-                spec.update({
-                    "plot_id": f"step_{step_number}_{_safe_id(name)}",
-                    "source_step": step_number,
-                    "source_artifact": _published_artifact(step, tool),
-                    "output_file": f"step_{step_number}_{_safe_id(name)}.png",
-                    "evidence_refs": [],
-                    "confidence": 1.0,
-                })
-                specs.append(spec)
-    compiled["plot_specs"] = specs
     return compiled

@@ -11,9 +11,19 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.acquisition_inputs import ACQUISITION_SUFFIXES
+
+
+def table_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 
 def matrix_numeric_facts(input_path, *, input_type="feature_table", matrix_schema=None,
-                         metadata_path=None, comparison_groups=None, pca_sample_scope="sample") -> dict:
+                         metadata_path=None) -> dict:
     """Read verified measurement domains, without imputing or guessing matrix roles.
 
     These facts describe the runtime transform scope (all matrix samples), not
@@ -26,16 +36,16 @@ def matrix_numeric_facts(input_path, *, input_type="feature_table", matrix_schem
         source = Path(input_path).resolve()
         if source.is_dir():
             if input_type == "quantitative_matrix":
-                source = next((source / name for name in ("feature_table.csv", "feature_table_filtered_imputed.csv")
-                               if (source / name).is_file()), source)
+                from src.quantitative_matrix import quantitative_table_path
+                source = quantitative_table_path(source)
             else:
-                from src.tools._artifact_resolve import resolve_feature_table_csv
+                from src.tools.shared.artifact_resolve import resolve_feature_table_csv
                 source = Path(resolve_feature_table_csv(str(source))).resolve()
-        if not source.is_file() or source.suffix.lower() not in {".csv", ".tsv", ".txt"}:
+        if not source.is_file() or source.suffix.lower() not in {".csv", ".tsv", ".txt", ".tab"}:
             return {**unavailable, "reason": "not a materialized supported table"}
         metadata = Path(metadata_path).resolve() if metadata_path else None
         def digest(path):
-            return hashlib.sha256(path.read_bytes()).hexdigest() if path else None
+            return table_sha256(path) if path else None
         source_hash, metadata_hash = digest(source), digest(metadata)
         schema_files = [source.parent / "quantitative_matrix.schema.json"] if input_type == "quantitative_matrix" else []
         if isinstance(matrix_schema, (str, Path)):
@@ -52,30 +62,16 @@ def matrix_numeric_facts(input_path, *, input_type="feature_table", matrix_schem
         elif input_type == "feature_table":
             if metadata is None:
                 return {**unavailable, "reason": "standard matrix numeric facts require explicit metadata sample binding"}
-            frame, samples = normalize_feature_table(read_table(source))
+            from src.metadata_roles import matrix_metadata
+            _, ids, roles = matrix_metadata(metadata)
+            frame, samples = normalize_feature_table(read_table(source), metadata_ids=ids,
+                                                     roles=roles, allow_missing_blanks=True)
         else:
             return {**unavailable, "reason": "unsupported input_type"}
-        if metadata:
-            meta = read_table(metadata)
-            sample_column = next((c for c in meta if column_key(c) in {"sample", "sample_id"}), None)
-            if sample_column is None:
-                raise ValueError("metadata must contain an explicit Sample column")
-            sample_ids = meta[sample_column].map(sample_name)
-            if sample_ids.duplicated().any() or not set(samples).issubset(set(sample_ids)):
-                raise ValueError("metadata sample coverage is missing or duplicated")
         if source_hash != digest(source) or metadata_hash != digest(metadata):
             raise ValueError("source or metadata changed during numeric inspection")
         if any(digest(Path(path)) != value for path, value in schema_hashes.items()):
             raise ValueError("schema changed during numeric inspection")
-        if comparison_groups is not None:
-            from src.tools.step8_statistical_analysis import _load_metadata_roles
-            from src.tool_capabilities import select_comparison_groups
-            roles, _ = _load_metadata_roles(str(metadata))
-            select_comparison_groups(roles.loc[roles.Role == "sample", "Group"], comparison_groups)
-            selected = set(roles.loc[(roles.Role == "sample") & roles.Group.isin(comparison_groups), "Sample"])
-            if pca_sample_scope == "sample_qc":
-                selected.update(roles.loc[roles.Role == "qc", "Sample"])
-            samples = [sample for sample in samples if sample_name(sample) in selected]
         values = frame[samples].to_numpy(dtype=float)
         def summarize(array):
             finite = np.isfinite(array)
@@ -97,7 +93,7 @@ def matrix_numeric_facts(input_path, *, input_type="feature_table", matrix_schem
                 "sample_ids": list(samples), "feature_ids": frame.feature_id.astype(str).tolist(),
                 "sample_ids_sha256": hashlib.sha256(json.dumps(list(samples), ensure_ascii=False).encode()).hexdigest(),
                 "feature_ids_sha256": hashlib.sha256(json.dumps(frame.feature_id.astype(str).tolist(), ensure_ascii=False).encode()).hexdigest(),
-                "transform_scope": "comparison_groups_matrix_samples" if comparison_groups else "all_matrix_samples_before_role_selection",
+                "transform_scope": "all_matrix_samples_before_role_selection",
                 "all_measurements": summarize(values),
                 "globally_variable_measurements": summarize(values[variable]),
                 "dropped_global_constant_features": int((~variable).sum())}
@@ -111,63 +107,6 @@ def matrix_numeric_facts(input_path, *, input_type="feature_table", matrix_schem
                         "parameter": "matrix_schema", "reason": str(exc)}
         return {**unavailable, "reason": str(exc)}
 
-
-def statistical_primary_input(step, *, metadata_path=None):
-    """Resolve one primary table, excluding only the explicitly bound metadata.
-
-    Do not select a table merely because it exists: a producer may still be
-    unmaterialized while its metadata already exists.
-    """
-    names = step.get("input_filename")
-    names = names if isinstance(names, list) else [names]
-    metadata = str(Path(metadata_path).resolve()) if metadata_path else None
-    primary = [name for name in names if isinstance(name, str) and name.strip()
-               and (metadata is None or str(Path(name).resolve()) != metadata)]
-    return primary[0] if len(primary) == 1 else None
-
-
-def bound_statistical_numeric_facts(step, parameters, profile=None, *, prior_outputs=()) -> dict:
-    """Bind step facts to its own input; a producer always wins over source facts."""
-    profile = profile or {}
-    original = profile.get("matrix_numeric_facts") or {}
-    metadata = parameters.get("metadata_csv") or parameters.get("metadata_path") or original.get("metadata_path")
-    name = statistical_primary_input(step, metadata_path=metadata)
-    if not isinstance(name, str) or not name.strip():
-        return {"status": "unavailable", "reason": "no explicit step input"}
-    producer = name in prior_outputs
-    binding = (profile.get("materialized_inputs") or {}).get(str(Path(name).resolve()))
-    if binding and binding.get("status") == "binding_conflict":
-        return {"status": "binding_conflict", "reason": binding.get("reason"),
-                "sources": binding.get("sources")}
-    actual = binding.get("source_path") if binding else name
-    if producer and not Path(actual).exists():
-        return {"status": "unavailable", "reason": "producer input not materialized"}
-    if not binding and not producer and str(Path(name).resolve()) not in {
-            original.get("input_path"), original.get("source_path")}:
-        return {"status": "unavailable", "reason": "step input not bound to inspected source"}
-    facts = matrix_numeric_facts(actual, input_type=parameters.get("input_type", "feature_table"),
-                                matrix_schema=parameters.get("matrix_schema"), metadata_path=metadata)
-    if binding:
-        facts["logical_input"] = name
-        facts["materialized_input"] = actual
-        facts["current_matrix_schema"] = binding.get("matrix_schema")
-        if parameters.get("input_type") == "quantitative_matrix" and facts.get("status") != "verified":
-            return {**facts, "status": "binding_conflict",
-                    "reason": "materialized quantitative input contract rejected: " + str(facts.get("reason"))}
-    if not binding and not producer and original.get("status") == "verified" and facts.get("status") == "verified":
-        keys = ("source_sha256", "schema_sha256", "metadata_sha256", "sample_ids", "input_type")
-        changed = [key for key in keys if facts.get(key) != original.get(key)]
-        if changed:
-            return {"status": "binding_conflict", "reason": "inspected source binding changed: " + ", ".join(changed)}
-    if parameters.get("comparison_groups") is not None and facts.get("status") == "verified":
-        scoped = matrix_numeric_facts(actual, input_type=parameters.get("input_type", "feature_table"),
-            matrix_schema=parameters.get("matrix_schema"), metadata_path=metadata,
-            comparison_groups=parameters["comparison_groups"], pca_sample_scope=parameters.get("pca_sample_scope", "sample"))
-        for key in ("logical_input", "materialized_input", "current_matrix_schema"):
-            if key in facts:
-                scoped[key] = facts[key]
-        return scoped
-    return facts
 
 FEATURE_ALIASES = {
     "feature_id": {"feature_id", "featureid", "feature", "id", "peak_id", "row_id", "compound"},
@@ -217,17 +156,21 @@ def validate_feature_keys(frame: pd.DataFrame, *, namespace: str | None = None,
     if unique and result.duplicated(["feature_namespace", "feature_id"]).any():
         raise ValueError("duplicate feature key (feature_namespace, feature_id)")
     return result
+METADATA_SAMPLE_COL_ALIASES = (
+    "Sample", "sample", "SampleName", "sample_name", "sampleID", "SampleID", "sample_id", "样本名", "样本",
+)
 _ID_COLUMNS = FEATURE_ALIASES["feature_id"] | {
-    "compound_id", "candidate_id", "ref_id", "source", "target", "sample", "sample_id",
+    "feature_namespace", "group", "condition", "comparison", "contrast", "compound_id", "candidate_id", "ref_id", "source", "target", "sample", "sample_id",
     "chebi", "chebi_id", "hmdb", "hmdb_id", "kegg", "kegg_id", "biocyc_id", "metacyc_id",
 }
-_FILE_EXTENSION = re.compile(r"\.(?:mzml|mzxml|raw|cdf|csv|tsv|d)$", re.IGNORECASE)
+_FILE_EXTENSION = re.compile("(?:" + "|".join(map(re.escape, ACQUISITION_SUFFIXES | {".csv", ".tsv", ".tab"}))
+                             + ")$", re.IGNORECASE)
 _DATAFILE = re.compile(r"datafile:(.+):(?:peak_)?(area|height|into)$", re.IGNORECASE)
 _LEGACY_QUANT = re.compile(r"(.+?)\s+Peak\s+(area|height)$", re.IGNORECASE)
 
 # These are attributes produced by this repository, not biological replicates.
 _ATTRIBUTES = {
-    "feature_id", "mz", "rt_med", "rt", "rt_corrected", "rt_original", "rt_raw", "rt_unit",
+    "feature_id", "feature_namespace", "mz", "rt_med", "rt", "rt_corrected", "rt_original", "rt_raw", "rt_unit",
     "rt_start", "rt_end", "rtmin", "rtmax", "rt_min", "rt_max", "mzmin", "mzmax", "mz_min", "mz_max",
     "mz_range:min", "mz_range:max", "rt_range:min", "rt_range:max", "mobility", "ccs", "charge",
     "intensity", "int", "max_intensity", "area", "height", "into", "maxo", "peak_area", "peak_height", "peak_width",
@@ -246,17 +189,26 @@ _ATTRIBUTES = {
     "num_annotations", "is_main_peak", "isotopologue_count", "delta_rt", "run_id", "auc",
     # MZmine CSV 导出的元数据列（不是样本）：实测 official 流程导出的表会被误判为 11 个样本
     "fragment_scans", "fragment_scans_count", "fragment_scan_count",
+    # AssayR/TarMet output attributes, including numeric summaries and runtime
+    # diagnostics. Keep them in the table without treating them as samples.
+    "isotopologue_area", "isotopologue_frac", "isotopologue_frac_m0",
+    "isotopologue_frac_m1", "isotopologue_frac_m2", "theoretical_frac_m1",
+    "theoretical_frac_m2", "est_carbon_count", "m1_excess_frac",
+    "tarmet_target", "tarmet_mz_error_ppm", "tarmet_rt_error_s",
+    "r_isotopologue_count", "r_matched_peak_count", "r_peak_area_sum",
+    "r_pattern_mode", "r_peak_selection", "r_selected_peak_index",
+    "python_degraded", "r_returncode", "r_failure_reason", "analysis_mode",
 }
 
 # 带命名空间的属性列按前缀识别（MZmine 的对齐评分 / 强度范围指标）。
 _ATTRIBUTE_PREFIXES = (
     "datafile:", "annotation_", "isotope_", "chemical_",
-    "alignment_scores:", "intensity_range:",
+    "alignment_scores:", "intensity_range:", "manual_annotation:",
 )
 
 # 原生测量状态列（如 datafile:S1.mzML:feature_state / S1:measurement_state）是属性，
 # 不是样本列；它们的取值是枚举文本，绝不能参与数值矩阵解析。
-_STATE_COLUMN_SUFFIXES = ("feature_state", "measurement_state", "measurementstate")
+_STATE_COLUMN = re.compile(r"(?:(.+?)[:_ ]\s*)?(?:feature[_ ]state|measurement[_ ]?state)", re.I)
 
 
 def column_key(value: object) -> str:
@@ -268,32 +220,82 @@ def sample_name(value: object) -> str:
     return _FILE_EXTENSION.sub("", str(value).strip())
 
 
-def read_table(path: str | Path, *, nrows: int | None = None) -> pd.DataFrame:
-    """Read CSV/TSV (including mislabeled extensions) without losing numeric IDs."""
+def read_table_header(path: str | Path) -> tuple[str, list[str]]:
     with open(path, encoding="utf-8-sig", newline="") as handle:
         first_line = handle.readline()
     if not first_line.strip():
-        raise ValueError(f"表格缺少表头: {path}")
+        raise ValueError(f"表格为空或缺少表头: {path}")
+    # A probe with the wrong delimiter can read the whole header as one field.
+    if len(first_line) > csv.field_size_limit():
+        csv.field_size_limit(len(first_line))
     # Only inspect the header: quoted SMILES or free text in data cannot choose the delimiter.
     candidates = [(len(next(csv.reader([first_line], delimiter=sep))), sep) for sep in (",", "\t", ";")]
     _, delimiter = max(candidates, key=lambda item: item[0])
     header = next(csv.reader([first_line], delimiter=delimiter))
+    return delimiter, header
+
+
+def read_table(path: str | Path, *, nrows: int | None = None, text_columns=()) -> pd.DataFrame:
+    """Read CSV/TSV (including mislabeled extensions) without losing numeric IDs."""
+    delimiter, header = read_table_header(path)
     keys = [column_key(c) for c in header]
-    if len(keys) != len(set(keys)):
-        raise ValueError(f"表头有重复列，无法确定字段身份: {path}")
-    dtypes = {c: str for c in header if column_key(c) in _ID_COLUMNS}
-    frame = pd.read_csv(path, sep=delimiter, encoding="utf-8-sig", dtype=dtypes, nrows=nrows)
+    if not all(keys) or len(keys) != len(set(keys)):
+        raise ValueError(f"表头有空列或重复列，无法确定字段身份: {path}")
+    sample_keys = {column_key(name) for name in METADATA_SAMPLE_COL_ALIASES}
+    literal = _ID_COLUMNS
+    if set(keys) & sample_keys:
+        literal = literal | sample_keys | {"group", "condition", "class"}
+    # pandas may silently turn the first cell of an overwide row into an index.
+    with open(path, encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream, delimiter=delimiter, strict=True)
+        try:
+            next(reader)
+            count = 0
+            while nrows is None or count < nrows:
+                row = next(reader, None)
+                if row is None:
+                    break
+                if not row:
+                    continue
+                if len(row) != len(header):
+                    raise ValueError(f"{path} 第 {reader.line_num} 行列数与表头不一致，"
+                                     f"应为 {len(header)}，实际为 {len(row)}")
+                count += 1
+        except csv.Error as exc:
+            raise ValueError(f"{path} 第 {reader.line_num} 行格式错误: {exc}") from exc
+    text = {c: str for c in header if column_key(c) in literal or c.strip() in text_columns}
+    missing = ["", "NA", "NaN", "nan", "N/A", "n/a", "null", "NULL", "None", "<NA>"]
+    options = {"float_precision": "round_trip"} if text_columns else {}
+    frame = pd.read_csv(path, sep=delimiter, encoding="utf-8-sig", dtype=text,
+                        keep_default_na=False, na_values={c: missing for c in header if c not in text},
+                        nrows=nrows, **options)
     frame.columns = [str(c).strip().lstrip("\ufeff") for c in frame.columns]
     return frame
 
 
 def is_state_column(column: object) -> bool:
     """原生测量状态列判断（feature_state / S1:feature_state 等）。"""
-    key = str(column).strip().casefold().replace(" ", "_")
-    return any(
-        key == suffix or key.endswith(":" + suffix) or key.endswith("_" + suffix)
-        for suffix in _STATE_COLUMN_SUFFIXES
-    )
+    return _STATE_COLUMN.fullmatch(str(column).strip()) is not None
+
+
+def state_column_prefix(column: object) -> str | None:
+    match = _STATE_COLUMN.fullmatch(str(column).strip())
+    if not match or not match[1]:
+        return None
+    return re.sub("^datafile:", "", match[1], flags=re.I).strip() or None
+
+
+class RetentionTimeUnitConflict(ValueError):
+    """An explicit retention time unit disagrees with the column name."""
+
+
+def check_rt_unit(column, minutes):
+    key = column_key(column)
+    if (key == "rt_seconds" and any(minutes)) or (key == "rt_minutes" and not all(minutes)):
+        raise RetentionTimeUnitConflict(
+            f"{column} 与 rt_unit 声明的时间单位冲突。请核对原始列名和单位，"
+            "仅修正自己填写的映射或重选合法输入，不得猜测单位或改写源数据。"
+        )
 
 
 def _is_attribute(column: str) -> bool:
@@ -319,12 +321,61 @@ def _numeric(series: pd.Series, label: str) -> pd.Series:
     return numeric
 
 
+def check_sample_scope(samples, metadata_ids=None, *, view_ids=None, roles=None,
+                       allow_missing_blanks=False, audit=None):
+    """Check the complete matrix before any role or comparison selection."""
+    actual = set(samples)
+    blanks = {name for name, role in (roles or {}).items() if role == "blank"} if allow_missing_blanks else set()
+    if view_ids is not None:
+        if not isinstance(view_ids, (list, tuple)) or not view_ids:
+            raise ValueError("生产者视图缺少有效的 sample_ids")
+        names = [sample_name(name) if name is not None else "" for name in view_ids]
+        declared = set(names)
+        if "" in declared or len(names) != len(declared):
+            raise ValueError("生产者视图 sample_ids 为空或重复")
+        if (declared ^ actual) - blanks:
+            raise ValueError("生产者视图 sample_ids 与实际 CSV 样本集合不一致；"
+                             f"视图独有={sorted(declared - actual)}，CSV 独有={sorted(actual - declared)}；"
+                             "请核对来源记录及未明确身份的列")
+    expected = actual
+    if metadata_ids is not None:
+        ids = list(metadata_ids)
+        expected = set(ids)
+        if not all(ids) or len(expected) != len(ids):
+            raise ValueError("metadata 样本名为空或重复")
+        missing = actual - expected
+        extra = expected - actual - blanks
+        if missing or extra:
+            label = "分组表缺少或列身份待核对" if view_ids is None else "分组表缺少"
+            raise ValueError("metadata 与矩阵的样本集合不一致；"
+                             f"{label}={sorted(missing)}，矩阵缺少={sorted(extra)}")
+    if audit is not None:
+        audit.update(matrix_samples=list(samples), selected_samples=list(samples),
+                     excluded_samples={s: "blank（当前矩阵已排除）" for s in sorted(expected - actual)})
+        if view_ids is not None:
+            audit["producer_samples"] = list(view_ids)
+
+
+def record_sample_selection(audit, selected, roles):
+    if audit is None:
+        return
+    keep = set(selected)
+    audit["selected_samples"] = list(selected)
+    for name in audit["matrix_samples"]:
+        if name not in keep:
+            role = roles.get(name)
+            audit["excluded_samples"][name] = "未选入本次比较" if role == "sample" else role
+
+
 def normalize_feature_table(
     frame: pd.DataFrame,
     *,
     require_samples: bool = True,
     require_coordinates: bool = True,
+    allow_partial_coordinates: bool = False,
     sample_names: Iterable[str] | None = None,
+    metadata_ids: Iterable[str] | None = None,
+    view_ids=None, roles=None, allow_missing_blanks=False, audit=None,
     source_format: str | None = None,
 ) -> tuple[pd.DataFrame, list[str]]:
     """Return a copy with canonical ID/mz/RT and an explicit intensity-column list.
@@ -368,7 +419,9 @@ def normalize_feature_table(
                 value = _numeric(df[col], col)
                 if canonical == "rt_med":
                     if rt_units is not None:
-                        value = value * np.where(rt_units.isin({"min", "minute", "minutes"}), 60., 1.)
+                        minutes = rt_units.isin({"min", "minute", "minutes"})
+                        check_rt_unit(col, minutes)
+                        value = value * np.where(minutes, 60., 1.)
                     elif (column_key(col) in {"rt_minutes", "row_retention_time"}
                           or (mzmine and column_key(col) not in {"rt_med", "rt_seconds"})):
                         value = value * 60.0
@@ -383,7 +436,7 @@ def normalize_feature_table(
     if df.feature_id.isna().any() or df.feature_id.eq("").any():
         raise ValueError("feature_id 不能为空")
     coordinates = [c for c in ("mz", "rt_med") if c in df]
-    if df[coordinates].isna().any().any():
+    if (require_coordinates or not allow_partial_coordinates) and df[coordinates].isna().any().any():
         raise ValueError("mz/rt_med 缺失，不能伪造质量或保留时间")
     if unit_col is not None:
         df[unit_col] = "seconds"
@@ -421,6 +474,10 @@ def normalize_feature_table(
             raise ValueError(f"样本列与既有字段冲突: {original} -> {normalized}")
     df = df.rename(columns=renamed)
     samples = list(renamed.values())
+    if not long_table:
+        check_sample_scope(samples, metadata_ids, view_ids=view_ids, roles=roles,
+                           allow_missing_blanks=allow_missing_blanks, audit=audit)
+    # Explicit subset of a verified result (Agent C). Never use metadata as this subset.
     if sample_names is not None:
         requested = {sample_name(s) for s in sample_names}
         samples = [c for c in samples if c in requested]

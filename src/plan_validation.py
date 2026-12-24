@@ -1,206 +1,94 @@
-"""M3 方案校验模块：FR-2.0~2.4 纯程序化静态校验（不调用 LLM）。
-
-`validate_stage(stage, registry, stage_output_dirs, run_output_dir)` 对每个阶段
-做执行前校验，产出规范化阶段指令（`ValidatedStage`）或跳过 / 待 LLM 兜底判定：
-
-  FR-2.0 工具名解析   结构化 tool 字段 → task 文本注册表匹配 → 标记需 LLM 兜底
-  FR-2.1 工具存在性   必须已在 M8 注册表；否则跳过该阶段并告警
-  FR-2.2 参数合法性   validate_params_against_template 越界回退模板建议值
-  FR-2.3 依赖存在性   输入路径缺失 → stage_output_dirs 跨阶段重定位；仍缺 → 跳过
-  FR-2.4 目录规范化   output_dir = <run_output_dir>/<category>/<tool_name>/
-
-唯一 LLM 触发点不在本模块：解析不出工具名时置 `needs_llm_fallback`，交由 M11
-兜底，兜底结果仍须再过本模块校验（FR-3.3）。
-"""
+"""核对执行工具和已绑定的输入，向 B 反馈可修正的参数问题。"""
 
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from src.module_handoff import bound_input_paths, executor_owned_parameters
 from src.output_layout import canonical_output_dir, tool_folder_name
 from src.plan_parser import Stage
-from src.quality_engine import _relocate
+from src.tool_catalog import CATALOG_ENTRIES
 from src.tool_registry import get_tool_registry
 
-# FR-2.3 需要存在性校验的输入路径参数键（对齐 agent._INPUT_PATH_KEYS + metadata_csv）
-_INPUT_PATH_KEYS = (
-    "input_dir",
-    "input_mgf",
-    "input_feature_table",
-    "input_csv",
-    "differential_csv",
-    "metadata_csv",
-)
+
+def input_path_issue(paths: dict[str, str], *, prepared: bool = False) -> str | None:
+    """准备前允许工具适配层从目录提取文件，准备后核对实际文件。"""
+    for key, path in paths.items():
+        name = key.removeprefix("parameters.")
+        if not os.path.exists(path):
+            return f"输入 {key}='{path}' 不存在"
+        if name in {"vip_input_dir", "ms2lda_dir"} and not os.path.isdir(path):
+            return f"输入 {key}='{path}' 不是有效目录"
+        if name == "metadata_csv" or (prepared and (
+                name.endswith(("_csv", "_mgf", "_tsv", "_path", "_file")) or name == "input_feature_table")):
+            if not os.path.isfile(path):
+                return f"输入 {key}='{path}' 不是有效文件"
+    return None
 
 
 @dataclass
 class ValidatedStage:
-    """M3 校验结果：规范化阶段指令，或跳过 / 待 LLM 兜底判定。"""
+    """已核对的执行步骤，区分输入缺失和可由 B 纠正的科学参数。"""
 
     stage: str
     tool_name: str | None = None
     parameters: dict[str, Any] = field(default_factory=dict)
     output_dir: str | None = None
-    category: str | None = None
+    category: str = "unknown"
     warnings: list[str] = field(default_factory=list)
     skipped: bool = False
     skip_reason: str | None = None
-    needs_llm_fallback: bool = False
-    tool_source: str | None = None  # structured_field / task_text / llm_fallback
-
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "stage": self.stage,
-            "skipped": self.skipped,
-            "needs_llm_fallback": self.needs_llm_fallback,
-            "parameters": self.parameters,
-            "warnings": self.warnings,
-        }
-        for key, val in (
-            ("tool_name", self.tool_name),
-            ("output_dir", self.output_dir),
-            ("category", self.category),
-            ("skip_reason", self.skip_reason),
-            ("tool_source", self.tool_source),
-        ):
-            if val:
-                out[key] = val
-        return out
+    parameter_issues: list[str] = field(default_factory=list)
 
 
-def resolve_tool_name(stage: Stage, registry: dict[str, Any]) -> tuple[str | None, str | None]:
-    """FR-2.0 工具名解析：结构化 `tool` 字段 → task 文本注册表匹配。
-
-    Returns:
-        (tool_name, source)：source ∈ {"structured_field", "task_text", None}。
-        返回 (None, None) 表示未解析出 → 调用方应标记 needs_llm_fallback。
-    """
-    if stage.tool:
-        return str(stage.tool).strip(), "structured_field"
-    task = (stage.task or "").strip()
-    if not task:
-        return None, None
-    names = sorted(registry.keys(), key=len, reverse=True)
-    # ① 优先解析 "Use <tool> to ..." 指令主体中的工具名。
-    #    注意：LLM 生成的任务文本常内嵌输入/输出绝对路径（如
-    #    .../data_conversion/convert_raw_to_mzml_msconvert/），全词匹配会把路径段里的
-    #    工具名也算进来，且因更长而胜出，导致工具选择错误。指令主体是任务语义的
-    #    权威来源，路径中的工具名只是 I/O 引用，必须排除。
-    m = re.search(r"(?i)\buse\s+([a-z][a-z0-9_]*)", task)
-    if m:
-        token = m.group(1).lower()
-        prefix_hits = [t for t in names if t.lower().startswith(token)]
-        if prefix_hits:
-            return max(prefix_hits, key=len), "task_text"
-    # ② 全词匹配注册工具名，取最长；排除路径段/文件扩展名上下文内的命中
-    #    （负向前瞻/后顾挡住 `/`、`.`、字母数字、下划线，避免路径引用误匹配）
-    hits = [
-        t
-        for t in names
-        if re.search(rf"(?i)(?<![a-z0-9_./]){re.escape(t)}(?![a-z0-9_])", task)
-    ]
-    if hits:
-        return max(hits, key=len), "task_text"
-    return None, None
+def require_tool(stage: Stage, registry: dict[str, Any]) -> str:
+    if not isinstance(stage.tool, str) or not stage.tool or stage.tool not in registry:
+        raise ValueError(f"步骤 {stage.stage} 缺少明确工具或工具未注册: {stage.tool!r}")
+    return stage.tool
 
 
 def validate_stage(
     stage: Stage,
     registry: dict[str, Any] | None = None,
-    stage_output_dirs: list[dict[str, Any]] | None = None,
+    *,
     run_output_dir: str = "",
 ) -> ValidatedStage:
-    """FR-2.0~2.4 执行前静态校验单个阶段。不调用 LLM。
-
-    Args:
-        stage: M2 统一阶段（plan_parser.Stage）；
-        registry: M8 注册表（{tool_name: {...}}）；None 时懒加载真实注册表；
-        stage_output_dirs: 已成功阶段输出目录锚定表（跨阶段重定位用）；
-        run_output_dir: 本次运行根目录（FR-2.4 输出目录规范化的前缀）。
-    """
-    reg = registry if registry is not None else get_tool_registry()
-    warnings: list[str] = []
-    corrected = dict(stage.parameters or {})
-
-    # — FR-2.0 工具名解析 —
-    tool_name, source = resolve_tool_name(stage, reg)
-    if not tool_name:
-        return ValidatedStage(
-            stage=stage.stage,
-            parameters=corrected,
-            warnings=warnings,
-            needs_llm_fallback=True,
-        )
-
-    # — FR-2.1 工具存在性 —
-    if tool_name not in reg:
-        return ValidatedStage(
-            stage=stage.stage,
-            tool_name=tool_name,
-            parameters=corrected,
-            skipped=True,
-            skip_reason=f"工具 '{tool_name}' 未注册（FR-2.1），该阶段跳过",
-            warnings=[f"FR-2.1: 工具 '{tool_name}' 不在注册表", *warnings],
-        )
-
+    """检查已知信息。未选定的路线和输入由 B 在本步决定。"""
     from plan.param_domains import check_value_type
 
-    for parameter, value in corrected.items():
-        schema = (reg[tool_name].get("params") or {}).get(parameter)
-        error = check_value_type(schema, value, param=parameter)
+    reg = registry if registry is not None else get_tool_registry()
+    tool_name = require_tool(stage, reg)
+    info = reg[tool_name]
+    schema = info.get("params") or {}
+    params = dict(stage.parameters)
+    result = ValidatedStage(stage.stage, tool_name, params, category=info.get("category") or "unknown")
+    entry = next((e for e in CATALOG_ENTRIES if tool_name in e["mcp_tools"]), None)
+    owned = executor_owned_parameters(entry, info, params) if entry else {"output_dir", "metadata_csv"}
+
+    for key, value in params.items():
+        error = check_value_type(schema.get(key), value, param=key)
         if error:
-            raise ValueError(f"Tool parameter {tool_name}.{parameter}: {error}")
+            message = f"工具参数 {tool_name}.{key}: {error}"
+            if key in owned:
+                raise ValueError(message)
+            result.parameter_issues.append(message)
 
-    # — FR-2.3 依赖文件存在性（缺失按跨阶段锚定重定位，仍缺 → 跳过） —
-    for key in _INPUT_PATH_KEYS:
-        val = corrected.get(key)
-        if not val:
-            continue
-        val_s = str(val)
-        if os.path.exists(val_s):
-            continue
-        resolved = _relocate(stage_output_dirs or [], key, val_s)
-        if resolved:
-            corrected[key] = resolved
-            warnings.append(f"FR-2.3: 输入路径 '{key}' 重定位: {val_s} → {resolved}")
-        else:
-            return ValidatedStage(
-                stage=stage.stage,
-                tool_name=tool_name,
-                parameters=corrected,
-                skipped=True,
-                skip_reason=f"输入 {key}='{val_s}' 不存在且无法重定位（FR-2.3）",
-                warnings=[f"FR-2.3: 输入 {key} 缺失且无法定位", *warnings],
-            )
+    issue = input_path_issue(bound_input_paths(tool_name, params))
+    if issue:
+        result.skipped = True
+        result.skip_reason = issue
+        result.warnings.append(issue)
 
-    # — FR-2.4 输出目录规范化 —
-    info = reg.get(tool_name) or {}
-    params_schema = info.get("params") or {}
-    category = info.get("category") or "unknown"
-    output_dir: str | None = None
-    if "output_dir" in params_schema and run_output_dir:
-        if category == "unknown":
-            warnings.append(f"FR-2.4: 工具 '{tool_name}' 类别未知，output_dir 未规范化")
-        else:
-            folder = tool_folder_name(
-                str(stage.extra.get("massomics_tool") or ""), mcp_tool=tool_name
-            )
-            canonical = canonical_output_dir(run_output_dir, folder)
-            old = corrected.get("output_dir")
-            corrected["output_dir"] = canonical
-            output_dir = canonical
-            if old and old != canonical:
-                warnings.append(f"FR-2.4: output_dir 规范化: {old} → {canonical}")
-
-    return ValidatedStage(
-        stage=stage.stage,
-        tool_name=tool_name,
-        parameters=corrected,
-        output_dir=output_dir,
-        category=category,
-        warnings=warnings,
-        tool_source=source,
-    )
+    if "output_dir" in schema and run_output_dir:
+        if result.category == "unknown":
+            result.warnings.append(f"工具 '{tool_name}' 类别未知，output_dir 未规范化")
+            return result
+        folder = tool_folder_name(str(stage.extra.get("massomics_tool") or ""), mcp_tool=tool_name)
+        result.output_dir = canonical_output_dir(run_output_dir, folder)
+        old = params.get("output_dir")
+        if old and old != result.output_dir:
+            result.warnings.append(f"output_dir 规范化: {old} → {result.output_dir}")
+        params["output_dir"] = result.output_dir
+    return result

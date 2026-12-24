@@ -14,7 +14,7 @@
 
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
 
-    <link rel="stylesheet" href="/static/styles.css?v=paper-original-panels" />
+    <link rel="stylesheet" href="/static/styles.css?v=20261222-paper5" />
 
   </head>
 
@@ -22,7 +22,7 @@
 
     <div id="sharedBanner" class="shared-banner hidden">
 
-      <span data-i18n="shared.banner">只读分享视图 · 他人可查看此会话，无法发送消息</span>
+      <span data-i18n="shared.banner">只读分享 · 仅显示获准查看的会话消息</span>
 
       <button id="exitShareViewBtn" type="button" class="secondary-btn" data-i18n="shared.exit">
 
@@ -33,6 +33,22 @@
     </div>
 
 
+
+    <dialog id="shareDialog" aria-labelledby="shareHeading">
+      <h2 id="shareHeading" data-i18n="share.title">分享会话</h2>
+      <p class="muted" data-i18n="share.scope">指定账号登录后可只读查看本次分析的全部会话消息，包括后续消息。工作区文件不共享。</p>
+      <form id="shareForm">
+        <label for="shareRecipient" data-i18n="share.recipient">接收账号</label>
+        <div class="share-row">
+          <input id="shareRecipient" name="recipient" required maxlength="32" autocomplete="off" />
+          <button type="submit" data-i18n="share.grant">授权查看</button>
+        </div>
+      </form>
+      <div id="shareList"></div>
+      <input id="shareLink" readonly hidden aria-label="URL" />
+      <p id="shareFeedback" role="status" aria-live="polite"></p>
+      <form method="dialog"><button class="secondary-btn" data-i18n="share.close">关闭</button></form>
+    </dialog>
 
     <div class="app">
 
@@ -112,24 +128,6 @@
 
 
 
-        <!-- 暂时隐藏左侧可用工具栏（后续可能恢复）
-        <section class="sidebar-card tools-sidebar">
-
-          <h2>
-
-            <span data-i18n="tools.title">可用工具</span>
-
-            <span id="toolsCount" class="tools-count"></span>
-
-          </h2>
-
-          <div id="toolsSidebar" class="tools-sidebar-list"></div>
-
-        </section>
-        -->
-
-
-
         <div id="sessionList" class="session-list"></div>
 
       </aside>
@@ -149,6 +147,7 @@
               查看分析报告
 
             </button>
+            <button id="openLegacyReportBtn" type="button" class="secondary-btn hidden" data-i18n="report.history">旧版报告（只读）</button>
 
           </div>
 
@@ -184,11 +183,10 @@
 
             <button id="shareBtn" type="button" class="secondary-btn" data-i18n="toolbar.share">
 
-              复制分享链接
+              管理分享
 
             </button>
 
-            <span id="shareStatus" class="share-status"></span>
 
           </div>
 
@@ -308,9 +306,10 @@
                     placeholder="例如：Thermo RAW，正离子 LC-MS；分组请在上方 metadata 中导入并确认"
                   ></textarea>
                 </label>
-                <label class="welcome-goal-field welcome-section is-literature">
-                  <span class="welcome-section-title" data-i18n="intake.literature">参考文献</span>
-                  <span class="welcome-goal-hint" data-i18n="goal.literatureHint">中文/英文检索式或备注，回车跳过</span>
+                <section class="welcome-goal-field welcome-section is-literature">
+                  <label class="welcome-section-title" for="goalLiteratureInput" data-i18n="intake.literature">参考文献</label>
+                  <label class="welcome-goal-hint" for="goalReferenceFiles" data-i18n="goal.literatureHint">可选，支持多份 Markdown 或 TXT 文献</label>
+                  <input id="goalReferenceFiles" type="file" accept=".md,.markdown,.txt,.pdf,.png,.jpg,.jpeg" multiple />
                   <input
                     id="goalLiteratureInput"
                     type="text"
@@ -319,7 +318,7 @@
                     data-i18n-placeholder="goal.literaturePlaceholder"
                     placeholder="例如：Duyun Maojian untargeted metabolomics；DOI 或中文检索式"
                   />
-                </label>
+                </section>
               </div>
               <div class="welcome-examples-block">
                 <p class="welcome-examples-label" data-i18n="welcome.examplesLabel">或先选一个分析目标，再补充你的数据</p>
@@ -383,6 +382,9 @@
               提出修改意见
 
             </button>
+
+            <button id="resumePlanBtn" type="button" class="stage-confirm-btn hidden" data-i18n="stage.resumeBtn">继续上次分析</button>
+            <button id="restartPlanBtn" type="button" class="stage-revise-btn hidden" data-i18n="stage.restartBtn">从头执行</button>
 
             <button id="confirmPlanBtn" type="button" class="stage-confirm-btn hidden" data-i18n="stage.confirmBtn">
 
@@ -818,16 +820,16 @@
               </label>
               <label class="image-editor-field hidden" id="semanticClusterNField">
                 <span data-i18n="image.semanticClusterN">聚类数</span>
-                <input id="semanticClusterN" type="number" min="2" max="12" value="3" />
+                <input id="semanticClusterN" type="number" min="2" max="12" />
               </label>
               <div class="image-editor-field-row hidden" id="semanticVolcanoThresholds">
                 <label class="image-editor-field">
-                  <span data-i18n="image.semanticThreshP">p 阈值</span>
-                  <input id="semanticThreshP" type="number" min="0" max="1" step="0.001" placeholder="0.05" />
+                  <span id="semanticMetric">P 值参考线</span>
+                  <input id="semanticThreshP" type="number" min="0" max="1" step="any" />
                 </label>
                 <label class="image-editor-field">
-                  <span data-i18n="image.semanticThreshFc">|log2FC| 阈值</span>
-                  <input id="semanticThreshFc" type="number" min="0" step="0.1" placeholder="1" />
+                  <span data-i18n="image.semanticThreshFc">|log2FC| 参考线</span>
+                  <input id="semanticThreshFc" type="number" min="0" step="any" />
                 </label>
               </div>
             </div>
@@ -971,6 +973,10 @@
             Group 是比较组，例如 DY-1、DY-2，可以手工填写或批量设置。SampleType 只表示角色：sample、qc 或 blank。确认后分析才使用这份表。
           </p>
           <p id="metadataEditorMeta" class="metadata-editor-meta muted"></p>
+          <label id="metadataSourceLabel" hidden>
+            <span data-i18n="metadata.chooseTable">选择本会话的分组表</span>
+            <select id="metadataSourceSelect"></select>
+          </label>
           <div class="welcome-server-row">
             <input id="metadataEditorServerPath" type="text" spellcheck="false" autocomplete="off"
               aria-label="Metadata server path" placeholder="/path/to/metadata.csv" />
@@ -1014,14 +1020,33 @@
       <div class="score-style-modal-backdrop" id="scoreStyleModalBackdrop"></div>
       <div class="score-style-modal-panel">
         <h3 id="scoreStyleModalTitle" data-i18n="image.scoreStyleTitle">选择得分图风格</h3>
-        <p class="muted" data-i18n="image.scoreStyleHint">点一张预览，选择这次 PCA / PLS-DA 的风格。第一次出图仍用 SIMCA。</p>
+        <p class="muted" data-i18n="image.scoreStyleHint">选择本次 PCA / PLS-DA 重绘风格。原版适用于有分组的得分图。</p>
         <div class="score-style-grid">
+          <button type="button" class="score-style-card" data-score-style="original">
+            <svg viewBox="0 0 180 110" aria-hidden="true" fill="none">
+              <path stroke="#bcc8d4" d="M10 55H170M90 4V105"/>
+              <ellipse cx="89" cy="52" rx="76" ry="32" transform="rotate(-16 89 52)" stroke="#64748b"/>
+              <path d="M30 58L50 40L77 60L55 83Z" stroke="#1673a5" fill="#1673a51a"/>
+              <path d="M99 38L132 21L147 46L122 61Z" stroke="#bc591a" fill="#bc591a1a"/>
+              <path stroke="#1673a5" stroke-linecap="round" stroke-width="8" d="M38 58h0M55 74h0M68 60h0M51 49h0"/>
+              <path stroke="#bc591a" stroke-linecap="round" stroke-width="8" d="M108 39h0M123 52h0M138 44h0M129 30h0"/>
+            </svg>
+            <span data-i18n="image.scoreStyleOriginal">原版分组外框</span>
+          </button>
           <button type="button" class="score-style-card" data-score-style="simca">
-            <img src="/static/score_styles/simca.png" alt="SIMCA" />
+            <svg viewBox="0 0 180 110" aria-hidden="true" fill="none">
+              <path stroke="#bcc8d4" d="M10 55H170M90 4V105"/><ellipse cx="90" cy="55" rx="72" ry="46" stroke="#475569"/>
+              <path stroke="#1673a5" stroke-linecap="round" stroke-width="8" d="M38 58h0M55 74h0M68 60h0M51 49h0"/>
+              <path stroke="#bc591a" stroke-linecap="round" stroke-width="8" d="M108 39h0M123 52h0M138 44h0M129 30h0"/>
+            </svg>
             <span data-i18n="image.scoreStyleSimca">SIMCA 得分图</span>
           </button>
           <button type="button" class="score-style-card" data-score-style="ggplot">
-            <img src="/static/score_styles/ggplot.png" alt="ggplot" />
+            <svg viewBox="0 0 180 110" aria-hidden="true" fill="none">
+              <path stroke="#bcc8d4" d="M10 55H170M90 4V105"/><ellipse cx="55" cy="63" rx="34" ry="26" stroke="#1673a5"/><ellipse cx="123" cy="42" rx="34" ry="25" stroke="#bc591a"/>
+              <path stroke="#1673a5" stroke-linecap="round" stroke-width="8" d="M38 58h0M55 74h0M68 60h0M51 49h0"/>
+              <path stroke="#bc591a" stroke-linecap="round" stroke-width="8" d="M108 39h0M123 52h0M138 44h0M129 30h0"/>
+            </svg>
             <span data-i18n="image.scoreStyleGgplot">ggplot 分组椭圆</span>
           </button>
         </div>
@@ -1045,11 +1070,7 @@
             <span data-i18n="image.plotAgentInstruction">改图要求</span>
             <textarea id="plotAgentInstruction" rows="4" class="plot-agent-instruction" data-i18n-placeholder="image.plotAgentPlaceholder" placeholder="例如：把标题改成 PCA Score Plot，A 组红色 #E64B35"></textarea>
           </label>
-          <div id="plotAgentLiteratureHints" class="plot-agent-literature hidden">
-            <p class="plot-agent-literature-title" data-i18n="image.plotLiteratureTitle">文献作图参考</p>
-            <p id="plotAgentLiteratureMeta" class="plot-agent-literature-meta muted"></p>
-            <div id="plotAgentLiteratureList" class="plot-agent-literature-list"></div>
-          </div>
+          <div id="plotAgentScoreStyles" class="hidden"></div>
           <div id="plotAgentPreviewWrap" class="plot-agent-preview-wrap hidden">
             <div id="plotAgentEcharts" class="plot-agent-echarts"></div>
             <img id="plotAgentPreviewImg" class="plot-agent-preview-img hidden" alt="" />
@@ -1169,6 +1190,7 @@
             <div id="paperControls">
               <label><span data-i18n="paper.columns">列数</span><select id="paperCols">
                 <option value="" data-i18n="image.mergeColsAuto">自动</option><option>1</option><option>2</option><option>3</option><option>4</option>
+                <option value="grid2_last_full" data-i18n="paper.lastFull">双列，末图通栏</option>
               </select></label>
               <label><span data-i18n="image.mergeLabels">子图标签</span><select id="paperLabels">
                 <option value="upper">A, B, C</option><option value="lower">a, b, c</option><option value="num">1, 2, 3</option><option value="custom" data-i18n="image.mergeLabelCustom">自定义</option><option value="none" data-i18n="image.mergeLabelNone">无</option>
@@ -1177,9 +1199,16 @@
                 <option value="sans" data-i18n="paper.sans">Arial（无衬线）</option><option value="serif" data-i18n="paper.serif">Times New Roman（衬线）</option>
                 <option value="helvetica">Helvetica</option><option value="noto_sans" data-i18n="paper.notoSans">思源黑体 / Noto Sans</option><option value="noto_serif" data-i18n="paper.notoSerif">思源宋体 / Noto Serif</option><option value="mono">Courier New</option>
               </select></label>
-              <label><span data-i18n="paper.size">标签字号 (pt)</span><input id="paperSize" type="number" min="6" max="14" step="any" value="8"></label>
+              <label><span data-i18n="paper.numberSize">编号字号 (pt)</span><input id="paperNumberSize" type="number" min="6" max="36" step="any" required value="8"></label>
+              <label><span data-i18n="paper.size">子图正文字号 (pt)</span><input id="paperSize" type="number" min="6" max="12" step="any" value="8"></label>
+              <label><span data-i18n="paper.titleSize">子图标题字号 (pt)</span><input id="paperTitleSize" type="number" min="6" max="36" step="any" value="11"></label>
+              <label><span data-i18n="paper.titles">子图标题</span><select id="paperTitles">
+                <option value="show" data-i18n="paper.show">显示</option>
+                <option value="hide" data-i18n="paper.hide">隐藏已识别标题</option>
+              </select></label>
               <label><span data-i18n="paper.gap">面板间距 (mm)</span><input id="paperGap" type="number" min="0" max="10.16" step="any" data-i18n-placeholder="image.mergeColsAuto" placeholder="自动"></label>
             </div>
+            <p id="paperEditNote" class="paper-note" role="status" hidden></p>
             <p id="paperImportNote" class="paper-note" hidden data-i18n="paper.importNote">已载入旧拼图的子图顺序和标签。手动位置和自由文字保存在原图中。</p>
           </section>
           <section class="paper-setting-section">
@@ -1216,9 +1245,23 @@
           <h2 data-i18n="report.viewTitle">分析报告</h2>
           <button id="agentCReportClose" type="button" class="icon-btn" aria-label="Close">×</button>
         </header>
-        <div id="agentCReportSummary" class="agent-c-report-summary muted"></div>
-        <div id="agentCReportBody" class="agent-c-report-body"></div>
-        <footer class="plot-agent-editor-footer">
+        <div class="report-reading-area">
+          <aside id="agentCReportHistory" class="report-history hidden">
+            <h3 data-i18n="report.versions">报告版本</h3>
+            <div id="agentCReportVersions"></div>
+          </aside>
+          <div class="report-reading-pane">
+            <div id="agentCReportSummary" class="agent-c-report-summary muted" role="status"></div>
+            <div id="agentCReportNotice" class="report-notice hidden" role="alert"></div>
+            <div id="agentCReportEdits" class="agent-c-report-summary hidden"></div>
+            <div id="agentCReportBody" class="agent-c-report-body"></div>
+          </div>
+        </div>
+        <footer class="plot-agent-editor-footer" style="flex-wrap:wrap">
+          <a id="agentCBook" class="secondary-btn hidden" download data-i18n="report.book">图册 PDF</a>
+          <a id="agentCZip" class="secondary-btn hidden" download data-i18n="report.zip">图片 ZIP</a>
+          <a id="agentCManifest" class="secondary-btn hidden" download data-i18n="report.manifest">图册清单</a>
+          <a id="agentCReportOriginal" class="secondary-btn hidden" download data-i18n="report.original">原始 PDF</a>
           <a id="agentCReportPdfLink" class="secondary-btn hidden" href="#" target="_blank" rel="noopener" data-i18n="report.openPdf">打开 PDF</a>
           <button id="agentCReportRegenPdfBtn" type="button" class="secondary-btn hidden" data-i18n="report.regenPdf">重新生成 PDF</button>
           <button id="agentCReportCloseBtn" type="button" class="secondary-btn" data-i18n="msg.cancel">关闭</button>
@@ -1235,13 +1278,12 @@
     <script src="https://cdn.jsdelivr.net/npm/vega-embed@6"></script>
 
     <script src="https://cdn.jsdelivr.net/npm/markdown-it@14.1.0/dist/markdown-it.min.js"></script>
-    <script src="/static/i18n.js?v=paper-original-panels"></script>
-    <script src="/static/app.js?v=20261125-paper-workspace"></script>
-    <script src="/static/requested_plot.js?v=requested-table-3"></script>
-    <script src="/static/paper_figure.js?v=paper-original-panels"></script>
-    <script src="/static/lx_gallery_adapter.js?v=20261117-preserved"></script>
+    <script src="/static/i18n.js?v=20261222-paper5"></script>
+    <script src="/static/app.js?v=20261221-score-styles"></script>
+    <script src="/static/requested_plot.js?v=20261218-editor2"></script>
+    <script src="/static/paper_figure.js?v=20261222-paper5"></script>
 
-      <script src="/static/auth_bar.js?v=20261116-preserved"></script>
+      <script src="/static/auth_bar.js?v=20261218-editor2"></script>
 </body>
 
 </html>

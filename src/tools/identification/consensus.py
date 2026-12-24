@@ -213,24 +213,26 @@ def _skeleton_conflicts(candidates: pd.DataFrame, key: pd.Series,
 
 def _skeleton_diagnostics(candidates: pd.DataFrame, key: pd.Series) -> pd.DataFrame:
     work = pd.DataFrame({
+        "feature_namespace": candidates["feature_namespace"],
         "feature_id": candidates["feature_id"],
         "structure_identity_key": key,
     }).loc[key.notna()].assign(
         skeleton=lambda frame: frame["structure_identity_key"].str.slice(0, 14)
     )
     rows = []
-    for (feature_id, skeleton), group in work.groupby(
-        ["feature_id", "skeleton"], sort=False
+    for (namespace, feature_id, skeleton), group in work.groupby(
+        ["feature_namespace", "feature_id", "skeleton"], sort=False
     ):
         identities = sorted(set(group["structure_identity_key"]))
         rows.append({
+            "feature_namespace": namespace,
             "feature_id": feature_id,
             "skeleton": skeleton,
             "identity_count": len(identities),
             "distinct_isomers": len(identities) > 1,
         })
     return pd.DataFrame(
-        rows, columns=["feature_id", "skeleton", "identity_count", "distinct_isomers"]
+        rows, columns=["feature_namespace", "feature_id", "skeleton", "identity_count", "distinct_isomers"]
     )
 
 

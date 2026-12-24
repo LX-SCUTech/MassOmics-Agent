@@ -2,7 +2,7 @@
 
 六步固定顺序（契约 §3.2）：
 
-1. 过滤与填补：存在率/空白过滤 + KNN（step6 fit/transform，``intensity_filter=False``）
+1. 过滤与填补：存在率/空白过滤 + KNN（shared.preprocessing.imputation fit/transform，``intensity_filter=False``）
 2. 样本归一化：total_area（``preprocess_feature_matrix_impl``，不重复过滤）
 3. 批次/漂移：QC-RLSC 工程变体（log 域 LOWESS，线性输出；共享 ``fit_qc_rlsc_on_log``）
 4. 数据变换：对步骤 3 线性正值做唯一一次 log2
@@ -14,7 +14,6 @@
 """
 from __future__ import annotations
 
-import time
 from typing import Any
 
 from src.tools.pre_statistics import _pipeline as core
@@ -45,6 +44,8 @@ def run_qc_pipeline(
     batch_column: str | None = None,
     role_column: str | None = None,
     pca_n_components: int = core.PCA_N_COMPONENTS,
+    background_ratio_filter: bool = True,
+    blank_ratio_threshold: float = 2.0,
 ) -> dict[str, Any]:
     """执行 QC-RLSC 六步配方；返回契约 §3.5 的字段（外加真实附加字段）。
 
@@ -53,8 +54,7 @@ def run_qc_pipeline(
     input_dir : str
         上游特征表目录（或单个特征表文件）。必须是上游产物，不能是另一次 02 的输出。
     output_dir : str
-        ``create_run_directory`` 分配的运行目录（``python -m src.run_directories``）。为空目录
-        时直接使用；非空时拒绝，绝不复用一次运行。
+        调用方须预先创建空目录。目录缺失、非空或目标为文件、符号链接时直接报错，不另选位置。
     metadata_csv : str
         含样本名与 SampleType/Role（可选 Group/批次/进样序列）的元数据。
     recipe : str
@@ -75,70 +75,69 @@ def run_qc_pipeline(
         必需；写入 feature view 的 ``contrast_id`` 与审计。
     injection_order_column : str | None
         进样序所在元数据列；None 时按 ``InjectionOrder``/``injection_order``/``Injection_Order``
-        /``RunOrder``/``run_order``/``Sequence``/``AcquisitionOrder`` 查找。值必须是原始有限唯一值。
+        /``RunOrder``/``run_order``/``Sequence``/``AcquisitionOrder``/``injection_sequence`` 查找。值必须是原始有限唯一值。
+    background_ratio_filter, blank_ratio_threshold : 按生物样本与空白均值之比过滤，阈值须为正。
     presence_filter, min_presence, presence_scope, knn_neighbors : 步骤 1 参数。
     missing_value_policy : ``preserve_zero``（默认，0 保留为真实观测）或 ``zero_as_missing``。
     exclude_constant_features : bool
         默认 False：UV/Auto 遇零方差特征 → 步骤 5 ``failed``；显式 True 时仅从 model 视图排除，
         linear 视图保留，并在审计记录被排除特征。
     batch_column : str | None
-        元数据中的批次列；多于一个批次 → 步骤 3 ``blocked``（QC-RLSC 不跨批拟合）。
+        未指定时检查 Batch、BatchID、batch_id、批次。多个候选列冲突或多批次 → 步骤 3 ``blocked``（QC-RLSC 不跨批拟合）。
     role_column : str | None
         显式指定元数据角色列（默认按别名解析）。
     pca_n_components : int
         步骤 6 的主成分数（默认 2）。
     """
-    started = time.time()
     if recipe != RECIPE:
         raise ValueError(f"run_qc_pipeline 只接受 recipe={RECIPE!r}；收到 {recipe!r}")
-    core._choice(presence_basis, "presence_basis", core.PRESENCE_BASES)
-    core._choice(zero_policy, "zero_policy", core.ZERO_POLICIES)
-    core._choice(scaling, "scaling", core.SCALING_CHOICES)
-    core._choice(missing_value_policy, "missing_value_policy", ("preserve_zero", "zero_as_missing"))
-    core._choice(presence_scope, "presence_scope", ("all_samples", "any_group"))
-    if missing_value_policy == "zero_as_missing" and not (
-        isinstance(missing_value_basis, str) and missing_value_basis.strip()
-    ):
-        raise ValueError("zero_as_missing requires missing_value_basis evidence or explicit assumption")
-    if not isinstance(contrast_id, str) or not contrast_id.strip():
-        raise ValueError("contrast_id is required and must be a non-empty string")
-    params: dict[str, Any] = {
-        "output_dir": output_dir,
-        "input_dir": input_dir,
-        "metadata_csv": metadata_csv,
-        "role_column": role_column,
-        "presence_basis": presence_basis,
-        "missing_value_basis": missing_value_basis,
-        "missing_value_policy": missing_value_policy,
-        "zero_policy": zero_policy,
-        "scaling": scaling,
-        "qc_rlsc_frac": float(qc_rlsc_frac),
-        "qc_rlsc_it": int(qc_rlsc_it),
-        "contrast_id": contrast_id,
-        "injection_order_column": injection_order_column,
-        "presence_filter": bool(presence_filter),
-        "min_presence": float(min_presence),
-        "presence_scope": presence_scope,
-        "knn_neighbors": int(knn_neighbors),
-        "intensity_filter": False,
-        "exclude_constant_features": bool(exclude_constant_features),
-        "batch_column": batch_column,
-        "pca_n_components": int(pca_n_components),
-        "started_at_utc": core._utc_timestamp(),
-        "started_at_seconds": started,
-    }
-    params["effective_parameters"] = core._base_effective_parameters(params, RECIPE)
+    params = core._prepare_common_params(
+        output_dir=output_dir, input_dir=input_dir, metadata_csv=metadata_csv,
+        role_column=role_column, presence_basis=presence_basis,
+        missing_value_basis=missing_value_basis,
+        missing_value_policy=missing_value_policy, zero_policy=zero_policy,
+        scaling=scaling, contrast_id=contrast_id, presence_filter=presence_filter,
+        background_ratio_filter=background_ratio_filter, blank_ratio_threshold=blank_ratio_threshold,
+        min_presence=min_presence, presence_scope=presence_scope,
+        knn_neighbors=knn_neighbors, exclude_constant_features=exclude_constant_features,
+        pca_n_components=pca_n_components, recipe=RECIPE,
+        qc_rlsc_frac=qc_rlsc_frac,
+        qc_rlsc_it=qc_rlsc_it, injection_order_column=injection_order_column,
+        batch_column=batch_column,
+    )
     return core._run(RECIPE, params, prepare_qc_recipe)
+
+
+def _resolve_qc_column(metadata, samples, requested, aliases, *, numeric=False):
+    """只自动采用唯一列或对参与者取值一致的列。显式列名优先。"""
+    if requested is not None and requested in metadata.columns:
+        return requested
+    names = aliases if requested is None else {str(requested).strip().casefold()}
+    candidates = [col for col in metadata.columns if str(col).strip().casefold() in names]
+    if not candidates:
+        return None
+    if len(candidates) > 1:
+        def values(col):
+            raw, _ = core._column_values(metadata, col, samples)
+            return {s: core._finite_number(v) if numeric else str(v) for s, v in raw.items()}
+
+        first = values(candidates[0])
+        if any(values(col) != first for col in candidates[1:]):
+            raise ValueError(f"候选列 {candidates} 的值不一致")
+    return candidates[0]
 
 
 # ============================================================ recipe 前置判定
 def prepare_qc_recipe(params, frame, samples, metadata, role_by_col):
-    """推导步骤 1/3 参数；条件不满足时返回步骤 3 的 blocked（不静默改配方）。"""
-    samples = [sample for sample in samples if role_by_col.get(sample) != "blank"]
-    params["fit_samples"] = core._knn_config(params)
-    params["effective_parameters"]["step2_sample_ids"] = core._step2_scope(params, role_by_col)
+    """推导步骤 3 参数；条件不满足时返回步骤 3 的 blocked（不静默改配方）。"""
+    samples = params["numeric_samples"]
     qc = [s for s in samples if role_by_col.get(s) == "qc"]
-    batch_column = core._resolve_column(metadata, params["batch_column"])
+    try:
+        batch_column = _resolve_qc_column(
+            metadata, samples, params["batch_column"], {"batch", "批次", "batch_id", "batchid"},
+        )
+    except ValueError as exc:
+        return {"blocked": {"step": 3, "status": "blocked", "reason": f"{exc}，请指定 batch_column"}}
     if params["batch_column"] is not None and batch_column is None:
         return {
             "blocked": {
@@ -151,6 +150,7 @@ def prepare_qc_recipe(params, frame, samples, metadata, role_by_col):
     if batch_column is not None:
         batch_values, missing = core._column_values(metadata, batch_column, samples)
         batch_ids = sorted({str(v) for v in batch_values.values()})
+        params["effective_parameters"].update(batch_column=batch_column, batch_ids=batch_ids)
         single_batch = len(batch_ids) == 1 and not missing
         if not single_batch:
             return {
@@ -160,7 +160,7 @@ def prepare_qc_recipe(params, frame, samples, metadata, role_by_col):
                     "reason": (
                         f"QC-RLSC 不跨批拟合：数据含 {len(batch_ids)} 个批次"
                         f"{'（另有缺失批次标签的样本）' if missing else ''}（列 {batch_column!r}）；"
-                        "请改用 run_batch_pipeline，或只声明单批设计"
+                        "请核对批次列，或按实际设计重新选择处理方法"
                     ),
                     "audit": {
                         "batch_column": batch_column,
@@ -170,14 +170,15 @@ def prepare_qc_recipe(params, frame, samples, metadata, role_by_col):
                     },
                 }
             }
-        params["effective_parameters"]["batch_ids"] = batch_ids
-    order_column = core._resolve_column(metadata, params["injection_order_column"])
-    if order_column is None and params["injection_order_column"] is None:
-        for alias in ("InjectionOrder", "injection_order", "Injection_Order", "RunOrder",
-                      "run_order", "Sequence", "AcquisitionOrder", "injection_sequence"):
-            order_column = core._resolve_column(metadata, alias)
-            if order_column is not None:
-                break
+    try:
+        order_column = _resolve_qc_column(
+            metadata, samples, params["injection_order_column"],
+            {"injectionorder", "injection_order", "runorder", "run_order",
+             "sequence", "acquisitionorder", "injection_sequence"}, numeric=True,
+        )
+    except ValueError as exc:
+        return {"blocked": {"step": 3, "status": "blocked",
+                            "reason": f"{exc}，请指定 injection_order_column"}}
     raw, missing_order = core._column_values(metadata, order_column, samples)
     injection: dict[str, float] = {}
     invalid: list[str] = []

@@ -1,29 +1,24 @@
-"""inspect_data.py - 输入数据探测。
-
-设计分析计划前先"读"数据文件本身，不依赖用户文字描述：
-- 判定文件类型、阶段(raw/converted/table/metadata/library)、平台(LC-MS/GC-MS/NMR)
-- 汇总整体阶段,并结合目标给出定制化流程与工具推荐
-- 结果打印给用户确认,并注入 planner 的 user prompt
-
-判定优先级: 目录结构 > 扩展名 > 文件头 > CSV 表头。metadata 角色复用共享解析器。
-"""
+"""Inspect input files and prepare shared facts for CLI and Web planning."""
 import argparse
 import csv
 import gzip
 import json
 import os
 import re
-import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta
+from pathlib import Path
+
+from plan.sample_facts import (
+    _scan_facts, inspect_planning_metadata, metadata_facts,
+)
+
+from src.tools.shared.acquisition import acquisition_sample_facts
+from src.acquisition_inputs import acquisition_root, is_acquisition_container, is_acquisition_file
 
 MZML_EXTS = {"mzml", "mzxml"}
-RAW_DIR_EXT = (".d", ".raw", ".wiff")
 TABLE_EXTS = {"csv", "txt", "tsv", "tab"}
 SHEET_EXTS = {"xlsx", "xls"}
 
-PK_KEYS = ["feature", "peak", "mz", "rt", "compound"]
 INT_KEYS = ["intensity", "abundance", "area", "signal"]
-META_KEYS = ["group", "condition", "batch", "class", "sample_id"]
 ANN_KEYS = ["name", "metabolite", "inchikey", "kegg", "hmdb"]
 
 PLATFORM_HINTS = {
@@ -41,17 +36,21 @@ def _ext(path: str) -> str:
     return ext
 
 
-def _read_head(path: str, n: int = 4096) -> str:
+def _read_head(path: str, n: int = 4096, *, strict: bool = False) -> str:
     try:
         with open(path, "rb") as f:
             data = f.read(n)
     except OSError:
+        if strict:
+            raise
         return ""
     if data[:2] == b"\x1f\x8b":
         try:
             with gzip.open(path, "rb") as f:
                 data = f.read(n)
-        except OSError:
+        except (OSError, EOFError):
+            if strict:
+                raise
             return ""
     try:
         return data.decode("utf-8")
@@ -94,6 +93,14 @@ def _classify_table(head: str):
     # Statistical and annotation columns describe a different artifact role
     # even when the same table also contains m/z and retention time.
     normalized = {re.sub(r"[^a-z0-9]", "", cell) for cell in cells}
+    if {"featurenamespace", "featureid"} <= normalized and normalized & {"tool", "source", "platform"}:
+        return "table_candidates", "table", "结构鉴定候选表，执行时核对来源与特征编号"
+    if {"featureid", "chebiid", "ishit"} <= normalized:
+        return "table_pathway_hits", "table", "通路分析观测集合和命中标记"
+    factors = normalized & {"factora", "factorb", "group", "condition", "treatment", "time", "dose", "batch"}
+    if ncol >= 3 and (normalized & {"outcome", "response", "measurement", "abundance", "value"}
+                      or (len(factors) >= 2 and normalized & {"intensity", "area", "height"})):
+        return "table_observations", "table", "可能包含实测值和研究因素，执行时核实列和对象编号"
     if normalized & {"sample", "samplename", "sampleid", "runid"} and normalized & {
         "intensity", "area", "height", "into", "maxo",
     }:
@@ -157,6 +164,9 @@ def _classify_table(head: str):
             except ValueError:
                 continue
             numeric_columns.append(index)
+    if ncol >= 3 and not meta_cols and len(numeric_columns) == 1 and cells[numeric_columns[0]] not in {
+            "subject", "time", "dose", "sample", "sample_id", "group", "batch", "id", "order"}:
+        return "table_observations", "table", "待核对测量值和研究因素的表格"
     if len(numeric_columns) >= 2 and len(rows) >= 3:
         return "table_quantitative_matrix", "table", "数值矩阵候选；轴方向、临床列/内标/测量特征角色需显式映射"
     if meta_cols and not sample_like:
@@ -166,7 +176,6 @@ def _classify_table(head: str):
 
 # ── 目录 / 单文件探测 ───────────────────────────────────────────
 def _sniff_dir(path: str) -> dict:
-    base = os.path.basename(path).lower()
     try:
         entries = " ".join(os.listdir(path)).lower()
     except OSError:
@@ -174,101 +183,10 @@ def _sniff_dir(path: str) -> dict:
     if ("fid" in entries and "acq" in entries) or "procs" in entries:
         return _frame("nmr_vendor_dir", "raw", "nmr",
                       "NMR 供应商原始目录(fid/acqus)")
-    if base.endswith(RAW_DIR_EXT):
+    if is_acquisition_container(path):
         return _frame("lcms_vendor_dir", "raw", None,
                       "供应商原始数据目录；LC/GC 分离平台尚未观测")
     return _frame("folder", "folder", None, "普通目录")
-
-
-def _scan_facts(path: str) -> dict:
-    """Read spectrum CV terms; binary arrays are neither decoded nor inferred."""
-    values = {"ms1_ms2": set(), "profile_centroid": set(), "polarity": set()}
-    terms = {"MS:1000127": ("profile_centroid", "centroid"),
-             "MS:1000128": ("profile_centroid", "profile"),
-             "MS:1000130": ("polarity", "positive"),
-             "MS:1000129": ("polarity", "negative")}
-    spectrum_counts = {}
-    acquisition_start = None
-    try:
-        opener = gzip.open if path.lower().endswith(".gz") else open
-        with opener(path, "rb") as stream:
-            for event, element in ET.iterparse(stream, events=("start", "end")):
-                local = element.tag.rsplit("}", 1)[-1]
-                if event == "start" and local == "run":
-                    acquisition_start = element.get("startTimeStamp")
-                if event == "end" and local == "cvParam":
-                    accession = element.get("accession")
-                    if accession in terms:
-                        key, value = terms[accession]
-                        values[key].add(value)
-                    if accession == "MS:1000511":
-                        level = element.get("value", "")
-                        values["ms1_ms2"].add(level)
-                        spectrum_counts[level] = spectrum_counts.get(level, 0) + 1
-                if event == "end":
-                    element.clear()
-    except (OSError, ET.ParseError) as exc:
-        return {key: {"status": "unavailable", "value": None, "source": path,
-                      "reason": f"scan metadata unreadable: {type(exc).__name__}"} for key in values}
-    facts = {key: {"status": "observed" if value else "unavailable",
-                  "value": sorted(value) if value else None, "source": path,
-                  "method": "mzML CV terms", "reason": "" if value else "CV term absent"}
-            for key, value in values.items()}
-    for key, value, method in (("spectrum_counts", spectrum_counts or None, "mzML MS-level CV term counts"),
-                               ("acquisition_start", acquisition_start, "mzML run.startTimeStamp")):
-        facts[key] = {"status": "observed" if value else "unavailable", "value": value,
-                      "source": path, "method": method,
-                      "reason": "" if value else "explicit acquisition field absent"}
-    for key, record in facts.items():
-        record["unit"] = ("spectra per MS level" if key == "spectrum_counts" else
-                          "ISO8601 timestamp" if key == "acquisition_start" else "CV categories")
-        record["scope"] = "this converted acquisition file"
-    return facts
-
-
-def metadata_facts(path: str) -> dict:
-    keys = ("sample_roles", "replicates", "batches", "injection_order")
-    facts = {key: {"status": "unavailable", "value": None, "source": path,
-                   "reason": "explicit metadata field not observed"} for key in keys}
-    try:
-        with open(path, encoding="utf-8-sig", newline="") as stream:
-            rows = [{k.strip().lower(): v for k, v in row.items()} for row in csv.DictReader(stream)]
-    except (OSError, AttributeError, csv.Error):
-        return facts
-    if not rows:
-        return facts
-    def observed(key, value):
-        facts[key] = {"status": "observed", "value": value, "source": path,
-                      "method": "explicit metadata columns"}
-    import pandas as pd
-    from src.metadata_roles import resolve_metadata_roles
-    from src.table_contracts import sample_name
-
-    try:
-        roles, sample_col, _ = resolve_metadata_roles(pd.DataFrame(rows), [])
-    except ValueError as exc:
-        facts["sample_roles"]["reason"] = str(exc)
-        roles = None
-    if roles is not None:
-        observed("sample_roles", roles)
-    if "group" in rows[0] and roles is not None:
-        counts = {}
-        for row in rows:
-            if roles.get(sample_name(row[sample_col])) == "sample":
-                counts[row["group"]] = counts.get(row["group"], 0) + 1
-        observed("replicates", counts)
-    for key, aliases in (("batches", ("batch",)), ("injection_order", ("injection_order", "run_order", "order"))):
-        field = next((k for k in aliases if k in rows[0]), None)
-        if field:
-            observed(key, {r.get("sample", r.get("sample_id", "")): r[field] for r in rows})
-    return facts
-
-
-_ISO_TIMESTAMP = re.compile(
-    r"^(?P<y>\d{4})-(?P<mo>\d{2})-(?P<d>\d{2})[T ]"
-    r"(?P<h>\d{2}):(?P<mi>\d{2}):(?P<s>\d{2})(?P<frac>\.\d+)?"
-    r"(?P<tz>Z|[+-]\d{2}:?\d{2})?$"
-)
 
 
 def statistical_numeric_facts(data_path: str, metadata_path: str = "", mapping: dict | None = None,
@@ -280,7 +198,7 @@ def statistical_numeric_facts(data_path: str, metadata_path: str = "", mapping: 
         # Initial acquisition discovery is not a producer-table resolver. A raw
         # directory may contain unrelated historical CSVs; never borrow them.
         peak_kinds = {"table_peak", "table_annotated_matrix"}
-        if os.path.isfile(data_path):
+        if inspection is None and os.path.isfile(data_path):
             eligible = (_ext(data_path) in TABLE_EXTS
                         and _classify_table(_read_head(data_path))[0] in peak_kinds)
         else:
@@ -303,18 +221,13 @@ def statistical_numeric_facts(data_path: str, metadata_path: str = "", mapping: 
                 metadata_path=metadata_path or None, numeric_facts=numeric)}
 
 
-def quantitative_matrix_facts(data_path: str, metadata_path: str = "") -> dict:
+def quantitative_matrix_facts(data_path: str, metadata_path: str = "", *, sample_ids=None, kind=None) -> dict:
     """Expose explicit mappings or metadata-supported axis candidates to A.
 
     Discovery never converts numerical columns into measurements by heuristic.
     A supplied/sidecar mapping remains validated by the quantitative reader.
     """
     source = data_path
-    if os.path.isfile(source) and _ext(source) in TABLE_EXTS:
-        kind, _, _ = _classify_table(_read_head(source))
-        if kind in {"table_peak", "table_annotated_matrix", "table_long_peaks", "table_statistics",
-                    "table_annotated_statistics", "table_annotation", "table_ranked", "table_importance"}:
-            return {}
     directory = data_path if os.path.isdir(data_path) else os.path.dirname(data_path)
     sidecar = os.path.join(directory, "quantitative_matrix.schema.json")
     if os.path.isfile(sidecar):
@@ -328,6 +241,10 @@ def quantitative_matrix_facts(data_path: str, metadata_path: str = "") -> dict:
                                        "reason": str(exc)}}
     if not os.path.isfile(source) or _ext(source) not in TABLE_EXTS:
         return {}
+    kind = kind or _classify_table(_read_head(source))[0]
+    if kind in {"table_peak", "table_annotated_matrix", "table_long_peaks", "table_statistics",
+                "table_annotated_statistics", "table_annotation", "table_ranked", "table_importance"}:
+        return {}
     try:
         with open(source, encoding="utf-8-sig", newline="") as stream:
             sample = stream.read(4096)
@@ -339,27 +256,12 @@ def quantitative_matrix_facts(data_path: str, metadata_path: str = "") -> dict:
             rows = [row for row in csv.reader(stream, delimiter=sep) if row]
         if len(rows) < 2:
             return {}
-        meta_file = metadata_path
-        if os.path.isdir(meta_file):
-            paths = [os.path.join(meta_file, name) for name in os.listdir(meta_file)
-                     if name.lower().endswith((".csv", ".tsv"))]
-            meta_file = paths[0] if len(paths) == 1 else ""
-        if not os.path.isfile(meta_file):
+        if sample_ids is None and metadata_path:
+            sample_ids = inspect_planning_metadata(metadata_path, strict=True)[0].get("sample_ids")
+        if not sample_ids:
             return {"matrix_mapping": {"status": "mapping_required", "source": source,
                                        "reason": "explicit matrix_schema required; no unique metadata file"}}
-        with open(meta_file, encoding="utf-8-sig", newline="") as stream:
-            text = stream.read()
-        if not text.strip():
-            return {"matrix_mapping": {"status": "invalid_input", "source": meta_file,
-                                       "reason": "metadata input is empty or has no header"}}
-        sep = "\t" if "\t" in text.splitlines()[0] else ","
-        metadata = list(csv.DictReader(text.splitlines(), delimiter=sep))
-        sample_keys = [key for key in (metadata[0] if metadata else {})
-                       if re.sub(r"[^a-z0-9]", "", key.lower()) in {"sample", "sampleid", "samplename"}]
-        if len(sample_keys) != 1:
-            return {"matrix_mapping": {"status": "mapping_required", "source": source,
-                                       "reason": "metadata has no unique explicit sample identifier"}}
-        ids = {row[sample_keys[0]].strip() for row in metadata}
+        ids = set(sample_ids)
         header = rows[0]
         matching_columns = [column for column in header if column.strip() in ids]
         matching_rows = [header[index] for index in range(len(header))
@@ -378,153 +280,15 @@ def quantitative_matrix_facts(data_path: str, metadata_path: str = "") -> dict:
         return {"matrix_mapping": {"status": "invalid_input", "source": source, "reason": str(exc)}}
 
 
-def _parse_acquisition_timestamp(value):
-    """解析 mzML run.startTimeStamp；时区缺失/不可解析时诚实返回状态，不猜。"""
-    text = "" if value is None else str(value).strip()
-    unparsed = {"timestamp_utc": None, "utc_offset_minutes": None,
-                "timezone_status": "unparsed", "timestamp_raw": text or None,
-                "_sort_key": None}
-    match = _ISO_TIMESTAMP.match(text)
-    if not match:
-        return unparsed
-    fraction = match.group("frac")
-    microsecond = int(fraction[1:][:6].ljust(6, "0")) if fraction else 0
-    try:
-        base = datetime(int(match.group("y")), int(match.group("mo")), int(match.group("d")),
-                        int(match.group("h")), int(match.group("mi")), int(match.group("s")),
-                        microsecond)
-    except ValueError:
-        return unparsed
-    tz = match.group("tz")
-    if tz is None:
-        return {"timestamp_utc": None, "utc_offset_minutes": None,
-                "timezone_status": "timezone_unknown", "timestamp_raw": text,
-                "_sort_key": None}
-    if tz.upper() == "Z":
-        offset = 0
-    else:
-        sign = 1 if tz[0] == "+" else -1
-        digits = tz[1:].replace(":", "")
-        offset = sign * (int(digits[:2]) * 60 + int(digits[2:4]))
-    utc = base - timedelta(minutes=offset)
-    return {
-        "timestamp_utc": utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-        "utc_offset_minutes": offset,
-        "timezone_status": "explicit",
-        "timestamp_raw": text,
-        "_sort_key": (utc, text),
-    }
-
-
-def acquisition_sample_facts(entries) -> dict:
-    """把 ``(source_path, startTimeStamp)`` 绑定到样本并派生可追溯采集顺序。
-
-    - 样本身份只来自文件名绑定，不改写 metadata；
-    - 时区缺失/无法解析/重复时间都显式记录，绝不产生“已观测唯一顺序”；
-    - 不推断 batch、独立受试对象或重复类型。
-    """
-    records = []
-    for source, raw in entries or []:
-        sample = _ext_path_sample(source)
-        info = _parse_acquisition_timestamp(raw)
-        records.append({
-            "sample_id": sample,
-            "source": str(source),
-            "timestamp_raw": info.get("timestamp_raw"),
-            "timestamp_utc": info.get("timestamp_utc"),
-            "utc_offset_minutes": info.get("utc_offset_minutes"),
-            "timezone_status": info.get("timezone_status"),
-            "_sort_key": info.get("_sort_key"),
-        })
-    if not records:
-        return {
-            "status": "unavailable",
-            "method": "mzML run.startTimeStamp + file-name sample binding",
-            "samples": [],
-            "order_source": None,
-            "order_conflicts": [],
-            "reason": "no explicit startTimeStamp observed",
-            "note": "acquisition order is never inferred from file names; batch/group untouched",
-        }
-
-    conflicts = []
-    sample_counts = {}
-    for record in records:
-        sample_counts[record["sample_id"]] = sample_counts.get(record["sample_id"], 0) + 1
-    for sample, count in sample_counts.items():
-        if count > 1:
-            conflicts.append({"type": "duplicate_sample_binding", "sample_id": sample,
-                              "count": count})
-    timestamp_map = {}
-    for record in records:
-        if record["timestamp_utc"]:
-            timestamp_map.setdefault(record["timestamp_utc"], []).append(record["sample_id"])
-    for timestamp_utc, samples in timestamp_map.items():
-        if len(samples) > 1:
-            conflicts.append({"type": "duplicate_timestamp", "timestamp_utc": timestamp_utc,
-                              "sample_ids": sorted(samples)})
-    for record in records:
-        if record["timezone_status"] not in ("explicit",):
-            conflicts.append({"type": "timestamp_status", "sample_id": record["sample_id"],
-                              "status": record["timezone_status"]})
-
-    can_order = not conflicts and all(record["_sort_key"] is not None for record in records)
-    order_by_id = {}
-    if can_order:
-        for index, record in enumerate(sorted(records, key=lambda item: item["_sort_key"]), 1):
-            order_by_id[id(record)] = index
-
-    for record in records:
-        if can_order:
-            record["acquisition_order"] = order_by_id[id(record)]
-            record["order_status"] = "observed_from_timestamp"
-            record["reason"] = ""
-        else:
-            record["acquisition_order"] = None
-            if record["timezone_status"] != "explicit":
-                record["order_status"] = record["timezone_status"]
-                record["reason"] = "explicit timezone required for acquisition order"
-            elif sample_counts.get(record["sample_id"], 0) > 1:
-                record["order_status"] = "duplicate_sample_binding"
-                record["reason"] = "same sample bound to multiple acquisition files"
-            else:
-                record["order_status"] = "unavailable_conflicting_evidence"
-                record["reason"] = "duplicate/missing timestamps prevent a unique order"
-        record.pop("_sort_key", None)
-
-    return {
-        "status": "observed" if can_order else "partial",
-        "method": "mzML run.startTimeStamp + file-name sample binding",
-        "samples": records,
-        "order_source": "explicit acquisition timestamp" if can_order else None,
-        "order_conflicts": conflicts,
-        "reason": "" if can_order else "order not uniquely derivable; see order_conflicts",
-        "note": "batch/subject/replicate types are not inferred from timestamps or file names",
-    }
-
-
-def _ext_path_sample(source) -> str:
-    base = os.path.basename(str(source))
-    _, _, ext = base.rpartition(".")
-    if ext.lower() in {"mzml", "mzxml", "raw", "cdf", "csv", "tsv", "d"}:
-        base = base[: -(len(ext) + 1)]
-    return base
-
-
-def write_acquisition_samples_csv(output_dir: str, records) -> str:
-    """写 ``_provenance/acquisition_samples.csv``（采集事实，不覆盖 metadata）。"""
-    from src.measurement_provenance import write_acquisition_samples
-
-    return write_acquisition_samples(output_dir, records)
-
-
-def _sniff_file(path: str) -> dict:
+def _sniff_file(path: str, *, strict: bool = False) -> dict:
     ext = _ext(path)
-    head = _read_head(path)
+    head = _read_head(path, strict=strict)
     low = head.lower()
 
     # Thermo/Waters 等厂商的单文件原始数据通常以 .raw 结尾，
     # 与供应商目录不同，不能依赖目录探测逻辑识别。
+    if ext in {"wiff", "d"}:
+        return _frame("lcms_vendor_file", "raw", None, f"厂商原始数据文件(.{ext})")
     if ext == "raw":
         platform = _guess_platform(head) or None
         item = _frame("lcms_vendor_file", "raw", platform,
@@ -549,8 +313,11 @@ def _sniff_file(path: str) -> dict:
 
     if ext in MZML_EXTS or "<mzml" in low or "<mzxml" in low:
         kind = "converted_mzml" if ext == "mzml" or "<mzml" in low else "converted_mzxml"
-        return {**_frame(kind, "converted", None, "mzML/mzXML 已转格式；分离平台未观测"),
-                "scan_facts": _scan_facts(path)}
+        try:
+            facts = _scan_facts(path, strict=strict)
+        except ValueError as exc:
+            return {**_frame("invalid_input", "other", None, "转换数据无法解析"), "error": str(exc)}
+        return {**_frame(kind, "converted", None, "mzML/mzXML 已转格式；分离平台未观测"), "scan_facts": facts}
     if ext in ("cdf", "nc") or head[:4].startswith("CDF"):
         return _frame("converted_cdf", "converted", "gcms", "netCDF(Andi-MS)")
     if ext in TABLE_EXTS or ext in SHEET_EXTS:
@@ -576,18 +343,7 @@ def _overall(files: list[dict]) -> dict:
     if "raw" in stages and stage not in ("library", "raw"):
         stage = "raw"
 
-    # 新增：提取文件名模式和样本分组（用于Skill匹配）
-    file_patterns = []
-    sample_groups = set()
-
-    for f in files[:30]:  # 取前30个文件
-        path = f.get("path", "")
-        if path:
-            # 提取文件名（去除路径）
-            basename = os.path.basename(path)
-            file_patterns.append(basename)
-
-
+    file_patterns = [os.path.basename(f["path"]) for f in files[:30] if f.get("path")]
     scan_facts = {}
     for key in ("ms1_ms2", "profile_centroid", "polarity"):
         records = [f["scan_facts"][key] for f in files if "scan_facts" in f]
@@ -602,31 +358,27 @@ def _overall(files: list[dict]) -> dict:
         scan_facts[key] = {"status": "observed" if observed else "unavailable",
                            "value": [{"source": r["source"], "value": r["value"]} for r in observed] or None,
                            "reason": "" if observed else "explicit acquisition field absent"}
-    acquisition_entries = []
-    for record in (scan_facts.get("acquisition_start", {}).get("value") or []):
-        if isinstance(record, dict):
-            acquisition_entries.append((record.get("source"), record.get("value")))
-    acquisition_samples = acquisition_sample_facts(acquisition_entries)
+    acquisition_samples = acquisition_sample_facts([
+        (file["path"], file.get("scan_facts", {}).get("acquisition_start", {}).get("value"))
+        for file in files if "scan_facts" in file
+    ])
     return {"stage": stage, "platform": platform, "n_files": len(files),
             "n_stages": stages, "n_platforms": plats,
             "kinds": sorted({f["kind"] for f in files}),
             "raw_vendors": sorted({f.get("vendor", "unknown") for f in files if f["stage"] == "raw"}),
             "file_patterns": file_patterns,
-            "sample_groups": sorted(list(sample_groups)),
             "sample_roles": {"status": "unavailable", "reason": "requires metadata roles; filenames are not evidence"},
             "injection_order": {"status": "unavailable", "reason": "requires explicit metadata or acquisition log"},
-            "profile_centroid": {"status": "unavailable", "reason": "requires parsed mzML scan metadata"},
-            "polarity": {"status": "unavailable", "reason": "requires parsed scan metadata"},
-            "ms1_ms2": {"status": "unavailable", "reason": "requires parsed scan metadata"},
             "acquisition_samples": acquisition_samples,
             **scan_facts}
 
 
-def detect(data_path: str, recursive: bool = False, skip_hidden: bool = True):
+def detect(data_path: str, recursive: bool = False, skip_hidden: bool = True, *, strict: bool = False,
+           metadata_path="", metadata_sources=()):
     """扫描文件或目录,返回 (files, overall)。目录体本身也会被探测。"""
     files = []
     if os.path.isfile(data_path):
-        d = _sniff_file(data_path)
+        d = _sniff_file(data_path, strict=strict)
         d["path"] = os.path.basename(data_path)
         d["size_kb"] = round(os.path.getsize(data_path) / 1024, 1)
         files.append(d)
@@ -649,9 +401,17 @@ def detect(data_path: str, recursive: bool = False, skip_hidden: bool = True):
     if add_dir_marker(data_path):
         return files, _overall(files)
 
-    for root, dirs, names in os.walk(data_path):
+    def on_walk_error(exc):
+        if strict:
+            raise exc
+
+    scope = acquisition_root(data_path)
+    metadata = {Path(p).resolve() for p in metadata_sources}
+    if metadata_path:
+        metadata.add(Path(metadata_path).resolve())
+    for root, dirs, names in os.walk(data_path, onerror=on_walk_error):
         dirs.sort(); names.sort()
-        if not recursive and root != data_path:
+        if not recursive and root != data_path and Path(root) != scope:
             dirs[:] = []
             continue
         if skip_hidden:
@@ -660,13 +420,21 @@ def detect(data_path: str, recursive: bool = False, skip_hidden: bool = True):
         kept = []
         for d in dirs:
             full = os.path.join(root, d)
+            if is_acquisition_container(full) and (Path(root) != scope or d.startswith(".")):
+                continue
             if add_dir_marker(full):
                 continue
             kept.append(d)
         dirs[:] = kept
         for name in names:
             full = os.path.join(root, name)
-            d = _sniff_file(full)
+            if is_acquisition_file(Path(full)) and (Path(root) != scope or name.startswith(".")):
+                continue
+            if metadata and Path(full).resolve() in metadata:
+                continue
+            d = _sniff_file(full, strict=strict)
+            if d["stage"] in {"raw", "converted"} and Path(root) != scope:
+                continue
             d["path"] = os.path.relpath(full, data_path)
             try:
                 d["size_kb"] = round(os.path.getsize(full) / 1024, 1)
@@ -676,146 +444,10 @@ def detect(data_path: str, recursive: bool = False, skip_hidden: bool = True):
     return files, _overall(files)
 
 
-# ── 推荐流程(结合目标) ─────────────────────────────────────────
-def recommend(overall: dict, goal: str, files: list | None = None) -> list[dict]:
-    """依**实际探测到的数据证据 + 目标意图**动态推荐步骤，而非固定分支。
-
-    每步附 evidence：写明"因为探测到 X / 缺少 Y"才推荐/跳过该步，
-    使流程可溯源、可被 planner 依据数据裁剪。
-    """
-    stage, platform = overall["stage"], overall["platform"]
-    kinds = set(overall.get("kinds", []) or [])
-    files = files or []
-    g = goal.lower()
-
-    # ── 数据证据（实际看到的文件）──
-    has_raw = stage == "raw" or any(k.endswith("raw") for k in kinds)
-    has_converted = any(k.startswith("converted_") for k in kinds)
-    has_peak_table = any(k in kinds for k in ("table_peak", "table_matrix",
-                                              "table_spectrum", "table_chrom",
-                                              "table_annotation", "table_statistics",
-                                              "table_annotated_statistics", "table_ranked",
-                                              "table_annotated_matrix", "table_quantitative_matrix"))
-    has_library = any(k.startswith("library_") for k in kinds)
-    has_metadata = "table_metadata" in kinds
-    has_targets = any(f.get("path", "").lower().endswith("targets.csv") for f in files)
-    has_diff = any(f.get("path", "").lower().endswith("diff.csv") for f in files)
-
-    # ── 目标意图 ──
-    # 注意“非靶向/非靶/untargeted”不是靶向；靶向要精确匹配表格里存在 targets 或
-    # 目标用词明确(靶向/定量/绝对定量/standard curve)，避免“非靶向”误匹配“靶向”。
-    clearly_untargeted = any(k in g for k in ("非靶向", "非靶", "untargeted",
-                                              "untarget", "全谱", "差异筛选",
-                                              "差异代谢物", "biomarker", "标志物"))
-    targeted = (any(k in g for k in ("靶向定量", "绝对定量", "标准曲线", "standard curve"))
-                or has_targets or bool(re.search(r"靶向(?!照)", g)))
-    untrg = clearly_untargeted
-    want_annot = any(k in g for k in ("注释", "定性", "identif", "结构", "annotation"))
-    want_path = any(k in g for k in ("通路", "enrich", "富集", "pathway", "代谢途径"))
-    want_plot = any(k in g for k in ("图", "可视化", "plot", "report", "报告"))
-
-    steps: list[dict] = []
-
-    def add(key, tools, note, evidence=""):
-        steps.append({"key": key, "tools": [], "note": note, "evidence": evidence,
-                      "selection": "unresolved; A compares executable catalog candidates"})
-
-    # ── 按证据推导：入口步骤 ──
-    library_only = has_library and not any(k.startswith(("table_", "converted_", "raw"))
-                                           for k in kinds)
-    if has_raw and not has_converted:
-        add("转换/特征提取", ["run_pipeline", "xcms_cli"],
-            "供应商原始数据 → 需先转换(mzML)或直接峰检测",
-            "探测到原始数据目录/文件，无现成特征表")
-    elif has_converted and not has_peak_table:
-        add("特征检测", ["run_pipeline", "xcms_cli"],
-            "mzML/mzXML → 峰检测/对齐/特征矩阵",
-            "探测到已转换 mzML，但尚无峰表")
-    elif has_peak_table:
-        numeric = overall.get("matrix_numeric_facts") or {}
-        if numeric.get("status") == "verified":
-            values = numeric.get("all_measurements") or {}
-            count = values.get("n_nonfinite")
-            note = ("程序已完成只读矩阵契约与数值域检查，这是已有 host 观察，"
-                    "无需另建结构验证执行步骤。")
-            if count == 0:
-                note += "该矩阵测量值全有限，无需为消除缺失安排插补占位步骤。"
-            elif isinstance(count, int) and count > 0:
-                note += f"该矩阵有 {count} 个非有限测量，需明确选择适用的处理方法后再统计。"
-            else:
-                note += "有限性尚未明确，不得视为统计输入已就绪。"
-            note += ("有限值不证明已检出或已完成质控；按真实测量来源与QC证据决定必要处理。"
-                     "归一化需独立的方法依据及适用输入，不是所有矩阵的必经步骤，"
-                     "归一化工具不能充当只读检查或原值透传。")
-        else:
-            note = ("先确认矩阵映射、样本身份与缺失/非有限状态；已有只读检查可直接复用。"
-                    "未核验不等于就绪，归一化需有适用方法与科学依据，不能代替结构检查。")
-        add("读表/质控", ["norm"],
-            note,
-            f"探测到特征表: {', '.join(sorted(k for k in kinds if k.startswith('table_')))}")
-    elif not library_only:
-        add("读表/质控", ["norm"],
-            "表格数据 → 先看结构/缺失/重复性",
-            "探测到表格数据，需先确认列与样本布局")
-    else:
-        add("谱库浏览/准备", [],
-            "只有谱库 → 确认本地库的范围、格式与平台/离子模式适配性",
-            f"仅探测到谱库: {', '.join(sorted(k for k in kinds if k.startswith('library_')))}")
-
-    # GC-MS 解卷积：仅当原始 GC 数据且未特征化
-    if platform == "gcms" and (has_raw or has_converted) and not has_peak_table:
-        add("解卷积", ["deconv_gc"],
-            "GC-MS 原始/已转数据 → 解卷积 + RI 校准",
-            f"平台=gcms 且探测到原始/已转换数据({stage}阶段)")
-
-    # ── 靶向定量：目标含定量且探测到 targets.csv ──
-    if targeted and (has_targets or has_peak_table):
-        add("靶向定量", ["quant_targeted"],
-            "标准曲线/内标校正浓度",
-            f"目标含定量，探测到{'targets.csv' if has_targets else '峰表'}")
-
-    # ── 统计/多元：需要分组信息或多样本 ──
-    has_multi_sample = overall["n_files"] >= 3 and (has_metadata or has_peak_table)
-    if has_multi_sample or has_metadata:
-        if targeted and not untrg:
-            pass  # 靶向定量已覆盖，不强制差异统计
-        else:
-            add("统计差异", ["diff_stats"], "分组比较(p/FC)",
-                "探测到多样本且含分组信息/峰表")
-        add("多元统计", ["opls", "plots"], "PCA/OPLS-DA + 载荷图",
-            "多组样本可做降维观察组间分离")
-
-    # ── 定性注释：目标涉及注释/定性，或有谱库 ──
-    if want_annot or (not targeted and has_peak_table):
-        add("谱库匹配", ["libmatch"],
-            "使用适配的本地可读MSP/MGF或清单进行候选注释，记录替代限制；未命中不等于不存在",
-            "输入目录是否包含谱库不代表程序资源是否缺失；结合宿主发现的本地资源与实际平台/离子模式选择。"
-            "无适配本地库时报告缺口，不自动下载、不使用演示谱图冒充参考库。")
-        add("结构确认", ["pubchem_annotate"], "PubChem CID/SMILES/结构图",
-            "匹配命中后做结构附件")
-
-    # ── 通路富集：目标含通路 或 非靶向 ──
-    if want_path or (not targeted and has_peak_table):
-        add("通路富集", ["pathway"], "KEGG REST 富集",
-            "目标含通路/非靶向需了解代谢途径")
-
-    # ── 可视化/报告：目标含出图/报告，或默认附一张总图 ──
-    if want_plot or want_annot or untrg:
-        add("可视化", ["plots"], "产出图表并汇入报告",
-            "目标涉及出图/报告/注释")
-
-    return steps
-
-
-def render(files: list[dict], overall: dict, steps: list[dict]) -> str:
-    lines = [
-        "[数据探测] 文件 {o} 个 | 阶段: {s} | 平台: {p}".format(
-            o=overall["n_files"], s=overall["stage"],
-            p=overall["platform"] or "未知")]
+def render(files: list[dict], overall: dict) -> str:
+    lines = [f"[数据探测] 文件 {overall['n_files']} 个 | 阶段: {overall['stage']} | 平台: {overall['platform'] or '未知'}"]
     if overall["n_stages"]:
-        lines.append("  阶段分布: " + ", ".join(
-            "{0}:{1}".format(k, v) for k, v in
-            sorted(overall["n_stages"].items(), key=lambda kv: -kv[1])))
+        lines.append("  阶段分布: " + ", ".join(f"{k}:{v}" for k, v in overall["n_stages"].items()))
     lines.append("  观测事实: " + json.dumps({key: overall.get(key, {"status": "unavailable"})
                   for key in ("ms1_ms2", "profile_centroid", "polarity", "sample_roles",
                               "replicates", "batches", "injection_order")}, ensure_ascii=False))
@@ -833,44 +465,76 @@ def render(files: list[dict], overall: dict, steps: list[dict]) -> str:
             for item in acquisition["samples"])
         lines.append(f"  采集样本/顺序(仅真实 timestamp): {order}"
                      f" [order_source={acquisition.get('order_source')}]")
-    visible_files = files[:12]
-    for f in visible_files:
-        frag = "  - {p} [{k}]{s}".format(
-            p=f["path"], k=f["kind"],
-            s=(" {0}KB".format(f["size_kb"]) if f.get("size_kb") else ""))
-        lines.append(frag)
-        if f.get("note"):
-            lines.append("      " + f["note"])
-    if len(files) > len(visible_files):
-        lines.append(f"  - 其余 {len(files) - len(visible_files)} 个文件已由机器预检，详情保存在结构化探测结果中。")
-    if steps:
-        lines.append("  推荐流程(依据实际探测到的数据 + 目标,供规划参考):")
-        for i, s in enumerate(steps, 1):
-            ev = f"  [{s['evidence']}]" if s.get("evidence") else ""
-            lines.append(f"    {i}. [{'、'.join(s['tools'])}] {s['key']} — {s['note']}{ev}")
+    for item in files[:12]:
+        size = f" {item['size_kb']}KB" if item.get("size_kb") else ""
+        lines.append(f"  - {item['path']} [{item['kind']}]{size}")
+        if item.get("note"):
+            lines.append("      " + item["note"])
+    if len(files) > 12:
+        lines.append(f"  - 另有 {len(files) - 12} 个文件，详见结构化探测结果。")
     return "\n".join(lines)
 
 
-def build_report(data_path: str, goal: str = "", recursive: bool = False) -> dict:
-    files, overall = detect(data_path, recursive=recursive)
-    return {"data_path": os.path.abspath(data_path), "overall": overall,
-            "files": files, "recommended": recommend(overall, goal, files)}
+def inspect_planning_inputs(data_path: str, metadata_path: str = "", *, goal: str = "",
+                            user_description: str = "", recursive: bool = False, metadata_sources=()) -> dict:
+    """Read the same data and metadata facts for CLI and Web planning."""
+
+    files, overall = detect(data_path, recursive=recursive, strict=True, metadata_path=metadata_path,
+                            metadata_sources=metadata_sources)
+    if not files:
+        raise ValueError(f"数据目录没有可读取的文件: {data_path}")
+    invalid = next((item for item in files if item.get("kind") == "invalid_input"), None)
+    if invalid:
+        raise ValueError(f"输入文件无法读取 {invalid.get('path')}: {invalid.get('error')}")
+    design, metadata = inspect_planning_metadata(metadata_path, strict=True)
+    overall.update(metadata)
+    matrix_path = data_path
+    tables = [item for item in files if item["stage"] == "table"]
+    if os.path.isdir(data_path) and len(tables) == 1 and not {"raw", "converted"} & overall["n_stages"].keys():
+        matrix_path = os.path.join(data_path, tables[0]["path"])
+    overall.update(quantitative_matrix_facts(matrix_path, metadata_path, sample_ids=design.pop("sample_ids", []),
+                                            kind=tables[0]["kind"] if len(tables) == 1 else None))
+    mapping = overall.get("matrix_mapping", {})
+    if mapping.get("status") == "invalid_input":
+        raise ValueError(mapping["reason"])
+    if mapping.get("status") == "declared" and len(tables) > 1:
+        overall["matrix_numeric_facts"] = {
+            "status": "unavailable", "input_type": "quantitative_matrix",
+            "reason": "有多份候选表，待执行时选定文件后核对映射和数值",
+        }
+    else:
+        overall.update(statistical_numeric_facts(matrix_path, metadata_path, mapping, inspection=overall))
+    numeric = overall.get("matrix_numeric_facts", {})
+    if numeric.get("status") in {"invalid_numeric_input", "invalid_matrix_contract"}:
+        raise ValueError(numeric["reason"])
+    overall["biological_groups"] = overall.pop("statistical_groups", list(design.get("biological_groups", {})))
+    overall["control_groups"] = design.get("control_groups", [])
+    return {"files": files, "overall": overall, "design": design,
+            "report": render(files, overall)}
+
+
+def planning_input_facts(inspected: dict) -> str:
+    """只从本次探测的文件和样本表生成事实，用户描述单独传递。"""
+    from agent_b.artifact_bridge import format_metadata_summary
+
+    files = inspected["files"]
+    lines = [f"输入文件共 {len(files)} 个"]
+    lines.extend(f"{item['path']} [{item['kind']}]" for item in files)
+    summary = format_metadata_summary(inspected["design"])
+    if summary:
+        lines.append(summary)
+    return "\n".join(lines)
 
 
 def main():
     ap = argparse.ArgumentParser(description="代谢组学输入数据探测")
-    ap.add_argument("path", nargs="?", default="./data")
-    ap.add_argument("--goal", default="", help="分析目标,用于工具推荐")
+    ap.add_argument("path")
+    ap.add_argument("--metadata", default="")
     ap.add_argument("--recursive", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
-    files, overall = detect(args.path, recursive=args.recursive)
-    steps = recommend(overall, args.goal, files)
-    if args.json:
-        print(json.dumps({"files": files, "overall": overall,
-                          "recommended": steps}, ensure_ascii=False, indent=2))
-    else:
-        print(render(files, overall, steps))
+    result = inspect_planning_inputs(args.path, args.metadata, recursive=args.recursive)
+    print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result["report"])
 
 
 if __name__ == "__main__":

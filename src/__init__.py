@@ -1,5 +1,6 @@
-# MOA V3.0 — Knowledge-Driven Metabolomics Agent
-# Three-phase architecture:
-#   Phase 1: RAG-driven structured plan generation
-#   Phase 2: MCP tool execution with per-step LLM quality inspection
-#   Phase 3: Comprehensive analysis report generation
+"""MOA 分析流程，知识检索可选。
+
+Agent A 规划路线和比较范围，保留用户作图要求。
+Agent B 结合数据逐步选择参数、执行工具、质检并记录结果。
+Agent C 根据执行记录和产物清单作图、审核并撰写报告。
+"""

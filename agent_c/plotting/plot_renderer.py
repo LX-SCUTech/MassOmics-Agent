@@ -14,12 +14,8 @@ import numpy as np
 import pandas as pd
 from agent_c.plotting.paper_plot_helpers import save_figure_png_svg
 from agent_c.plotting.volcano_data import (
-    attach_statistics_audit,
-    audited_use_fdr,
     feature_label_column,
-    normalize_volcano_columns,
-    prepare_volcano_frame,
-    read_volcano_frame,
+    load_volcano_file,
     significant_label_rows,
     volcano_label_top_n,
 )
@@ -28,10 +24,14 @@ from agent_c.plotting import plot_language as pl
 from agent_c.plotting.plot_fonts import cjk_fontproperties, configure_matplotlib_cjk
 from agent_c.plotting.plot_theme import (
     DEFAULT_PALETTE,
-    echarts_config_path_for_png,
-    plot_config_path_for_png,
+    SCORE_STYLE_ORIGINAL,
+    SCORE_STYLE_SIMCA,
+    normalize_score_style,
+    cluster_count,
+    publication_regions_requested,
     resolve_score_style,
-    resolve_volcano_thresholds,
+    score_region_config,
+    score_components,
     scores_filename,
     semantic_color_map,
 )
@@ -51,12 +51,18 @@ def _group_color(palette: dict[str, str], group: str, index: int) -> str:
 
 def score_component_indices(scores: np.ndarray, plot_config: dict[str, Any]) -> tuple[int, int]:
     """A two-dimensional score view needs two distinct measured model axes."""
-    components = plot_config.get("components", [1, 2])
-    indices = [int(component) - 1 for component in components[:2]]
-    if (scores.ndim != 2 or len(indices) != 2 or indices[0] == indices[1]
-            or min(indices) < 0 or max(indices) >= scores.shape[1]):
+    components = score_components(plot_config.get("components", [1, 2]))
+    indices = [component - 1 for component in components]
+    if scores.ndim != 2 or max(indices) >= scores.shape[1]:
         raise ValueError("Two-dimensional score plot requires two distinct existing components")
     return indices[0], indices[1]
+
+
+def single_score_axis(config):
+    # The two-axis web form sends [1, 2] even for a one-component model.
+    if score_components(config.get("components", [1]), allow_single=True) not in ([1], [1, 2]):
+        raise ValueError("Only one measured score component is available")
+    return 0
 
 
 def build_echarts_option(
@@ -68,10 +74,11 @@ def build_echarts_option(
     plot_config: dict[str, Any],
 ) -> dict[str, Any]:
     """生成 ECharts option，供前端轻量预览（不依赖 Plotly）。"""
-    x_idx, y_idx = score_component_indices(scores, plot_config)
     language = pl.language_of(plot_config)
-    if scores.ndim == 2 and scores.shape[1] == 1 and str(plot_config.get("plot_type") or "").casefold() == "plsda":
-        palette = plot_config.get("palette") or {}
+    plot_type = str(plot_config.get("plot_type") or "").casefold()
+    if scores.ndim == 2 and scores.shape[1] == 1 and plot_type in {"pca", "plsda"}:
+        single_score_axis(plot_config)
+        palette = semantic_color_map(groups, palette=plot_config.get("palette"), roles=plot_config.get("_score_roles"))
         groups_order = list(dict.fromkeys(str(group) for group in groups))
         series = []
         for index, group in enumerate(groups_order):
@@ -95,14 +102,15 @@ def build_echarts_option(
             else "Group (display lanes; not a model score axis)"
         )
         return {
-            "title": {"text": pl.title_for("plsda", plot_config.get("title", ""), language)},
+            "title": {"text": pl.title_for(plot_type, plot_config.get("title", ""), language)},
             "tooltip": {"trigger": "item"},
             "legend": {"top": 10},
             "xAxis": {"name": pl.axis_text(axis_names[0], language)},
             "yAxis": {"type": "category", "name": group_axis_title, "data": groups_order},
             "series": series,
         }
-    palette = plot_config.get("palette") or {}
+    x_idx, y_idx = score_component_indices(scores, plot_config)
+    palette = semantic_color_map(groups, palette=plot_config.get("palette"), roles=plot_config.get("_score_roles"))
     legend_title, color_type = score_color_meta(plot_config)
     ordered_groups: list[str] = []
     seen: set[str] = set()
@@ -160,13 +168,13 @@ def build_echarts_option(
                 }
             )
 
-    if (plot_config.get("publication_style") or plot_config.get("score_region")) and not resolve_score_style(
-        plot_config, plot_type=str(plot_config.get("plot_type") or "")
-    ):
+    if (color_type != "quantitative"
+            and publication_regions_requested(plot_config)
+            and not resolve_score_style(plot_config, plot_type=_infer_score_plot_type(axis_names, plot_config), static=True)):
         from agent_c.plotting.score_regions import score_regions
 
         regions, _ = score_regions(scores[:, [x_idx, y_idx]], groups,
-                                   plot_config.get("score_region") or {"global": "covariance"})
+                                   score_region_config(plot_config))
         for region in regions:
             group = region["group"]
             series.insert(0, {"name": pl.text("descriptive_score_region", language),
@@ -210,7 +218,7 @@ def _component_number(label: Any) -> int | None:
     return int(match.group(1)) - 1 if match else None
 
 
-def explained_variance_ratios(data_dir: str | Path | None, plot_type: str) -> list[float]:
+def explained_variance_ratios(data_dir: str | Path | None, plot_type: str, *, scores_path: Path | None = None) -> list[float]:
     """Per-component explained variance in component order (percent values).
 
     Reads only the producer's own explained-variance file, and only a column
@@ -221,13 +229,14 @@ def explained_variance_ratios(data_dir: str | Path | None, plot_type: str) -> li
     name = scores_filename(plot_type)
     if not name or data_dir is None:
         return []
-    source = Path(data_dir) / name
-    if not source.is_file():
+    from agent_c.plotting.plot_edit_registry import resolve_plot_data_file
+
+    source = resolve_plot_data_file(Path(data_dir), name)
+    if source is None or (scores_path is not None and source.absolute() != Path(scores_path).absolute()):
         return []
-    try:
-        variance = load_explained_variance(source, plot_type=plot_type)
-    except Exception:
-        return []
+    variance = load_explained_variance(source, plot_type=plot_type)
+    if variance.get("error"):
+        raise ValueError(f"解释率表读取失败：{variance['error']}")
     indexed: dict[int, float] = {}
     for label, value in (variance.get("values") or {}).items():
         index = _component_number(label)
@@ -259,6 +268,15 @@ def _infer_score_plot_type(axis_names: list[str], plot_config: dict[str, Any]) -
     return "plsda"
 
 
+def _fractional_ratios(ratios, unit):
+    if unit not in {"fraction", "percent"}:
+        raise ValueError("未知的得分图解释率单位")
+    divisor = 100 if unit == "percent" else 1
+    if ratios is None:
+        return []
+    return [float(v) / divisor if v is not None and np.isfinite(v) else None for v in ratios]
+
+
 def render_score_style_png(
     *,
     style: str,
@@ -273,11 +291,23 @@ def render_score_style_png(
     metadata_csv: str | Path | None = None,
     write_svg: bool = True,
 ) -> Path:
-    """Render a PCA / PLS-DA score figure through one shared style core."""
+    """Style renderers receive fractions. Payload and CSV percentages are converted upstream."""
     from agent_c.plotting.ggplot_score_plot import GGPLOT_STYLE, render_ggplot_score_png
     from agent_c.plotting.simca_score_plot import render_simca_score_png
 
+    style = normalize_score_style(style)
+    if style == SCORE_STYLE_ORIGINAL:
+        from agent_c.plotting.original_score_plot import render_original_score_png
+
+        return render_original_score_png(
+            scores=scores, groups=groups, sample_names=sample_names, axis_names=axis_names,
+            plot_config=plot_config, output_path=output_path, plot_type=plot_type,
+            ratios=ratios, write_svg=write_svg,
+        )
+    if style not in {GGPLOT_STYLE, SCORE_STYLE_SIMCA}:
+        raise ValueError("请指定得分图样式")
     legend_title, color_type = score_color_meta(plot_config)
+    plot_config = _with_metric_title(plot_config, plot_type)
     common = dict(
         scores=np.asarray(scores, dtype=float),
         groups=[str(g) for g in groups],
@@ -287,7 +317,7 @@ def render_score_style_png(
         output_path=output_path,
         plot_type=plot_type,
         ratios=ratios,
-        legend_title=legend_title,
+        legend_title=pl.legend_text(legend_title, pl.language_of(plot_config)),
         quantitative=color_type == "quantitative",
         write_svg=write_svg,
     )
@@ -307,7 +337,9 @@ def render_single_component_score_png(
     plot_type: str = "plsda",
     write_svg: bool = True,
 ) -> Path:
-    """Render one measured PLS-DA component against categorical display lanes."""
+    """Render one measured score component against categorical display lanes."""
+    single_score_axis(plot_config)
+    plot_config = _with_metric_title(plot_config, plot_type)
     if scores.ndim != 2 or scores.shape[1] != 1:
         raise ValueError("single-component score rendering requires exactly one measured component")
     if len(groups) != len(scores) or len(sample_names) != len(scores):
@@ -316,7 +348,7 @@ def render_single_component_score_png(
     language = pl.language_of(plot_config)
     ordered_groups = list(dict.fromkeys(str(group) for group in groups))
     group_y = {group: float(index) for index, group in enumerate(ordered_groups)}
-    palette = plot_config.get("palette") or {}
+    palette = semantic_color_map(groups, palette=plot_config.get("palette"), roles=plot_config.get("_score_roles"))
     marks = plot_config.get("marks") or {}
     fs = plot_config.get("font_size") or {}
     axes = plot_config.get("axes") or {}
@@ -357,7 +389,7 @@ def render_single_component_score_png(
                    else "Group (display lanes; not a model score axis)")
     ax.set_ylabel("组别" if language.startswith("zh") else "Group",
                   fontproperties=_cjk(fs.get("axis", 10)))
-    ax.set_title(pl.title_for(plot_type, plot_config.get("title", "PLS-DA"), language),
+    ax.set_title(pl.title_for(plot_type, plot_config.get("title", ""), language),
                  fontproperties=_cjk(fs.get("title", 14), bold=True))
     if plot_config.get("show_grid", True):
         ax.grid(True, axis="x", color="#e5e5e5", linewidth=0.65)
@@ -394,6 +426,7 @@ def render_score_plot_png_from_payload(
     plot_config: dict[str, Any],
     output_path: str | Path,
     write_svg: bool = True,
+    data_dir: str | Path | None = None,
 ) -> Path:
     """Render the final score PNG/SVG from the payload stored in a Vega-Lite spec.
 
@@ -401,9 +434,12 @@ def render_score_plot_png_from_payload(
     PNG/SVG share one score core instead of diverging implementations.
     """
     plot_type = str(payload.get("plot_type") or "").strip().casefold()
+    plot_config = {**plot_config, "_score_roles": payload.get("group_roles", plot_config.get("_score_roles"))}
+    # A saved payload cannot choose a directory for reading scientific results.
+    plot_config = _score_metric_config(plot_config, data_dir, plot_type)
     scores = np.asarray(payload.get("scores") or [], dtype=float)
     if payload.get("view_mode") == "single_component_group_strip" or (
-        scores.ndim == 2 and scores.shape[1] == 1 and plot_type == "plsda"
+        scores.ndim == 2 and scores.shape[1] == 1 and plot_type in {"pca", "plsda"}
     ):
         return render_single_component_score_png(
             scores=scores,
@@ -415,12 +451,15 @@ def render_score_plot_png_from_payload(
             plot_type=plot_type or "plsda",
             write_svg=write_svg,
         )
-    style = resolve_score_style(plot_config, plot_type=plot_type)
+    if payload.get("style") and (not plot_config.get("score_style")
+                                 or plot_config.get("score_style_source") == "default"):
+        plot_config.update(score_style=payload["style"], score_style_source="explicit")
+    style = resolve_score_style(plot_config, plot_type=plot_type, static=True)
     if not style:
         raise ValueError("score payload requires pca/plsda with a resolved score style")
     if scores.ndim != 2 or scores.shape[1] < 2:
         raise ValueError("score payload requires two measured score components")
-    groups = [str(g) for g in payload.get("groups") or []]
+    groups = payload.get("groups") or []
     samples = [str(s) for s in payload.get("samples") or []]
     if len(groups) != scores.shape[0] or len(samples) != scores.shape[0]:
         raise ValueError("score payload groups/samples do not match score rows")
@@ -434,10 +473,50 @@ def render_score_plot_png_from_payload(
         plot_config=plot_config,
         output_path=output_path,
         plot_type=plot_type,
-        ratios=payload.get("ratios"),
+        ratios=_fractional_ratios(payload.get("ratios"), payload.get("ratios_unit", "percent")),
         metadata_csv=payload.get("metadata_csv"),
         write_svg=write_svg,
     )
+
+
+def _score_metric_config(config, data_dir, plot_type):
+    """Only use the bound model summary, checked against its recorded contents."""
+    sources = config.get("model_metric_sources")
+    if plot_type not in {"plsda", "oplsda"} or not sources or data_dir is None:
+        return {key: value for key, value in config.items() if key != "model_metrics"}
+    import hashlib
+    import io
+    from agent_c.plotting.plot_edit_registry import get_plot_spec, resolve_plot_data_file
+    from agent_c.plotting.semantic_plot_renderer import _model_metric_lookup
+
+    root = Path(data_dir).resolve()
+    filename = get_plot_spec(f"{plot_type}_model_metrics").data_files[0]
+    path = resolve_plot_data_file(root, filename)
+    if path is None or path.is_symlink():
+        raise ValueError("本次模型指标表缺失或不属于当前结果目录")
+    records = [item for item in sources if item.get("path") == str(path)]
+    content = path.read_bytes()
+    if len(records) != 1 or records[0].get("sha256") != hashlib.sha256(content).hexdigest():
+        raise ValueError("模型指标来源或内容与本次记录不符")
+    metrics = _model_metric_lookup(pd.read_csv(io.BytesIO(content)), plsda=plot_type == "plsda")
+    supplied = config.get("model_metrics") or {}
+    for key, value in metrics.items():
+        if key in supplied and not np.isclose(value, supplied[key], rtol=1e-8, atol=1e-10):
+            raise ValueError(f"模型指标 {key} 与来源记录不符")
+    return {**config, "model_metrics": metrics}
+
+
+def _with_metric_title(config, plot_type):
+    """Panels with a dedicated metric footer do not call this function."""
+    from agent_c.plotting.publication_scores import metrics_outside_title, normalize_model_metrics
+
+    metrics = normalize_model_metrics(config.get("model_metrics"))
+    if plot_type not in {"plsda", "oplsda"} or not metrics:
+        return config
+    title = pl.title_for(plot_type, config.get("title"), pl.language_of(config))
+    remaining = metrics_outside_title(metrics, title)
+    line = "  ".join(f"{name}={remaining[name]:.3g}" for name in ("R2X", "R2Y", "Q2") if name in remaining)
+    return {**config, "title": f"{title}\n{line}"} if line else config
 
 
 def render_score_plot_png(
@@ -452,17 +531,16 @@ def render_score_plot_png(
     plot_type: str = "",
     metadata_csv: str | Path | None = None,
     ratios: list[Any] | None = None,
+    ratios_unit: str | None = None,
+    scores_path: Path | None = None,
     write_svg: bool = True,
 ) -> Path:
-    """重绘得分图：PCA / PLS-DA 用共享 SIMCA 或 ggplot 风格核心。
-
-    显式 ``score_style`` 优先；未指定时新图默认 SIMCA。显式要求
-    ``publication_style`` 科研审计面板时保留原渲染器，OPLS-DA 不改。
-    """
+    """CSV 和轴名使用百分数。直接传入 original 的解释率默认是比例，可显式给出单位。"""
     resolved_type = str(plot_type or (plot_config or {}).get("plot_type") or "").strip().casefold()
     if resolved_type not in {"pca", "plsda", "oplsda"}:
         resolved_type = _infer_score_plot_type(axis_names, plot_config)
-    if scores.ndim == 2 and scores.shape[1] == 1 and resolved_type == "plsda":
+    plot_config = _score_metric_config(plot_config, data_dir, resolved_type)
+    if scores.ndim == 2 and scores.shape[1] == 1 and resolved_type in {"pca", "plsda"}:
         return render_single_component_score_png(
             scores=scores,
             groups=groups,
@@ -471,12 +549,16 @@ def render_score_plot_png(
             plot_config=plot_config,
             output_path=output_path,
             plot_type=resolved_type,
-            write_svg=True,
+            write_svg=write_svg,
         )
-    style = resolve_score_style(plot_config, plot_type=resolved_type)
+    style = resolve_score_style(plot_config, plot_type=resolved_type, static=True)
     if style:
         if ratios is None:
-            ratios = explained_variance_ratios(data_dir, resolved_type) or _ratios_from_axis_names(axis_names)
+            ratios = explained_variance_ratios(data_dir, resolved_type, scores_path=scores_path)
+            ratios = ratios or _ratios_from_axis_names(axis_names)
+            ratios_unit = "percent"
+        elif ratios_unit is None:
+            ratios_unit = "fraction" if style == SCORE_STYLE_ORIGINAL else "percent"
         return render_score_style_png(
             style=style,
             scores=scores,
@@ -486,22 +568,24 @@ def render_score_plot_png(
             plot_config=plot_config,
             output_path=output_path,
             plot_type=resolved_type,
-            ratios=ratios,
+            ratios=_fractional_ratios(ratios, ratios_unit),
             metadata_csv=metadata_csv,
             write_svg=write_svg,
         )
-    if plot_config.get("publication_style"):
+    if publication_regions_requested(plot_config):
         from agent_c.plotting.publication_scores import render_publication_scores
 
         return render_publication_scores(scores=scores, groups=groups, sample_names=sample_names,
-                                         axis_names=axis_names, plot_config=plot_config, output_path=output_path)
+                                         axis_names=axis_names, plot_config=plot_config, output_path=output_path,
+                                         write_svg=write_svg)
     return _render_default_score_png(
         scores=scores,
         groups=groups,
         sample_names=sample_names,
         axis_names=axis_names,
-        plot_config=plot_config,
+        plot_config=_with_metric_title(plot_config, resolved_type),
         output_path=output_path,
+        write_svg=write_svg,
     )
 
 
@@ -513,6 +597,7 @@ def _render_default_score_png(
     axis_names: list[str],
     plot_config: dict[str, Any],
     output_path: str | Path,
+    write_svg: bool,
 ) -> Path:
     """Legacy score layout (kept for OPLS-DA and configs without a score style)."""
     out = Path(output_path)
@@ -522,18 +607,18 @@ def _render_default_score_png(
 
     x_idx, y_idx = score_component_indices(scores, plot_config)
 
-    palette = plot_config.get("palette") or {}
+    palette = semantic_color_map(groups, palette=plot_config.get("palette"), roles=plot_config.get("_score_roles"))
     fs = plot_config.get("font_size") or {}
     fig_w, fig_h = plot_config.get("figure_size") or [10.0, 8.0]
 
     legend_title, color_type = score_color_meta(plot_config)
+    if color_type == "quantitative":
+        nums = np.asarray(groups, dtype=float)
+        if not np.isfinite(nums).all():
+            raise ValueError("得分图连续着色值缺失或无效")
     fig, ax = plt.subplots(figsize=(float(fig_w), float(fig_h)), facecolor="white")
 
     if color_type == "quantitative":
-        try:
-            nums = np.array([float(g) if g == g else np.nan for g in groups], dtype=float)
-        except (TypeError, ValueError):
-            nums = np.full(len(groups), np.nan)
         sc = ax.scatter(
             scores[:, x_idx],
             scores[:, y_idx],
@@ -616,38 +701,31 @@ def _render_default_score_png(
     plt.close(fig)
     return out
 
-def save_plot_sidecars(
-    *,
-    png_path: str | Path,
-    plot_config: dict[str, Any],
-    echarts_option: dict[str, Any],
-    instruction: str | None = None,
-    source_rel: str | None = None,
-) -> tuple[Path, Path]:
-    png = Path(png_path)
-    config_path = Path(plot_config_path_for_png(png))
-    echarts_path = Path(echarts_config_path_for_png(png))
 
-    payload = dict(plot_config)
-    if instruction:
-        payload["last_instruction"] = instruction
-    if source_rel:
-        payload["source_rel"] = source_rel
+def _read_scores(scores_csv):
+    from src.metadata_roles import read_sample_sheet, sample_name_column
 
-    config_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    echarts_path.write_text(json.dumps(echarts_option, ensure_ascii=False), encoding="utf-8")
-    return config_path, echarts_path
+    frame, _ = read_sample_sheet(scores_csv)
+    first = frame.columns[0]
+    if first.casefold() in {"", "unnamed: 0"}:
+        if "Sample" in frame and not frame[first].equals(frame["Sample"]):
+            raise ValueError("得分表行名与 Sample 列不一致")
+    else:
+        first = sample_name_column(frame)
+    frame[first] = frame[first].str.strip()
+    if frame[first].eq("").any() or frame[first].duplicated().any():
+        raise ValueError("scores CSV contains missing or duplicate sample IDs")
+    aliases = {key.casefold(): key for key in ("Group", "Role", "AnalysisGroup", "OriginalGroup")}
+    return frame.set_index(first).rename(columns=lambda c: aliases.get(c.casefold(), c))
 
 
 def load_score_matrix(scores_csv: str | Path) -> tuple[np.ndarray, list[str], list[str]]:
     """Read real fitted score axes without adding display or grouping dimensions."""
-    df = pd.read_csv(scores_csv, index_col=0)
-    if df.empty:
-        raise ValueError("scores CSV 为空")
+    return _score_matrix(scores_csv, _read_scores(scores_csv))
 
-    samples = df.index.astype(str).tolist()
-    if df.index.has_duplicates:
-        raise ValueError("scores CSV contains duplicate sample IDs")
+
+def _score_matrix(scores_csv, df):
+    samples = df.index.tolist()
     score_frame = df.drop(columns=[name for name in
         ("Sample", "Group", "AnalysisGroup", "OriginalGroup", "Role") if name in df])
     axis_names = score_frame.columns.astype(str).tolist()
@@ -657,6 +735,8 @@ def load_score_matrix(scores_csv: str | Path) -> tuple[np.ndarray, list[str], li
         score_frame = score_frame[["t1", "to1"]]
         axis_names = ["t1 (predictive)", "to1 (orthogonal)"]
     variance = load_explained_variance(scores_csv)
+    if variance.get("error"):
+        raise ValueError(f"解释率表读取失败：{variance['error']}")
     axis_names = annotate_axis_names_with_explained_variance(axis_names, variance)
     scores = score_frame.to_numpy(dtype=float)
     if not scores.shape[1] or not np.isfinite(scores).all():
@@ -664,137 +744,117 @@ def load_score_matrix(scores_csv: str | Path) -> tuple[np.ndarray, list[str], li
     return scores, samples, axis_names
 
 
+def score_group_roles(groups, roles):
+    # A mixed group cannot be styled as a QC-only group.
+    by_group = {}
+    for group, role in zip(groups, roles, strict=True):
+        by_group.setdefault(str(group), set()).add(role)
+    return {
+        key: "qc" if values <= {"blank", "qc"} else "sample"
+        for key, values in by_group.items() if values != {None}
+    }
+
+
+def pca_score_groups(model, names, config, source, *, single):
+    """Use the same frozen rows for C and report edits."""
+    from src.plot_contract import check_pca_view
+
+    roles = model.get("sample_roles", {})
+    aligned = [roles.get(name) for name in names]
+    check_pca_view(config, aligned, source=source, single=single)
+    mapping = model.get("sample_groups")
+    groups = [mapping[name] for name in names] if mapping else ["Samples"] * len(names)
+    return groups, score_group_roles(groups, aligned)
+
+
 def load_scores_and_groups(
     scores_csv: str | Path,
-    metadata_csv: str | Path,
+    metadata_csv: str | Path | None,
     *,
     plot_config: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, list[Any], list[str], list[str]]:
     """加载得分矩阵与着色标签；只用真实分量作图或聚类。"""
-    from agent_c.plotting.metadata_csv import resolve_color_labels
+    from agent_c.plotting.metadata_csv import align_metadata, load_metadata_frame, color_labels_from_frame
+    from src.metadata_roles import normalize_role, METADATA_ROLE_COL_ALIASES
+    from src.plot_contract import check_pca_view
 
-    scores, samples, axis_names = load_score_matrix(scores_csv)
-    # Embedded analysis groups remain distinct from original metadata groups.
-    df = pd.read_csv(scores_csv, index_col=0)
+    df = _read_scores(scores_csv)
+    scores, samples, axis_names = _score_matrix(scores_csv, df)
     cfg = plot_config if isinstance(plot_config, dict) else {}
-    if Path(scores_csv).name == "pca_scores.csv":
-        from src.plot_contract import pca_requested_scope, require_pca_score_scope
-        required = pca_requested_scope(cfg)["scope"]
-        if required is not None:
-            from src.table_contracts import sample_name
-            from src.tool_capabilities import normalize_statistical_role
+    cfg.pop("_score_roles", None)
+    roles = df["Role"].map(normalize_role).tolist() if "Role" in df else [None] * len(samples)
+    meta = load_metadata_frame(metadata_csv) if metadata_csv and Path(metadata_csv).is_file() else None
+    if meta is not None:
+        role_names = {name.casefold() for name in METADATA_ROLE_COL_ALIASES}
+        role_columns = [c for c in meta if c.casefold() in role_names]
+        if role_columns:
+            aligned = align_metadata(meta, samples)
+            for column in role_columns:
+                for i, declared in enumerate(aligned[column].map(normalize_role)):
+                    if declared is None:
+                        continue
+                    if roles[i] and roles[i] != declared:
+                        raise ValueError(f"score Role contradicts metadata for sample {samples[i]}")
+                    roles[i] = declared
+    if Path(scores_csv).name in {"pca_scores.csv", "scores.csv"}:
+        check_pca_view(cfg, roles, source=str(scores_csv), single=scores.shape[1] == 1)
 
-            def role(value):
-                normalized = normalize_statistical_role(value)
-                # Missing/unknown values are not evidence for a sample role.
-                return normalized if str(value).strip().casefold() not in {"", "nan", "none", "na"} and normalized in {"sample", "qc", "blank"} else None
-
-            embedded_role = next((column for column in df if str(column).casefold() == "role"), None)
-            embedded = df[embedded_role].map(role).tolist() if embedded_role else [None] * len(samples)
-            metadata_roles = {}
-            if Path(metadata_csv).is_file():
-                metadata = pd.read_csv(metadata_csv)
-                columns = {str(column).strip().casefold(): column for column in metadata}
-                sample_column = next((columns[key] for key in ("sample", "sample_id") if key in columns), None)
-                role_column = next((columns[key] for key in ("sampletype", "sample_type", "role", "type", "class") if key in columns), None)
-                if sample_column is not None and role_column is not None:
-                    names = metadata[sample_column].map(sample_name)
-                    if names.duplicated().any():
-                        raise ValueError("PCA metadata sample-role binding contains duplicate sample IDs")
-                    metadata_roles = dict(zip(names, metadata[role_column].map(role)))
-            actual_roles = []
-            for sample, embedded_value in zip(samples, embedded):
-                declared = metadata_roles.get(sample_name(sample))
-                if declared is not None and embedded_value is not None and declared != embedded_value:
-                    raise ValueError(f"PCA score Role contradicts metadata for sample {sample}")
-                actual_roles.append(declared if declared is not None else embedded_value)
-            require_pca_score_scope(required, actual_roles, source=str(scores_csv))
-    if Path(scores_csv).name == "pca_scores.csv":
-        from agent_c.compat.plot_contract import pca_requested_scope, require_pca_score_scope
-        required = pca_requested_scope(cfg)["scope"]
-        if required is not None:
-            from agent_c.compat.table_contracts import sample_name
-            from agent_c.compat.tool_capabilities import normalize_statistical_role
-
-            def role(value):
-                normalized = normalize_statistical_role(value)
-                # Missing/unknown values are not evidence for a sample role.
-                return normalized if str(value).strip().casefold() not in {"", "nan", "none", "na"} and normalized in {"sample", "qc", "blank"} else None
-
-            embedded_role = next((column for column in df if str(column).casefold() == "role"), None)
-            embedded = df[embedded_role].map(role).tolist() if embedded_role else [None] * len(samples)
-            metadata_roles = {}
-            if Path(metadata_csv).is_file():
-                metadata = pd.read_csv(metadata_csv)
-                columns = {str(column).strip().casefold(): column for column in metadata}
-                sample_column = next((columns[key] for key in ("sample", "sample_id") if key in columns), None)
-                role_column = next((columns[key] for key in ("sampletype", "sample_type", "role", "type", "class") if key in columns), None)
-                if sample_column is not None and role_column is not None:
-                    names = metadata[sample_column].map(sample_name)
-                    if names.duplicated().any():
-                        raise ValueError("PCA metadata sample-role binding contains duplicate sample IDs")
-                    metadata_roles = dict(zip(names, metadata[role_column].map(role)))
-            actual_roles = []
-            for sample, embedded_value in zip(samples, embedded):
-                declared = metadata_roles.get(sample_name(sample))
-                if declared is not None and embedded_value is not None and declared != embedded_value:
-                    raise ValueError(f"PCA score Role contradicts metadata for sample {sample}")
-                actual_roles.append(declared if declared is not None else embedded_value)
-            require_pca_score_scope(required, actual_roles, source=str(scores_csv))
     cluster = cfg.get("cluster") if isinstance(cfg.get("cluster"), dict) else None
 
     if cluster and str(cluster.get("method") or "").lower() in {"kmeans", "k-means", "cluster"}:
-        n_clusters = int(cluster.get("n") or cluster.get("k") or 3)
-        n_clusters = max(2, min(12, n_clusters))
-        n_features = min(scores.shape[1], max(2, n_clusters))
-        try:
-            from sklearn.cluster import KMeans
+        from sklearn.cluster import KMeans
 
-            model = KMeans(n_clusters=n_clusters, n_init=10, random_state=42)
-            labels = model.fit_predict(scores[:, :n_features])
-            groups = [f"Cluster_{int(i) + 1}" for i in labels]
-            if isinstance(plot_config, dict):
-                plot_config["color_by"] = "Cluster"
-                plot_config["color_type"] = "nominal"
-                plot_config["cluster"] = {"method": "kmeans", "n": n_clusters}
-            return scores, groups, samples, axis_names
-        except Exception:
-            # sklearn 不可用时退回 metadata 列
-            pass
+        n_clusters = cluster_count(cluster)
+        n_features = min(scores.shape[1], n_clusters)
+        features = scores[:, :n_features]
+        available = len(np.unique(features, axis=0))
+        if n_clusters > available:
+            raise ValueError(f"当前只有 {available} 种不同的样本得分，无法分为 {n_clusters} 类，请调整聚类数。")
+        labels = KMeans(n_clusters=n_clusters, n_init=10, random_state=42).fit_predict(features)
+        groups = [f"Cluster_{int(i) + 1}" for i in labels]
+        cfg.update(color_by="Cluster", color_type="nominal", cluster={"method": "kmeans", "n": n_clusters})
+        return scores, groups, samples, axis_names
 
     color_by = str(cfg.get("color_by") or "Group")
     embedded = {str(col).casefold(): col for col in df.columns
                 if col in {"Group", "AnalysisGroup", "OriginalGroup", "Role"}}
     requested = color_by.casefold()
-    if requested == "group" and Path(scores_csv).name == "pca_scores.csv" and "originalgroup" in embedded:
+    if requested == "group" and Path(scores_csv).name in {"pca_scores.csv", "scores.csv", "volatile_pca_scores.csv"} and "originalgroup" in embedded:
         requested = "originalgroup"
+    if requested == "group" and "analysisgroup" in embedded and Path(scores_csv).name in {"plsda_scores.csv", "oplsda_scores.csv"}:
+        requested = "analysisgroup"
     if requested == "analysisgroup" and requested not in embedded and "group" in embedded:
         requested = "group"
     if requested in embedded:
         resolved_col = embedded[requested]
-        if df[resolved_col].isna().any():
+        if df[resolved_col].str.strip().str.casefold().isin({"", "unknown"}).any():
             raise ValueError(f"scores CSV contains missing {resolved_col} labels")
         groups = df[resolved_col].astype(str).tolist()
+        cfg["_score_roles"] = score_group_roles(groups, roles)
         if isinstance(plot_config, dict):
             plot_config.update(color_by=resolved_col, color_type="nominal", cluster=None)
         return scores, groups, samples, axis_names
     mapping_path = Path(scores_csv).parent / "_canonical_inputs/statistical_input_group_map.csv"
     analysis_view = Path(scores_csv).name in {"plsda_scores.csv", "oplsda_scores.csv"} and mapping_path.is_file()
     if analysis_view and color_by.casefold() in {"group", "analysisgroup", "originalgroup"}:
-        groups, _, ctype = resolve_color_labels(samples, metadata_csv, color_by="Group")
+        groups, _, ctype = color_labels_from_frame(meta, samples, color_by="Group")
         if color_by.casefold() == "originalgroup":
             resolved_col = "OriginalGroup"
         else:
-            mapping_frame = pd.read_csv(mapping_path, dtype=str)
+            mapping_frame = pd.read_csv(mapping_path, dtype=str, keep_default_na=False)
             if not {"Group", "AnalysisGroup"} <= set(mapping_frame) or mapping_frame["Group"].duplicated().any():
                 raise ValueError("Supervised score analysis group mapping is malformed")
+            if mapping_frame["AnalysisGroup"].str.strip().str.casefold().isin({"", "unknown"}).any():
+                raise ValueError("Supervised score analysis group mapping contains missing groups")
             mapping = dict(zip(mapping_frame["Group"], mapping_frame["AnalysisGroup"]))
             if any(str(group) not in mapping for group in groups):
                 raise ValueError("Supervised score analysis group mapping does not cover plotted samples")
             groups = [mapping[str(group)] for group in groups]
             resolved_col = "AnalysisGroup"
     else:
-        groups, resolved_col, ctype = resolve_color_labels(samples, metadata_csv, color_by=color_by)
+        groups, resolved_col, ctype = color_labels_from_frame(meta, samples, color_by=color_by)
+    if ctype == "nominal":
+        cfg["_score_roles"] = score_group_roles(groups, roles)
     if isinstance(plot_config, dict):
         plot_config["color_by"] = resolved_col
         plot_config["color_type"] = ctype
@@ -808,10 +868,7 @@ def format_feature_token(value: Any) -> str:
         return str(int(value))
     if isinstance(value, float) and np.isfinite(value) and float(value).is_integer():
         return str(int(value))
-    text = str(value).strip()
-    if text.endswith(".0") and text[:-2].lstrip("-").isdigit():
-        return text[:-2]
-    return text
+    return str(value).strip()
 
 
 def _first_present(columns: list[str] | pd.Index, names: tuple[str, ...]) -> str | None:
@@ -824,7 +881,6 @@ def _first_present(columns: list[str] | pd.Index, names: tuple[str, ...]) -> str
 
 def _annotation_lookup(data_dir: Path) -> dict[str, dict[str, Any]]:
     """Join feature ID to compound name / m/z / RT from tables next to the VIP file."""
-    roots = [data_dir, data_dir.parent, data_dir.parent.parent]
     names = (
         "differential_feature_table.csv",
         "feature_annotations.csv",
@@ -834,42 +890,34 @@ def _annotation_lookup(data_dir: Path) -> dict[str, dict[str, Any]]:
         "feature_table.csv",
     )
     lookup: dict[str, dict[str, Any]] = {}
-    seen: set[Path] = set()
-    for root in roots:
-        if not root.is_dir():
+    for name in names:
+        path = data_dir / name
+        if not path.is_file() or path.is_symlink():
             continue
-        for name in names:
-            path = root / name
-            if not path.is_file() or path in seen:
-                continue
-            seen.add(path)
-            try:
-                frame = pd.read_csv(path)
-            except Exception:
-                continue
-            id_col = _first_present(frame.columns, ("feature_id", "Feature", "feature", "id"))
-            if id_col is None:
-                continue
-            name_col = _first_present(
-                frame.columns, ("compound_name", "CompoundName", "metabolite", "name", "annotation")
-            )
-            mz_col = _first_present(frame.columns, ("mz", "precursor_mz", "precursor mz"))
-            rt_col = _first_present(frame.columns, ("rt_med", "rt", "retention_time", "RT"))
-            for _, row in frame.iterrows():
-                key = format_feature_token(row[id_col])
-                slot = lookup.setdefault(key, {})
-                if name_col and key:
-                    text = str(row[name_col]).strip()
-                    if text and text.casefold() not in {"nan", "none", "null"} and "name" not in slot:
-                        slot["name"] = text
-                if mz_col and "mz" not in slot:
-                    mz = pd.to_numeric(row[mz_col], errors="coerce")
-                    if pd.notna(mz):
-                        slot["mz"] = float(mz)
-                if rt_col and "rt" not in slot:
-                    rt = pd.to_numeric(row[rt_col], errors="coerce")
-                    if pd.notna(rt):
-                        slot["rt"] = float(rt)
+        frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+        id_col = _first_present(frame.columns, ("feature_id", "Feature", "feature", "id"))
+        if id_col is None or frame[id_col].str.strip().duplicated().any():
+            continue
+        name_col = _first_present(
+            frame.columns, ("compound_name", "CompoundName", "metabolite", "name", "annotation")
+        )
+        mz_col = _first_present(frame.columns, ("mz", "precursor_mz", "precursor mz"))
+        rt_col = _first_present(frame.columns, ("rt_med", "rt", "retention_time", "RT"))
+        for _, row in frame.iterrows():
+            key = format_feature_token(row[id_col])
+            slot = lookup.setdefault(key, {})
+            if name_col and key:
+                text = str(row[name_col]).strip()
+                if text and text.casefold() not in {"nan", "none", "null"} and "name" not in slot:
+                    slot["name"] = text
+            if mz_col and "mz" not in slot:
+                mz = pd.to_numeric(row[mz_col], errors="coerce")
+                if pd.notna(mz):
+                    slot["mz"] = float(mz)
+            if rt_col and "rt" not in slot:
+                rt = pd.to_numeric(row[rt_col], errors="coerce")
+                if pd.notna(rt):
+                    slot["rt"] = float(rt)
     return lookup
 
 
@@ -892,34 +940,15 @@ def vip_axis_labels(data_dir: str | Path, features: pd.Series) -> list[str]:
     return labels
 
 
-def drop_pca_blank_samples(
-    scores: np.ndarray,
-    groups: list[Any],
-    sample_names: list[str],
-) -> tuple[np.ndarray, list[Any], list[str]]:
-    """PCA display excludes blank/BK. QC and biological grades stay."""
-    keep = []
-    for index, (group, sample) in enumerate(zip(groups, sample_names)):
-        group_text = str(group).strip()
-        sample_text = str(sample).strip()
-        if group_text.casefold() in {"bk", "blank", "blanks"} or group_text.upper().startswith("BK"):
-            continue
-        if re.match(r"(?i)^(BK|blank)([-_].*)?$", sample_text):
-            continue
-        keep.append(index)
-    if not keep or len(keep) == len(sample_names):
-        return scores, groups, sample_names
-    chosen = np.asarray(keep)
-    return scores[chosen], [groups[i] for i in keep], [sample_names[i] for i in keep]
-
-
 def load_vip_display_frame(data_dir: str | Path, plot_config: dict[str, Any]) -> pd.DataFrame:
     """Rank a display copy; preserve the original complete VIP result file."""
     from agent_c.plotting.plot_theme import vip_display_top_n
     top_n = vip_display_top_n(plot_config)
-    frame = pd.read_csv(Path(data_dir) / "vip_scores.csv")
+    frame = pd.read_csv(Path(data_dir) / "vip_scores.csv", dtype={"Feature": str}, keep_default_na=False, na_values=[""])
     if not {"Feature", "VIP"} <= set(frame):
         raise ValueError("vip_scores.csv 缺少 Feature / VIP 列")
+    if frame["Feature"].isna().any() or frame["Feature"].str.strip().eq("").any() or frame["Feature"].duplicated().any():
+        raise ValueError("VIP 排名的特征编号重复或缺失")
     frame["VIP"] = pd.to_numeric(frame["VIP"], errors="raise")
     valid = frame.dropna(subset=["VIP"])
     if not np.isfinite(valid["VIP"].to_numpy(float)).all():
@@ -980,16 +1009,25 @@ def load_explained_variance(
     pt = plot_type or _scores_plot_type(scores_csv)
     if not pt:
         return {"plot_type": "", "source": None, "values": {}, "unit": None, "components": [], "rejected_columns": []}
-    path = Path(scores_csv).with_name(f"{pt}_explained_variance.csv")
+    from agent_c.plotting.plot_edit_registry import current_pca_variance_file, resolve_plot_data_file
+
+    scores = Path(scores_csv)
+    current = pt == "pca" and scores.name == "scores.csv"
+    if current:
+        path = current_pca_variance_file(scores)
+    elif scores.name == scores_filename(pt):
+        path = resolve_plot_data_file(scores.parent, f"{pt}_explained_variance.csv")
+    else:
+        path = None
     out: dict[str, Any] = {
         "plot_type": pt,
-        "source": str(path) if path.is_file() else None,
+        "source": str(path) if path is not None else None,
         "values": {},
         "unit": None,
         "components": [],
         "rejected_columns": [],
     }
-    if not path.is_file():
+    if path is None or path.is_symlink():
         return out
     try:
         frame = pd.read_csv(path)
@@ -1010,19 +1048,27 @@ def load_explained_variance(
         if any(token in name for token in _EXPLAINED_VARIANCE_VALUE_TOKENS)
         and not _excluded_variance_column(name)
     ]
+    if current:
+        if "component" not in frame or "explained_variance_ratio" not in frame:
+            return out
+        candidates = [("explained_variance_ratio", "explained_variance_ratio")]
+        axes = pd.read_csv(scores, nrows=0).columns
+        labels = frame["component"]
+        values = pd.to_numeric(frame["explained_variance_ratio"], errors="raise")
+        if (labels.duplicated().any() or not labels.isin(axes).all()
+                or not labels.astype(str).str.fullmatch(r"PC[1-9][0-9]*").all()
+                or not values.between(0, 1).all() or values.sum() > 1 + 1e-8):
+            raise ValueError("PCA 解释率与当前得分表不符")
+    elif "explained_variance_ratio" in lower:
+        candidates = [("explained_variance_ratio", lower["explained_variance_ratio"])]
     if not candidates:
         return out
     percent_candidates = [item for item in candidates if any(t in item[0] for t in _EXPLAINED_VARIANCE_PERCENT_TOKENS)]
     value_col = percent_candidates[0][1] if percent_candidates else candidates[0][1]
     is_percent = bool(percent_candidates)
 
-    component_col = None
-    for col in frame.columns:
-        if col == value_col:
-            continue
-        if re.match(r"^(pc|comp|component)", str(col), flags=re.IGNORECASE):
-            component_col = col
-            break
+    component_col = lower.get("component") or next(
+        (col for col in frame.columns if col != value_col and re.match(r"^(pc|comp)", str(col), re.I)), None)
     if component_col is None:
         for col in frame.columns:
             if col != value_col and not any(
@@ -1033,6 +1079,8 @@ def load_explained_variance(
     if component_col is None:
         return out
 
+    if frame[component_col].dropna().astype(str).str.strip().duplicated().any():
+        raise ValueError("解释率表存在重复分量，无法确定轴标签")
     values: dict[str, float] = {}
     for _, row in frame.iterrows():
         label = str(row[component_col]).strip()
@@ -1080,30 +1128,33 @@ def _color_from_config(plot_config: dict[str, Any], key: str, fallback: str) -> 
     return fallback
 
 
+def volcano_point_areas(frame):
+    """Use a single VIP scale for every displayed class, or keep fixed marker sizes."""
+    if "vip" not in frame:
+        return None
+    vip = pd.to_numeric(frame["vip"], errors="coerce")
+    if vip.isna().any() or not np.isfinite(vip).all() or (vip < 0).any():
+        return None
+    return 15 + 25 * vip.clip(upper=5)
+
+
 def render_volcano_plot_png(
     volcano_csv: str | Path,
     plot_config: dict[str, Any],
     output_path: str | Path,
 ) -> Path:
-    df = read_volcano_frame(volcano_csv)
-    attach_statistics_audit(df, Path(volcano_csv).parent)
-    prefer_adjusted = audited_use_fdr(df.attrs.get("statistics_audit")) is True
-    explicit_y = (plot_config.get("field_mapping") or {}).get("y")
-    df, y_title, p_cut, fc_cut = prepare_volcano_frame(
-        normalize_volcano_columns(df, prefer_adjusted=prefer_adjusted, explicit_y=explicit_y),
-        plot_config,
-    )
-    from agent_c.plotting.volcano_data import compact_volcano_config
+    df, y_title, p_cut, fc_cut = load_volcano_file(volcano_csv, plot_config)
     from matplotlib.ticker import MaxNLocator
 
-    plot_config = compact_volcano_config(df, plot_config, p_cut, fc_cut)
+    plot_config = df.attrs["label_layout_config"]
     language = pl.language_of(plot_config)
-    df["neglog10p"] = df["_y"]
-    df["log2FC"] = df["_x"]
-    sig_mask = df["_status"] != "Not significant"
+    from agent_c.plotting.volcano_data import unclassified_label
 
-    up_mask = sig_mask & df["log2FC"].gt(0)
-    down_mask = sig_mask & df["log2FC"].lt(0)
+    classified = df.attrs["classification"] != "unclassified"
+    sig_mask = df["_significant"].fillna(False).astype(bool)
+
+    up_mask = df["_status"].eq("Upregulated").fillna(False)
+    down_mask = df["_status"].eq("Downregulated").fillna(False)
     nonsig_mask = ~sig_mask
     up_color = _color_from_config(
         plot_config,
@@ -1119,12 +1170,20 @@ def render_volcano_plot_png(
     fig_w, fig_h = plot_config.get("figure_size") or [8.0, 6.5]
     size_sig = max(20, int(marks.get("size") or 55))
     size_ns = max(10, size_sig - 20)
+    areas = volcano_point_areas(df)
+
+    def sizes(mask, fixed):
+        return areas.loc[mask].to_numpy() if areas is not None else fixed
+
     alpha_sig = float(marks.get("opacity") or 0.85)
     top_n = volcano_label_top_n(plot_config)
 
+    legend_config = plot_config.get("legend") or {}
+    show_legend = not classified or legend_config.get("show", True)
+    bottom_legend = show_legend and legend_config.get("position", "right") == "bottom"
     fig, ax = plt.subplots(figsize=(float(fig_w), float(fig_h)), facecolor="white")
-    # Reserve the plot area; an external legend must not squeeze the scatter panel.
-    fig.subplots_adjust(left=.14, right=.98, bottom=.16, top=.90)
+    # Leave room for the threshold note below the plot and, when selected, its legend.
+    fig.subplots_adjust(left=.14, right=.98, bottom=.34 if bottom_legend else .24, top=.90)
     position = ax.get_position()
     label_config = {**plot_config, "figure_size": [
         float(fig_w) * position.width * 72 / 90,
@@ -1132,22 +1191,26 @@ def render_volcano_plot_png(
     ]}
     if nonsig_mask.any():
         ax.scatter(
-            df.loc[nonsig_mask, "log2FC"],
-            df.loc[nonsig_mask, "neglog10p"],
+            df.loc[nonsig_mask, "_x"],
+            df.loc[nonsig_mask, "_y"],
             c=nonsig_color,
-            s=size_ns,
+            s=sizes(nonsig_mask, size_ns),
             alpha=0.55,
             linewidths=0,
-            label=pl.counted(pl.value_text("Not significant", language),
+            label=pl.counted(pl.value_text("Not significant", language) if classified else unclassified_label(language),
                              int(nonsig_mask.sum()), language),
             zorder=1,
         )
+    neutral = df["_status"].eq("Significant").fillna(False)
+    if neutral.any():
+        ax.scatter(df.loc[neutral, "_x"], df.loc[neutral, "_y"], s=sizes(neutral, size_sig), c="#8064a2",
+                   label=pl.counted(pl.value_text("Significant", language), int(neutral.sum()), language))
     if up_mask.any():
         ax.scatter(
-            df.loc[up_mask, "log2FC"],
-            df.loc[up_mask, "neglog10p"],
+            df.loc[up_mask, "_x"],
+            df.loc[up_mask, "_y"],
             c=up_color,
-            s=size_sig,
+            s=sizes(up_mask, size_sig),
             alpha=alpha_sig,
             linewidths=0.4,
             edgecolors="white",
@@ -1157,10 +1220,10 @@ def render_volcano_plot_png(
         )
     if down_mask.any():
         ax.scatter(
-            df.loc[down_mask, "log2FC"],
-            df.loc[down_mask, "neglog10p"],
+            df.loc[down_mask, "_x"],
+            df.loc[down_mask, "_y"],
             c=down_color,
-            s=size_sig,
+            s=sizes(down_mask, size_sig),
             alpha=alpha_sig,
             linewidths=0.4,
             edgecolors="white",
@@ -1173,11 +1236,11 @@ def render_volcano_plot_png(
         selected_mask = sig_mask & df["_selected"].fillna(False).astype(bool)
         if selected_mask.any():
             ax.scatter(
-                df.loc[selected_mask, "log2FC"],
-                df.loc[selected_mask, "neglog10p"],
+                df.loc[selected_mask, "_x"],
+                df.loc[selected_mask, "_y"],
                 facecolors="none",
                 edgecolors=selected_color,
-                s=size_sig * 2.2,
+                s=sizes(selected_mask, size_sig) * 2.2,
                 linewidths=0.9,
                 label=pl.counted(pl.value_text("Joint VIP selected", language),
                                  int(selected_mask.sum()), language),
@@ -1213,28 +1276,30 @@ def render_volcano_plot_png(
 
     thr_parts: list[str] = []
     if p_cut is not None:
-        statistics = (df.attrs.get("statistics_audit") or {}).get("differential_statistics") or {}
-        use_fdr = statistics.get("use_fdr")
-        if not isinstance(use_fdr, bool):
-            use_fdr = "padj" in (plot_config.get("thresholds") or {})
-        thr_parts.append(f"{'padj' if use_fdr else 'p'}<{p_cut:g}")
+        operator = "=" if plot_config.get("reference_lines") else "<"
+        thr_parts.append(f"{df.attrs['reference_metric']}{operator}{p_cut:g}")
     if fc_cut is not None:
-        thr_parts.append(f"|{df.attrs.get('effect_label', 'log2FC')}|≥{fc_cut:g}")
+        operator = "=" if plot_config.get("reference_lines") else "≥"
+        thr_parts.append(f"|{df.attrs.get('effect_label', 'log2FC')}|{operator}{fc_cut:g}")
     if thr_parts:
+        threshold_note = (
+            ("参考线 " if language.startswith("zh") else "Reference lines ") + ", ".join(thr_parts)
+            if plot_config.get("reference_lines") else pl.thresholds_note(thr_parts, language)
+        )
         ax.text(
-            0.02,
-            0.02,
-            pl.thresholds_note(thr_parts, language),
+            0.0,
+            -.24 if not bottom_legend else -.42,
+            threshold_note,
             transform=ax.transAxes,
-            fontsize=max(9, int(fs.get("label") or 10)),
+            fontsize=max(8, int(fs.get("label") or 10) - 1),
             fontproperties=_cjk(fs.get("label", 10)),
             color="#555555",
-            va="bottom",
+            va="top",
+            clip_on=False,
         )
 
-    legend = plot_config.get("legend") or {}
-    if legend.get("show", True):
-        position = legend.get("position", "right")
+    if show_legend:
+        position = legend_config.get("position", "right")
         legend_positions = {
             "right": {"loc": "upper left", "bbox_to_anchor": (1.02, 1.0)},
             "left": {"loc": "upper right", "bbox_to_anchor": (-.16, 1.0)},
@@ -1271,18 +1336,12 @@ def render_volcano_plot_png(
 
 
 def build_echarts_volcano(volcano_csv: str | Path, plot_config: dict[str, Any]) -> dict[str, Any]:
-    df = read_volcano_frame(volcano_csv)
-    attach_statistics_audit(df, Path(volcano_csv).parent)
-    prefer_adjusted = audited_use_fdr(df.attrs.get("statistics_audit")) is True
-    explicit_y = (plot_config.get("field_mapping") or {}).get("y")
-    df, y_title, p_cut, fc_cut = prepare_volcano_frame(
-        normalize_volcano_columns(df, prefer_adjusted=prefer_adjusted, explicit_y=explicit_y),
-        plot_config,
-    )
-    df["neglog10p"] = df["_y"]
-    df["log2FC"] = df["_x"]
+    df, y_title, p_cut, fc_cut = load_volcano_file(volcano_csv, plot_config)
     language = pl.language_of(plot_config)
-    sig_mask = df["_status"] != "Not significant"
+    from agent_c.plotting.volcano_data import unclassified_label
+
+    classified = df.attrs["classification"] != "unclassified"
+    sig_mask = df["_significant"].fillna(False).astype(bool)
     label_col = feature_label_column(df)
 
     up_color = _color_from_config(
@@ -1296,15 +1355,16 @@ def build_echarts_volcano(volcano_csv: str | Path, plot_config: dict[str, Any]) 
     fs = plot_config.get("font_size") or {}
     series = []
     for label, mask, color in (
-        ("Not significant", ~sig_mask, nonsig_color),
-        ("Upregulated", sig_mask & df["log2FC"].gt(0), up_color),
-        ("Downregulated", sig_mask & df["log2FC"].lt(0), down_color),
+        ("Not significant" if classified else unclassified_label(language), ~sig_mask, nonsig_color),
+        ("Significant", df["_status"].eq("Significant").fillna(False), "#8064a2"),
+        ("Upregulated", df["_status"].eq("Upregulated").fillna(False), up_color),
+        ("Downregulated", df["_status"].eq("Downregulated").fillna(False), down_color),
     ):
         if mask.any():
             points = []
             for _, row in df.loc[mask].iterrows():
                 name = str(row[label_col]) if label_col else ""
-                points.append({"value": [float(row["log2FC"]), float(row["neglog10p"])], "name": name})
+                points.append({"value": [float(row["_x"]), float(row["_y"])], "name": name})
             series.append(
                 {
                     "name": pl.value_text(label, language),
@@ -1332,6 +1392,7 @@ def build_echarts_volcano(volcano_csv: str | Path, plot_config: dict[str, Any]) 
         "title": {"text": pl.title_for("volcano", plot_config.get("title", ""), language),
                   "textStyle": {"fontSize": fs.get("title", 16)}},
         "tooltip": {"trigger": "item"},
+        "moa_coverage": df.attrs["coverage"],
         "legend": {"top": 10},
         "grid": {"left": 60, "right": 30, "top": 70, "bottom": 60},
         "xAxis": {"name": pl.axis_text(df.attrs.get("effect_label") or "Effect size", language),
@@ -1349,26 +1410,24 @@ def _family_size_payload(
     col = "molecular_family" if "molecular_family" in df.columns else None
     if not col:
         raise ValueError("network_nodes.csv 缺少 molecular_family 列")
-    counts: dict[str, int] = {}
-    for fam in df[col].astype(str):
-        counts[fam] = counts.get(fam, 0) + 1
-    n_singletons = counts.pop("singleton", 0)
-    sorted_fams = sorted(counts.items(), key=lambda x: x[1], reverse=True)
+    from src.network_plot_data import family_counts
+
+    sorted_fams, n_singletons = family_counts(df[col])
     labels, sizes, colors = [], [], []
     for i, (fam, size) in enumerate(sorted_fams):
         labels.append(fam)
         sizes.append(size)
         colors.append(DEFAULT_PALETTE[i % len(DEFAULT_PALETTE)])
-    if n_singletons > 0:
-        labels.append("singleton")
-        sizes.append(n_singletons)
-        colors.append("#cccccc")
     max_display = 30
     if len(sizes) > max_display:
         others = sum(sizes[max_display:])
         labels = labels[:max_display] + [pl.others_label(len(sizes) - max_display, language)]
         sizes = sizes[:max_display] + [others]
         colors = colors[:max_display] + ["#999999"]
+    if n_singletons > 0:
+        labels.append("singleton")
+        sizes.append(n_singletons)
+        colors.append("#cccccc")
     return labels, sizes, colors
 
 
@@ -1436,23 +1495,49 @@ def build_echarts_bar(labels: list[str], sizes: list[int], colors: list[str], pl
     }
 
 
+def network_degrees(frame: pd.DataFrame) -> list[int]:
+    """Read one real connection count per node, including isolated nodes."""
+    from decimal import Decimal, InvalidOperation
+
+    if "degree" not in frame:
+        raise ValueError("节点表缺少连接数 degree 列")
+    if frame.empty:
+        raise ValueError("节点表为空，无法读取连接数 degree")
+    degrees = []
+    for index, raw in enumerate(frame["degree"], start=1):
+        try:
+            value = Decimal(str(raw)) if "_" not in str(raw) else Decimal("NaN")
+        except InvalidOperation:
+            value = Decimal("NaN")
+        if (not value.is_finite() or value < 0 or value > np.iinfo(np.int64).max
+                or value != value.to_integral_value()):
+            raise ValueError(f"节点表第 {index} 条记录的 degree 必须是非负整数，实际值为 {raw!r}")
+        degrees.append(int(value))
+    return degrees
+
+
 def render_degree_hist_png(
     nodes_csv: str | Path,
     plot_config: dict[str, Any],
     output_path: str | Path,
 ) -> Path:
-    df = pd.read_csv(nodes_csv)
-    if "degree" in df.columns:
-        degrees = df["degree"].dropna().astype(int).tolist()
-    else:
-        degrees = [1] * len(df)
+    degrees = network_degrees(pd.read_csv(nodes_csv, dtype={"degree": str}))
+    return render_degree_values_png(degrees, plot_config, output_path)
+
+
+def render_degree_values_png(
+    degrees: list[int],
+    plot_config: dict[str, Any],
+    output_path: str | Path,
+) -> Path:
+    """Draw the same validated values used in the interactive preview."""
     hist_color = _color_from_config(plot_config, "histogram_color", "#2ca02c")
     threshold_color = _color_from_config(plot_config, "threshold_color", "#d62728")
     fs = plot_config.get("font_size") or {}
     language = pl.language_of(plot_config)
     fig_w, fig_h = plot_config.get("figure_size") or [8.0, 5.0]
-    avg_deg = float(np.mean(degrees)) if degrees else 0.0
-    max_deg = max(degrees) if degrees else 0
+    avg_deg = float(np.mean(degrees))
+    max_deg = max(degrees)
 
     fig, ax = plt.subplots(figsize=(float(fig_w), float(fig_h)), facecolor="white")
     bins = range(0, max_deg + 2) if max_deg <= 20 else min(30, max_deg)
@@ -1482,15 +1567,6 @@ def build_echarts_histogram(
     fs = plot_config.get("font_size") or {}
     language = pl.language_of(plot_config)
     hist_color = _color_from_config(plot_config, "histogram_color", "#4c72b0")
-    series: list[dict[str, Any]] = [
-        {
-            "name": pl.text("distribution", language),
-            "type": "bar",
-            "data": list(np.histogram(values, bins=40)[0].astype(int)),
-            "itemStyle": {"color": hist_color},
-        }
-    ]
-    # 简化：用 bar 近似直方图 counts
     counts, edges = np.histogram(values, bins=40)
     centers = [(edges[i] + edges[i + 1]) / 2 for i in range(len(counts))]
     mark_lines = []
@@ -1502,7 +1578,7 @@ def build_echarts_histogram(
                   "textStyle": {"fontSize": fs.get("title", 16)}},
         "tooltip": {"trigger": "axis"},
         "grid": {"left": 60, "right": 30, "top": 70, "bottom": 60},
-        "xAxis": {"type": "category", "data": [f"{c:.2f}" for c in centers[:20]],
+        "xAxis": {"type": "category", "data": [f"{c:.2f}" for c in centers],
                   "name": pl.axis_text(x_name, language)},
         "yAxis": {"type": "value"},
         "series": [
@@ -1516,27 +1592,39 @@ def build_echarts_histogram(
     }
 
 
+def cosine_hist_data(edges_csv):
+    from src.network_plot_data import recorded_limit
+
+    frame = pd.read_csv(edges_csv)
+    if "cosine" not in frame:
+        raise ValueError("network_edges.csv 缺少 cosine 列")
+    values = frame["cosine"].dropna().to_numpy(dtype=float)
+    if not len(values) or not np.isfinite(values).all():
+        raise ValueError("余弦相似度为空或存在无效数值")
+    return values, recorded_limit(frame, "min_cosine"), float(np.median(values))
+
+
 def render_cosine_hist_png(
     edges_csv: str | Path,
     plot_config: dict[str, Any],
     output_path: str | Path,
 ) -> Path:
-    df = pd.read_csv(edges_csv)
-    if "cosine" not in df.columns:
-        raise ValueError("network_edges.csv 缺少 cosine 列")
-    cosines = df["cosine"].dropna().to_numpy(dtype=float)
+    return render_cosine_values_png(*cosine_hist_data(edges_csv), plot_config, output_path)
+
+
+def render_cosine_values_png(cosines, limit, median, plot_config, output_path):
     hist_color = _color_from_config(plot_config, "histogram_color", "#4c72b0")
     threshold_color = _color_from_config(plot_config, "threshold_color", "#d62728")
     median_color = _color_from_config(plot_config, "median_color", "#ff7f0e")
     fs = plot_config.get("font_size") or {}
     language = pl.language_of(plot_config)
     fig_w, fig_h = plot_config.get("figure_size") or [8.0, 5.0]
-    median = float(np.median(cosines)) if len(cosines) else 0.0
 
     fig, ax = plt.subplots(figsize=(float(fig_w), float(fig_h)), facecolor="white")
     ax.hist(cosines, bins=40, color=hist_color, edgecolor="white", alpha=0.8, linewidth=0.5)
-    ax.axvline(x=0.7, color=threshold_color, linestyle="--", linewidth=1.5,
-               label=f"{pl.text('threshold', language)} 0.7")
+    if limit is not None:
+        ax.axvline(x=limit, color=threshold_color, linestyle="--", linewidth=1.5,
+                   label=f"{pl.text('threshold', language)} {limit:g}")
     ax.axvline(x=median, color=median_color, linestyle=":", linewidth=1.5,
                label=pl.rule_label("Median", median, language, precision=3))
     ax.set_xlabel(pl.axis_text("Cosine Similarity", language), fontproperties=_cjk(fs.get("axis", 12)))

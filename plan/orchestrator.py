@@ -1,15 +1,14 @@
-"""Deterministic, bounded owner of Agent A's four independent planning roles."""
+"""Coordinate Agent A's knowledge and core planning roles."""
 from __future__ import annotations
 
 from copy import deepcopy
 import json
 
-from plan.agents.base import invoke_completion
-from plan.agents.knowledge_agent import KnowledgeAgent
+from plan.agents.base import invoke_completion, request_role_completion
+from plan.agents.knowledge_agent import KnowledgeAgent, KnowledgeBrief
 from plan.agents.core_planner_agent import CorePlannerAgent
-from plan.patch import renumber_initial_plan
-from plan.schema import PlanDocument, UserFigureIntentSource
-from plan.citations import CitationRegistry, sanitize_audit_messages, sanitize_plan_references
+from plan.schema import PlanDocument, UserFigureIntentSource, classify_group_requirement
+from plan.citations import CitationRegistry, sanitize_audit_messages
 
 
 class PlanningOrchestrator:
@@ -17,7 +16,6 @@ class PlanningOrchestrator:
         self.planner = planner
         planner.prompt_audit = getattr(planner, 'prompt_audit', [])
         planner.planning_attempts = getattr(planner, 'planning_attempts', [])
-        self.audit = []
         self.citation_registry = CitationRegistry()
         self.role_agents = role_agents or {}
         if not self.role_agents:
@@ -30,22 +28,31 @@ class PlanningOrchestrator:
 
     def _safe_audit(self, messages):
         # Keep planning diagnostics while replacing raw references and Skill text.
-        self.citations()
+        self.citation_registry.add_reference_audit(getattr(self.planner, '_reference_audit', []))
         return sanitize_audit_messages(messages, self.citation_registry)
 
-    def citations(self):
-        self.citation_registry.add_reference_audit(getattr(self.planner, '_reference_audit', []))
-        ledger = getattr(self.role_agents.get('knowledge'), 'ledger', None)
-        if ledger is not None:
-            for row in ledger.rows.values():
-                self.citation_registry.add_retrieval_result(row)
-        return self.citation_registry.citations
+    def _optional_knowledge(self, inputs, warnings):
+        """Keep optional retrieval, synthesis and ledger checks outside core planning."""
+        agent = self.role_agents['knowledge']
+        try:
+            brief = agent.run(inputs)
+            ledger = getattr(agent, 'ledger', None)
+            if ledger is not None:
+                for row in ledger.rows.values():
+                    self.citation_registry.add_retrieval_result(row)
+            for name, text in getattr(agent, 'verified_skills', {}).items():
+                self.citation_registry.add_skill(name, text)
+            return brief
+        except Exception as exc:
+            warnings.append({'type': 'knowledge_degraded',
+                             'note': f'可选知识处理失败，跳过知识摘要（{type(exc).__name__}）'})
+            return KnowledgeBrief()
+        finally:
+            warnings.extend(getattr(agent, 'planning_warnings', []))
 
     def _role_completion(self, messages, **options):
         if len(messages) == 2:
             self.planner._logical_request_count = getattr(self.planner, '_logical_request_count', 0) + 1
-        self.planner._request_audit_context = {'agent_role': options.get('role'),
-                                              'phase': options.get('role')}
         injected = getattr(self.planner, '_completion', None)
         if injected is not None:
             return invoke_completion(injected, messages, **options)
@@ -60,69 +67,154 @@ class PlanningOrchestrator:
         extra = settings.get('request_options') or cfg.MOA_PLANNING_REQUEST_OPTIONS_BY_MODEL.get(request['model'])
         if extra:
             request['extra_body'] = deepcopy(extra)
-        response = self.planner.client.chat.completions.create(**request)
-        usage = getattr(response, 'usage', None)
-        return {'content': response.choices[0].message.content or '',
-                'finish_reason': getattr(response.choices[0], 'finish_reason', None),
-                'model': getattr(response, 'model', request['model']),
-                'usage': usage.model_dump() if hasattr(usage, 'model_dump') else usage}
+        return request_role_completion(self.planner.client, **request)
 
-    def _compile(self, plan, profile, *, defer=True):
-        payload = plan.model_dump(mode='json') if hasattr(plan, 'model_dump') else deepcopy(plan)
-        failures = self._route_errors(payload)
-        return payload, payload if not failures else None, failures
-
-    @staticmethod
-    def _route_errors(payload):
-        from plan.route_validation import validate_route
-        return validate_route(payload).errors
-
-    def _repair(self, plan, inputs, *, max_rounds, prepare, original=None, completed=None):
+    def _repair(self, plan, inputs, *, max_rounds, prepare):
         """Only publish validated routes, preserving host state on every retry."""
         from plan.route_validation import validate_route
 
         limit = max(0, int(max_rounds))
+        excluded = set()
         for attempt in range(limit + 1):
             payload = plan.model_dump(mode="json")
-            result = validate_route(payload, data_profile=inputs.get("data_profile"),
-                                    original_plan=original, completed_steps=completed)
+            result = validate_route(payload, data_profile=inputs.get("data_profile"), excluded_models=excluded)
+            excluded.update(result.excluded_models)
             if not result.errors:
+                mapped = any(s.supervised_scope and s.supervised_scope.group_mapping for s in plan.steps)
+                plan.group_design_policy = "explicit_user_defined" if mapped else "preserve_input"
                 plan.steps = PlanDocument.model_validate(payload).steps
                 plan.method_trace.planning_warnings.extend(result.warnings)
                 return plan
             if attempt == limit:
-                raise RuntimeError(f"Route repair exhausted after {limit} repair rounds; "
-                                   f"candidate not applied: {result.errors}")
+                from plan.validate_tools import PlanConstraintError
+
+                raise PlanConstraintError(result.errors, candidate=payload, phase="route_validation",
+                                          origin="model", attempts=attempt + 1)
             raw = self.role_agents["core_planner"].revise({
                 **inputs, "current_plan": payload, "validation_errors": result.errors})
             plan = prepare(raw)
 
-    def plan_inputs(self, plan):
+    def plan_inputs(self, plan, *, data_profile=None):
         """Assemble a fresh role context without draft history or reference passages."""
         p = self.planner
-        brief = getattr(p, '_knowledge_brief', None)
-        return {'goal': plan.goal, 'user_constraints': getattr(p, '_input_constraints', ''),
-            'data_desc': getattr(p, '_input_constraints', ''),
-            'data_profile': getattr(p, '_data_profile', {}), 'analysis_context': p.analysis_context,
-            'source_boundaries': p._provenance_snapshot(plan),
-            'reference_libraries': p._reference_library_ctx(),
-            'knowledge_brief': brief.model_dump(mode='json') if brief is not None else {},
+        profile = getattr(p, '_data_profile', {}) if data_profile is None else data_profile
+        trace = plan.method_trace
+        boundaries = p._provenance_snapshot(plan)
+        facts = next((row['text'] for row in boundaries if row.get('kind') == 'data_fact' and row.get('text')), '')
+        return {'goal': plan.goal, 'user_constraints': trace.user_constraints,
+            'data_desc': facts,
+            'data_profile': profile, 'analysis_context': plan.analysis_context,
+            'source_boundaries': boundaries,
+            'reference_libraries': p._reference_library_ctx(data_profile=profile),
+            'knowledge_brief': trace.knowledge_brief,
             'tool_catalog': p._lightweight_tool_catalog_ctx()}
 
-    def revise_plan(self, plan, *, feedback='', failures=None, origin='user', max_rounds=3):
+    def revise_after_failure(self, plan, failures, completed):
+        """Keep reviewed requirements and successful steps locked throughout repair."""
+        from plan.route_validation import validate_route
+        from plan.schema import execution_mode
+
+        locked = set(completed)
+        failed = {item["step"] for item in failures if item.get("step") is not None}
+        inputs = self.plan_inputs(plan)
+        inputs["validation_errors"] = [*failures, {"type": "locked_steps",
+            "note": "Preserve the goal, user constraints, comparison scope and completed steps. "
+                    "Only change the unfinished route. Return the complete plan.",
+            "step_numbers": sorted(locked)}]
+        original = plan.model_dump(mode="json")
+        for step in original["steps"]:
+            step["mode"] = execution_mode(step["mode"], step["module"], step["tools"],
+                                          plan.tool_selection_version)
+        original["tool_selection_version"] = 2
+        by_number = {s["step_number"]: s for s in original["steps"]}
+        fields = ("tools", "depends_on", "mode", "selected_output_tool")
+        errors = []
+        for _ in range(3):
+            raw = self.role_agents["core_planner"].revise({**inputs, "current_plan": original,
+                "validation_errors": inputs["validation_errors"] + errors})
+            candidate = self._as_plan_document(raw, goal=plan.goal)
+            payload = {**original, "plan_version": plan.plan_version + 1,
+                       "steps": [s.model_dump(mode="json") for s in candidate.steps]}
+            for index, step in enumerate(payload["steps"]):
+                number = step["step_number"]
+                if number in locked and all(step[k] == by_number[number][k] for k in fields):
+                    payload["steps"][index] = by_number[number]
+            errors = validate_route(payload, original_plan=original,
+                completed_steps=[{"step_number": n} for n in locked]).errors
+            if [s["step_number"] for s in payload["steps"] if s["step_number"] in locked] != [
+                    n for n in by_number if n in locked]:
+                errors.append({"type": "completed_step", "note": "不能更改已完成步骤的顺序"})
+            revised = {s["step_number"]: s for s in payload["steps"]}
+            for number in failed:
+                if number not in revised:
+                    errors.append({"type": "missing_failure", "step": number, "note": "不能直接删除失败步骤"})
+                    continue
+                pending, seen = [number], set()
+                while pending:
+                    n = pending.pop()
+                    if n in seen or n not in revised:
+                        continue
+                    seen.add(n)
+                    pending.extend(revised[n]["depends_on"])
+                if all(n in by_number and all(revised[n][k] == by_number[n][k] for k in fields) for n in seen):
+                    errors.append({"type": "unchanged_failure", "step": number, "note": "请调整失败步骤或其供数依赖"})
+            if not errors:
+                return PlanDocument.model_validate(payload)
+        raise ValueError(f"A 未能在保留已完成步骤及用户要求的前提下修订计划: {errors}")
+
+    def _supplement_brief(self, inputs, references, warnings):
+        from plan.reference_processing import prepare_references
+
+        p = self.planner
+        notes = []
+        try:
+            context, p._reference_audit = prepare_references(
+                references, goal=inputs["goal"], data_desc=inputs["data_desc"],
+                run_dir=getattr(p.kb, "run_dir", None), warnings=notes)
+        except Exception as exc:
+            notes.append(f"补充资料处理失败，沿用原摘要（{type(exc).__name__}）")
+            context = ""
+        warnings.extend({"type": "reference_warning", "note": note} for note in notes)
+        if not context:
+            return
+        self.citation_registry.add_user_reference(context)
+        fields = ("goal", "user_constraints", "data_desc", "data_profile", "analysis_context")
+        extra = self._optional_knowledge({**{k: inputs[k] for k in fields}, "references": context}, warnings)
+        merged = deepcopy(inputs["knowledge_brief"])
+        for key, value in extra.model_dump(mode="json").items():
+            if not value:
+                continue
+            if key == "primary_skill":
+                if not merged.get(key):
+                    merged[key] = value
+                    continue
+                key, value = "supporting_skills", [value]
+            entries = merged.setdefault(key, [])
+            for item in value:
+                if item not in entries and item != merged.get("primary_skill"):
+                    entries.append(item)
+        inputs["knowledge_brief"] = merged
+
+    def revise_plan(self, plan, *, feedback='', failures=None, origin='user', max_rounds=3,
+                    data_profile=None, references=None):
         """Rewrite the complete lightweight route and publish it after route checks."""
         p = self.planner
-        inputs = self.plan_inputs(plan)
-        provenance = deepcopy(p._provenance_snapshot(plan))
+        inputs = self.plan_inputs(plan, data_profile=data_profile)
+        warnings = []
+        if origin == "user" and references is not None:
+            self._supplement_brief(inputs, references, warnings)
+        provenance = p._provenance_snapshot(plan)
         if feedback:
-            p._append_provenance(provenance, p._provenance_record(
+            provenance.append(p._provenance_record(
                 'user_feedback' if origin == 'user' else 'program_validation', feedback,
                 'user' if origin == 'user' else 'program_validation',
-                ''))
+                classify_group_requirement(feedback) if origin == 'user' else ''))
 
         errors = list(failures or [])
-        if feedback:
+        if feedback and origin != 'user':
             errors.append({'type': origin, 'note': feedback})
+        if feedback and origin == 'user':
+            inputs['user_feedback'] = feedback
         raw = self.role_agents['core_planner'].revise({**inputs,
             'current_plan': plan.model_dump(mode='json'), 'validation_errors': errors})
         def prepare(candidate):
@@ -131,25 +223,30 @@ class PlanningOrchestrator:
                 group_design_policy=plan.group_design_policy)
             final.method_trace = plan.method_trace.model_copy(deep=True)
             final.method_trace.input_provenance = provenance
+            final.method_trace.planning_warnings.extend(warnings)
+            if references is not None:
+                brief = inputs["knowledge_brief"]
+                final.method_trace.knowledge_brief = deepcopy(brief)
+                final.method_trace.applied_skill = brief.get("primary_skill") or final.method_trace.applied_skill
+                for name in [final.method_trace.applied_skill, *brief.get("supporting_skills", [])]:
+                    if name and name not in final.method_trace.applied_skills:
+                        final.method_trace.applied_skills.append(name)
+            final.plan_version = plan.plan_version + 1
             final.user_figure_intent = deepcopy(plan.user_figure_intent)
             if origin == 'user' and feedback:
                 final.user_figure_intent.append(UserFigureIntentSource(source='plan_review', text=feedback))
             return final
 
-        final = self._repair(prepare(raw), {**inputs, "user_feedback": feedback},
-                             max_rounds=max_rounds, prepare=prepare)
+        final = self._repair(prepare(raw), inputs, max_rounds=max_rounds, prepare=prepare)
         p._provenance = provenance
-        p._figure_requirements = []
         return final
 
     @staticmethod
     def _as_plan_document(raw, *, goal, analysis_context='expert', provenance=None,
                           group_design_policy='preserve_input'):
         """Adapt the route-only A contract to the shared execution-plan container."""
-        from plan.schema import PlanDocument
         payload = raw.model_dump(mode='json') if hasattr(raw, 'model_dump') else dict(raw)
         if 'steps' in payload and payload['steps'] and 'purpose' in payload['steps'][0]:
-            from plan.agents.core_planner_agent import CorePlannerAgent
             payload = CorePlannerAgent._route_payload(payload)
         payload['goal'] = goal
         payload['analysis_context'] = analysis_context
@@ -157,83 +254,48 @@ class PlanningOrchestrator:
         payload['group_design_policy'] = group_design_policy
         return PlanDocument.model_validate(payload)
 
-    def _evidence(self, plan, goal, data_desc, profile):
-        rows = self.planner._retrieve_step_evidence(plan, goal, data_desc, profile)
-        ledger = getattr(self.role_agents['knowledge'], 'ledger', None)
-        if ledger:
-            for values in rows.values():
-                for _purpose, result in values:
-                    ledger.admit(result)
-        return self.planner._attach_evidence(plan, rows, self.planner._step_evidence_states)
-
-    def review_core(self, plan, inputs, *, prepare=None, allow_revision=True, review_steps=None):
-        """Attach sourced knowledge; an optional independent review cannot block Agent A."""
-        return self._evidence(plan, inputs['goal'], inputs.get('data_desc', ''), inputs.get('data_profile'))
-
-    def visualize(self, plan, inputs, *, hints=None, number_map=None, original_requirements=None):
-        return plan
-
     def run_initial_planning(self, *, kb, goal, data_path, data_desc, references='', data_inspect='',
                              max_rounds=3, data_profile=None, user_description=None):
-        from plan import type_repair
         from plan.reference_processing import prepare_references
         from plan.schema import resolve_analysis_context
-        from plan.validate_tools import _profile_artifacts
-        from src.tool_capabilities import explicit_transform_constraints
         p = self.planner
+        constraints = user_description or ""
         p.analysis_context = resolve_analysis_context(getattr(p, '_context_override', None),
-            user_text=f'{goal}\n{data_desc if user_description is None else user_description}')
-        p._data_profile = {**(data_profile or {}), 'transform_constraints': explicit_transform_constraints(
-            data_desc if user_description is None else user_description, goal)}
-        p._source_bindings = type_repair.bind_profile_source(data_path, _profile_artifacts(p._data_profile),
-                                                           p._data_profile.get('matrix_mapping'))
-        p._original_goal = goal
-        p._input_constraints = f'Goal: {goal}\nUser: {user_description or data_desc}\nFacts: {data_desc}\n{data_inspect}'
-        p._provenance = p._build_input_provenance(goal, user_description or data_desc, data_desc, references)
+            user_text=f'{goal}\n{constraints}')
+        p._data_profile = dict(data_profile or {})
+        p._provenance = p._build_input_provenance(goal, user_description or "", data_desc, references)
         p._record_provenance('analysis_context', p.analysis_context, 'host_or_original_user_input')
-        context, p._reference_audit = prepare_references(references, goal=goal, data_desc=data_desc)
-        run_dir = getattr(p.kb, 'run_dir', None)
-        if run_dir:
-            from plan.knowledge_service import append_reference_passages
-            append_reference_passages(run_dir, context, p._reference_audit)
-        from plan.method_packages import method_package_references
-        package_context = {**dict(getattr(p.kb, 'knowledge_context', {}) or {}),
-                           'analysis_context': p.analysis_context}
-        package_reference = method_package_references(package_context)
-        context = '\n\n'.join(value for value in (context, package_reference) if value)
-        p._task_reference_context = context
+        warnings = []
+        try:
+            context, p._reference_audit = prepare_references(
+                references, goal=goal, data_desc='\n'.join(dict.fromkeys(filter(None, (constraints, data_desc)))),
+                run_dir=getattr(p.kb, 'run_dir', None),
+                warnings=warnings)
+        except Exception as exc:
+            context, p._reference_audit = '', []
+            warnings.append(f"参考资料处理失败，继续规划（{type(exc).__name__}）")
         self.citation_registry = CitationRegistry()
-        if references:
-            self.citation_registry.add_user_reference(references)
         if context:
             self.citation_registry.add_user_reference(context)
-        self.citation_registry.add_reference_audit(p._reference_audit)
-        p._citation_registry = self.citation_registry
-        if isinstance(self.role_agents.get('knowledge'), KnowledgeAgent):
-            from plan.agents.knowledge_agent import EvidenceLedger
-            self.role_agents['knowledge'].ledger = EvidenceLedger(p.kb, getattr(p.kb, 'run_dir', None))
-            self.role_agents['knowledge'].verified_skills = {}
-        knowledge = self.role_agents['knowledge'].run({'goal': goal, 'data_desc': data_desc,
+        planning_warnings = [{'type': 'reference_warning', 'note': note} for note in warnings]
+        knowledge = self._optional_knowledge({'goal': goal, 'user_constraints': constraints, 'data_desc': data_desc,
             'data_profile': p._data_profile, 'data_inspect': data_inspect, 'analysis_context': p.analysis_context,
-            'references': context})
-        p._knowledge_brief = knowledge
-        for name, text in getattr(self.role_agents['knowledge'], 'verified_skills', {}).items():
-            self.citation_registry.add_skill(name, text)
-        p._figure_requirements = []
+            'references': context}, planning_warnings)
         skills = list(dict.fromkeys([*([knowledge.primary_skill] if knowledge.primary_skill else []),
                                     *knowledge.supporting_skills]))
-        inputs = {'goal': goal, 'user_constraints': user_description or data_desc, 'data_path': data_path, 'data_desc': data_desc,
+        inputs = {'goal': goal, 'user_constraints': constraints, 'data_path': data_path, 'data_desc': data_desc,
             'data_profile': p._data_profile, 'data_inspect': data_inspect, 'analysis_context': p.analysis_context,
             'source_boundaries': p._provenance, 'reference_libraries': p._reference_library_ctx(),
             'knowledge_brief': knowledge.model_dump(mode='json'), 'tool_catalog': p._lightweight_tool_catalog_ctx()}
         raw = self.role_agents['core_planner'].generate(inputs)
         plan = self._as_plan_document(raw, goal=goal, analysis_context=p.analysis_context,
-            provenance=p._provenance,
-            group_design_policy='explicit_user_defined' if any(
-                row.get('group_requirement') == 'merge' for row in p._provenance) else 'preserve_input')
+            provenance=p._provenance)
         plan.method_trace.applied_skill = knowledge.primary_skill
         plan.method_trace.applied_skills = skills
-        plan.method_trace.planning_warnings = list(getattr(self.role_agents['knowledge'], 'planning_warnings', []))
+        plan.method_trace.user_constraints = constraints
+        plan.method_trace.knowledge_brief = inputs['knowledge_brief']
+        plan.method_trace.planning_warnings = planning_warnings
+
         def prepare(candidate):
             revised = self._as_plan_document(candidate, goal=goal, analysis_context=p.analysis_context,
                 provenance=p._provenance, group_design_policy=plan.group_design_policy)
@@ -241,41 +303,4 @@ class PlanningOrchestrator:
             return revised
 
         plan = self._repair(plan, inputs, max_rounds=max_rounds, prepare=prepare)
-        self.citations()
         return plan, []
-
-    def run_replan(self, original_plan, scientific_diagnostic, **kwargs):
-        original = original_plan if isinstance(original_plan, PlanDocument) else PlanDocument.model_validate(original_plan)
-        completed = kwargs.get('completed_steps', kwargs.get('executed', [])) or []
-        completed = [step for item in completed for step in item.get('steps', [item])]
-        inputs = self.plan_inputs(original)
-        raw = self.role_agents['core_planner'].replan({**inputs,
-            'current_plan': original.model_dump(mode='json'), 'completed_steps': completed,
-            'scientific_diagnostic': scientific_diagnostic})
-        def prepare(raw):
-            candidate = dict(raw)
-            for field in ('execution_strategy', 'exploration_phase', 'replanning_budget', 'group_design_policy'):
-                candidate.setdefault(field, getattr(original, field))
-            candidate.setdefault('method_trace', original.method_trace.model_dump(mode='json'))
-            candidate['user_figure_intent'] = [
-                record.model_dump(mode='json') for record in original.user_figure_intent
-            ]
-            candidate = PlanDocument.model_validate(candidate).model_dump(mode='json')
-            previous = {step.step_number: step.model_dump(mode='json') for step in original.steps}
-            completed_numbers = {step.get('step_number') for step in completed}
-            identity_fields = ('description', 'tools', 'depends_on', 'phase', 'mode',
-                               'selected_output_tool', 'supervised_scope')
-            for position, step in enumerate(candidate['steps']):
-                number = step['step_number']
-                before = previous.get(number)
-                if number in completed_numbers and before and all(
-                        step.get(field) == before.get(field) for field in identity_fields):
-                    candidate['steps'][position] = deepcopy(before)
-            return PlanDocument.model_validate(candidate)
-
-        revised = self._repair(prepare(raw), {**inputs, "completed_steps": completed,
-                               "scientific_diagnostic": scientific_diagnostic},
-                               max_rounds=kwargs.get("max_rounds", 3), prepare=prepare,
-                               original=original.model_dump(mode="json"), completed=completed)
-        revised.plan_version = original.plan_version + 1
-        return revised

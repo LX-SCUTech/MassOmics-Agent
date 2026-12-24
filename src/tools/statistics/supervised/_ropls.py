@@ -14,7 +14,7 @@ Official sources
   Implementing a Comprehensive Workflow for Liquid Chromatography Coupled to
   High Resolution Mass Spectrometry." J Proteome Res 14(8):3322-3335, 2015.
   doi:10.1021/acs.jproteome.5b00354
-- ropls 1.38.0 help/vignette (installed under ``rlib_B``, Bioconductor 3.20).
+- ropls 1.38.0 help/vignette (Bioconductor 3.20).
 
 Why one-hot multi-response ropls PLS (and not ordinal or factor response)
 ------------------------------------------------------------------------
@@ -74,8 +74,8 @@ to two score axes and is independent of the number of fitted components.
 
 Constant data handling
 ----------------------
-Raw missing / non-finite intensities are rejected up front, never imputed.
-Zero-variance features are dropped globally (audited).  Features constant across
+Missing / non-finite intensities are rejected within the requested sample scope.
+Features constant within this scope are dropped (audited).  Features constant across
 the biological (``Role=='sample'``) samples are then dropped from the supervised
 scope explicitly (audited) so the full model cannot silently drop them and break
 the VIP alignment; the PCA view keeps every globally non-constant feature within
@@ -115,7 +115,7 @@ candidate curve ``plsda_component_selection.csv`` is written as well.
 --------------------------------------------------
 Besides the unchanged full-sample discovery outputs above, the opt-in fold scope
 writes matrix-level nested validation artifacts from
-:mod:`src.tools.plsda_validation`: ``plsda_fold_validation_folds.csv``,
+:mod:`src.tools.statistics.validation._fold_validation`: ``plsda_fold_validation_folds.csv``,
 ``plsda_fold_validation_metrics.csv``, ``plsda_fold_validation_predictions.csv``,
 ``plsda_fold_validation_inner_predictions.csv``,
 ``plsda_nested_component_selection.csv``, ``plsda_vip_stability.csv``,
@@ -130,14 +130,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from src.table_contracts import read_table, sample_name
-from src.tools._shared import _get_rscript, _r_libpaths_prefix
+from src.table_contracts import sample_name
+from src.metadata_roles import statistical_metadata
+from src.measurement_provenance import select_table_view, load_table_views
+from .._matrix import _load_feature_table, _ropls_transform, input_scale
+from src.tools.shared.runtime_helpers import _get_rscript, _r_libpaths_prefix
 
 __all__ = ["run_ropls_plsda"]
 
@@ -153,16 +157,12 @@ _SCALE_TO_ROPLS = {
     "center": "center",
     "none": "none",
 }
-_TRANSFORM_METHODS = {"log2p1", "none"}
+_TRANSFORM_METHODS = {"log2p1", "log10", "none"}
 _PCA_SCOPES = {"sample", "sample_qc"}
 _COMPONENT_SELECTIONS = {"fixed", "cv"}
 _VALIDATION_SCOPES = {"fixed_matrix", "fold_preprocessing"}
 
 _VIP_SELECTED_COLUMNS = ["feature_id", "mz", "rt_med", "vip"]
-_FULL_COLUMNS = [
-    "feature_id", "mz", "rt_med", "vip", "statistic", "pvalue", "padj",
-    "log2fc", "significant",
-]
 _METRIC_COLUMNS = ["component", "R2X", "R2Y", "Q2", "pR2Y", "pQ2"]
 _EV_COLUMNS = ["component", "explained_variance", "cumulative"]
 _PERMUTATION_COLUMNS = ["permutation", "R2Y_last_component", "Q2_last_component"]
@@ -170,6 +170,48 @@ _SELECTION_COLUMNS = ["component", "R2X", "R2Y", "Q2", "chosen"]
 
 _HEATMAP_TOP_VIP = 50
 
+
+def _write_model_views(output_dir, state, input_dir, input_type, transform_method,
+                       scale_method, validation_scope):
+    from src.measurement_provenance import (
+        build_feature_view, write_feature_views, write_measurement_provenance,
+    )
+    sample_names = state["bio_samples"]
+    namespace = state["source_view"].get("feature_namespace")
+    supervised_ids = state["feature_info"]["feature_id"].astype(str).tolist()
+    matrix = pd.concat([state["feature_info"], pd.DataFrame(
+        state["raw"][:, state["bio_mask"]], columns=sample_names)], axis=1)
+    entity = dict(state.get("matrix_details", {}).get("feature_entity",
+        {"type": "unknown", "source": "unknown", "evidence_ref": ""}))
+    if entity.get("by_feature"):
+        entity["by_feature"] = {key: value for key, value in entity["by_feature"].items()
+                                if key in set(supervised_ids)}
+    matrix_path_out = os.path.join(output_dir, "_provenance", "statistical_input_features.csv")
+    os.makedirs(os.path.dirname(matrix_path_out), exist_ok=True)
+    matrix.to_csv(matrix_path_out, index=False)
+    provenance = write_measurement_provenance(
+        matrix, sample_names, output_dir, source_path=matrix_path_out, parent_dir=input_dir,
+        kind="statistics_input", namespace=namespace,
+        operations={"transform_method": transform_method, "scale_method": scale_method,
+                    "quantity": state.get("matrix_details", {}).get("quantity", "unknown") if input_type == "quantitative_matrix" else "intensity",
+                    "intensity_scale": state.get("matrix_details", {}).get("intensity_scale", "unknown") if input_type == "quantitative_matrix" else "input measurement scale",
+                    "validation_scope": validation_scope},
+        extra={"feature_entity": entity} if input_type == "quantitative_matrix" else None,
+    )
+    namespace = provenance["view"]["feature_namespace"]
+    feature_views = [provenance["view"]]
+    for name, kind in (("vip_selected_features.csv", "vip_selected"),
+                       ("statistical_analysis_simca_differential.csv", "joint_selected")):
+        table = pd.read_csv(os.path.join(output_dir, name), dtype={"feature_id": str}, keep_default_na=False)
+        feature_views.append(build_feature_view(
+            view_id=f"{namespace}:{kind}", path=os.path.join(output_dir, name), kind=kind,
+            feature_ids=table.feature_id.dropna().tolist(), sample_ids=sample_names,
+            namespace=namespace, parent_view_ids=[provenance["view"]["view_id"]],
+            quantity="feature selection", intensity_scale="not an intensity matrix",
+            extra={"feature_entity": {**entity, "by_feature": {
+                key: value for key, value in entity.get("by_feature", {}).items()
+                if key in set(table.feature_id.astype(str))}}} if input_type == "quantitative_matrix" else None))
+    write_feature_views(output_dir, feature_views)
 
 def _scale_to_ropls(scale_method: str) -> str:
     """Map the public ``scale_method`` onto ropls ``scaleC``."""
@@ -197,10 +239,18 @@ def _validate_params(
     inner_folds: int = 2,
     preprocessing_config: dict | None = None,
     preprocessing_input_dir: str | None = None,
+    seed: int = 123,
+    vip_threshold: float = 1.0,
+    pvalue_threshold: float = 0.05,
+    padj_threshold: float = 0.05,
+    log2fc_threshold: float = 0.58,
+    use_fdr: bool = True,
+    use_fc_threshold: bool | None = None,
+    subject_permutation_exchangeable: bool = False,
 ) -> str:
     """Validate public parameters before any data is read. Returns ropls scaleC."""
     scale_code = _scale_to_ropls(scale_method)
-    if transform_method not in _TRANSFORM_METHODS | {"log10"}:
+    if transform_method not in _TRANSFORM_METHODS:
         raise ValueError(
             f"transform_method must be one of {sorted(_TRANSFORM_METHODS)}; "
             f"got {transform_method!r}"
@@ -210,16 +260,29 @@ def _validate_params(
             f"pca_sample_scope must be one of {sorted(_PCA_SCOPES)}; "
             f"got {pca_sample_scope!r}"
         )
-    if int(pred_components) < 1:
-        raise ValueError(f"pred_components must be >= 1; got {pred_components!r}")
-    if int(n_permutations) < 0:
-        raise ValueError(f"n_permutations must be >= 0; got {n_permutations!r}")
-    if int(cv_folds) < 2:
-        raise ValueError(f"cv_folds must be >= 2; got {cv_folds!r}")
-    if int(ncomp_pca) < 1:
-        raise ValueError(f"ncomp_pca must be >= 1; got {ncomp_pca!r}")
-    if not isinstance(vip_strict, bool):
-        raise ValueError("vip_strict must be a bool")
+    for name, value, minimum in (
+        ("pred_components", pred_components, 1), ("n_permutations", n_permutations, 0),
+        ("cv_folds", cv_folds, 2), ("ncomp_pca", ncomp_pca, 1),
+        ("inner_folds", inner_folds, 2), ("seed", seed, 0),
+        ("max_components", max_components, 1),
+    ):
+        if name == "max_components" and value is None:
+            continue
+        if type(value) is not int or not minimum <= value <= 2147483647:
+            raise ValueError(f"{name} must be an integer >= {minimum} in R integer range")
+    for name, value in (("vip_strict", vip_strict), ("use_fdr", use_fdr),
+                        ("use_fc_threshold", use_fc_threshold),
+                        ("subject_permutation_exchangeable", subject_permutation_exchangeable)):
+        if name == "use_fc_threshold" and value is None:
+            continue
+        if type(value) is not bool:
+            raise ValueError(f"{name} must be a bool")
+    for name, value in (("vip_threshold", vip_threshold), ("log2fc_threshold", log2fc_threshold),
+                        ("pvalue_threshold", pvalue_threshold), ("padj_threshold", padj_threshold)):
+        if type(value) not in (int, float) or not 0 <= value <= float(np.finfo(float).max):
+            raise ValueError(f"{name} must be finite and non-negative")
+        if name in {"pvalue_threshold", "padj_threshold"} and value > 1:
+            raise ValueError(f"{name} must be in [0, 1]")
     if component_selection not in _COMPONENT_SELECTIONS:
         raise ValueError(
             f"component_selection must be one of {sorted(_COMPONENT_SELECTIONS)}; "
@@ -231,16 +294,11 @@ def _validate_params(
                 "max_components is only meaningful with component_selection='cv'; "
                 "the fixed backend keeps the explicit pred_components"
             )
-    else:  # cv
-        if max_components is not None and int(max_components) < 1:
-            raise ValueError(f"max_components must be >= 1; got {max_components!r}")
     if validation_scope not in _VALIDATION_SCOPES:
         raise ValueError(
             f"validation_scope must be one of {sorted(_VALIDATION_SCOPES)}; "
             f"got {validation_scope!r}"
         )
-    if int(inner_folds) < 2:
-        raise ValueError(f"inner_folds must be >= 2; got {inner_folds!r}")
     if validation_scope == "fixed_matrix":
         if preprocessing_config is not None:
             raise ValueError(
@@ -333,13 +391,11 @@ def _subject_folds(groups, subjects, n_folds: int, seed: int) -> np.ndarray:
 
 def _read_subject_map(metadata_csv: str, subject_column: str, required_samples) -> dict[str, str]:
     """Read an explicitly named subject column and validate required samples."""
-    metadata = read_table(metadata_csv)
+    from src.metadata_roles import read_sample_sheet, sample_name_column
+    metadata, _ = read_sample_sheet(metadata_csv)
     if subject_column not in metadata.columns:
         raise ValueError(f"metadata 缺少 subject_column={subject_column!r}")
-    sample_col = next((column for column in metadata.columns
-                       if str(column).strip().casefold() == "sample"), None)
-    if sample_col is None:
-        raise ValueError("metadata 缺少 Sample 列，无法读取 subject id")
+    sample_col = sample_name_column(metadata)
     samples = metadata[sample_col].map(sample_name).astype(str)
     if samples.duplicated().any():
         raise ValueError("metadata 包含重复样本名")
@@ -381,17 +437,14 @@ def _prepare_inputs(
     generated R script; ``state`` holds the in-memory matrices needed for the
     Python post-processing (differential tables, heatmaps).
     """
-    # Lazy import: step8 may import this module, so no top-level circular import.
-    from src.tools import step8_statistical_analysis as s8
-
-    df = s8._load_feature_table(input_dir, input_type, matrix_schema, metadata_csv)
+    df = _load_feature_table(input_dir, input_type, matrix_schema, metadata_csv)
     sample_cols = [str(s) for s in df.attrs["sample_columns"]]
     if not sample_cols:
         raise ValueError("特征表未找到样本列（需含 feature_id,mz,rt_med + 样本列）")
     if len(set(sample_cols)) != len(sample_cols):
         raise ValueError("特征表样本列名去后缀后重复，无法确定样本身份")
 
-    role_frame, role_present = s8._load_metadata_roles(metadata_csv)
+    role_frame, role_present = statistical_metadata(metadata_csv)
     role_frame = role_frame.copy()
     role_frame["Sample"] = role_frame["Sample"].map(sample_name)
     if role_frame["Sample"].duplicated().any():
@@ -410,61 +463,53 @@ def _prepare_inputs(
         )
     extra = sorted(set(meta_by_sample) - set(sample_cols))
 
+    if extra:
+        raise ValueError(f"metadata contains extra samples: {extra}")
+    details = df.attrs.get("matrix_details", {})
+    source = details.get("bound_path") or df.attrs["source_path"]
+    view = select_table_view(source, load_table_views(source))
+    linear_scale = input_scale(view, details, transform_method)
     original_groups = np.array([meta_by_sample[s][0] for s in sample_cols], dtype=object)
     roles = np.array([meta_by_sample[s][1] for s in sample_cols], dtype=object)
     bio_mask = roles == "sample"
     if not bool(bio_mask.any()):
         raise ValueError("metadata 中没有 Role=='sample' 的生物样本")
 
+    # The PCA scope includes every biological sample. Validate identities on
+    # the entire source, but only transform columns used by either analysis.
+    from src.tool_capabilities import parse_group_mapping
+    group_map = parse_group_mapping(group_mapping, np.unique(original_groups))
+    included = bio_mask.copy()
+    if pca_sample_scope == "sample_qc":
+        included |= roles == "qc"
+    excluded = [s for s, use in zip(sample_cols, included) if not use]
+    sample_cols = [s for s, use in zip(sample_cols, included) if use]
+    original_groups = original_groups[included]
+    roles = roles[included]
+    analysis_groups = np.array([group_map[g] for g in original_groups], dtype=object)
+    bio_mask = roles == "sample"
+    pca_mask = np.ones(len(sample_cols), dtype=bool)
+    bio_samples = [s for s, use in zip(sample_cols, bio_mask) if use]
+    pca_samples = sample_cols.copy()
     raw = df[sample_cols].to_numpy(dtype=float)
     if not np.isfinite(raw).all():
-        raise ValueError(
-            "特征表含缺失或非有限强度；ropls 后端不做静默填补，请先显式处理缺失"
-        )
-
-    feature_info = df[[c for c in ("feature_id", "mz", "rt_med") if c in df]].copy()
-    feature_info["feature_id"] = feature_info["feature_id"].astype(str)
-
-    # Global zero-variance features are dropped (ropls would divide by sd = 0).
-    variance = np.nanvar(raw, axis=1)
-    keep = (variance > 0) & np.isfinite(variance)
-    if not bool(keep.any()):
+        raise ValueError("特征表含缺失或非有限强度；ropls 后端不做静默填补，请先显式处理缺失")
+    X = _ropls_transform(raw, transform_method)
+    keep = X.max(axis=1) != X.min(axis=1)
+    if not keep.any():
         raise ValueError("所有特征均为零方差，ropls PLS-DA 无可用变量")
     n_dropped_zero_variance = int((~keep).sum())
-    raw = raw[keep]
-    feature_info = feature_info.loc[keep].reset_index(drop=True)
-
-    X = s8._ropls_transform(raw, transform_method)
-    if not np.isfinite(X).all():
-        raise ValueError("变换后矩阵含非有限值；拒绝静默处理")
-
-    # Supervised scope = features that actually vary across the biological
-    # samples.  A feature constant among bio samples (but varying in QC/blank)
-    # cannot contribute to PLS-DA/VIP or to a differential test; if it were kept,
-    # the full-model ropls fit would silently drop it and the VIP alignment would
-    # have no value for it.  It is excluded explicitly here (audited); the PCA
-    # view written below still contains every globally non-constant feature.
-    # Match ropls' documented local implementation: var() < double.eps is
-    # removed before fitting. Keep the supervised IDs and loadings aligned.
-    sup_variance = np.nanvar(X[:, bio_mask], axis=1, ddof=1)
-    sup_keep = np.isfinite(sup_variance) & (sup_variance >= np.finfo(float).eps)
-    if not bool(sup_keep.any()):
+    raw, X = raw[keep], X[keep]
+    feature_info = df.loc[keep, [c for c in ("feature_id", "mz", "rt_med") if c in df]].reset_index(drop=True)
+    feature_info["feature_id"] = feature_info["feature_id"].astype(str)
+    bio_values = X[:, bio_mask]
+    sup_keep = bio_values.max(axis=1) != bio_values.min(axis=1)
+    if not sup_keep.any():
         raise ValueError("监督范围内所有特征均无方差，ropls PLS-DA 无可用变量")
     n_dropped_supervised_constant = int((~sup_keep).sum())
     Xsup = X[sup_keep]
     feature_info_sup = feature_info.loc[sup_keep].reset_index(drop=True)
 
-    group_map = s8._parse_group_mapping(group_mapping, original_groups)
-    analysis_groups = np.array(
-        [group_map.get(str(g), str(g)) for g in original_groups], dtype=object
-    )
-
-    pca_mask = bio_mask.copy()
-    if pca_sample_scope == "sample_qc":
-        pca_mask = np.isin(roles, ["sample", "qc"])
-
-    bio_samples = [s for s, m in zip(sample_cols, bio_mask) if m]
-    pca_samples = [s for s, m in zip(sample_cols, pca_mask) if m]
     subject_by_sample = (_read_subject_map(metadata_csv, subject_column, bio_samples)
                          if subject_column is not None else None)
 
@@ -497,12 +542,20 @@ def _prepare_inputs(
         )
     if len(pca_samples) < 2:
         raise ValueError("PCA 需要至少 2 个样本")
-    # PCA runs on the full feature table (not the supervised subset).
-    pca_rank_limit = min(len(pca_samples) - 1, int(X.shape[0]))
-    if int(ncomp_pca) > pca_rank_limit:
-        raise ValueError(
-            f"ncomp_pca={ncomp_pca} 超过 PCA 秩上限 {pca_rank_limit}"
-        )
+    # matrix_rank uses max(shape) * eps * largest singular value.
+    pca_values = X
+    if scale_method != "none":
+        pca_values = X - X.mean(axis=1, keepdims=True)
+        if scale_method in {"autoscale", "pareto"}:
+            sd = X.std(axis=1, ddof=1, keepdims=True)
+            if not np.isfinite(sd).all() or (sd <= 0).any():
+                raise ValueError("invalid PCA feature standard deviation")
+            pca_values = pca_values / (np.sqrt(sd) if scale_method == "pareto" else sd)
+    if not np.isfinite(pca_values).all():
+        raise ValueError("PCA scaling produced non-finite values")
+    pca_rank = int(np.linalg.matrix_rank(pca_values))
+    if ncomp_pca > pca_rank:
+        raise ValueError(f"ncomp_pca={ncomp_pca} 超过 PCA 有效秩上限 (effective rank={pca_rank})")
 
     bio_subjects = ([subject_by_sample[sample] for sample in bio_samples]
                     if subject_by_sample is not None else None)
@@ -525,9 +578,7 @@ def _prepare_inputs(
     for fold_id in range(1, int(cv_folds) + 1):
         train_cols = bio_folds != fold_id
         train_block = Xsup_bio[:, train_cols]
-        with np.errstate(invalid="ignore"):
-            xsd = np.nanstd(train_block, axis=1, ddof=1)
-        keep_cols = np.isfinite(xsd) & (xsd ** 2 >= np.finfo(float).eps)
+        keep_cols = train_block.max(axis=1) != train_block.min(axis=1)
         min_fold_features = min(min_fold_features, int(keep_cols.sum()))
     cv_rank_limit = int(min(n_bio - 1, n_features, min_train - 1, min_fold_features))
     if component_selection == "cv":
@@ -632,6 +683,7 @@ def _prepare_inputs(
         "selected_components": int(pred_components) if component_selection == "fixed" else None,
     }
     state = {
+        "source_view": view, "linear_scale": linear_scale,
         "raw": raw[sup_keep],
         "X": Xsup,
         "sample_cols": sample_cols,
@@ -641,6 +693,7 @@ def _prepare_inputs(
         "feature_info": feature_info_sup,
         "bio_mask": bio_mask,
         "pca_mask": pca_mask,
+        "pca_effective_rank": pca_rank,
         "bio_samples": bio_samples,
         "pca_samples": pca_samples,
         "levels_y": levels_y,
@@ -652,7 +705,7 @@ def _prepare_inputs(
         "n_total_features": int(X.shape[0]),
         "extra_metadata_samples": extra,
         "matrix_details": df.attrs.get("matrix_details", {}),
-        "input_validation": {"n_nonpositive": int(np.count_nonzero(raw <= 0)),
+        "input_validation": {"excluded_samples": excluded, "n_nonpositive": int(np.count_nonzero(raw <= 0)),
             "n_missing_or_nonfinite": int(np.count_nonzero(~np.isfinite(raw))),
             "missing_policy": "reject; upstream explicit preprocessing required",
             "log10_nonpositive_policy": "reject; no implicit pseudocount"},
@@ -679,7 +732,7 @@ def _r_bool(value: bool) -> str:
 
 # ---------------------------------------------------------------------------
 # shared real-ropls fit/predict helpers (embedded verbatim by the fold
-# validation backend in src/tools/plsda_validation.py so both scripts use the
+# validation backend in src/tools/statistics/validation/_fold_validation.py so both scripts use the
 # exact same model/prediction code instead of a second implementation).
 # The embedding script must define ``scaleC``, ``levels_y`` and ``K`` first.
 # ---------------------------------------------------------------------------
@@ -692,8 +745,8 @@ _R_FIT_PREDICT_HELPERS = r'''# ---- helpers ------------------------------------
 # training mean. All-constant one-hot responses are allowed only when explicitly
 # requested by a permutation training fold. Raw missing values are never imputed.
 fit_ropls <- function(Xtr, Ytr, h, allow_constant_response = FALSE) {
-  xsd <- apply(Xtr, 2, sd)
-  keepX <- is.finite(xsd) & xsd^2 >= .Machine[["double.eps"]]
+  if (any(!is.finite(Xtr))) stop("non-finite training X")
+  keepX <- apply(Xtr, 2, function(v) max(v) != min(v))
   dropped_x <- colnames(Xtr)[!keepX]
   if (!any(keepX)) stop("all X columns are constant in this training fold")
   Xtr2 <- Xtr[, keepX, drop = FALSE]
@@ -714,17 +767,32 @@ fit_ropls <- function(Xtr, Ytr, h, allow_constant_response = FALSE) {
                 dropped_y = dropped_y, Xtr = Xtr, Ytr = Ytr, Xtr2 = Xtr2, Ytr2 = Ytr2,
                 ymean = colMeans(Ytr)))
   }
+  # ropls removes columns below its absolute variance floor. Change units
+  # uniformly using the training matrix only, including for held-out scoring.
+  min_sd <- min(apply(Xtr2, 2, sd))
+  if (!is.finite(min_sd) || min_sd <= 0) stop("invalid training X standard deviation")
+  sd_floor <- sqrt(.Machine[["double.eps"]])
+  input_multiplier <- 1
+  if (min_sd < sd_floor) {
+    input_multiplier <- 2^ceiling(log2(2 * sd_floor / min_sd))
+    Xtr2 <- Xtr2 * input_multiplier
+    if (any(!is.finite(Xtr2))) stop("PLS input unit conversion overflow")
+  }
   # ropls defaults crossvalI = 7; a small training fold (< 7 rows) must not fail.
   crossvalI <- max(2L, min(7L, nrow(Xtr2)))
   model <- opls(x = Xtr2, y = Ytr2, predI = h, orthoI = 0, permI = 0,
                 crossvalI = crossvalI, scaleC = scaleC,
                 info.txtC = "none", fig.pdfC = "none")
+  if (!identical(rownames(model@loadingMN), colnames(Xtr2))) {
+    stop("ropls fitted feature IDs differ from the training matrix")
+  }
+  attr(model, "moa_input_multiplier") <- input_multiplier
   pre <- suppressWarnings(as.numeric(model@summaryDF[["pre"]])[1])
   if (!is.finite(pre) || pre != h) {
     stop(sprintf("ropls fitted %s predictive components instead of the requested %d (silent downgrade refused)",
                  pre, h))
   }
-  list(model = model, constant_response = FALSE,
+  list(model = model, constant_response = FALSE, input_multiplier = input_multiplier,
        prediction_method = "ropls", effective_components = as.integer(pre),
        keepX = keepX, keepY = keepY, dropped_x = dropped_x,
        dropped_y = dropped_y, Xtr = Xtr, Ytr = Ytr, Xtr2 = Xtr2, Ytr2 = Ytr2,
@@ -742,7 +810,8 @@ predict_response <- function(fit, Xnew) {
     colnames(full) <- levels_y
     return(full)
   }
-  newdata <- Xnew[, colnames(fit$Xtr2), drop = FALSE]
+  newdata <- Xnew[, colnames(fit$Xtr2), drop = FALSE] * fit$input_multiplier
+  if (any(!is.finite(newdata))) stop("PLS prediction unit conversion overflow")
   pr <- predict(fit$model, newdata = newdata)
   if (is.list(pr)) {
     if (!is.null(pr$predict)) {
@@ -774,7 +843,7 @@ predict_response <- function(fit, Xnew) {
 
 _R_TEMPLATE = r'''# =============================================================================
 # ropls multi-class PLS-DA (one-hot numeric multi-response PLS2, orthoI = 0)
-# Generated by src/tools/ropls_plsda.py. No sklearn model is used; single-class
+# Generated by src/tools/statistics/supervised/_ropls.py. No sklearn model is used; single-class
 # permutation training folds have an audited analytic zero-component prediction.
 # =============================================================================
 @@LIBPATHS@@
@@ -806,12 +875,11 @@ dir.create(outdir, showWarnings = FALSE, recursive = TRUE)
 set.seed(seed)
 
 feature_df <- read.csv(feature_csv, check.names = FALSE,
-                       colClasses = c(feature_id = "character"), stringsAsFactors = FALSE)
+                       colClasses = c(feature_id = "character"), na.strings = NULL, stringsAsFactors = FALSE)
 meta <- read.csv(metadata_csv, check.names = FALSE, stringsAsFactors = FALSE,
-                 colClasses = c(Sample = "character", Role = "character",
-                                OriginalGroup = "character", AnalysisGroup = "character"))
+                 colClasses = "character", na.strings = NULL)
 folds <- read.csv(folds_csv, check.names = FALSE, stringsAsFactors = FALSE,
-                  colClasses = c(sample = "character"))
+                  colClasses = "character", na.strings = NULL)
 
 sample_cols <- setdiff(colnames(feature_df), c("feature_id", "mz", "rt_med"))
 if (length(sample_cols) == 0) stop("No sample columns found.")
@@ -909,7 +977,8 @@ writeLines(runtime_info, file.path(outdir, "ropls_runtime_info.txt"))
 # Cumulative R2X (X reconstruction in the ropls xMeanVn/xSdVn scaled space) for a
 # single fitted model.  Used for the candidate curve; the chosen model's R2X is
 # also reported in plsda_metrics.csv.
-r2x_cum_fit <- function(fit, Xm, Hmax) {
+r2x_cum_fit <- function(fit, Hmax) {
+  Xm <- fit$Xtr2
   m <- fit$model
   feature_mean <- colMeans(Xm)
   feature_sd <- apply(Xm, 2, sd)
@@ -921,7 +990,7 @@ r2x_cum_fit <- function(fit, Xm, Hmax) {
   if (length(xsdv) != ncol(Xm)) {
     xsdv <- if (scaleC == "standard") feature_sd else if (scaleC == "pareto") sqrt(feature_sd) else rep(1, ncol(Xm))
   }
-  xsdv[!is.finite(xsdv) | xsdv == 0] <- 1
+  if (any(!is.finite(xsdv) | xsdv == 0)) stop("invalid ropls X scaling")
   xsc <- sweep(Xm, 2, xmean, "-")
   xsc <- sweep(xsc, 2, xsdv, "/")
   sst_x <- sum(xsc^2)
@@ -958,7 +1027,7 @@ if (selectionMode == "cv") {
   }
   SST_sel <- sum((Yind - matrix(colMeans(Yind), nrow = n, ncol = K, byrow = TRUE))^2)
   r2y_sel <- sapply(seq_len(maxComp), function(h) 1 - sum((Yind - pred_sel[, , h])^2) / SST_sel)
-  r2x_sel <- sapply(seq_len(maxComp), function(h) r2x_cum_fit(sel_fits[[h]], Xbio, h)[h])
+  r2x_sel <- sapply(seq_len(maxComp), function(h) r2x_cum_fit(sel_fits[[h]], h)[h])
   PRESS_sel <- numeric(maxComp)
   for (f in seq_len(cvFolds)) {
     te <- which(bio_fold == f)
@@ -1014,25 +1083,7 @@ r2y <- sapply(seq_len(H), function(h) 1 - sum((Yind - pred_full[, , h])^2) / SST
 if (any(!is.finite(r2y))) stop("non-finite R2Y during plsda fitting")
 
 # X reconstruction in the same scaled space ropls used (xMeanVn / xSdVn).
-feature_mean <- colMeans(Xbio)
-feature_sd <- apply(Xbio, 2, sd)
-xmean <- tryCatch(as.numeric(fit_full$model@xMeanVn), error = function(e) numeric(0))
-if (length(xmean) != ncol(Xbio)) {
-  xmean <- if (scaleC %in% c("standard", "pareto", "center")) feature_mean else rep(0, ncol(Xbio))
-}
-xsdv <- tryCatch(as.numeric(fit_full$model@xSdVn), error = function(e) numeric(0))
-if (length(xsdv) != ncol(Xbio)) {
-  xsdv <- if (scaleC == "standard") feature_sd else if (scaleC == "pareto") sqrt(feature_sd) else rep(1, ncol(Xbio))
-}
-xsdv[!is.finite(xsdv) | xsdv == 0] <- 1
-xsc <- sweep(Xbio, 2, xmean, "-")
-xsc <- sweep(xsc, 2, xsdv, "/")
-sst_x <- sum(xsc^2)
-Tsc <- as.matrix(fit_full$model@scoreMN)[, seq_len(H), drop = FALSE]
-Ph <- as.matrix(fit_full$model@loadingMN)[, seq_len(H), drop = FALSE]
-r2x_cum <- sapply(seq_len(H), function(h) {
-  1 - sum((xsc - Tsc[, seq_len(h), drop = FALSE] %*% t(Ph[, seq_len(h), drop = FALSE]))^2) / sst_x
-})
+r2x_cum <- r2x_cum_fit(fit_full, H)
 r2x_cum[!is.finite(r2x_cum)] <- NA_real_
 if (any(is.na(r2x_cum))) stop("R2X reconstruction produced non-finite values")
 r2x_cum <- pmin(pmax(r2x_cum, 0), 1)
@@ -1040,7 +1091,7 @@ r2x_cum <- pmin(pmax(r2x_cum, 0), 1)
 # ---- fixed-fold cross validation (same ropls backend) ----------------------
 PRESS <- numeric(H)
 fold_audit <- data.frame(fold = integer(), n_train = integer(), n_test = integer(),
-                         dropped_x = integer(), dropped_y = integer())
+                         dropped_x = integer(), dropped_y = integer(), input_multiplier = numeric())
 for (f in seq_len(cvFolds)) {
   te <- which(bio_fold == f)
   tr <- setdiff(seq_along(bio_samples), te)
@@ -1059,7 +1110,7 @@ for (f in seq_len(cvFolds)) {
   }
   fold_audit <- rbind(fold_audit, data.frame(
     fold = f, n_train = length(tr), n_test = length(te),
-    dropped_x = dropped_x_f, dropped_y = dropped_y_f))
+    dropped_x = dropped_x_f, dropped_y = dropped_y_f, input_multiplier = fitf$input_multiplier))
 }
 Q2 <- 1 - PRESS / SST
 if (any(!is.finite(Q2))) stop("non-finite Q2 during cross-validation")
@@ -1248,21 +1299,17 @@ pca_samples <- readLines(pca_samples_file)
 pca_samples <- pca_samples[nzchar(pca_samples)]
 if (length(pca_samples) < 2) stop("PCA needs >= 2 samples")
 Xpca <- t(X[, pca_samples, drop = FALSE])
-pca_sd_all <- apply(Xpca, 2, sd)
-pca_keep <- is.finite(pca_sd_all) & pca_sd_all > 0
-if (!any(pca_keep)) stop("all features are constant within the PCA scope")
-Xpca_kept <- Xpca[, pca_keep, drop = FALSE]
-pca_feature_ids <- colnames(Xpca)[pca_keep]
-if (ncompPCA > min(length(pca_samples) - 1, ncol(Xpca_kept))) {
-  stop(sprintf("ncomp_pca=%d exceeds available PCA rank %d", ncompPCA,
-               min(length(pca_samples) - 1, ncol(Xpca_kept))))
+# The canonical Python view already excludes truly constant PCA features.
+Xpca_kept <- Xpca
+pca_feature_ids <- colnames(Xpca)
+if (scaleC %in% c("standard", "pareto")) {
+  pca_sd <- apply(Xpca_kept, 2, sd)
+  if (any(!is.finite(pca_sd) | pca_sd <= 0)) stop("invalid PCA feature standard deviation")
 }
 if (scaleC == "standard") {
   pca_res <- prcomp(Xpca_kept, center = TRUE, scale. = TRUE)
 } else if (scaleC == "pareto") {
   Xp <- sweep(Xpca_kept, 2, colMeans(Xpca_kept), "-")
-  pca_sd <- apply(Xpca_kept, 2, sd)
-  pca_sd[!is.finite(pca_sd) | pca_sd == 0] <- 1
   Xp <- sweep(Xp, 2, sqrt(pca_sd), "/")
   pca_res <- prcomp(Xp, center = FALSE, scale. = FALSE)
 } else if (scaleC == "center") {
@@ -1270,6 +1317,9 @@ if (scaleC == "standard") {
 } else {
   pca_res <- prcomp(Xpca_kept, center = FALSE, scale. = FALSE)
 }
+# prcomp already computed the singular spectrum, up to a common divisor.
+pca_rank <- sum(pca_res$sdev > max(dim(Xpca_kept)) * .Machine$double.eps * max(pca_res$sdev))
+if (ncompPCA > pca_rank) stop(sprintf("ncomp_pca=%d exceeds PCA effective rank %d", ncompPCA, pca_rank))
 pca_scores_mat <- as.matrix(pca_res$x[, seq_len(ncompPCA), drop = FALSE])
 colnames(pca_scores_mat) <- paste0("PC", seq_len(ncompPCA))
 pca_meta_idx <- match(pca_samples, meta$Sample)
@@ -1374,7 +1424,7 @@ audit <- c(
   paste0("constant_response_permutation_fits=",
          sum(permutation_fold_df$prediction_method == "training_response_mean"),
          "; audit=plsda_permutation_fold_audit.csv; observed/full fits remain real ropls"),
-  "raw_missing=rejected up front, never imputed",
+  "raw_missing=rejected within the requested sample scope, never imputed",
   paste0("vip_operator=", vip_txt, "; vip_threshold=", vipThreshold),
   paste0("supervised_features=", length(sup_feature_ids), " of ", length(feature_ids),
          " globally non-constant features (constant-in-bio features excluded and audited)"),
@@ -1414,6 +1464,8 @@ if (nrow(fold_audit) > 0) {
 }
 writeLines(fold_lines, file.path(outdir, "plsda_cv_fold_audit.txt"))
 
+writeLines(c(runtime_info, paste0("input_multiplier=", sprintf("%.17g", fit_full$input_multiplier)),
+             paste0("pca_effective_rank=", pca_rank)), file.path(outdir, "ropls_runtime_info.txt"))
 saveRDS(fit_full$model, file.path(outdir, "ropls_model.rds"))
 writeLines(capture.output(sessionInfo()), file.path(outdir, "sessionInfo.txt"))
 writeLines(sprintf("observed R2Y(last)=%.6f Q2(last)=%.6f pR2Y=%s pQ2=%s",
@@ -1443,7 +1495,7 @@ def _build_ropls_script(ctx: dict[str, Any]) -> str:
         "@@CV_FOLDS@@": str(int(ctx["cv_folds"])),
         "@@SELECTION_MODE@@": json.dumps(str(ctx.get("component_selection", "fixed"))),
         "@@MAX_COMPONENTS@@": str(int(ctx.get("max_components", ctx["pred_components"]))),
-        "@@VIP_THRESHOLD@@": _r_num(ctx.get("vip_threshold", 1.2)),
+        "@@VIP_THRESHOLD@@": _r_num(ctx.get("vip_threshold", 1.0)),
         "@@VIP_STRICT@@": _r_bool(bool(ctx.get("vip_strict", False))),
     }
     script = _R_TEMPLATE
@@ -1472,24 +1524,47 @@ def _run_ropls_script(script_path: str, output_dir: str) -> str:
             "ropls 后端不可用：未找到 Rscript。主 Agent 需确认 R 环境或显式选择替代后端，"
             f"本函数不会自动回退 Python/sklearn。原始错误: {exc}"
         ) from exc
-    proc = subprocess.run(
-        [rscript, script_path], capture_output=True, text=True,
-    )
+    try:
+        timeout = float(os.environ.get("MOA_ROPLS_TIMEOUT_SECONDS", "3600"))
+    except ValueError as exc:
+        raise ValueError("MOA_ROPLS_TIMEOUT_SECONDS must be a positive finite number") from exc
+    if not np.isfinite(timeout) or timeout <= 0:
+        raise ValueError("MOA_ROPLS_TIMEOUT_SECONDS must be a positive finite number")
     log_path = os.path.join(output_dir, "ropls_plsda.log")
+    timed_out = False
+    proc = subprocess.Popen(
+        [rscript, script_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        # Terminate the owned process group even if its leader already exited.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate()
     with open(log_path, "w", encoding="utf-8") as handle:
         handle.write(f"$ {rscript} {script_path}\n")
-        handle.write(f"# exit_code={proc.returncode}\n")
+        if timed_out:
+            handle.write(f"# timeout={timeout}s; SIGKILL process_group={proc.pid}; returncode={proc.returncode}\n")
+        else:
+            handle.write(f"# exit_code={proc.returncode}\n")
         handle.write("## stdout\n")
-        handle.write(proc.stdout or "")
+        handle.write(stdout or "")
         handle.write("\n## stderr\n")
-        handle.write(proc.stderr or "")
+        handle.write(stderr or "")
+    if timed_out:
+        raise RuntimeError(f"ropls R 脚本超时 ({timeout}s)，已清理进程组；日志: {log_path}")
     if proc.returncode == 20:
         raise RuntimeError(
             "ropls 后端不可用：R 包 ropls 未安装（R 侧 exit 20）。主 Agent 需决定替代后端，"
             f"本函数不会自动回退 Python/sklearn。日志: {log_path}"
         )
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
+        detail = (stderr or stdout or "").strip()
         raise RuntimeError(
             f"ropls R 脚本执行失败 (exit={proc.returncode})；日志: {log_path}；"
             f"末尾输出: {detail[-1500:]}"
@@ -1506,12 +1581,14 @@ def _read_vip(output_dir: str, feature_ids: list[str]) -> np.ndarray:
     path = os.path.join(output_dir, "vip_scores.csv")
     if not os.path.isfile(path):
         raise ValueError("缺少 ropls VIP 输出 vip_scores.csv")
-    vip_df = pd.read_csv(path, dtype={"Feature": str})
+    vip_df = pd.read_csv(path, dtype={"Feature": str}, keep_default_na=False)
     if not {"Feature", "VIP"} <= set(vip_df.columns):
         raise ValueError("vip_scores.csv 缺少 Feature/VIP 列")
     if vip_df["Feature"].duplicated().any():
         raise ValueError("vip_scores.csv 的 Feature 重复")
     mapping = dict(zip(vip_df["Feature"].astype(str), pd.to_numeric(vip_df["VIP"], errors="coerce")))
+    if set(mapping) != set(feature_ids):
+        raise ValueError("VIP feature IDs differ from the fitted matrix")
     vip = np.array([mapping.get(str(f), np.nan) for f in feature_ids], dtype=float)
     if not np.isfinite(vip).all():
         raise ValueError("VIP 含缺失或非有限值；缺失 VIP 不能视为合法零命中")
@@ -1524,9 +1601,10 @@ def _write_full_and_subset(output_dir: str, state: dict[str, Any], vip: np.ndarr
                            padj_threshold: float, log2fc_threshold: float,
                            test_method="legacy", use_fc_threshold=None,
                            effect_size_method="legacy", linear_scale=False,
-                           legacy_statistics=None) -> dict[str, Any]:
+                           model_values=None, transform_method="none") -> dict[str, Any]:
     """Write the full differential table, VIP-only subset and the joint subset."""
-    from src.tools import step8_statistical_analysis as s8
+    from src.tools.statistics.differential._stats import _ropls_differential_stats, _significance, effect_scale
+    from src.tools.statistics.differential.feature_selection import selection_status
 
     X = state["X"]
     bio_mask = state["bio_mask"]
@@ -1534,28 +1612,31 @@ def _write_full_and_subset(output_dir: str, state: dict[str, Any], vip: np.ndarr
     levels_y = state["levels_y"]
     groups = np.asarray(state["analysis_groups"][bio_mask])
 
-    stat, pvalue, padj, log2fc = s8._ropls_differential_stats(
+    methods = []
+    stat, pvalue, padj, log2fc = _ropls_differential_stats(
         X[:, bio_mask], groups, test_method=test_method,
+        group_order=levels_y, calculation_methods=methods,
         raw=state.get("raw")[:, bio_mask] if state.get("raw") is not None else None,
-        effect_size_method=effect_size_method, linear_scale=linear_scale)
-    if legacy_statistics is not None and test_method == "legacy":
-        pvalue = legacy_statistics["pvalue"].to_numpy(dtype=float)
-        padj = legacy_statistics["padj"].to_numpy(dtype=float)
-        if effect_size_method == "legacy":
-            log2fc = legacy_statistics["log2fc"].to_numpy(dtype=float)
+        effect_size_method=effect_size_method, linear_scale=linear_scale,
+        test_values=model_values if test_method == "legacy" else None)
     fc_enabled = len(levels_y) == 2 if use_fc_threshold is None else use_fc_threshold
     if fc_enabled and len(levels_y) != 2:
         raise ValueError("FC threshold requires exactly two groups")
-    significant = s8._significance(
-        pvalue, padj, log2fc if fc_enabled else np.full_like(log2fc, np.nan),
-        use_fdr, pvalue_threshold, padj_threshold, log2fc_threshold
+    significant = _significance(
+        pvalue, padj, log2fc, use_fdr, pvalue_threshold, padj_threshold,
+        log2fc_threshold, use_fc_threshold=fc_enabled
     )
     full = feature_info.copy()
-    for name, values in dict(vip=vip, statistic=stat, pvalue=pvalue, padj=padj,
-                             log2fc=log2fc, significant=significant).items():
-        full[name] = values
-    if list(full.columns) != [c for c in _FULL_COLUMNS if c in full]:
-        raise ValueError(f"全量差异表列不符合契约: {list(full.columns)}")
+    ratio = effect_size_method == "log2_mean_ratio"
+    definition = ("not_applicable" if len(levels_y) != 2 else
+                  "log2_mean_ratio" if ratio else "difference_of_transformed_means")
+    scale = effect_scale(definition, transform_method)
+    full = full.assign(vip=vip, statistic=stat, pvalue=pvalue, padj=padj,
+                       effect_size=log2fc, fc_definition=definition,
+                       effect_size_scale=scale, calculation_method=methods,
+                       significant=significant, selection_status=selection_status(pvalue, significant))
+    if ratio:
+        full["log2fc"] = log2fc
     if len(full) == 0:
         raise ValueError("全量差异表为空，不能作为有效统计结果")
     full.to_csv(os.path.join(output_dir, "differential_feature_table.csv"), index=False)
@@ -1602,16 +1683,17 @@ def _write_full_and_subset(output_dir: str, state: dict[str, Any], vip: np.ndarr
         "test_method": test_method,
         "use_fc_threshold": fc_enabled,
         "effect_size_method": effect_size_method,
-        "effect_size_scale": "log2(mean(group2)/mean(group1))" if effect_size_method == "log2_mean_ratio" else "difference of transformed means",
+        "effect_size_scale": scale,
         "group_order": list(levels_y),
         "differential_statistics": {
+            "calculation_methods": {m: methods.count(m) for m in sorted(set(methods))},
             "requested": {"test_method": test_method, "use_fc_threshold": use_fc_threshold,
                           "effect_size_method": effect_size_method},
             "effective_test_method": ("welch_t" if len(levels_y) == 2 else "one_way_anova") if test_method == "legacy" else test_method,
             "effect_size_method": effect_size_method,
             "effect_label": "log2 mean ratio" if effect_size_method == "log2_mean_ratio" else "difference of transformed means",
             "use_fc_threshold": fc_enabled,
-            "test_scale": "legacy R scaled transformed matrix" if legacy_statistics is not None and test_method == "legacy" else "transformed, unscaled input",
+            "test_scale": "legacy R t.test equivalent Welch on scaled transformed matrix" if model_values is not None and test_method == "legacy" else "transformed, unscaled input",
             "group1": levels_y[0] if len(levels_y) == 2 else None,
             "group2": levels_y[1] if len(levels_y) == 2 else None,
             "bh_family_size": int(np.isfinite(pvalue).sum()),
@@ -1620,7 +1702,7 @@ def _write_full_and_subset(output_dir: str, state: dict[str, Any], vip: np.ndarr
             "vip_threshold": float(vip_threshold), "vip_operator": vip_operator,
             "full_significance_rule": "pvalue_or_padj < declared threshold AND optional abs(effect) >= FC threshold",
             "joint_selection_rule": "full significant AND declared VIP comparison",
-            "simca_result_significance_rule": "joint selection" if legacy_statistics is not None else "full significance",
+            "simca_result_significance_rule": "joint selection" if model_values is not None else "full significance",
             "untestable_features": {str(feature_info.iloc[i]["feature_id"]):
                 "univariate backend returned unavailable; not included in finite-p BH family or selected set"
                 for i in np.flatnonzero(~np.isfinite(pvalue))},
@@ -1630,24 +1712,26 @@ def _write_full_and_subset(output_dir: str, state: dict[str, Any], vip: np.ndarr
     if len(levels_y) == 2:
         native = pd.DataFrame({
             "Feature": full["feature_id"],
-            "log2FC": full["log2fc"],
+            "effect_size": full["effect_size"], "effect_size_scale": scale,
             "pvalue": full["pvalue"],
             "padj": full["padj"],
             "neglog10p": -np.log10(np.clip(full["pvalue"].to_numpy(dtype=float), 1e-300, None)),
             "Significant": full["significant"],
             "VIP": full["vip"],
         })
+        if ratio:
+            native["log2FC"] = full["log2fc"]
         for source, target in (("mz", "mz"), ("rt_med", "rt")):
             if source in full:
                 native[target] = full[source]
         subset = native.loc[selected].copy()
-        subset["_absfc"] = np.abs(subset["log2FC"])
+        subset["_absfc"] = np.abs(subset["effect_size"])
         subset = subset.sort_values(["padj", "VIP", "_absfc"], ascending=[True, False, False])
         subset = subset.drop(columns=["_absfc"]).reset_index(drop=True)
         subset.to_csv(os.path.join(output_dir, "differential_metabolites.csv"), index=False)
-        subset[subset["log2FC"] > 0].to_csv(
+        subset[subset["effect_size"] > 0].to_csv(
             os.path.join(output_dir, "differential_metabolites_up.csv"), index=False)
-        subset[subset["log2FC"] < 0].to_csv(
+        subset[subset["effect_size"] < 0].to_csv(
             os.path.join(output_dir, "differential_metabolites_down.csv"), index=False)
         with open(os.path.join(output_dir, "differential_summary.txt"), "w") as handle:
             handle.write(f"Differential metabolites: {len(subset)}\n")
@@ -1691,10 +1775,12 @@ def _write_method_audit(output_dir: str, ctx: dict[str, Any], state: dict[str, A
         "scale_method": ctx["scale_method"],
         "scaleC_passed_to_ropls": ctx["scale_code"],
         "pca_sample_scope": ctx["pca_sample_scope"],
+        "pca_effective_rank": state["pca_effective_rank"],
+        "ropls_input_multiplier": float(runtime["input_multiplier"]) if "input_multiplier" in runtime else None,
         "supervised_scope": "Role=='sample' only; QC/blank excluded from PLS-DA/VIP/statistics",
         "pca_scope_rule": "Role=='sample' (+ 'qc' only when pca_sample_scope=='sample_qc'); blank always excluded",
         "levels_y": ctx["levels_y"],
-        "metadata_policy": "every feature-table sample must have a metadata row; missing is rejected",
+        "metadata_policy": "metadata and feature-table sample IDs must match exactly; missing and extra samples are rejected",
         "group_map": {str(k): str(v) for k, v in state["group_map"].items()},
         "original_groups": sorted({str(g) for g in state["original_groups"]}),
         "display_vs_capacity": (
@@ -1741,7 +1827,7 @@ def _write_method_audit(output_dir: str, ctx: dict[str, Any], state: dict[str, A
             ),
             "VIP": "ropls::getVipVn of the fitted model at the selected component count",
         },
-        "constant_handling": "in-fold constant X columns are dropped before fitting; in-fold constant one-hot Y columns are dropped and restored to the training mean; raw missing is rejected, never imputed",
+        "constant_handling": "in-fold constant X columns are dropped before fitting; in-fold constant one-hot Y columns are dropped and restored to the training mean; raw missing within the requested sample scope is rejected, never imputed",
         "supervised_features": {
             "n_total_after_global_filter": state.get("n_total_features"),
             "n_supervised": int(len(state["feature_info"])),
@@ -1792,7 +1878,7 @@ def _write_method_audit(output_dir: str, ctx: dict[str, Any], state: dict[str, A
             "nativeQ2/pR2Y/pQ2 from ropls native permI are not used; all validation is the outer same-backend loop.",
             "No S-plot / orthogonal-component diagnostics are produced because the model is multi-class PLS2 (orthoI=0).",
             "Any upstream QC/normalization correction is applied to all samples before this backend and is not refit inside the cross-validation folds.",
-            "Extra metadata samples not present in the feature table are ignored; this is recorded for audit.",
+            "Extra metadata samples not present in the feature table are rejected.",
         ],
         "extra_metadata_samples": state["extra_metadata_samples"],
         "role_column_present_in_metadata": state["role_present"],
@@ -1926,11 +2012,11 @@ def _validate_outputs(output_dir: str, state: dict[str, Any], ctx: dict[str, Any
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
             raise ValueError("ropls 后端缺少 plsda_permutation_plot.png")
 
-    pca_scores = pd.read_csv(os.path.join(output_dir, "pca_scores.csv"))
+    pca_scores = pd.read_csv(os.path.join(output_dir, "pca_scores.csv"), dtype={"Sample": str}, keep_default_na=False)
     _require_score_frame(pca_scores, "pca_scores.csv", state["pca_samples"],
                          ctx["ncomp_pca"], "PC")
 
-    pls_scores = pd.read_csv(os.path.join(output_dir, "plsda_scores.csv"))
+    pls_scores = pd.read_csv(os.path.join(output_dir, "plsda_scores.csv"), dtype={"Sample": str}, keep_default_na=False)
     _require_score_frame(pls_scores, "plsda_scores.csv", state["bio_samples"],
                          n_used, "comp")
 
@@ -2071,12 +2157,11 @@ def run_ropls_plsda(
     every sample (including any upstream imputation/scaling) is treated as one
     fixed matrix.  ``validation_scope="fold_preprocessing"`` additionally runs
     the matrix-level fold/nested validation in
-    :mod:`src.tools.plsda_validation`, where each inner/outer split re-fits the
+    :mod:`src.tools.statistics.validation._fold_validation`, where each inner/outer split re-fits the
     stateful preprocessing on training samples only.  The full-sample discovery
     model and its statistics remain the legacy outputs.
     """
     os.makedirs(output_dir, exist_ok=True)
-    from src.tools import step8_statistical_analysis as s8
     _validate_params(
         pred_components=pred_components,
         n_permutations=n_permutations,
@@ -2092,6 +2177,10 @@ def run_ropls_plsda(
         inner_folds=inner_folds,
         preprocessing_config=preprocessing_config,
         preprocessing_input_dir=preprocessing_input_dir,
+        seed=seed, vip_threshold=vip_threshold, pvalue_threshold=pvalue_threshold,
+        padj_threshold=padj_threshold, log2fc_threshold=log2fc_threshold,
+        use_fdr=use_fdr, use_fc_threshold=use_fc_threshold,
+        subject_permutation_exchangeable=subject_permutation_exchangeable,
     )
     if not os.path.isfile(metadata_csv):
         raise FileNotFoundError(f"metadata_csv 不存在: {metadata_csv}")
@@ -2127,7 +2216,7 @@ def run_ropls_plsda(
     subject_permutation_eligibility = {"status": "not_requested", "mode": "none",
                                        "reason": "no permutation requested"}
     if ctx.get("subject_enabled") and int(n_permutations) > 0:
-        from src.tools.plsda_validation import _subject_permutation_eligibility
+        from src.tools.statistics.validation._fold_validation import _subject_permutation_eligibility
         bio_subjects = [ctx["subject_by_sample"][sample] for sample in state["bio_samples"]]
         subject_map = dict(zip(state["bio_samples"], bio_subjects))
         subject_permutation_eligibility = _subject_permutation_eligibility(
@@ -2146,14 +2235,14 @@ def run_ropls_plsda(
         "test_method": test_method, "use_fc_threshold": use_fc_threshold,
         "effect_size_method": effect_size_method, "validation_scope": validation_scope},
         group_count=len(state["levels_y"]))
-    fc_enabled = len(state["levels_y"]) == 2 if use_fc_threshold is None else use_fc_threshold
-    if fc_enabled and effect_size_method == "legacy" and (
-            input_type == "quantitative_matrix" or transform_method != "log2p1"):
-        raise ValueError("new matrix/transform combinations require explicit log2_mean_ratio for FC, or use_fc_threshold=False")
-    s8._ropls_differential_stats(state["X"][:, state["bio_mask"]],
-        state["analysis_groups"][state["bio_mask"]], test_method=test_method,
-        raw=state["raw"][:, state["bio_mask"]], effect_size_method=effect_size_method,
-        linear_scale=s8._ropls_linear_scale(input_dir, input_type, state.get("matrix_details")))
+    if effect_size_method == "log2_mean_ratio":
+        if not state["linear_scale"]:
+            raise ValueError("log2_mean_ratio requires a proven linear source")
+        for group in state["levels_y"]:
+            mask = state["bio_mask"] & (state["analysis_groups"] == group)
+            means = state["raw"][:, mask].mean(axis=1)
+            if not np.isfinite(means).all() or (means <= 0).any():
+                raise ValueError("log2_mean_ratio requires finite positive group means")
 
     if validation_scope == "fold_preprocessing":
         # Fixed-matrix permutation evidence is not a second required model in
@@ -2186,64 +2275,21 @@ def run_ropls_plsda(
         log2fc_threshold=float(log2fc_threshold),
         test_method=test_method, use_fc_threshold=use_fc_threshold,
         effect_size_method=effect_size_method,
-        linear_scale=s8._ropls_linear_scale(input_dir, input_type, state.get("matrix_details")),
+        linear_scale=state["linear_scale"], transform_method=transform_method,
     )
     _write_simca_summary(output_dir, state, ctx, summary, runtime)
     _write_method_audit(output_dir, ctx, state, summary, runtime)
     _validate_outputs(output_dir, state, ctx)
 
-    from src.measurement_provenance import (
-        build_feature_view, load_feature_views, write_feature_views, write_measurement_provenance,
-    )
-    from src.tools.step8_statistical_analysis import _load_feature_table
-    matrix = _load_feature_table(input_dir, input_type, matrix_schema, metadata_csv)
-    sample_names = matrix.attrs["sample_columns"]
-    parent_views = load_feature_views(input_dir)
-    namespaces = {v.get("feature_namespace") for v in parent_views if v.get("feature_namespace")}
-    if len(namespaces) > 1:
-        raise ValueError("Statistical input feature namespaces are ambiguous")
-    namespace = next(iter(namespaces)) if namespaces else None
-    supervised_ids = state["feature_info"]["feature_id"].astype(str).tolist()
-    matrix = matrix[matrix.feature_id.isin(supervised_ids)].copy()
-    entity = dict(state.get("matrix_details", {}).get("feature_entity",
-        {"type": "unknown", "source": "unknown", "evidence_ref": ""}))
-    if entity.get("by_feature"):
-        entity["by_feature"] = {key: value for key, value in entity["by_feature"].items()
-                                if key in set(supervised_ids)}
-    matrix_path_out = os.path.join(output_dir, "_provenance", "statistical_input_features.csv")
-    os.makedirs(os.path.dirname(matrix_path_out), exist_ok=True)
-    matrix.to_csv(matrix_path_out, index=False)
-    provenance = write_measurement_provenance(
-        matrix, sample_names, output_dir, source_path=matrix_path_out, parent_dir=input_dir,
-        kind="statistics_input", namespace=namespace,
-        operations={"transform_method": transform_method, "scale_method": scale_method,
-                    "quantity": state.get("matrix_details", {}).get("quantity", "unknown") if input_type == "quantitative_matrix" else "intensity",
-                    "intensity_scale": state.get("matrix_details", {}).get("intensity_scale", "unknown") if input_type == "quantitative_matrix" else "input measurement scale",
-                    "validation_scope": validation_scope},
-        extra={"feature_entity": entity} if input_type == "quantitative_matrix" else None,
-    )
-    namespace = provenance["view"]["feature_namespace"]
-    feature_views = [provenance["view"]]
-    for name, kind in (("vip_selected_features.csv", "vip_selected"),
-                       ("statistical_analysis_simca_differential.csv", "joint_selected")):
-        table = pd.read_csv(os.path.join(output_dir, name), dtype={"feature_id": str})
-        feature_views.append(build_feature_view(
-            view_id=f"{namespace}:{kind}", path=os.path.join(output_dir, name), kind=kind,
-            feature_ids=table.feature_id.dropna().tolist(), sample_ids=sample_names,
-            namespace=namespace, parent_view_ids=[provenance["view"]["view_id"]],
-            quantity="feature selection", intensity_scale="not an intensity matrix",
-            extra={"feature_entity": {**entity, "by_feature": {
-                key: value for key, value in entity.get("by_feature", {}).items()
-                if key in set(table.feature_id.astype(str))}}} if input_type == "quantitative_matrix" else None))
-    write_feature_views(output_dir, feature_views)
-
+    _write_model_views(output_dir, state, input_dir, input_type, transform_method,
+                       scale_method, validation_scope)
     fold_summary = None
     if validation_scope == "fold_preprocessing":
         # Real matrix-level validation: every inner/outer split re-fits the
         # stateful preprocessing on train-only samples.  The full-sample
         # discovery model above is kept as-is and its VIP is never replaced by
         # an average of outer VIPs.
-        from src.tools.plsda_validation import run_fold_preprocessing_validation
+        from src.tools.statistics.validation._fold_validation import run_fold_preprocessing_validation
 
         fold_summary = run_fold_preprocessing_validation(
             output_dir,

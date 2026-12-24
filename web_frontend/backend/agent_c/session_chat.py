@@ -2,127 +2,12 @@
 from __future__ import annotations
 
 import re
-import json
 from pathlib import Path
 from typing import Any, Iterator
 
-from agent_c.plan_parser import parse_plan, resolve_all_plot_types
-from agent_c.results_inventory import find_metadata_csv, inventory_results
 from agent_c.runner import run_agent_c
-from web_frontend.backend.literature_plot_knowledge import effective_plot_goal_text
-from web_frontend.backend.plot_edit_registry import get_plot_spec
+from agent_c.delivery_history import active_results_root as _active_results_root, current_delivery
 from web_frontend.backend.session_storage import session_upload_dir, session_work_dir
-
-
-def find_session_plan(output_root: Path, upload_root: Path) -> Path | dict | None:
-    final_plan = output_root / "plan_final.json"
-    if final_plan.is_file():
-        return final_plan
-    return None
-
-
-def _active_results_root(output_root: Path) -> Path:
-    """Resolve the most recent B run from its receipt, falling back to session root."""
-    receipt_path = output_root / "agent_b_receipt.json"
-    if not receipt_path.is_file():
-        return output_root
-    try:
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return output_root
-    if not isinstance(receipt, dict) or not receipt.get("run_dir"):
-        return output_root
-    run_dir = Path(receipt["run_dir"])
-    if run_dir.is_dir() and ((run_dir / "plan_final.json").is_file() or (run_dir / "run_summary.json").is_file()):
-        return run_dir
-    return output_root
-
-
-def _handoff_message(
-    *,
-    user_message: str,
-    inventory: dict[str, Any],
-    requested_types: list[str],
-) -> str:
-    missing_lines: list[str] = []
-    have = {str(p.get("plot_type")) for p in (inventory.get("plottable") or [])}
-    for pt in requested_types:
-        spec = get_plot_spec(pt)
-        if pt in have:
-            continue
-        files = ", ".join(spec.data_files) if spec else "(未注册图类型)"
-        missing_lines.append(f"- `{pt}` 需要：{files}")
-    if not missing_lines and requested_types:
-        missing_lines = ["- 结果目录存在，但未能匹配到可渲染数据"]
-    if not requested_types:
-        missing_lines = [
-            "- 峰表 / 统计结果 / 网络表等（由 B 按方案写入 `outputspace`）",
-        ]
-    n_files = len(inventory.get("files") or [])
-    return (
-        "本前端是 **Agent C（可视化与报告）**，不再调用 XCMS / mixOmics / GNPS 等分析 MCP。\n\n"
-        "你这条消息属于 **Agent B（分析执行）** 的职责。"
-        "请先让 B 在本会话的 `outputspace` 写出结果文件，再回来作出图或写报告。\n\n"
-        f"**当前结果目录**：`{inventory.get('results_dir')}`（{n_files} 个文件）\n\n"
-        "**仍缺：**\n"
-        + "\n".join(missing_lines)
-        + "\n\nB 完成后可以说「按方案出图」或「写报告」。"
-        + " 写报告时将自动生成 **结果解读与科研意义**（AI 深度解读，需 B 已写入统计结果文件）。"
-        + "\n进程内也可直接调用 `run_agent_c(plan=..., results_dir=..., use_llm=True)`。\n\n"
-        f"> 原话：{user_message[:200]}"
-    )
-
-
-def _synthetic_plan(user_message: str, plot_types: list[str]) -> dict[str, Any]:
-    viz = []
-    for i, pt in enumerate(plot_types, start=1):
-        spec = get_plot_spec(pt)
-        viz.append(
-            {
-                "figure_id": f"Figure {i}",
-                "plot_type": pt,
-                "title": spec.default_title if spec else pt,
-                "theme": user_message[:120],
-            }
-        )
-    return {
-        "objective": user_message.strip()[:500],
-        "required_visualization": viz,
-        "interpretation_guideline": "只陈述结果文件中的可核对事实。",
-        "reporting_plan": {"language": "zh"},
-    }
-
-
-def _wants_deep_report(message: str) -> bool:
-    """用户消息是否显式要求深度解读（非仅出图）。"""
-    text = (message or "").strip()
-    if not text:
-        return False
-    triggers = (
-        "深度报告",
-        "深度解读",
-        "分析意义",
-        "科研意义",
-        "分析价值",
-        "价值与意义",
-        "写解读",
-        "读图观察",
-        "interpretation report",
-        "insight report",
-    )
-    lower = text.lower()
-    return any(t in text or t in lower for t in triggers)
-
-
-def _use_report_insights(message: str, intent: str) -> bool:
-    """写报告路径默认启用 AI 深度解读；纯出图不启用。"""
-    if intent == "c_report":
-        return True
-    return _wants_deep_report(message)
-
-
-# 兼容旧单测/引用
-_wants_insights_demo = _wants_deep_report
 
 
 def stream_session_agent_c(
@@ -133,59 +18,49 @@ def stream_session_agent_c(
     user_message: str,
     intent: str,
     goal_text: str = "",
-    original_goal: str | None = None,
+    allow_report_reuse: bool = True,
+    execution_run: str | None = None,
+    cancelled=None,
 ) -> Iterator[dict[str, Any]]:
     """产出 SSE 事件：delta / visual_results / chat_image / error。"""
     output_root = session_work_dir(project_root, storage_slug)
-    upload_root = session_upload_dir(project_root, storage_slug)
-    output_root.mkdir(parents=True, exist_ok=True)
-    results_root = _active_results_root(output_root)
-
-    yield {"delta": "🎨 **Agent C**：按方案与已有结果出图/写报告（不执行分析计算）。\n\n"}
-
-    plan_src = find_session_plan(results_root, upload_root)
-    if not plan_src or not (results_root / "artifact_manifest.json").is_file():
-        yield {"error": "缺少新版 B 执行计划或产物清单"}
-        return
-    out = output_root / "agent_c_output"
-    report_only = False
-    meta = None
-    figure_mode = "plan"
-    use_insights = _use_report_insights(user_message, intent)
-    from agent_c.figure_vision import vision_enabled
-
-    if vision_enabled():
-        yield {
-            "delta": (
-                "🔎 将尝试对前 6 张图做 **读图观察**（需多模态模型；"
-                "可用环境变量 `MASSAGENT_VISION_MODEL` 指定 Vision 模型）。\n\n"
-            )
-        }
-    if use_insights:
-        yield {
-            "delta": (
-                "📝 报告将包含 **结果解读与科研意义**（AI 深度解读，基于现有结果文件）。\n\n"
-            )
-        }
-    plot_goal = goal_text
-    yield {"delta": ("正在复用已有图表并更新报告…\n\n"
-                     if report_only and (out / "agent_c_manifest.json").is_file()
-                     else "正在渲染图表并组装 `final_report.md`…\n\n")}
     try:
-        manifest = run_agent_c(
-            plan=plan_src,
-            results_dir=results_root,
-            output_dir=out,
-            metadata_csv=meta,
-            figure_mode=figure_mode,
-            language=None,
-            original_goal=original_goal or "",
-            use_llm=use_insights,
-            goal_text=plot_goal,
-            project_root=project_root,
-            report_only=report_only,
-            export_publication=False,
+        if execution_run is None and allow_report_reuse:
+            results_root = _active_results_root(output_root)
+        else:
+            from src.run_directories import existing_run_directory
+            if not execution_run:
+                raise ValueError("缺少本次 B 交接目录")
+            results_root = existing_run_directory(output_root, execution_run)
+        required = (
+            ("plan_final.json", "最终执行记录"),
+            ("artifact_manifest.json", "产物总清单"),
         )
+        missing = [f"{label}（{name}）" for name, label in required if not (results_root / name).is_file()]
+        if missing:
+            yield {"error": (
+                f"未找到可用于生成报告的分析结果。本次缺少新版 B 的{'、'.join(missing)}。"
+                "请先在本会话中查看 B 的分析进度，确认结果已保存后再重试。"
+            )}
+            return
+        base = results_root / "agent_c_output"
+        from web_frontend.backend.agent_intent import classify_frontend_intent
+
+        redraw = re.search(r"(?:重新.{0,4}|按方案)(作图|出图|画图|绘图)|重画|重绘|redraw|rerender",
+                           user_message, flags=re.IGNORECASE)
+        report_only = (allow_report_reuse and intent == "c_report" and not redraw
+                       and classify_frontend_intent(user_message) != "c_from_results"
+                       and current_delivery(base) is not None)
+        yield {"delta": ("正在复用已审核图件并更新报告…\n\n" if report_only
+                         else "正在根据 B 的实际结果作图并撰写报告…\n\n")}
+        manifest = run_agent_c(
+            results_dir=results_root,
+            external_table_dirs=[session_upload_dir(project_root, storage_slug)],
+            goal_text=goal_text or user_message,
+            report_only=report_only,
+            cancelled=cancelled,
+        )
+        out = Path(manifest["manifest"]).parent
     except Exception as exc:
         yield {"error": f"Agent C 失败: {exc}"}
         return
@@ -193,6 +68,12 @@ def stream_session_agent_c(
     checklist_md = manifest.get("figure_checklist_md") or ""
     if checklist_md:
         yield {"delta": checklist_md + "\n\n"}
+
+    for preview in manifest.get("review_required", []):
+        path = Path(preview["png"]).resolve()
+        if path.is_file() and path.is_relative_to((out / "figures").resolve()) and path.is_relative_to(output_root.resolve()):
+            yield {"delta": f"排版待复核，未纳入报告 · {preview['title']}\n"}
+            yield {"chat_image": {"file": path.relative_to(output_root.resolve()).as_posix(), "kind": "agent_c"}}
 
     status = manifest.get("status")
     if status == "failed":
@@ -209,15 +90,8 @@ def stream_session_agent_c(
             + "。\n\n"
         )
     }
-    lit = manifest.get("literature_style") or {}
-    if lit.get("matched_skills"):
-        skills = "`、`".join(str(s) for s in lit["matched_skills"][:3])
-        journals = "/".join(str(j) for j in (lit.get("journals") or ["npg"]))
-        yield {"delta": f"📚 **作图依据**：文献 Skill `{skills}`；配色 {journals}。\n\n"}
-    elif lit.get("enabled"):
-        yield {"delta": "📚 **作图依据**：未匹配到针对性文献，已套用发表级基线样式。\n\n"}
-    for w in (lit.get("warnings") or [])[:2]:
-        yield {"delta": f"ℹ️ {w}\n"}
+    for warning in (manifest.get("warnings") or [])[:3]:
+        yield {"delta": f"ℹ️ {warning}\n"}
 
     if report:
         yield {
@@ -226,9 +100,6 @@ def stream_session_agent_c(
                 "（含图表与深度解读），无需到 outputspace 找文件。\n\n"
             )
         }
-    insights_json = (manifest.get("report") or {}).get("insights_json")
-    if insights_json and use_insights:
-        yield {"delta": "📝 已写入 **结果解读与科研意义** 章节（见报告预览）。\n\n"}
     if report_pdf:
         yield {"delta": f"PDF：`{report_pdf}`\n\n"}
 
@@ -236,7 +107,7 @@ def stream_session_agent_c(
     for fig in manifest.get("figures") or []:
         png = fig.get("png")
         st = fig.get("status")
-        if st not in {"rendered", "copied_existing"} or not png:
+        if st != "rendered" or not png:
             cap = (fig.get("caption") or "").strip()
             if cap:
                 yield {"delta": cap + "\n\n"}
@@ -246,9 +117,9 @@ def stream_session_agent_c(
         try:
             rel = str(Path(png).resolve().relative_to(output_root.resolve())).replace("\\", "/")
         except ValueError:
-            rel = str(png)
+            continue
         # 聊天区只预览 C 新渲染图；B 侧已有 PNG 仅在报告/图库中展示
-        if st == "rendered" and not manifest.get("report_only") and rel.startswith("agent_c_output/figures/"):
+        if st == "rendered" and not manifest.get("report_only") and Path(png).resolve().is_relative_to((out / "figures").resolve()):
             visual.append({"kind": "agent_c", "file": rel})
             yield {"chat_image": {"file": rel, "kind": "agent_c"}}
         cap = (fig.get("caption") or "").strip()
@@ -265,16 +136,14 @@ def stream_session_agent_c(
         try:
             rel = str(Path(report_md).resolve().relative_to(output_root.resolve())).replace("\\", "/")
         except ValueError:
-            rel = "agent_c_output/final_report.md"
+            yield {"error": "报告路径不属于当前会话"}
+            return
         yield {
             "agent_c_report": {
                 "report_rel": rel,
+                "status": status,
                 "view_url": f"/api/sessions/{session_id}/agent-c/report",
                 "n_rendered": manifest.get("n_rendered"),
                 "insights_enabled": bool((manifest.get("report") or {}).get("insights_enabled")),
             }
         }
-
-    parsed = parse_plan(plan_src)
-    for w in (parsed.get("warnings") or [])[:3]:
-        yield {"delta": f"ℹ️ {w}\n"}

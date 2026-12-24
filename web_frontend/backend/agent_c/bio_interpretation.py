@@ -8,13 +8,14 @@ from typing import Any
 
 from web_frontend.backend.agent_c.bio_knowledge import compound_vocabulary, load_cards, normalize_name
 from web_frontend.backend.agent_c.bio_literature import EVIDENCE_DIRNAME
-from web_frontend.backend.json_parse import extract_first_json_object
+from agent_c.plotting.json_parse import extract_first_json_object
 
 SECTION_TITLE_ZH = "## 生物学解释（检索增强）"
 SECTION_TITLE_EN = "## Biological interpretation (retrieval-augmented)"
 
-BIO_SYSTEM = """你是代谢组学结果的生物学解释助手。只依据用户给出的【证据包】撰写，输出 JSON（不要 markdown 代码块）。
+BIO_SYSTEM = """你是代谢组学结果的生物学解释助手。只依据用户给出的【证据包】撰写，输出 JSON（不要 markdown 代码块）。按用户提示中指定的语言输出，不要自行改换语言。
 
+研究目标只说明用户关心的问题，不能作为实验设计、实测结果或引用依据。分组、比较和样本数只能依据对应的结果记录。
 证据编号：R=本次分析的结果事实；C=人工整理的知识卡片（附文献）；K=KEGG 数据库中的化合物-通路归属；L=检索到的文献摘要片段；E=结果中的化合物/通路实体。
 
 硬性规则：
@@ -27,8 +28,8 @@ BIO_SYSTEM = """你是代谢组学结果的生物学解释助手。只依据用�
 7. KEGG 参考通路图跨物种：植物样本命中“人类疾病通路”或“细胞/机体系统（动物生理通路）”时，只能说明这是参考图映射的结果，不代表样本中存在该生理过程；富集结论受注释可靠性和背景集影响。
 8. identity_status 为 no_identity 时：findings 只能描述特征或分组模式（引用 R），不得出现任何化合物名称或化合物功能论断；把分组模式联系到工艺、季节、品质等背景知识的论述只能是 hypothesis；可以在 validation_suggestions 中结合 C/L 建议需要靶向验证的代谢物类别，并把引用编号写进 evidence_refs。
 9. 证据不足以解释的结果写入 unresolved，不要勉强解释。没有化合物注释时，不要写具体代谢物功能或通路机制；知识卡片和文献只作为领域背景。
-10. 若 R 写明监督分组与 metadata 全部分组不一致，或证据包 grouping_conflict 为 true，不得把结果说成另一套比较；比较关系以 comparison 为准。不得把组均值计数解释成加工阶段、环境条件、等级或代谢活性，除非某条 R 明确记录了这些字段。
-11. 图表百分比、样本数和 VIP 数值只能复述 figure_facts 中的 value，不能改成图上估计的数字。
+10. 若 R 写明监督分组与 metadata 全部分组不一致，或证据包 grouping_conflict 为 true，不得把结果说成另一套比较；按 contrast_id 区分各次比较，不得跨比较合并。比较编号仅用于区分范围，不能作为证据编号。不得把组均值计数解释成加工阶段、环境条件、等级或代谢活性，除非某条 R 明确记录了这些字段。
+11. 样本数须来自相应分析的设计记录。图表百分比和 VIP 数值只能复述 figure_facts 中的 value，不能改成图上估计的数字。
 
 输出结构：
 {
@@ -56,11 +57,13 @@ def compact_pack(pack: dict[str, Any]) -> dict[str, Any]:
         "comparison": pack.get("comparison"),
         "figure_facts": pack.get("figure_facts") or [],
         "matrices": [m.get("label") for m in pack.get("matrices") or []],
-        "result_facts": [{"id": r["id"], "text": r["text"]} for r in pack.get("result_facts") or []],
+        "result_facts": [{k: row[k] for k in ("id", "text", "contrast_id") if k in row}
+                         for row in pack.get("result_facts") or []],
         "pathway_graphs": pack.get("pathway_graphs") or [],
         "annotation_candidates": pack.get("annotation_candidates") or [],
         "annotation_conflicts": pack.get("annotation_conflicts") or [],
         "statistics_status": pack.get("statistics_status") or {},
+        "grouping_status": pack.get("grouping_status") or {},
         "pathway_comparisons": pack.get("pathway_comparisons") or [],
         "enrichment_outcomes": pack.get("enrichment_outcomes") or [],
         "entities": [
@@ -87,8 +90,13 @@ def compact_pack(pack: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_user_prompt(pack: dict[str, Any]) -> str:
-    return "请用中文撰写。\n\n【证据包】\n" + json.dumps(compact_pack(pack), ensure_ascii=False, indent=1)
+def build_user_prompt(pack: dict[str, Any], *, zh: bool = True) -> str:
+    objective = json.dumps(pack.get("objective") or "", ensure_ascii=False)
+    language = "请用中文撰写。" if zh else "Please write in English."
+    heading = "【研究目标，仅作背景】" if zh else "[Research objective, background only]"
+    pack_heading = "【证据包】" if zh else "[Evidence pack]"
+    return (f"{language}\n\n{heading}\n{objective}\n\n{pack_heading}\n"
+            + json.dumps(compact_pack(pack), ensure_ascii=False, indent=1))
 
 
 # ---------------------------------------------------------------- validation
@@ -138,7 +146,7 @@ def _known_ids(pack: dict[str, Any]) -> dict[str, set[str]]:
     }
 
 
-def _allowed_names(pack: dict[str, Any], cited: list[str]) -> set[str]:
+def _allowed_names(pack: dict[str, Any], cited: list[str], *, include_result_text: bool = True) -> set[str]:
     """Names a statement may mention: observed entities plus names inside the evidence it cites."""
     allowed: set[str] = set()
     for ent in pack.get("entities") or []:
@@ -158,8 +166,9 @@ def _allowed_names(pack: dict[str, Any], cited: list[str]) -> set[str]:
             texts += [lit["title"], lit["snippet"]]
     for p in pack.get("pathways") or []:
         texts.append(p.get("name") or "")
-    for r in pack.get("result_facts") or []:
-        texts.append(r["text"])
+    if include_result_text:
+        for r in pack.get("result_facts") or []:
+            texts.append(r["text"])
     allowed.add("__evidence_text__ " + normalize_name(" ".join(texts)))
     return allowed
 
@@ -214,7 +223,7 @@ def validate_interpretation(parsed: dict[str, Any], pack: dict[str, Any], *, zh:
         erefs = _with_inline_refs(erefs, statement, all_ids, "CKL")
         if no_identity:
             # Without annotations no compound may appear in a finding, even if a cited card names it.
-            names = unsupported_names(statement, _allowed_names(pack, []), vocab)
+            names = unsupported_names(statement, _allowed_names(pack, [], include_result_text=False), vocab)
             if names or raw_ents:
                 corrections.append({"index": index, "reason": "compound_claim_without_identity",
                                     "names": names, "original": statement})
@@ -240,12 +249,15 @@ def validate_interpretation(parsed: dict[str, Any], pack: dict[str, Any], *, zh:
             finding["_downgraded"] = "context_only_evidence"
             corrections.append({"index": index, "reason": "context_only_evidence", "original": statement})
         if not finding["result_refs"]:
-            finding["basis"] = "背景"
+            finding["basis"] = "背景" if zh else "background"
             if re.search(r"(本次|本研究).{0,16}(检出|测到|发现)", statement):
                 corrections.append({"index": index, "reason": "background_stated_as_result", "original": statement})
                 continue
         else:
-            finding["basis"] = "本次结果" if finding["type"] == "fact" else "本次结果的解释"
+            if zh:
+                finding["basis"] = "本次结果" if finding["type"] == "fact" else "本次结果的解释"
+            else:
+                finding["basis"] = "observed result" if finding["type"] == "fact" else "interpretation of result"
         if finding["type"] in {"inference", "hypothesis"} and not erefs:
             if finding["type"] != "hypothesis":
                 finding["type"] = "hypothesis"
@@ -256,7 +268,8 @@ def validate_interpretation(parsed: dict[str, Any], pack: dict[str, Any], *, zh:
 
     summary = str(parsed.get("summary") or "").strip()
     summary_refs = [] if no_identity else [r for f in findings for r in f["evidence_refs"]]
-    if summary and unsupported_names(summary, _allowed_names(pack, summary_refs), vocab):
+    if summary and unsupported_names(summary, _allowed_names(pack, summary_refs,
+                                                              include_result_text=not no_identity), vocab):
         corrections.append({"reason": "summary_unsupported_compound", "original": summary})
         summary = ""
     claims = [{"statement": f["statement"], "type": f["type"],
@@ -267,12 +280,14 @@ def validate_interpretation(parsed: dict[str, Any], pack: dict[str, Any], *, zh:
     if verified:
         sources["candidate.verified"] = verified
     holder: dict[str, Any] = {"claims": claims, "summary": summary}
+    validation_warnings: list[str] = []
     try:
         from agent_c.report_insights import apply_claim_source_validation
 
         for item in apply_claim_source_validation(holder, sources, zh=zh):
             corrections.append({**item, "reason": f"boundary:{item.get('reason')}"})
     except Exception as exc:  # noqa: BLE001 - shared validator is optional
+        validation_warnings.append(f"来源校验器不可用：{type(exc).__name__}")
         corrections.append({"reason": "boundary_validator_unavailable", "error": str(exc)[:200]})
     for finding, claim in zip(findings, holder.get("claims") or []):
         if claim.get("type") != finding["type"]:
@@ -307,11 +322,12 @@ def validate_interpretation(parsed: dict[str, Any], pack: dict[str, Any], *, zh:
             continue
         unresolved.append(text)
     return {"summary": summary, "findings": findings, "unresolved": unresolved,
-            "validation_suggestions": suggestions, "corrections": corrections}
+            "validation_suggestions": suggestions, "corrections": corrections,
+            "validation_warnings": validation_warnings}
 
 
 # ---------------------------------------------------------------- deterministic fallback
-def fallback_interpretation(pack: dict[str, Any]) -> dict[str, Any]:
+def fallback_interpretation(pack: dict[str, Any], *, zh: bool = True) -> dict[str, Any]:
     """Without a model: restate R facts and attach matched cards verbatim."""
     facts = {r["id"]: r for r in pack.get("result_facts") or []}
     findings = []
@@ -328,9 +344,15 @@ def fallback_interpretation(pack: dict[str, Any]) -> dict[str, Any]:
             if not ent or not ent.get("result_refs"):
                 continue
             rid = ent["result_refs"][0]
-            label = "通路" if ent["kind"] == "pathway" else "注释为该化合物的特征（谱库候选）"
+            label = ("通路" if zh else "pathway") if ent["kind"] == "pathway" else (
+                "注释为该化合物的特征（谱库候选）" if zh
+                else "feature annotated as this compound (library candidate)")
+            statement = (f"{ent['name']}：{label}见 {rid}；相关已知知识见 {card['id']}（{card['statement']}）"
+                         if zh else
+                         f"{ent['name']}: {label} is recorded in {rid}; related knowledge is in "
+                         f"{card['id']} ({card['statement']})")
             findings.append({
-                "statement": f"{ent['name']}：{label}见 {rid}；相关已知知识见 {card['id']}（{card['statement']}）",
+                "statement": statement,
                 "type": "inference",
                 "result_refs": [rid] if rid in facts else [],
                 "evidence_refs": [card["id"]],
@@ -339,7 +361,9 @@ def fallback_interpretation(pack: dict[str, Any]) -> dict[str, Any]:
     suggestions = []
     for card in pack.get("cards") or []:
         if card["role"] == "matrix_context":
-            suggestions.append({"text": f"可结合靶向定量核对：{card['statement']}", "evidence_refs": [card["id"]]})
+            suggestions.append({"text": (f"可结合靶向定量核对：{card['statement']}" if zh
+                                         else f"Use targeted quantification to verify: {card['statement']}"),
+                                "evidence_refs": [card["id"]]})
     return {"summary": "", "findings": findings, "unresolved": [], "validation_suggestions": suggestions[:4],
             "corrections": []}
 
@@ -448,7 +472,61 @@ def _matrix_markdown(rows: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _format_bio_markdown_en(pack: dict[str, Any], interp: dict[str, Any]) -> str:
+    """Render the same validated evidence in English without mixed-language labels."""
+    lines = [SECTION_TITLE_EN, "",
+             "> This section uses numbered evidence only. R is an observed result, C is a knowledge card, "
+             "K is a KEGG reference, and L is literature evidence. Library candidates are not confirmed compounds.", ""]
+    no_identity = pack.get("identity_status") == "no_identity"
+    if no_identity:
+        lines += ["### Interpretation of this analysis", "",
+                  "No reliable compound identity was available. These features cannot be assigned to specific "
+                  "metabolites or pathways, so this section does not make compound-level mechanism claims.", ""]
+    if interp.get("summary") and not no_identity:
+        lines += [str(interp["summary"]), ""]
+    findings = interp.get("findings") or []
+    rows = [f for f in findings if (f.get("basis") or "result") not in {"背景", "background"}]
+    background = [f for f in findings if f.get("basis") in {"背景", "background"}]
+    if rows:
+        lines += ["### Findings", "", "| # | Statement | Type | Basis | Result refs | Evidence refs |",
+                  "|---|---|---|---|---|---|"]
+        for i, finding in enumerate(rows, 1):
+            lines.append("| {i} | {statement} | {kind} | {basis} | {results} | {evidence} |".format(
+                i=i, statement=_cell(finding.get("statement", "")),
+                kind=finding.get("type", "inference"), basis=finding.get("basis", "result"),
+                results=", ".join(finding.get("result_refs") or []) or "—",
+                evidence=", ".join(finding.get("evidence_refs") or []) or "—"))
+        lines.append("")
+    if background:
+        lines += ["### Background evidence", "", "| # | Statement | Type | Evidence refs |",
+                  "|---|---|---|---|"]
+        for i, finding in enumerate(background, 1):
+            lines.append(f"| {i} | {_cell(finding.get('statement', ''))} | "
+                         f"{finding.get('type', 'inference')} | "
+                         f"{', '.join(finding.get('evidence_refs') or []) or '—'} |")
+        lines.append("")
+    unresolved = interp.get("unresolved") or []
+    if pack.get("identity_gap") or unresolved:
+        lines += ["### Unresolved", ""]
+        if pack.get("identity_gap"):
+            lines.append(f"- {pack['identity_gap'].get('reason', 'Compound identity is incomplete.')}")
+        lines.extend(f"- {item}" for item in unresolved)
+        lines.append("")
+    suggestions = interp.get("validation_suggestions") or []
+    if suggestions:
+        lines += ["### Validation suggestions", ""]
+        lines.extend(f"- {item.get('text', '')}"
+                     + (f" ({', '.join(item.get('evidence_refs') or [])})" if item.get("evidence_refs") else "")
+                     for item in suggestions)
+        lines.append("")
+    if interp.get("corrections"):
+        lines += ["", f"> {len(interp['corrections'])} model statements were removed or downgraded during validation."]
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def format_bio_markdown(pack: dict[str, Any], interp: dict[str, Any], *, zh: bool = True) -> str:
+    if not zh:
+        return _format_bio_markdown_en(pack, interp)
     lines = [
         SECTION_TITLE_ZH if zh else SECTION_TITLE_EN,
         "",
@@ -610,14 +688,14 @@ def generate_bio_interpretation(
 
                 llm_client = WebLLMClient()
             raw = llm_client.think_complete(
-                [{"role": "system", "content": BIO_SYSTEM}, {"role": "user", "content": build_user_prompt(pack)}],
+                [{"role": "system", "content": BIO_SYSTEM},
+                 {"role": "user", "content": build_user_prompt(pack, zh=zh)}],
                 temperature=temperature,
                 max_tokens=8192,
             )
             parsed = extract_first_json_object(str(raw or ""))
             if not parsed.get("findings") and not parsed.get("summary"):
                 payload["error"] = "LLM JSON 缺少 findings/summary"
-                payload["raw"] = str(raw or "")[:2000]
                 parsed = None
         except Exception as exc:  # noqa: BLE001 - fall back to deterministic text
             payload["error"] = str(exc)[:300]
@@ -626,13 +704,16 @@ def generate_bio_interpretation(
         interp = validate_interpretation(parsed, pack, zh=zh)
         payload["source"] = "llm"
         if not interp["findings"]:
-            fb = fallback_interpretation(pack)
+            fb = validate_interpretation(fallback_interpretation(pack, zh=zh), pack, zh=zh)
             interp["findings"] = fb["findings"]
+            interp["validation_warnings"] = list(dict.fromkeys(
+                interp.get("validation_warnings", []) + fb.get("validation_warnings", [])))
             payload["source"] = "llm+fallback"
     else:
-        interp = fallback_interpretation(pack)
+        interp = validate_interpretation(fallback_interpretation(pack, zh=zh), pack, zh=zh)
         payload["source"] = "fallback"
     payload.update(interp)
+    payload.setdefault("validation_warnings", [])
     payload["markdown"] = format_bio_markdown(pack, interp, zh=zh)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     payload["path"] = str(path)

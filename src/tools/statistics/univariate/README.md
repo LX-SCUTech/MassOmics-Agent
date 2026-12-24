@@ -1,8 +1,6 @@
 # statistics / univariate（单因素单变量检验）
 
-本目录提供 03 模块的**单（单变量/单因素）**独立方法。每个文件是一个正式方法文件，
-彼此不互相调用，也不经由综合统计入口（`statistical_analysis_*_impl`）装配；
-**不触发 PLS/PLS-DA 或任何监督模型**。
+`two_group.py` 和 `multi_group.py` 分别提供独立样本检验。两者共用 `_two_group_core.py` 的 BH 校正，不触发监督拟合。
 
 | 文件 | 方法 | 设计 | 依赖 |
 |---|---|---|---|
@@ -25,7 +23,7 @@ table, meta = run_two_group_test(
     feature_namespace="mzmine:batch01",  # 必填
     contrast_id="CTRL_vs_TREAT",         # 必填
     fdr_method="fdr_bh",
-    linear_view=False,              # 仅当调用方声明输入是线性视图时可证明比值
+    linear_view=False,              # 仅声明线性视图，不计算比值
 )  # -> (pd.DataFrame, dict)
 
 table, meta = run_multi_group_test(
@@ -46,17 +44,18 @@ table, meta = run_multi_group_test(
 
 ## 对比方向与效应量
 
-- 方向：`group1` 视为对照、`group2` 为处理；`group1_mean_minus_group2_mean = mean(group2) - mean(group1)`。
+- 均值差按第二组减第一组计算，`group2_mean_minus_group1_mean = mean(group2) - mean(group1)`。
   未指定时按字典序确定，保证可复现。
-- 比值 FC（`log2(mean2/mean1)`）只在调用方以 `linear_view=True` **显式声明**输入来自线性视图时
-  才标为可证明（`fc_status="declared_provable"`）；否则 `fc_status="not_proven"`。
-  本目录不输出 FC 数值列，FC 规则由 `differential/` 模块负责。
+- `linear_view` 只接受 Python 布尔值。`linear_view=True` 仅声明输入为线性视图，
+  将比值 FC 的定义 `log2(mean2/mean1)` 标为可证明（`fc_status="declared_provable"`）。
+  默认值 `False` 对应 `fc_status="not_proven"`。两种设置均不计算或返回比值，
+  元数据均为 `fc_provided=False`。比值计算与筛选由 `differential/` 模块负责。
 - 多组方法为总体检验（omnibus），`fc_definition` 恒为 `not_applicable`，只给各组均值与样本量。
 
 ## FDR
 
-- 全背景：`fdr_scope="all tested features"`，`padj` 对**传入矩阵的全部特征**做 BH 校正。
-- 复用 step8 `_bh_fdr` 的**唯一** BH-FDR 实现（与 R `p.adjust(method="fdr")` 一致），
+- 全背景：`fdr_scope="all tested features"`，`padj` 在全部有效检验中做 BH 校正，非有限 p 值不计入家族大小。
+- 复用 `univariate._two_group_core.bh_fdr` 的**唯一** BH-FDR 实现（与 R `p.adjust(method="fdr")` 一致），
   本模块不复制 BH 算法；scipy 只用于检验统计量本身。
 
 ## 返回元数据

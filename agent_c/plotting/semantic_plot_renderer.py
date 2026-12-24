@@ -6,22 +6,29 @@ import hashlib
 import math
 import re
 from pathlib import Path
+from src.network_plot_data import (
+    classification_sources, displayed_mass_differences, fbmn_group_stats,
+    motif_peaks, recorded_limit, pearson_mask,
+)
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from agent_c.plotting import plot_language as pl
-from agent_c.plotting.plot_edit_registry import get_plot_spec, resolve_plot_data_file
+from agent_c.plotting.rank_axis import rank_spec
+from agent_c.plotting.plot_edit_registry import TABLE_PLOT_TYPES, get_plot_spec, resolve_plot_data_file
 from agent_c.plotting.plot_renderer import (
-    _family_size_payload,
+    _family_size_payload, volcano_point_areas,
     explained_variance_ratios,
     load_scores_and_groups,
-    score_component_indices,
+    network_degrees,
+    score_component_indices, single_score_axis,
 )
 from agent_c.plotting.plot_theme import (
     plot_config_path_for_png,
-    resolve_volcano_thresholds,
+    publication_regions_requested,
+    score_region_config,
     semantic_color_map,
 )
 
@@ -158,8 +165,9 @@ def _base_spec(plot_config: dict[str, Any], values: list[dict[str, Any]]) -> dic
 def _score_spec(
     plot_type: str,
     data_dir: Path,
-    metadata_csv: Path,
+    metadata_csv: Path | None,
     plot_config: dict[str, Any],
+    *, scores_path: Path | None = None,
 ) -> dict[str, Any]:
     from agent_c.plotting.ggplot_score_plot import ggplot_axis_name, ggplot_title
     from agent_c.plotting.paper_plot_helpers import (
@@ -171,27 +179,36 @@ def _score_spec(
     from agent_c.plotting.plot_renderer import score_color_meta
     from agent_c.plotting.plot_theme import resolve_score_style
     from agent_c.plotting.simca_score_plot import (
-        SIMCA_ELLIPSE,
+        SIMCA_ELLIPSE, SIMCA_SUBTITLE_SIZE,
         component_axis_label,
         hotelling_semi_axes,
         simca_title_lines,
     )
 
-    scores_file = {"pca": "pca_scores.csv", "plsda": "plsda_scores.csv", "oplsda": "oplsda_scores.csv"}[plot_type]
+    from agent_c.plotting.plot_theme import scores_filename
+
+    if scores_path is None:
+        scores_path = resolve_plot_data_file(data_dir, scores_filename(plot_type))
+    if scores_path is None:
+        raise ValueError(f"缺少可核实的 {plot_type} 得分表")
     scores, groups, samples, axis_names = load_scores_and_groups(
-        data_dir / scores_file,
+        scores_path,
         metadata_csv,
         plot_config=plot_config,
     )
-    single_component = scores.ndim == 2 and scores.shape[1] == 1 and plot_type == "plsda"
+    roles = plot_config.get("_score_roles")
+    single_component = scores.ndim == 2 and scores.shape[1] == 1 and plot_type in {"pca", "plsda"}
     if single_component:
-        x_index, y_index = score_component_indices(scores, plot_config)
+        x_index, y_index = single_score_axis(plot_config), None
     else:
         x_index, y_index = score_component_indices(scores, plot_config)
     legend_title, color_type = score_color_meta(plot_config)
     language = pl.language_of(plot_config)
     localized_legend = pl.legend_text(legend_title, language)
     style = resolve_score_style(plot_config, plot_type=plot_type)
+    if style == "original":
+        from agent_c.plotting.original_score_plot import original_score_config
+        plot_config = original_score_config(plot_config, plot_type)
     axes_cfg = plot_config.get("axes") or {}
     x_title = axis_names[x_index]
     y_title = (
@@ -243,7 +260,7 @@ def _score_spec(
     else:
         ordered_groups = list(dict.fromkeys(str(group) for group in groups))
         palette = plot_config.get("palette") or {}
-        resolved = semantic_color_map(ordered_groups, palette=palette)
+        resolved = semantic_color_map(ordered_groups, palette=palette, roles=roles)
         colors = [resolved[group] for group in ordered_groups]
         color_encoding = {
             "field": "group",
@@ -264,7 +281,7 @@ def _score_spec(
             else "Group (display lanes; not a model score axis)"
         )
         group_order = list(dict.fromkeys(str(group) for group in groups))
-        group_colors = semantic_color_map(group_order, palette=plot_config.get("palette") or {})
+        group_colors = semantic_color_map(group_order, palette=plot_config.get("palette"), roles=roles)
         point_encoding = {
             "x": {"field": "x", **_axis(plot_config, "x", x_title)},
             "y": {"field": "group", "type": "nominal", "title": group_axis_title,
@@ -287,8 +304,13 @@ def _score_spec(
             "color": color_encoding,
             "tooltip": tooltip,
         }
+    if color_type != "quantitative" and any(is_qc_label(g, roles) for g in groups):
+        for row, group in zip(values, groups, strict=True):
+            row["shape"] = "QC" if is_qc_label(group, roles) else "sample"
+        point_encoding["shape"] = {"field": "shape", "type": "nominal", "legend": None,
+                                   "scale": {"domain": ["sample", "QC"], "range": ["circle", "cross"]}}
     score_layers: list[dict[str, Any]] = []
-    if not single_component and style and color_type != "quantitative" and ellipse_enabled(plot_config):
+    if not single_component and style in {"simca", "ggplot"} and color_type != "quantitative" and ellipse_enabled(plot_config):
         if style == "simca":
             # One origin-free Hotelling T2 ellipse, as in the SIMCA layout.
             params = hotelling_semi_axes(scores[:, x_index], scores[:, y_index])
@@ -309,7 +331,7 @@ def _score_spec(
                 )
         else:
             for group in dict.fromkeys(str(g) for g in groups):
-                if is_qc_label(group):
+                if is_qc_label(group, roles):
                     continue
                 mask = np.array([str(g) == group for g in groups])
                 poly = ellipse_polyline(scores[mask, x_index], scores[mask, y_index])
@@ -321,7 +343,7 @@ def _score_spec(
                         "mark": {
                             "type": "line",
                             "color": semantic_color_map(
-                                [group], palette=plot_config.get("palette") or {}
+                                [group], palette=plot_config.get("palette"), roles=roles
                             )[group],
                             "opacity": 0.35,
                             "strokeWidth": 1.2,
@@ -346,6 +368,23 @@ def _score_spec(
             "encoding": point_encoding,
         }
     ]
+    if style == "ggplot" and not single_component and plot_config.get("size_by"):
+        from agent_c.plotting.ggplot_score_plot import _point_area, resolve_ggplot_point_sizes
+
+        sizes = resolve_ggplot_point_sizes(samples, metadata_csv, plot_config)
+        if sizes is not None:
+            numbers, column, breaks = sizes
+            lo, hi = float(numbers.min()), float(numbers.max())
+            for row, number in zip(values, numbers, strict=True):
+                row["size_value"] = float(number)
+            domain = sorted({lo, hi, *map(float, breaks)})
+            layers[-1]["mark"].pop("size")
+            point_encoding["size"] = {
+                "field": "size_value", "type": "quantitative",
+                "scale": {"domain": domain, "range": [_point_area(v, lo, hi) for v in domain]},
+                "legend": _legend(plot_config, title=column),
+            }
+            point_encoding["tooltip"].append({"field": "size_value", "type": "quantitative", "title": column})
     if plot_config.get("show_sample_labels", True):
         label_y = (
             {"field": "group", "type": "nominal",
@@ -368,49 +407,28 @@ def _score_spec(
             }
         )
     spec = _base_spec(plot_config, values)
-    if color_type != "quantitative" and (plot_config.get("publication_style") or plot_config.get("score_region")):
-        from agent_c.plotting.score_regions import score_regions
-
-        xy = scores[:, [x_index, y_index]]
-        region_config = plot_config.get("score_region") or {"global": "covariance", "groups": "none"}
-        regions, region_audit = score_regions(xy, groups, region_config)
-        region_layers = []
-        for region in regions:
-            group = region["group"]
-            color = "#9BA3AA" if group is None else semantic_color_map([group], palette=plot_config.get("palette"))[group]
-            region_layers.append({
-                "data": {"values": [{"x": p[0], "y": p[1], "order": j}
-                                    for j, p in enumerate(region["vertices"])]},
-                "mark": {"type": "line", "color": color, "strokeWidth": .9,
-                         "fill": color if region["method"] == "hull" else None,
-                         "fillOpacity": .12},
-                "encoding": {"x": {"field": "x", "type": "quantitative"},
-                             "y": {"field": "y", "type": "quantitative"},
-                             "order": {"field": "order", "type": "quantitative"}},
-            })
-        layers = region_layers + layers
-        spec["usermeta"] = {"score_region_audit": region_audit,
-                            "axis_names": [axis_names[x_index], axis_names[y_index]]}
-        spec["config"]["axis"]["grid"] = False
-    if style:
+    if style or single_component:
         # One payload drives the final PNG and SVG, so the preview and the
         # delivered figure cannot drift into two different score renderers.
-        ratios = explained_variance_ratios(data_dir, plot_type)
+        ratios = explained_variance_ratios(data_dir, plot_type, scores_path=scores_path)
         spec["usermeta"] = {
             "plot_type": plot_type,
-            "score_style": style,
+            **({"score_style": style} if style else {}),
             "score_render": {
                 "plot_type": plot_type,
                 "style": style,
                 "scores": scores.tolist(),
                 "groups": [str(g) for g in groups],
+                "group_roles": roles,
                 "samples": [str(s) for s in samples],
                 "axis_names": [str(name) for name in axis_names],
+                "ratios_unit": "percent",
                 "ratios": [None if not np.isfinite(v) else float(v) for v in ratios] or None,
                 "metadata_csv": str(metadata_csv) if metadata_csv else None,
                 **({"view_mode": "single_component_group_strip"} if single_component else {}),
             },
         }
+    if style:
         if style == "ggplot":
             spec["title"] = {
                 **spec["title"],
@@ -420,42 +438,28 @@ def _score_spec(
             }
             spec["config"]["view"] = {"stroke": "#111111", "strokeWidth": 1.0}
             spec["config"]["axis"]["grid"] = False
-        else:
+        elif style == "simca":
             line1, line2 = simca_title_lines(plot_config, plot_type, legend_title)
             spec["title"] = {
                 **spec["title"],
                 "text": line1,
                 "subtitle": line2,
-                "subtitleFontSize": 11,
+                "subtitleFontSize": SIMCA_SUBTITLE_SIZE,
                 "anchor": "middle",
                 "align": "center",
             }
             spec["config"]["view"] = {"stroke": "#7F7F7F", "strokeWidth": 0.8}
-    if single_component:
-        usermeta = spec.setdefault("usermeta", {})
-        usermeta["plot_type"] = plot_type
-        usermeta["score_render"] = {
-            "plot_type": plot_type,
-            "style": style,
-            "view_mode": "single_component_group_strip",
-            "scores": scores.tolist(),
-            "groups": [str(g) for g in groups],
-            "samples": [str(s) for s in samples],
-            "axis_names": [str(axis_names[x_index])],
-            "ratios": [None if not np.isfinite(v) else float(v)
-                       for v in explained_variance_ratios(data_dir, plot_type)] or None,
-            "metadata_csv": str(metadata_csv) if metadata_csv else None,
-        }
-    if not single_component and not style and color_type != "quantitative" and (plot_config.get("publication_style") or plot_config.get("score_region")):
+    if (not single_component and style in {"", "original"} and color_type != "quantitative"
+            and publication_regions_requested(plot_config)):
         from agent_c.plotting.score_regions import score_regions
 
         xy = scores[:, [x_index, y_index]]
-        region_config = plot_config.get("score_region") or {"global": "covariance", "groups": "none"}
+        region_config = score_region_config(plot_config)
         regions, region_audit = score_regions(xy, groups, region_config)
         region_layers = []
         for region in regions:
             group = region["group"]
-            color = "#9BA3AA" if group is None else semantic_color_map([group], palette=plot_config.get("palette"))[group]
+            color = "#9BA3AA" if group is None else semantic_color_map([group], palette=plot_config.get("palette"), roles=roles)[group]
             region_layers.append({
                 "data": {"values": [{"x": p[0], "y": p[1], "order": j}
                                     for j, p in enumerate(region["vertices"])]},
@@ -467,8 +471,16 @@ def _score_spec(
                              "order": {"field": "order", "type": "quantitative"}},
             })
         layers = region_layers + layers
-        spec["usermeta"] = {"score_region_audit": region_audit,
-                            "axis_names": [axis_names[x_index], axis_names[y_index]]}
+        spec["usermeta"] = {
+            **spec.get("usermeta", {}),
+            "score_region_audit": region_audit,
+            "score_region_config": region_config,
+            "score_region_layers": [
+                {"index": i, "group": r["group"], "method": r["method"]} for i, r in enumerate(regions)
+            ],
+            "components": [x_index + 1, y_index + 1],
+            "axis_names": [axis_names[x_index], axis_names[y_index]],
+        }
         spec["config"]["axis"]["grid"] = False
     spec["layer"] = layers
     return spec
@@ -476,21 +488,21 @@ def _score_spec(
 
 def _volcano_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]:
     from agent_c.plotting.volcano_data import (
-        compact_volcano_config,
         feature_label_column,
         load_volcano_frame,
+        unclassified_label,
         significant_label_rows,
         volcano_label_top_n,
     )
 
     frame, y_title, p_cut, fc_cut = load_volcano_frame(data_dir, plot_config)
-    x_title = frame.attrs.get("effect_label", "log2 Fold Change")
-    plot_config = compact_volcano_config(frame, plot_config, p_cut, fc_cut)
+    plot_config = frame.attrs["label_layout_config"]
     language = pl.language_of(plot_config)
     x_title = frame.attrs.get("effect_label") or "Effect size"
     channel = str(plot_config.get("color_channel") or "").strip()
     color_type = str(plot_config.get("color_type") or "nominal")
     label_column = feature_label_column(frame)
+    classified = frame.attrs["classification"] != "unclassified"
     has_selection = "_selected" in frame.columns
 
     values: list[dict[str, Any]] = []
@@ -498,15 +510,13 @@ def _volcano_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]
         item: dict[str, Any] = {
             "x": float(row["_x"]),
             "y": float(row["_y"]),
-            "status": str(row["_status"]),
-            "status_label": pl.value_text(str(row["_status"]), language),
-            "significant": bool(row["_significant"]),
-            "log2FC": float(row["_x"]),
-            "neglog10p": float(row["_y"]),
+            "status": str(row["_status"]) if classified else None,
+            "status_label": pl.value_text(str(row["_status"]), language) if classified else unclassified_label(language),
+            "significant": bool(row["_significant"]) if classified else None,
         }
         if label_column:
             item["feature"] = str(row[label_column])
-        for column in ("vip", "statistic", "pvalue", "padj"):
+        for column in ("vip", "statistic", "pvalue", "padj", "log2FC", "neglog10p"):
             if column in frame.columns:
                 value = _finite(row.get(column))
                 if value is not None:
@@ -592,6 +602,17 @@ def _volcano_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]
             },
             "tooltip": tooltip,
         }
+    if not classified:
+        point_encoding["color"] = {"value": colors.get("nonsignificant", "#808894")}
+        spec["title"]["subtitle"] = unclassified_label(language)
+    elif not use_quant:
+        scale = point_encoding["color"]["scale"]
+        scale["domain"].append(pl.value_text("Significant", language))
+        scale["range"].append("#8064a2")
+        observed = {row["status_label"] for row in values}
+        entries = [(key, color) for key, color in zip(scale["domain"], scale["range"]) if key in observed]
+        scale["domain"] = [key for key, _ in entries]
+        scale["range"] = [color for _, color in entries]
     layers: list[dict[str, Any]] = []
     threshold_color = colors.get("threshold_color", "#d62728")
     zero_color = colors.get("zero_line_color", "#6b7280")
@@ -629,6 +650,12 @@ def _volcano_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]
                 "encoding": {"y": {"field": "threshold", "type": "quantitative"}},
             }
         )
+    areas = volcano_point_areas(frame)
+    if areas is not None:
+        for item, area in zip(values, areas, strict=True):
+            item["vip_area"] = float(area)
+        point_mark.pop("size", None)
+        point_encoding["size"] = {"field": "vip_area", "type": "quantitative", "scale": None, "legend": None}
     layers.append({"mark": point_mark, "encoding": point_encoding})
     if has_selection:
         # 联合筛选只加描边区分，颜色仍按单变量显著性，FDR-only 命中不会被隐藏。
@@ -685,12 +712,16 @@ def _volcano_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]
                     "domain": [bounds[f"{axis}_min"], bounds[f"{axis}_max"]]}
                 channel_spec.setdefault("axis", {})["tickCount"] = 5
     spec["layer"] = layers
-    spec["usermeta"] = {"moa_axes": frame.attrs.get("rendered_axes") or {}}
     spec["usermeta"] = {
         "moa_axes": frame.attrs.get("rendered_axes") or {},
+        "reference_metric": frame.attrs["reference_metric"],
+        "supports_log2fc_reference": frame.attrs["supports_log2fc_reference"],
+        "reference_lines": frame.attrs["reference_lines"],
         "n_points": int(len(frame)),
-        "n_significant": int(frame["_significant"].sum()),
-        "n_joint_selected": int(frame["_selected"].sum()) if has_selection else None,
+        "classification": frame.attrs["classification"],
+        "n_significant": frame.attrs["coverage"]["total_significant"],
+        **frame.attrs["coverage"],
+        "n_joint_selected": frame.attrs["coverage"].get("total_selected"),
         "label_count": len(labels),
         "layout": {"figure_size": plot_config["figure_size"], "axes": plot_config["axes"]},
     }
@@ -780,13 +811,10 @@ def _precursor_mass_diff_values(data_dir: Path) -> list[float]:
         a = mz_map.get(_canonical_feature_id(source))
         b = mz_map.get(_canonical_feature_id(target))
         if a is None or b is None:
-            continue
+            raise ValueError("前体质量差连线找不到对应的节点质量")
         delta = abs(a - b)
-        if 0.1 <= delta <= 600:
-            diffs.append(delta)
-    if len(diffs) < 5:
-        raise ValueError("有效前体质量差不足 5 个，无法语义编辑")
-    return diffs
+        diffs.append(delta)
+    return displayed_mass_differences(diffs)
 
 
 def _histogram_spec(
@@ -798,11 +826,9 @@ def _histogram_spec(
         nodes = resolve_plot_data_file(data_dir, "network_nodes.csv")
         if nodes is None:
             raise ValueError("缺少 network_nodes.csv / fbmn_nodes.csv")
-        frame = pd.read_csv(nodes)
-        raw = frame["degree"] if "degree" in frame.columns else pd.Series([1] * len(frame))
-        values_array = raw.dropna().astype(float).tolist()
+        values_array = network_degrees(pd.read_csv(nodes, dtype={"degree": str}))
         x_title, y_title = "Degree", "Number of Nodes"
-        rules = [("Mean", float(np.mean(values_array)) if values_array else 0.0, "threshold_color")]
+        rules = [("Mean", float(np.mean(values_array)), "threshold_color")]
     elif plot_type == "precursor_mass_diff":
         values_array = _precursor_mass_diff_values(data_dir)
         x_title, y_title = "Δm/z (Da)", "Frequency"
@@ -818,14 +844,16 @@ def _histogram_spec(
             raise ValueError("edges CSV 缺少 cosine 列")
         values_array = frame["cosine"].dropna().astype(float).tolist()
         x_title, y_title = "Cosine Similarity", "Number of Edges"
-        rules = [
-            ("Threshold", 0.7, "threshold_color"),
-            ("Median", float(np.median(values_array)) if values_array else 0.0, "median_color"),
-        ]
+        rules = []
+        limit = recorded_limit(frame, "min_cosine")
+        if limit is not None:
+            rules.append(("Threshold", limit, "threshold_color"))
+        if values_array:
+            rules.append(("Median", float(np.median(values_array)), "median_color"))
     values = [{"value": value} for value in values_array if _finite(value) is not None]
     x_axis = _axis(plot_config, "x", x_title)
-    if plot_type == "cosine_hist":
-        x_axis.setdefault("axis", {})["values"] = [0.7, 0.8, 0.9, 1.0]
+    if not values:
+        raise ValueError("直方图没有有效数据")
     colors = plot_config.get("colors") or {}
     language = pl.language_of(plot_config)
     bins = (plot_config.get("histogram") or {}).get("bins", 40)
@@ -872,6 +900,16 @@ def _histogram_spec(
     return spec
 
 
+def vip_reference_layer(threshold: float, colors: dict) -> dict:
+    return {
+        "data": {"values": [{"threshold": threshold, "label": f"VIP = {threshold:g}"}]},
+        "mark": {"type": "rule", "strokeDash": [5, 4], "strokeWidth": 1.4,
+                 "color": colors.get("threshold_color", "#666666")},
+        "encoding": {"x": {"field": "threshold", "type": "quantitative"},
+                     "tooltip": [{"field": "label", "type": "nominal"}]},
+    }
+
+
 def _vip_bar_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]:
     from agent_c.plotting.plot_renderer import load_vip_display_frame
     top = load_vip_display_frame(data_dir, plot_config)
@@ -899,7 +937,12 @@ def _vip_bar_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]
             {"field": "vip", "type": "quantitative", "format": ".3f"},
         ],
     }
-    return spec
+    from agent_c.plotting.plot_theme import vip_threshold_from_config
+    threshold = vip_threshold_from_config(plot_config)
+    if threshold is not None:
+        spec["layer"] = [{"mark": spec.pop("mark"), "encoding": spec.pop("encoding")},
+                         vip_reference_layer(threshold, colors)]
+    return rank_spec(spec, plot_config)
 
 
 def _rf_importance_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]:
@@ -909,13 +952,17 @@ def _rf_importance_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str
     source = data_dir / filename
     if not source.resolve().is_relative_to(data_dir.resolve()):
         raise ValueError("RF source_file must remain within data_dir")
-    frame = pd.read_csv(source)
     mapping = plot_config.get("field_mapping") or {"x": "feature_id", "y": "importance"}
     feature_column, value_column = mapping["x"], mapping["y"]
+    frame = pd.read_csv(source, dtype={feature_column: str}, keep_default_na=False)
     if feature_column not in frame or value_column not in frame:
         raise ValueError("RF data is missing feature or importance columns")
-    frame[value_column] = pd.to_numeric(frame[value_column], errors="coerce")
-    frame = frame.loc[frame[value_column].notna() & np.isfinite(frame[value_column])]
+    frame[feature_column] = frame[feature_column].str.strip()
+    if frame[feature_column].eq("").any() or frame[feature_column].duplicated().any():
+        raise ValueError("随机森林特征编号为空或重复")
+    frame[value_column] = pd.to_numeric(frame[value_column], errors="raise")
+    if not np.isfinite(frame[value_column]).all():
+        raise ValueError("随机森林特征重要性存在无效值")
     sort_column = plot_config.get("sort_by") or value_column
     frame = frame.sort_values(sort_column, ascending=plot_config.get("sort_order", "desc") == "asc")
     limit = int(plot_config.get("limit") or (plot_config.get("marks") or {}).get("top_n") or 30)
@@ -934,7 +981,7 @@ def _rf_importance_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str
               "sort": {"field": "order", "order": "ascending"}},
         "x": {"field": "importance", **_axis(plot_config, "x", value_column, zero=True)},
     }
-    return spec
+    return rank_spec(spec, plot_config)
 
 
 def _empty_selection_panel_spec(
@@ -972,15 +1019,36 @@ def _empty_selection_panel_spec(
     return spec
 
 
-def _heatmap_vip_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]:
-    from agent_c.plotting.volcano_data import load_heatmap_frame
+def _heatmap_vip_spec(data_dir: Path, plot_config: dict[str, Any], metadata_csv=None) -> dict[str, Any]:
+    from agent_c.plotting.heatmap_data import load_heatmap_frame
 
-    frame = load_heatmap_frame(data_dir, plot_config)
+    ranked = plot_config.get("heatmap_presentation") == "vip_ranked_columns"
+    if ranked:
+        from .vip_heatmap import ranked_vip_data
+        frame, _, audit = ranked_vip_data(data_dir, plot_config, metadata_csv)
+    else:
+        frame = load_heatmap_frame(data_dir, plot_config)
     if frame.empty:
         evidence = frame.attrs.get("empty_differential_evidence")
         if not evidence:
             raise ValueError("热图矩阵无有效数值")
         return _empty_selection_panel_spec(plot_config, evidence)
+    has_limit = "display_top_n" in plot_config or "top_n" in (plot_config.get("marks") or {})
+    if not ranked and has_limit and frame.attrs.get("source_path", "").endswith("heatmap_top_vip_matrix.csv"):
+        from .plot_theme import vip_display_top_n
+        limit = vip_display_top_n(plot_config)
+        path = data_dir / "vip_scores.csv"
+        if path.is_file():
+            ranks = pd.read_csv(path, dtype={"Feature": str}, keep_default_na=False)
+            if not {"Feature", "VIP"} <= set(ranks) or ranks.Feature.duplicated().any():
+                raise ValueError("VIP 表缺少唯一的特征编号或分数")
+            ranks["VIP"] = pd.to_numeric(ranks["VIP"], errors="raise")
+            ids = ranks.dropna(subset=["VIP"]).sort_values("VIP", ascending=False, kind="stable").Feature
+            if not set(frame.index).issubset(set(ids)):
+                raise ValueError("VIP 排名无法覆盖矩阵特征")
+            frame = frame.loc[ids[ids.isin(frame.index)].head(limit).tolist()]
+        else:
+            frame = frame.head(limit)
     values: list[dict[str, Any]] = []
     for feature, row in frame.iterrows():
         for sample, value in row.items():
@@ -1003,7 +1071,7 @@ def _heatmap_vip_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, 
     spec["mark"] = "rect"
     spec["encoding"] = {
         "x": {
-            "field": "sample",
+            "field": "sample", "sort": list(frame.columns),
             **_axis(plot_config, "x", "Sample", axis_type="nominal"),
             "axis": {
                 "titleFontSize": (plot_config.get("font_size") or {}).get("axis", 12),
@@ -1012,7 +1080,7 @@ def _heatmap_vip_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, 
             },
         },
         "y": {
-            "field": "feature",
+            "field": "feature", "sort": list(frame.index),
             **_axis(plot_config, "y", "Feature", axis_type="nominal"),
             "axis": {
                 "titleFontSize": (plot_config.get("font_size") or {}).get("axis", 12),
@@ -1022,7 +1090,7 @@ def _heatmap_vip_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, 
         "color": {
             "field": "value",
             "type": "quantitative",
-            "scale": {"scheme": "viridis"},
+            "scale": {"scheme": {"RdBu_r": "redblue", "YlOrRd": "yelloworangered"}.get(plot_config.get("cmap"), plot_config.get("cmap") or "viridis"), "reverse": plot_config.get("cmap") == "RdBu_r"},
             "legend": _legend(
                 plot_config,
                 title=pl.axis_text(frame.attrs.get("value_label", "Intensity"),
@@ -1035,53 +1103,105 @@ def _heatmap_vip_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, 
             {"field": "value", "type": "quantitative", "format": ".4g"},
         ],
     }
+    if ranked:
+        spec["usermeta"] = {"ranked_vip": audit}
+        if audit["sample_groups"]:
+            groups = dict(zip(audit["samples"], audit["sample_groups"], strict=True))
+            for row in values:
+                row["group"] = groups[row["sample"]]
+            spec["encoding"]["tooltip"].append({"field": "group", "type": "nominal"})
+    elif metadata_csv:
+        meta = pd.read_csv(metadata_csv, dtype=str, keep_default_na=False)
+        if not {"Sample", "Group"} <= set(meta):
+            raise ValueError("样本表缺少 Sample 或 Group，无法核实热图分组")
+        def key(value):
+            return str(value).removesuffix(".mzML").removesuffix(".mzml")
+        keys = meta["Sample"].map(key)
+        if keys.duplicated().any() or any(meta[k].str.strip().eq("").any() for k in ("Sample", "Group")):
+            raise ValueError("样本表重复或分组缺失")
+        mapping = dict(zip(keys, meta["Group"]))
+        for row in values:
+            if key(row["sample"]) not in mapping:
+                raise ValueError(f"样本表缺少热图样本 {row['sample']}")
+            row["group"] = mapping[key(row["sample"])]
+        spec["encoding"]["tooltip"].append({"field": "group", "type": "nominal"})
+        spec["encoding"]["x"]["axis"]["labelExpr"] = (
+            json.dumps({s: f"{s} ({mapping[key(s)]})" for s in frame.columns}, ensure_ascii=False)
+            + "[datum.label]")
     return spec
 
 
 def _join_topology_node_attrs(data_dir: Path, layout: pd.DataFrame) -> pd.DataFrame:
     """将 fbmn_nodes / enhanced_nodes / network_nodes 属性 join 到 layout。"""
     out = layout.copy()
+    if out["node_id"].isna().any() or out["node_id"].duplicated().any():
+        raise ValueError("布局表含缺失或重复的节点编号")
     out["node_id"] = out["node_id"].astype(str)
-    candidates = [
-        resolve_plot_data_file(data_dir, "network_nodes.csv"),
-        data_dir / "enhanced_nodes.csv",
-        data_dir / "fbmn_nodes.csv",
-        data_dir / "network_nodes.csv",
-    ]
-    for path in candidates:
-        if path is None or not Path(path).is_file():
-            continue
-        try:
-            nodes = pd.read_csv(path)
-        except Exception:
-            continue
-        id_col = None
-        for cand in ("feature_id", "node_id", "id"):
-            if cand in nodes.columns:
-                id_col = cand
-                break
-        if not id_col:
-            continue
-        nodes = nodes.copy()
-        nodes["_join_id"] = nodes[id_col].astype(str)
-        keep_cols = [c for c in (
-            "chemical_category",
-            "category_confidence",
-            "log2FC",
-            "log2fc",
-            "molecular_family",
-            "degree",
-        ) if c in nodes.columns]
-        if not keep_cols:
-            continue
-        sub = nodes[["_join_id", *keep_cols]].drop_duplicates("_join_id")
-        out = out.merge(sub, left_on="node_id", right_on="_join_id", how="left", suffixes=("", "_n"))
-        out = out.drop(columns=["_join_id"], errors="ignore")
-        # 统一 log2FC 列名
-        if "log2fc" in out.columns and "log2FC" not in out.columns:
-            out = out.rename(columns={"log2fc": "log2FC"})
-        break
+    path = resolve_plot_data_file(data_dir, "network_nodes.csv")
+    if path is None:
+        return out
+    extra = resolve_plot_data_file(data_dir, "enhanced_nodes.csv")
+    ids = None
+    for node_path in dict.fromkeys(p for p in (path, extra) if p):
+        nodes = pd.read_csv(node_path, dtype={"degree": str, "node_id": str, "feature_id": str, "id": str})
+        id_col = next((c for c in ("feature_id", "node_id", "id") if c in nodes), None)
+        if id_col is None or nodes[id_col].isna().any() or nodes[id_col].duplicated().any():
+            raise ValueError(f"{node_path.name} 节点编号缺失或重复")
+        nodes = nodes.set_index(id_col)
+        if ids is None:
+            ids = set(nodes.index)
+            if not set(out["node_id"]) <= ids:
+                raise ValueError("布局表与节点表编号不匹配")
+        elif set(nodes.index) != ids:
+            raise ValueError("增强节点表与原节点表编号不匹配")
+        if "degree" in nodes:
+            nodes["degree"] = network_degrees(nodes)
+        for col in ("degree", "chemical_category", "category_confidence", "log2FC", "log2fc", "molecular_family"):
+            if col not in nodes:
+                continue
+            key = "log2FC" if col == "log2fc" else col
+            matched = out["node_id"].map(nodes[col])
+            if key not in out:
+                out[key] = matched
+            elif key == "degree":
+                if network_degrees(out) != matched.tolist():
+                    raise ValueError("布局表与节点表的 degree 不一致")
+            else:
+                both = out[key].notna() & matched.notna()
+                if (out.loc[both, key] != matched[both]).any():
+                    raise ValueError(f"节点属性 {key} 不一致")
+                out[key] = out[key].fillna(matched)
     return out
+
+
+def _circular_family_layout(nodes: pd.DataFrame, id_col: str) -> pd.DataFrame:
+    """可选布局，同家族聚成一圈，家族之间再排一圈。"""
+    family_col = next((k for k in ("molecular_family", "family") if k in nodes), None)
+    families = (
+        list(dict.fromkeys(str(v) for v in nodes[family_col].fillna("singleton")))
+        if family_col
+        else ["all"]
+    )
+    rows: list[dict[str, Any]] = []
+    for f_index, family in enumerate(families):
+        angle = 2 * math.pi * f_index / max(1, len(families))
+        cx, cy = math.cos(angle) * len(families), math.sin(angle) * len(families)
+        members = (
+            nodes[nodes[family_col].fillna("singleton").astype(str) == family]
+            if family_col
+            else nodes
+        )
+        count = max(1, len(members))
+        for m_index, (_, row) in enumerate(members.iterrows()):
+            theta = 2 * math.pi * m_index / count
+            rows.append(
+                {
+                    "node_id": str(row[id_col]),
+                    "x": cx + math.cos(theta) * math.sqrt(count) * 0.4,
+                    "y": cy + math.sin(theta) * math.sqrt(count) * 0.4,
+                }
+            )
+    return pd.DataFrame(rows)
 
 
 def _derive_network_layout(data_dir: Path, plot_config: dict[str, Any]) -> pd.DataFrame:
@@ -1089,10 +1209,19 @@ def _derive_network_layout(data_dir: Path, plot_config: dict[str, Any]) -> pd.Da
     nodes_path = resolve_plot_data_file(data_dir, "network_nodes.csv")
     if nodes_path is None:
         raise ValueError("缺少 network_layout.csv，且无节点表可派生布局")
-    nodes = pd.read_csv(nodes_path)
+    nodes = pd.read_csv(nodes_path, dtype={"degree": str, "node_id": str, "feature_id": str, "id": str})
+    if "degree" in nodes:
+        nodes["degree"] = network_degrees(nodes)
     id_col = next((c for c in ("feature_id", "node_id", "id") if c in nodes.columns), None)
     if id_col is None:
         raise ValueError("节点表缺少 feature_id / node_id 列，无法派生布局")
+    if nodes[id_col].isna().any() or nodes[id_col].duplicated().any():
+        raise ValueError("网络节点编号为空或重复")
+    all_nodes = set(nodes[id_col])
+    hidden = 0
+    if plot_config.get("hide_isolates") and "degree" in nodes:
+        hidden = int(nodes["degree"].eq(0).sum())
+        nodes = nodes.loc[nodes["degree"] > 0]
     max_nodes = int((plot_config.get("marks") or {}).get("top_n") or 1500)
     if len(nodes) > max_nodes:
         if "degree" in nodes.columns:
@@ -1100,7 +1229,20 @@ def _derive_network_layout(data_dir: Path, plot_config: dict[str, Any]) -> pd.Da
         else:
             nodes = nodes.head(max_nodes)
 
+    if nodes.empty:
+        raise ValueError("没有符合显示要求的节点")
     edges_path = resolve_plot_data_file(data_dir, "network_edges.csv")
+    edges = None
+    if edges_path is not None:
+        edges = pd.read_csv(edges_path, dtype={"source": str, "target": str})
+        if not {"source", "target"}.issubset(edges.columns):
+            raise ValueError("网络缺少连线起点或终点")
+        if not (set(edges["source"]) | set(edges["target"])) <= all_nodes:
+            raise ValueError("网络边表和节点编号不匹配")
+    if plot_config.get("network_layout") == "family_ring":
+        layout = _circular_family_layout(nodes, id_col)
+        layout.attrs["isolate_counts"] = (hidden, len(all_nodes))
+        return layout
     try:
         import networkx as nx
     except ImportError as exc:
@@ -1109,24 +1251,27 @@ def _derive_network_layout(data_dir: Path, plot_config: dict[str, Any]) -> pd.Da
     graph = nx.Graph()
     keep = {str(v) for v in nodes[id_col]}
     graph.add_nodes_from(sorted(keep))
-    if edges_path is not None:
-        edges = pd.read_csv(edges_path)
-        if {"source", "target"}.issubset(edges.columns):
-            for _, row in edges.iterrows():
-                src, target = str(row["source"]), str(row["target"])
-                if src in keep and target in keep:
-                    graph.add_edge(src, target, weight=_finite(row.get("cosine")) or 1.0)
+    if edges is not None:
+        for _, row in edges.iterrows():
+            src, target = str(row["source"]), str(row["target"])
+            if src in keep and target in keep:
+                weight = _finite(row.get("cosine"))
+                graph.add_edge(src, target, **({"weight": weight} if weight is not None else {}))
+    if not graph:
+        raise ValueError("没有符合显示要求的节点")
     positions = nx.spring_layout(graph, seed=42, weight="weight")
-    return pd.DataFrame(
+    layout = pd.DataFrame(
         [{"node_id": node, "x": float(xy[0]), "y": float(xy[1])} for node, xy in positions.items()]
     )
+    layout.attrs["isolate_counts"] = (hidden, len(all_nodes))
+    return layout
 
 
 def _network_layout_frame(data_dir: Path, plot_config: dict[str, Any]) -> pd.DataFrame:
     """优先用 B 落盘的 network_layout.csv，否则从节点/边表现算。"""
     layout_path = resolve_plot_data_file(data_dir, "network_layout.csv")
     if layout_path is not None:
-        layout = pd.read_csv(layout_path)
+        layout = pd.read_csv(layout_path, dtype={"degree": str, "node_id": str, "feature_id": str, "id": str})
         if {"node_id", "x", "y"}.issubset(layout.columns):
             return layout
         if Path(layout_path).name == "network_layout.csv":
@@ -1136,16 +1281,38 @@ def _network_layout_frame(data_dir: Path, plot_config: dict[str, Any]) -> pd.Dat
 
 def _network_topology_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]:
     layout = _network_layout_frame(data_dir, plot_config)
+    counts = layout.attrs.get("isolate_counts")
     layout = _join_topology_node_attrs(data_dir, layout)
+    title = _title_block(plot_config)
+    if plot_config.get("hide_isolates"):
+        if "degree" not in layout:
+            raise ValueError("缺少实际节点度，无法识别孤立节点")
+        layout["degree"] = network_degrees(layout)
+        hidden, total = counts or (int(layout["degree"].eq(0).sum()), len(layout))
+        layout = layout.loc[layout["degree"] > 0]
+        if hidden:
+            label = "已隐藏孤立节点" if pl.language_of(plot_config) == "zh" else "Isolates hidden"
+            title["subtitle"] = f"{label} {hidden}/{total}"
+    if plot_config.get("network_layout") == "family_ring" and counts is None and not layout.empty:
+        positions = _circular_family_layout(layout, "node_id").set_index("node_id")
+        layout[["x", "y"]] = positions.loc[layout["node_id"], ["x", "y"]].to_numpy()
+    if layout.empty or not np.isfinite(layout[["x", "y"]].to_numpy(dtype=float)).all():
+        raise ValueError("网络图没有有效的节点坐标")
 
     color_by = str(plot_config.get("color_by") or "family").strip()
+    if color_by == "Group" and "Group" not in layout:
+        color_by = "family"
+    has_degree = "degree" in layout
+    size_by = str(plot_config.get("size_by") or "").strip()
+    if has_degree or color_by == "degree" or size_by == "degree":
+        layout["degree"] = network_degrees(layout)
     if color_by in {"molecular_family", "Family"}:
         color_by = "family"
     if color_by == "family" and "family" not in layout.columns and "molecular_family" in layout.columns:
         layout = layout.rename(columns={"molecular_family": "family"})
     if color_by not in layout.columns:
         # 回退 family → all
-        if color_by != "family" and "family" in layout.columns:
+        if color_by != "family":
             raise ValueError(
                 f"拓扑图着色列「{color_by}」不存在。可用列："
                 + ", ".join(str(c) for c in layout.columns if c not in {"x", "y", "node_id"})
@@ -1156,7 +1323,6 @@ def _network_topology_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[
     if color_by in {"degree", "log2FC"}:
         color_type = "quantitative"
 
-    degree_col = "degree" if "degree" in layout.columns else None
     palette = plot_config.get("palette") or {}
 
     pos = {
@@ -1166,15 +1332,20 @@ def _network_topology_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[
     edge_values: list[dict[str, Any]] = []
     edges_path = resolve_plot_data_file(data_dir, "network_edges.csv")
     if edges_path is not None:
-        edges = pd.read_csv(edges_path)
+        edges = pd.read_csv(edges_path, dtype={"source": str, "target": str})
         for _, row in edges.iterrows():
             source = str(row.get("source", ""))
             target = str(row.get("target", ""))
             p1 = pos.get(source)
             p2 = pos.get(target)
-            if not p1 or not p2 or p1[0] is None or p1[1] is None or p2[0] is None or p2[1] is None:
-                continue
-            edge_values.append({"x": p1[0], "y": p1[1], "x2": p2[0], "y2": p2[1]})
+            if not p1 or not p2:
+                if len(layout) >= int((plot_config.get("marks") or {}).get("top_n") or 1500):
+                    continue
+                raise ValueError(f"网络连线找不到节点 {source} / {target}")
+            cosine = _finite(row.get("cosine"))
+            width = max(.3, min(2.4, cosine * 2.2)) if cosine is not None else .6
+            edge_values.append({"x": p1[0], "y": p1[1], "x2": p2[0], "y2": p2[1],
+                                "edge_width": width, "cosine": cosine})
 
     node_values = []
     for _, row in layout.iterrows():
@@ -1182,12 +1353,12 @@ def _network_topology_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[
         y = _finite(row["y"])
         if x is None or y is None:
             continue
-        degree = _finite(row[degree_col]) if degree_col else 1.0
-        size = max(20, min(220, (degree or 1.0) * 25 + 15))
+        degree = int(row["degree"]) if has_degree else None
+        size = max(20, min(220, degree * 25 + 15)) if has_degree else 20
         item: dict[str, Any] = {
             "x": x,
             "y": y,
-            "degree": degree or 1.0,
+            **({"degree": degree} if has_degree else {}),
             "size": size,
             "node_id": str(row["node_id"]),
         }
@@ -1209,11 +1380,11 @@ def _network_topology_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[
                 "data": {"values": edge_values},
                 "mark": {
                     "type": "rule",
-                    "color": "#9ca3af",
+                    "color": (plot_config.get("colors") or {}).get("edge_color", "#9ca3af"),
                     "opacity": 0.35,
-                    "strokeWidth": 0.6,
                 },
                 "encoding": {
+                    "strokeWidth": {"field": "edge_width", "type": "quantitative", "scale": None, "legend": None},
                     "x": {"field": "x", "type": "quantitative", "axis": None},
                     "y": {"field": "y", "type": "quantitative", "axis": None},
                     "x2": {"field": "x2"},
@@ -1257,12 +1428,14 @@ def _network_topology_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[
             "encoding": {
                 "x": {"field": "x", "type": "quantitative", "axis": None},
                 "y": {"field": "y", "type": "quantitative", "axis": None},
-                "size": {"field": "size", "type": "quantitative", "legend": None},
+                "size": ({"field": "size", "type": "quantitative", "legend": None}
+                         if has_degree else {"value": 20}),
                 "color": color_encoding,
                 "tooltip": [
                     {"field": "node_id", "type": "nominal"},
                     *tooltip_extra,
-                    {"field": "degree", "type": "quantitative"},
+                    *([{"field": "degree", "type": "quantitative"}]
+                      if has_degree and color_by != "degree" else []),
                 ],
             },
         }
@@ -1270,7 +1443,7 @@ def _network_topology_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[
     width, height = _dimensions(plot_config)
     return {
         "$schema": VEGA_LITE_SCHEMA,
-        "title": _title_block(plot_config),
+        "title": title,
         "background": "white",
         "padding": 12,
         "width": max(width, 640),
@@ -1287,10 +1460,10 @@ def _pearson_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]
     frame = pd.read_csv(edges)
     if "pearson_r" not in frame.columns:
         raise ValueError("edges CSV 缺少 pearson_r 列")
-    mask = frame["pearson_r"].notna() & (frame["pearson_r"] != 0)
+    mask = pearson_mask(frame)
     subset = frame.loc[mask]
     if subset.empty:
-        raise ValueError("无有效 pearson_r（非零）边，无法语义渲染")
+        raise ValueError("没有可核实的 Pearson 相关系数，无法语义渲染")
     language = pl.language_of(plot_config)
     colors = plot_config.get("colors") or {}
     bins = (plot_config.get("histogram") or {}).get("bins", 30)
@@ -1322,15 +1495,6 @@ def _pearson_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]
                 },
             },
             {
-                "data": {"values": [{"rule": 0.5, "label": "r = 0.5"}]},
-                "mark": {
-                    "type": "rule",
-                    "strokeDash": [6, 4],
-                    "color": colors.get("threshold_color", "#d62728"),
-                },
-                "encoding": {"x": {"field": "rule", "type": "quantitative"}},
-            },
-            {
                 "data": {"values": [{"rule": median, "label": pl.rule_label(
                     "Median", median, language, precision=3)}]},
                 "mark": {
@@ -1342,6 +1506,13 @@ def _pearson_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]
             },
         ],
     }
+    limit = recorded_limit(frame, "min_correlation")
+    if limit is not None:
+        hist_layer["layer"].append({
+            "data": {"values": [{"rule": limit, "label": f"r = {limit:g}"}]},
+            "mark": {"type": "rule", "color": colors.get("threshold_color", "#d62728")},
+            "encoding": {"x": {"field": "rule", "type": "quantitative"}},
+        })
     panels: list[dict[str, Any]] = [hist_layer]
     if "cosine" in subset.columns:
         scatter_values = []
@@ -1393,34 +1564,11 @@ def _pearson_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]
     }
 
 
-def _parse_top_fragments(raw: Any) -> list[dict[str, float]]:
-    if raw is None or (isinstance(raw, float) and math.isnan(raw)):
-        return []
-    data = raw
-    if isinstance(raw, str):
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            return []
-    if not isinstance(data, list):
-        return []
-    out: list[dict[str, float]] = []
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        mz = _finite(item.get("mz"))
-        prob = _finite(item.get("probability"))
-        if mz is None or prob is None:
-            continue
-        out.append({"mz": mz, "probability": prob})
-    return out
-
-
 def _mass2motif_overview_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]:
     path = resolve_plot_data_file(data_dir, "mass2motifs.csv")
     if path is None:
         raise ValueError("缺少 mass2motifs.csv")
-    frame = pd.read_csv(path)
+    frame = pd.read_csv(path, dtype={"motif_id": str})
     if "motif_id" not in frame.columns or "total_load" not in frame.columns:
         raise ValueError("mass2motifs.csv 缺少 motif_id / total_load")
     top_n = int((plot_config.get("marks") or {}).get("top_n") or 30)
@@ -1431,7 +1579,7 @@ def _mass2motif_overview_spec(data_dir: Path, plot_config: dict[str, Any]) -> di
             {
                 "motif": str(row["motif_id"]).replace("Motif_", "M"),
                 "load": float(row["total_load"]),
-                "n_spectra": float(row["n_top_spectra"]) if "n_top_spectra" in row and pd.notna(row["n_top_spectra"]) else 0.0,
+                "n_spectra": float(row["n_top_spectra"]) if "n_top_spectra" in row and pd.notna(row["n_top_spectra"]) else None,
                 "order": index,
             }
         )
@@ -1441,10 +1589,10 @@ def _mass2motif_overview_spec(data_dir: Path, plot_config: dict[str, Any]) -> di
     spec["height"] = max(height, min(900, 18 * max(8, len(values))))
     spec["mark"] = {"type": "bar", "opacity": (plot_config.get("marks") or {}).get("opacity", 0.9)}
     channel = str(plot_config.get("color_channel") or "n_spectra").strip().lower()
-    if channel in {"load", "total_load"}:
+    if channel in {"load", "total_load"} or any(v["n_spectra"] is None for v in values):
         color_field, color_title, scheme = "load", "Total Load", "blues"
     else:
-        color_field, color_title, scheme = "n_spectra", "N spectra", "yelloworangered"
+        color_field, color_title, scheme = "n_spectra", "Representative spectra", "yelloworangered"
     spec["encoding"] = {
         "y": {
             "field": "motif",
@@ -1461,7 +1609,7 @@ def _mass2motif_overview_spec(data_dir: Path, plot_config: dict[str, Any]) -> di
         "tooltip": [
             {"field": "motif", "type": "nominal"},
             {"field": "load", "type": "quantitative", "format": ".3f"},
-            {"field": "n_spectra", "type": "quantitative"},
+            {"field": "n_spectra", "type": "quantitative", "title": "Representative spectra"},
         ],
     }
     return spec
@@ -1474,27 +1622,23 @@ def _mass2motif_fragments_spec(data_dir: Path, plot_config: dict[str, Any]) -> d
     frame = pd.read_csv(path)
     if "top_fragments" not in frame.columns:
         raise ValueError("mass2motifs.csv 缺少 top_fragments")
-    top_n = int((plot_config.get("marks") or {}).get("top_n") or 6)
-    frag_n = int((plot_config.get("marks") or {}).get("top_frags") or 12)
+    top_n = int((plot_config.get("marks") or {}).get("top_n") or 9)
+    frag_n = int((plot_config.get("marks") or {}).get("top_frags") or 15)
     colors = plot_config.get("colors") or {}
     frag_color = colors.get("fragment_color", "#c0392b")
     values: list[dict[str, Any]] = []
     for _, row in frame.head(max(1, top_n)).iterrows():
         motif = str(row.get("motif_id") or "Motif")
-        frags = _parse_top_fragments(row.get("top_fragments"))[:frag_n]
-        if not frags:
-            continue
-        max_prob = max(f["probability"] for f in frags) or 1.0
-        for frag in frags:
-            values.append(
-                {
-                    "motif": motif.replace("Motif_", "M"),
-                    "mz": frag["mz"],
-                    "probability": frag["probability"] / max_prob,
-                }
-            )
+        frags = motif_peaks(row["top_fragments"])[:frag_n]
+        losses = motif_peaks(row.get("top_losses"))[:frag_n]
+        for kind, peaks, sign in (("Fragment", frags, 1), ("Neutral loss", losses, -1)):
+            for mass, probability in peaks:
+                values.append({"motif": motif.replace("Motif_", "M"), "kind": kind,
+                               "mz": mass, "probability": probability / peaks[0][1],
+                               "height": sign * probability / peaks[0][1]})
     if not values:
         raise ValueError("无法解析 top_fragments JSON")
+    kinds = list(dict.fromkeys(v["kind"] for v in values))
     width, height = _dimensions(plot_config)
     return {
         "$schema": VEGA_LITE_SCHEMA,
@@ -1523,9 +1667,14 @@ def _mass2motif_fragments_spec(data_dir: Path, plot_config: dict[str, Any]) -> d
                 "opacity": (plot_config.get("marks") or {}).get("opacity", 0.85),
             },
             "encoding": {
-                "x": {"field": "mz", **_axis(plot_config, "x", "m/z")},
-                "y": {"field": "probability", **_axis(plot_config, "y", "Rel. probability", zero=True)},
+                "color": {"field": "kind", "type": "nominal",
+                          "scale": {"domain": kinds,
+                                    "range": [frag_color if k == "Fragment" else colors.get("loss_color", "#27ae60")
+                                              for k in kinds]}},
+                "x": {"field": "mz", **_axis(plot_config, "x", "m/z or Δm/z (Da)")},
+                "y": {"field": "height", **_axis(plot_config, "y", "Relative height", zero=True)},
                 "tooltip": [
+                    {"field": "kind", "type": "nominal"},
                     {"field": "mz", "type": "quantitative", "format": ".3f"},
                     {"field": "probability", "type": "quantitative", "format": ".3f"},
                 ],
@@ -1538,16 +1687,24 @@ def _motif_spectrum_heatmap_spec(data_dir: Path, plot_config: dict[str, Any]) ->
     path = resolve_plot_data_file(data_dir, "spectra_motif_scores.csv")
     if path is None:
         raise ValueError("缺少 spectra_motif_scores.csv")
-    frame = pd.read_csv(path, index_col=0)
+    # The historical single-table format uses its first column as the spectrum ID.
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+    frame = frame.set_index(frame.columns[0])
+    frame.index = frame.index.str.strip()
+    if frame.empty or frame.index.has_duplicates or "" in frame.index:
+        raise ValueError("谱图编号为空或重复")
     motif_cols = [c for c in frame.columns if str(c).startswith("Motif_")]
     if not motif_cols:
         raise ValueError("spectra_motif_scores.csv 无 Motif_* 列")
     top_motifs = int((plot_config.get("marks") or {}).get("top_motifs") or 20)
     top_spectra = int((plot_config.get("marks") or {}).get("top_spectra") or 40)
-    motif_sums = frame[motif_cols].sum(axis=0).sort_values(ascending=False)
-    top_m = motif_sums.head(max(5, top_motifs)).index.tolist()
+    frame = frame[motif_cols].apply(pd.to_numeric, errors="raise")
+    if not np.isfinite(frame.to_numpy()).all() or (frame < 0).any().any():
+        raise ValueError("关联权重应非负且有限")
+    motif_sums = frame.sum(axis=0).sort_values(ascending=False)
+    top_m = motif_sums.head(top_motifs).index.tolist()
     score = frame[top_m].sum(axis=1)
-    top_s = score.nlargest(max(5, top_spectra)).index.tolist()
+    top_s = score.nlargest(top_spectra).index.tolist()
     values: list[dict[str, Any]] = []
     for spectrum in top_s:
         for motif in top_m:
@@ -1735,17 +1892,9 @@ def _annotation_propagation_spec(data_dir: Path, plot_config: dict[str, Any]) ->
     if "chemical_category" not in frame.columns:
         raise ValueError("enhanced_nodes.csv 缺少 chemical_category")
     colors = plot_config.get("colors") or {}
-    if "category_confidence" in frame.columns:
-        direct = frame["category_confidence"].isin(["medium", "high", "direct"]).sum()
-        propagated = (frame["category_confidence"].astype(str) == "propagated").sum()
-        unknown = len(frame) - int(direct) - int(propagated)
-    elif "has_direct_annotation" in frame.columns:
-        direct = int(frame["has_direct_annotation"].astype(bool).sum())
-        propagated = int((~frame["has_direct_annotation"].astype(bool) & frame["chemical_category"].notna()).sum())
-        unknown = len(frame) - direct - propagated
-    else:
-        known = int(frame["chemical_category"].notna().sum())
-        direct, propagated, unknown = known, 0, len(frame) - known
+    direct_mask, propagated_mask = classification_sources(frame)
+    direct, propagated = int(direct_mask.sum()), int(propagated_mask.sum())
+    unknown = len(frame) - direct - propagated
     values = [
         {"source": "Direct", "source_label": pl.value_text("Direct", pl.language_of(plot_config)),
          "count": int(direct), "color": colors.get("direct", "#2CA02C")},
@@ -1771,119 +1920,125 @@ def _annotation_propagation_spec(data_dir: Path, plot_config: dict[str, Any]) ->
     return spec
 
 
-def _kegg_enrich_frame(data_dir: Path) -> pd.DataFrame:
-    path = resolve_plot_data_file(data_dir, "kegg_compound_enrich.csv")
+def _kegg_enrich_frame(data_dir: Path, plot_config=None) -> pd.DataFrame:
+    from agent_c.pathway_evidence import KEGG_TABLES, _context, _ora
+    from agent_c.identification_evidence import read_frame
+
+    path = resolve_plot_data_file(data_dir, KEGG_TABLES[0])
     if path is None:
-        raise ValueError("缺少 kegg_compound_enrich.csv")
-    frame = pd.read_csv(path)
+        raise ValueError("缺少当前 KEGG 富集结果表")
+    frame = read_frame(path)
     if frame.empty:
-        raise ValueError("kegg_compound_enrich.csv 为空")
-    if "Description" not in frame.columns:
-        raise ValueError("kegg_compound_enrich.csv 缺少 Description")
-    padj_col = "p.adjust" if "p.adjust" in frame.columns else ("p_adjust" if "p_adjust" in frame.columns else None)
-    if padj_col is None:
-        raise ValueError("kegg_compound_enrich.csv 缺少 p.adjust")
-    count_col = "Count" if "Count" in frame.columns else ("count" if "count" in frame.columns else None)
-    if count_col is None:
-        frame["Count"] = 1
-        count_col = "Count"
-    out = frame.copy()
-    out["_padj"] = pd.to_numeric(out[padj_col], errors="coerce")
-    out["_count"] = pd.to_numeric(out[count_col], errors="coerce").fillna(1)
-    out = out.dropna(subset=["_padj"])
-    out["_neglog10"] = -np.log10(out["_padj"].clip(lower=1e-300))
-    return out.sort_values("_padj", ascending=True)
+        raise ValueError("当前 KEGG 富集结果表为空")
+    if path.name == "kegg_compound_enrich.csv" and "ID" not in frame and "pathway_id" not in frame and "Description" in frame:
+        frame["ID"] = frame.Description
+    frame = _context(frame, plot_config or {}, [])
+    out = _ora(frame, require_ratio=False)
+    out["_neglog10"] = -np.log10(out.probability.clip(lower=1e-300))
+    return out.sort_values(["probability", "pathway_id"], kind="stable")
 
 
 def _kegg_enrich_spec(data_dir: Path, plot_config: dict[str, Any], *, mode: str) -> dict[str, Any]:
-    frame = _kegg_enrich_frame(data_dir)
-    top_n = int((plot_config.get("marks") or {}).get("top_n") or 20)
-    top = frame.head(max(5, top_n))
-    values = [
-        {
-            "pathway": str(row["Description"])[:80],
-            "count": float(row["_count"]),
-            "neglog10": float(row["_neglog10"]),
-            "padj": float(row["_padj"]),
-            "order": index,
-        }
-        for index, (_, row) in enumerate(top.iterrows())
-    ]
-    colors = plot_config.get("colors") or {}
+    from agent_c.pathway_evidence import metric_label
+
+    frame = _kegg_enrich_frame(data_dir, plot_config)
+    zh = pl.language_of(plot_config) == "zh"
+    count_title = "命中数" if zh else "Hit count"
+    ratio_title = "富集比例（命中数 / 通路大小）" if zh else "Rich factor (hits / pathway size)"
+    marks = plot_config.get("marks") or {}
+    top_n = int(marks.get("top_n") or plot_config.get("top_n") or 20)
+    top = frame.head(max(1, top_n))
+    metric = metric_label(top.probability_kind.iloc[0], zh)
+    has_ratio = mode == "bubble" and "rich_factor" in top
+    values = []
+    for index, (_, row) in enumerate(top.iterrows()):
+        label = row.pathway_name
+        if row.pathway_id != label:
+            label += "  ·  " + row.pathway_id
+        values.append({
+            "pathway": label, "count": int(row["count"]), "order": index,
+            "neglog10": float(row["_neglog10"]), "probability": float(row.probability),
+            **({"rich_factor": float(row.rich_factor)} if has_ratio else {}),
+        })
     spec = _base_spec(plot_config, values)
     width, height = _dimensions(plot_config)
-    spec["width"] = max(width, 520)
-    spec["height"] = max(height, min(1000, 22 * max(8, len(values))))
+    spec["width"] = max(360, int(width * .72))
+    spec["height"] = max(195, len(values) * 29, min(height, len(values) * 54))
+    y = {"field": "pathway", **_axis(plot_config, "y", "Pathway", axis_type="nominal"),
+         "sort": {"field": "order", "order": "ascending"}}
+    if not (plot_config.get("axes") or {}).get("y_title"):
+        y["title"] = None
+    y["axis"].update(labelLimit=445, labelPadding=10, ticks=False, domain=False, grid=True,
+                     labelFontSize=max(12, y["axis"]["labelFontSize"]))
+    x = {"field": "count", **_axis(plot_config, "x", count_title, zero=True)}
+    x["axis"].update(tickMinStep=1, format="d", titlePadding=10)
+    if not has_ratio and top["count"].max() <= 8 and "domainMax" not in x["scale"]:
+        x["axis"]["values"] = list(range(int(top["count"].max()) + 1))
+    tooltip = [{"field": "pathway", "type": "nominal", "title": "通路" if zh else "Pathway"},
+               {"field": "count", "type": "quantitative", "title": count_title, "format": "d"},
+               {"field": "probability", "type": "quantitative", "title": metric, "format": ".3g"}]
+    opacity = marks.get("opacity", .95)
     if mode == "bar":
-        bar_color = colors.get("bar_color", "#3C5488")
-        spec["mark"] = {
-            "type": "bar",
-            "color": bar_color,
-            "opacity": (plot_config.get("marks") or {}).get("opacity", 0.85),
-        }
-        spec["encoding"] = {
-            "y": {
-                "field": "pathway",
-                **_axis(plot_config, "y", "Pathway", axis_type="nominal"),
-                "sort": {"field": "order", "order": "ascending"},
-            },
-            "x": {"field": "count", **_axis(plot_config, "x", "Count", zero=True)},
-            "tooltip": [
-                {"field": "pathway", "type": "nominal"},
-                {"field": "count", "type": "quantitative"},
-                {"field": "padj", "type": "quantitative", "format": ".3g"},
-            ],
-        }
+        spec["mark"] = {"type": "bar", "color": (plot_config.get("colors") or {}).get("bar_color", "#267C96"),
+                        "opacity": opacity, "size": 19}
+        spec["encoding"] = {"y": y, "x": x, "tooltip": tooltip}
         return spec
 
-    # bubble / dot
-    channel = str(plot_config.get("color_channel") or "neglog10").strip().lower()
-    if channel in {"count", "Count"}:
-        color_field, color_title = "count", "Count"
-    else:
-        color_field, color_title = "neglog10", "-log10(FDR)"
-    spec["mark"] = {
-        "type": "point",
-        "filled": True,
-        "opacity": (plot_config.get("marks") or {}).get("opacity", 0.85),
-    }
+    if has_ratio:
+        x = {"field": "rich_factor", **_axis(plot_config, "x", ratio_title, zero=True)}
+        x["axis"].update(format=".2~%", tickCount=5, titlePadding=10)
+        x["scale"].setdefault("domainMax", min(1, max(.01, float(top.rich_factor.max()) * 1.10)))
+        tooltip.append({"field": "rich_factor", "type": "quantitative", "title": ratio_title, "format": ".2%"})
+    color_count = str(plot_config.get("color_channel", "")).lower() == "count"
+    spec["usermeta"] = {"enrichment": {
+        "x": x["field"], "size": "count" if has_ratio and not color_count else None,
+        "color": "count" if color_count else f"−log10({top.probability_source.iloc[0]})",
+        "shown": len(values), "total": len(frame),
+    }}
+    color_title = count_title if color_count else f"−log10({metric})"
+    color_legend = _legend(plot_config, title=color_title)
+    counts = sorted(set(int(n) for n in top["count"]))
+    ticks = sorted({counts[0], counts[len(counts) // 2], counts[-1]})
+    if color_legend:
+        color_legend.update(gradientLength=94, gradientThickness=11, titlePadding=6)
+        if color_count:
+            color_legend.update(values=ticks, format="d")
+    spec["mark"] = {"type": "point", "filled": True, "size": 190, "stroke": "#ffffff",
+                    "strokeWidth": 1.1, "opacity": opacity, "clip": False}
     spec["encoding"] = {
-        "y": {
-            "field": "pathway",
-            **_axis(plot_config, "y", "Pathway", axis_type="nominal"),
-            "sort": {"field": "order", "order": "ascending"},
-        },
-        "x": {"field": "count", **_axis(plot_config, "x", "Count", zero=True)},
-        "size": {
-            "field": "count",
-            "type": "quantitative",
-            "legend": _legend(plot_config, title="Count"),
-            "scale": {"range": [40, 400] if mode == "bubble" else [30, 300]},
-        },
+        "y": y, "x": x, "tooltip": tooltip,
         "color": {
-            "field": color_field,
-            "type": "quantitative",
-            "scale": {
-                "scheme": "blues" if mode == "dot" or color_field == "count" else "redyellowblue",
-                "reverse": mode != "dot" and color_field != "count",
-            },
-            "legend": _legend(plot_config, title=color_title),
+            "field": "count" if color_count else "neglog10", "type": "quantitative",
+            "scale": {"range": ["#7ACBC5", "#267C96", "#38386D"], "zero": True},
+            "legend": color_legend,
         },
-        "tooltip": [
-            {"field": "pathway", "type": "nominal"},
-            {"field": "count", "type": "quantitative"},
-            {"field": "padj", "type": "quantitative", "format": ".3g"},
-            {"field": "neglog10", "type": "quantitative", "format": ".2f"},
-        ],
     }
+    if has_ratio and not color_count:
+        legend = _legend(plot_config, title=count_title)
+        if legend:
+            legend.update(values=ticks, format="d", symbolFillColor="#526B7F", rowPadding=6)
+        spec["encoding"]["size"] = {
+            "field": "count", "type": "quantitative", "legend": legend,
+            "scale": {"domain": [0, max(1, counts[-1])], "range": [0, 420]},
+        }
     return spec
+
+
+def _derive_fbmn_group_intensity(data_dir: Path, plot_config: dict[str, Any]) -> pd.DataFrame:
+    """从 fbmn_nodes.csv 的 ``mean_<group>`` 列按分子家族聚合（B 只写节点表）。"""
+    nodes_path = resolve_plot_data_file(data_dir, "fbmn_group_intensity.csv")
+    if nodes_path is None:
+        raise ValueError("缺少 FBMN 节点表，无法核对分组强度")
+    top = int((plot_config.get("marks") or {}).get("top_n") or 8)
+    stats = fbmn_group_stats(pd.read_csv(nodes_path, dtype={"molecular_family": str}), top)
+    if stats.empty:
+        raise ValueError("节点表中没有可比较的家族组强度")
+    return stats
 
 
 def _fbmn_group_intensity_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]:
     path = resolve_plot_data_file(data_dir, "fbmn_group_intensity.csv")
-    if path is None:
-        raise ValueError("缺少 fbmn_group_intensity.csv")
-    frame = pd.read_csv(path)
+    frame = pd.read_csv(path) if path and path.name == "fbmn_group_intensity.csv" else _derive_fbmn_group_intensity(data_dir, plot_config)
     required = {"molecular_family", "group", "mean_intensity"}
     if not required.issubset(frame.columns):
         raise ValueError("fbmn_group_intensity.csv 缺少 molecular_family / group / mean_intensity")
@@ -1898,7 +2053,7 @@ def _fbmn_group_intensity_spec(data_dir: Path, plot_config: dict[str, Any]) -> d
                 "family": str(row["molecular_family"]),
                 "group": group,
                 "mean": float(row["mean_intensity"]),
-                "std": float(row["std_intensity"]) if "std_intensity" in row and pd.notna(row.get("std_intensity")) else 0.0,
+                "std": float(row["std_intensity"]) if "std_intensity" in row and pd.notna(row.get("std_intensity")) else None,
                 "rank": int(row["rank"]) if "rank" in row and pd.notna(row.get("rank")) else 0,
                 "color": group_colors[group],
             }
@@ -1940,13 +2095,85 @@ def _fbmn_group_intensity_spec(data_dir: Path, plot_config: dict[str, Any]) -> d
     return spec
 
 
+def _derive_mass2motif_network(
+    data_dir: Path,
+    plot_config: dict[str, Any],
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """从 spectra_motif_scores.csv 宽表派生 motif–spectrum 二部图（B 只写打分矩阵）。"""
+    path = resolve_plot_data_file(data_dir, "spectra_motif_scores.csv")
+    if path is None:
+        raise ValueError("缺少 mass2motif_network 节点/边表，且无 spectra_motif_scores.csv 可派生")
+    scores = pd.read_csv(path, dtype=str)
+    scores = scores.set_index(scores.columns[0], verify_integrity=True)
+    motifs = [c for c in scores if c.startswith("Motif_")]
+    if not motifs:
+        raise ValueError("缺少 Motif_* 列")
+    scores = scores[motifs].apply(pd.to_numeric, errors="raise")
+    # 有原图记录时严格重放，否则仅展示实际非零关系，不推断旧筛选条件。
+    settings = path.with_name("motif_network_display.json")
+    threshold = None
+    if settings.is_file():
+        selection = json.loads(settings.read_text(encoding="utf-8"))
+        motifs = selection["motifs"]
+        threshold = float(selection["score_threshold"])
+        spectra = selection["spectra"]
+    else:
+        spectra = scores.index[scores.gt(0).any(axis=1)].tolist()
+    loads = scores[motifs].sum(axis=0, min_count=1)
+    if not spectra or not motifs:
+        raise ValueError("没有可展示的谱图关联")
+
+    angle_step = 2 * math.pi / max(1, len(motifs))
+    node_rows: list[dict[str, Any]] = []
+    for index, motif in enumerate(motifs):
+        node_rows.append(
+            {
+                "node_id": f"motif:{motif}",
+                "label": str(motif),
+                "node_type": "motif",
+                "x": math.cos(index * angle_step) * 1.6,
+                "y": math.sin(index * angle_step) * 1.6,
+                "total_load": float(loads[motif]),
+            }
+        )
+    spectrum_step = 2 * math.pi / max(1, len(spectra))
+    for index, spectrum in enumerate(spectra):
+        node_rows.append(
+            {
+                "node_id": f"spec:{spectrum}",
+                "label": str(spectrum),
+                "node_type": "spectrum",
+                "x": math.cos(index * spectrum_step) * 3.2,
+                "y": math.sin(index * spectrum_step) * 3.2,
+                "total_load": float(scores.loc[spectrum, motifs].sum()),
+            }
+        )
+    edge_rows: list[dict[str, Any]] = []
+    for spectrum in spectra:
+        for motif in motifs:
+            score = _finite(scores.at[spectrum, motif])
+            if score is None or (score < threshold if threshold is not None else score <= 0):
+                continue
+            edge_rows.append(
+                {"spectrum_id": spectrum, "motif_id": motif, "score": score}
+            )
+    return pd.DataFrame(node_rows), pd.DataFrame(edge_rows)
+
+
 def _mass2motif_network_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]:
     nodes_path = resolve_plot_data_file(data_dir, "mass2motif_network_nodes.csv")
     edges_path = resolve_plot_data_file(data_dir, "mass2motif_network_edges.csv")
-    if nodes_path is None or edges_path is None:
-        raise ValueError("缺少 mass2motif_network_nodes.csv / mass2motif_network_edges.csv")
-    nodes = pd.read_csv(nodes_path)
-    edges = pd.read_csv(edges_path)
+    if nodes_path and nodes_path.name == "spectra_motif_scores.csv":
+        nodes_path = None
+    if edges_path and edges_path.name == "spectra_motif_scores.csv":
+        edges_path = None
+    if nodes_path is None and edges_path is None:
+        nodes, edges = _derive_mass2motif_network(data_dir, plot_config)
+    elif nodes_path and edges_path:
+        nodes = pd.read_csv(nodes_path, dtype={"node_id": str})
+        edges = pd.read_csv(edges_path, dtype={"spectrum_id": str, "motif_id": str})
+    else:
+        raise ValueError("谱图网络节点表与边表不完整")
     if nodes.empty:
         raise ValueError("mass2motif_network_nodes.csv 为空")
     colors = plot_config.get("colors") or {}
@@ -1957,7 +2184,7 @@ def _mass2motif_network_spec(data_dir: Path, plot_config: dict[str, Any]) -> dic
     node_values = []
     for _, row in nodes.iterrows():
         ntype = str(row.get("node_type") or "spectrum")
-        load = _finite(row.get("total_load")) or 1.0
+        load = _finite(row.get("total_load"))
         node_values.append(
             {
                 "node_id": str(row["node_id"]),
@@ -1965,7 +2192,7 @@ def _mass2motif_network_spec(data_dir: Path, plot_config: dict[str, Any]) -> dic
                 "node_type": ntype,
                 "x": float(row["x"]),
                 "y": float(row["y"]),
-                "size": max(40, min(500, load * 40)) if ntype == "motif" else 20,
+                "size": max(40, min(500, load * 40)) if ntype == "motif" and load is not None else 20,
                 "color": motif_color if ntype == "motif" else spectrum_color,
             }
         )
@@ -1975,10 +2202,10 @@ def _mass2motif_network_spec(data_dir: Path, plot_config: dict[str, Any]) -> dic
         src = f"spec:{row['spectrum_id']}"
         tgt = f"motif:{row['motif_id']}"
         if src not in pos or tgt not in pos:
-            continue
+            raise ValueError("网络连线缺少对应节点")
         x0, y0 = pos[src]
         x1, y1 = pos[tgt]
-        score = _finite(row.get("score")) or 0.0
+        score = _finite(row.get("score"))
         edge_values.append(
             {
                 "x": x0,
@@ -2060,11 +2287,69 @@ def _mass2motif_network_spec(data_dir: Path, plot_config: dict[str, Any]) -> dic
     }
 
 
+def _permutation_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]:
+    from agent_c.plotting.plsda_permutation import read_permutation
+
+    source = resolve_plot_data_file(data_dir, "plsda_permutation.csv")
+    if source is None:
+        raise ValueError("缺少置换检验表")
+    data = read_permutation(source)
+    x_title = data["axis"]
+    colors = plot_config.get("colors") or {}
+    r2_color = colors.get("r2_color", "#9aa0a6")
+    q2_color = colors.get("q2_color", "#1f2937")
+    values: list[dict[str, Any]] = []
+    for index, x in enumerate(data["x"]):
+        for metric in ("R2Y", "Q2"):
+            values.append({"x": float(x), "y": float(data[metric][index]), "metric": metric})
+    layers: list[dict[str, Any]] = [
+        {
+            "mark": {
+                "type": "point",
+                "filled": True,
+                "shape": "diamond",
+                "size": (plot_config.get("marks") or {}).get("size", 60),
+                "opacity": (plot_config.get("marks") or {}).get("opacity", 0.85),
+            },
+            "encoding": {
+                "x": {"field": "x", **_axis(plot_config, "x", x_title)},
+                "y": {"field": "y", **_axis(plot_config, "y", "R2Y / Q2")},
+                "color": {
+                    "field": "metric",
+                    "type": "nominal",
+                    "scale": {"domain": ["R2Y", "Q2"], "range": [r2_color, q2_color]},
+                    "legend": _legend(plot_config, title="Metric"),
+                },
+                "tooltip": [
+                    {"field": "metric", "type": "nominal"},
+                    {"field": "x", "type": "quantitative", "format": ".3f"},
+                    {"field": "y", "type": "quantitative", "format": ".3f"},
+                ],
+            },
+        }
+    ]
+    for metric, color, actual in zip(("R2Y", "Q2"), (r2_color, q2_color), data["observed"] or ()):
+        layers.append(
+            {
+                "data": {"values": [{"actual": actual, "label": pl.text("observed_value", pl.language_of(plot_config), metric=metric, value=actual)}]},
+                "mark": {"type": "rule", "color": color, "strokeWidth": 1.5},
+                "encoding": {
+                    "y": {"field": "actual", "type": "quantitative"},
+                    "tooltip": [{"field": "label", "type": "nominal"}],
+                },
+            }
+        )
+    spec = _base_spec(plot_config, values)
+    spec["layer"] = layers
+    return spec
+
+
 def _oplsda_permutation_spec(data_dir: Path, plot_config: dict[str, Any]) -> dict[str, Any]:
     """Render the actual ropls permMN contract, including its original first row."""
+    colors = plot_config.get("colors") or {}
     path = data_dir / "statistical_analysis_simca_permutation.csv"
     frame = pd.read_csv(path)
-    from agent_c.compat.plot_contract import supervised_permutation_schema
+    from src.plot_contract import supervised_permutation_schema
 
     required = ["sim", "R2Y(cum)", "Q2(cum)"]
     if frame.empty or supervised_permutation_schema(frame.columns) != "oplsda":
@@ -2085,7 +2370,9 @@ def _oplsda_permutation_spec(data_dir: Path, plot_config: dict[str, Any]) -> dic
     encoding = {
         "x": {"field": "similarity", **_axis(plot_config, "x", "Response similarity (sim)")},
         "y": {"field": "value", **_axis(plot_config, "y", "Cumulative model metric")},
-        "color": {"field": "metric", "type": "nominal", "scale": {"range": ["#4DBBD5", "#E64B35"]},
+        "color": {"field": "metric", "type": "nominal", "scale": {
+                  "domain": ["R²Y (cumulative)", "Q² (cumulative)"],
+                  "range": [colors.get("r2_color", "#4DBBD5"), colors.get("q2_color", "#E64B35")]},
                   "legend": _legend(plot_config, title="Metric")},
     }
     spec["layer"] = [
@@ -2100,6 +2387,24 @@ def _oplsda_permutation_spec(data_dir: Path, plot_config: dict[str, Any]) -> dic
                         "n_permutations": len(frame) - 1, "original_row": 1,
                         "x_semantics": "ropls response similarity sim; not permutation index",
                         "intercept_estimated": False}
+    permuted = numeric.iloc[1:]
+    intercepts = {}
+    if len(permuted) >= 2 and permuted["sim"].nunique() >= 2:
+        regression = []
+        for column, label in (("R2Y(cum)", "R²Y (cumulative)"), ("Q2(cum)", "Q² (cumulative)")):
+            slope, intercept = np.polyfit(permuted["sim"], permuted[column], 1)
+            intercepts[column] = float(intercept)
+            for x in (min(0., float(permuted["sim"].min())), max(0., float(permuted["sim"].max()))):
+                regression.append({"similarity": x, "value": float(slope * x + intercept), "metric": label})
+        spec["layer"].append({"data": {"values": regression}, "mark": {"type": "line", "strokeDash": [4, 3]},
+                              "encoding": encoding})
+        spec["usermeta"].update(intercept_estimated=True, regression_intercepts=intercepts,
+                                regression_excludes_original=True)
+    zh = pl.language_of(plot_config) == "zh"
+    note = f"实际置换 {len(permuted)} 次" if zh else f"Actual permutations: {len(permuted)}"
+    if intercepts:
+        note += " · " + ("截距" if zh else "Intercepts") + f" R²Y = {intercepts['R2Y(cum)']:.3g}, Q² = {intercepts['Q2(cum)']:.3g}"
+    spec["title"]["subtitle"] = note
     return spec
 
 
@@ -2648,6 +2953,11 @@ def build_vegalite_spec(
 ) -> dict[str, Any]:
     """Build a self-contained Vega-Lite spec from source data and plot config."""
     data_path = Path(data_dir)
+    if plot_type in TABLE_PLOT_TYPES:
+        from .table_plots import build_table_spec
+
+        return build_table_spec(plot_type, data_path, plot_config, metadata_csv=metadata_csv,
+                                include_p=bool(plot_config.get("table_companion", True)))
     if plot_type == "fella_subnetwork":
         return _fella_subnetwork_spec(data_path, plot_config)
     if plot_type in {"oplsda_model_metrics", "plsda_model_metrics"}:
@@ -2671,9 +2981,9 @@ def build_vegalite_spec(
     if plot_type == "rf_importance":
         return _rf_importance_spec(data_path, plot_config)
     if plot_type in {"pca", "plsda", "oplsda"}:
-        if metadata_csv is None:
-            raise ValueError("样本得分图缺少 metadata.csv")
-        return _score_spec(plot_type, data_path, Path(metadata_csv), plot_config)
+        return _score_spec(plot_type, data_path, Path(metadata_csv) if metadata_csv else None, plot_config)
+    if plot_type == "plsda_permutation":
+        return _permutation_spec(data_path, plot_config)
     if plot_type == "oplsda_permutation":
         return _oplsda_permutation_spec(data_path, plot_config)
     if plot_type == "volcano":
@@ -2681,7 +2991,7 @@ def build_vegalite_spec(
     if plot_type == "vip_bar":
         return _vip_bar_spec(data_path, plot_config)
     if plot_type == "heatmap_vip":
-        return _heatmap_vip_spec(data_path, plot_config)
+        return _heatmap_vip_spec(data_path, plot_config, metadata_csv)
     if plot_type == "family_size":
         return _family_size_spec(data_path, plot_config)
     if plot_type in {"degree_hist", "cosine_hist", "precursor_mass_diff"}:
@@ -2690,6 +3000,9 @@ def build_vegalite_spec(
         return _network_topology_spec(data_path, plot_config)
     if plot_type == "pearson_hist":
         return _pearson_spec(data_path, plot_config)
+    if plot_type == "mass2motif_association":
+        from .motif_association import association_spec
+        return association_spec(data_path, plot_config)
     if plot_type == "mass2motif_overview":
         return _mass2motif_overview_spec(data_path, plot_config)
     if plot_type == "mass2motif_fragments":
@@ -2715,26 +3028,6 @@ def build_vegalite_spec(
     raise ValueError(f"暂不支持语义渲染: {plot_type}")
 
 
-def write_svg_sidecar(vega_spec: dict[str, Any], png_path: str | Path) -> Path | None:
-    """仅写出与 PNG 同名的 .svg / .vl.json，不覆盖 PNG。"""
-    png = Path(png_path)
-    svg_path = svg_path_for_png(png)
-    vega_path = vega_config_path_for_png(png)
-    vega_path.write_text(json.dumps(vega_spec, ensure_ascii=False, indent=2), encoding="utf-8")
-    if (vega_spec.get("usermeta") or {}).get("score_style"):
-        # The score PNG/SVG pair is already produced by the shared score core;
-        # re-rendering the Vega preview here would break that same-source pair.
-        return svg_path if svg_path.is_file() else None
-    try:
-        import vl_convert as vlc
-
-        svg_text = vlc.vegalite_to_svg(json.dumps(vega_spec, ensure_ascii=False, allow_nan=False))
-        svg_path.write_text(svg_text, encoding="utf-8")
-        return svg_path
-    except Exception:
-        return None
-
-
 def write_semantic_metadata_files(
     *,
     png_path: str | Path,
@@ -2742,8 +3035,10 @@ def write_semantic_metadata_files(
     vega_spec: dict[str, Any],
     instruction: str | None = None,
     source_rel: str | None = None,
+    missing_only: bool = False,
+    created: list[Path] | None = None,
 ) -> tuple[Path, Path]:
-    """Persist plot_config and Vega-Lite sidecars without raster export."""
+    """Return both paths and record each successful exclusive write, even on partial failure."""
     png = Path(png_path)
     png.parent.mkdir(parents=True, exist_ok=True)
     config_path = Path(plot_config_path_for_png(str(png)))
@@ -2755,8 +3050,16 @@ def write_semantic_metadata_files(
     if source_rel:
         payload["source_rel"] = source_rel
 
-    config_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    vega_path.write_text(json.dumps(vega_spec, ensure_ascii=False, indent=2), encoding="utf-8")
+    for path, content in ((config_path, payload), (vega_path, vega_spec)):
+        try:
+            with path.open("x" if missing_only else "w", encoding="utf-8") as stream:
+                json.dump(content, stream, ensure_ascii=False, indent=2)
+        except FileExistsError:
+            if not missing_only:
+                raise
+        else:
+            if missing_only and created is not None:
+                created.append(path)
     return config_path, vega_path
 
 
@@ -2768,6 +3071,61 @@ def is_vl_convert_available() -> bool:
     return True
 
 
+def render_publication_score_spec(spec, config, png):
+    """Use this save's selected scores and region layers for all output formats."""
+    from agent_c.plotting.publication_scores import render_publication_scores
+
+    meta = spec["usermeta"]
+    rows = spec["data"]["values"]
+    if meta["score_region_config"] != score_region_config(config):
+        raise ValueError("得分图边界设置已变更，请重新生成预览")
+    regions = []
+    for item in meta["score_region_layers"]:
+        layer = spec["layer"][item["index"]]
+        vertices = [[p["x"], p["y"]] for p in layer["data"]["values"]]
+        regions.append({"group": item["group"], "method": item["method"], "vertices": vertices})
+    # The two columns in the preview are already selected and ordered.
+    render_publication_scores(
+        scores=np.asarray([[r["x"], r["y"]] for r in rows]),
+        groups=[r["group"] for r in rows], sample_names=[r["sample"] for r in rows],
+        axis_names=meta["axis_names"], plot_config={**config, "components": [1, 2]},
+        geometry=(regions, meta["score_region_audit"], meta["components"]), output_path=png,
+    )
+
+
+def render_ranked_output(spec, config, png, data_dir, metadata_csv):
+    audit = (spec.get("usermeta") or {}).get("ranked_vip")
+    if audit is None:
+        return False
+    if data_dir is None:
+        raise ValueError("VIP 排名热图需要已核实的输入目录")
+    from .vip_heatmap import render_ranked_vip_heatmap
+
+    render_ranked_vip_heatmap(data_dir, config, png, metadata_csv=metadata_csv, expected_audit=audit)
+    return True
+
+
+def render_score_output(spec: dict, config: dict, png: Path, *, data_dir=None) -> bool:
+    """Render the selected score representation for preview or delivery."""
+    meta = spec.get("usermeta") or {}
+    payload = meta.get("score_render")
+    style = meta.get("score_style")
+    if isinstance(payload, dict) and (style or payload.get("view_mode") == "single_component_group_strip"):
+        from agent_c.plotting.plot_renderer import render_score_plot_png_from_payload
+
+        render_score_plot_png_from_payload(
+            payload=payload, plot_config={**config, "score_style": style} if style else config,
+            output_path=png, write_svg=True, data_dir=data_dir,
+        )
+        return True
+    if "score_region_layers" in meta:
+        from .plot_renderer import _score_metric_config
+        verified = _score_metric_config(config, data_dir, config.get("plot_type"))
+        render_publication_score_spec(spec, verified, png)
+        return True
+    return False
+
+
 def write_semantic_outputs(
     *,
     png_path: str | Path,
@@ -2776,6 +3134,9 @@ def write_semantic_outputs(
     instruction: str | None = None,
     source_rel: str | None = None,
     png_renderer: Any | None = None,
+    export_other: Any | None = None,
+    data_dir: str | Path | None = None,
+    metadata_csv: str | Path | None = None,
 ) -> tuple[Path, Path, Path | None, Path]:
     """Write plot config, Vega-Lite JSON, SVG and PNG from one semantic spec."""
     png = Path(png_path)
@@ -2788,43 +3149,15 @@ def write_semantic_outputs(
     )
     svg_path = svg_path_for_png(png)
 
-    score_payload = (vega_spec.get("usermeta") or {}).get("score_render")
-    score_style = str((vega_spec.get("usermeta") or {}).get("score_style") or "")
-    if isinstance(score_payload, dict) and score_payload.get("view_mode") == "single_component_group_strip":
-        from agent_c.plotting.plot_renderer import render_score_plot_png_from_payload
-
-        render_score_plot_png_from_payload(
-            payload=score_payload,
-            plot_config=plot_config,
-            output_path=png,
-            write_svg=True,
-        )
-        return config_path, vega_path, (svg_path if svg_path.is_file() else None), png
-    if score_style and isinstance(score_payload, dict):
-        # PCA/PLS-DA: PNG and SVG both come from the shared score core.
-        from agent_c.plotting.plot_renderer import render_score_plot_png_from_payload
-
-        render_score_plot_png_from_payload(
-            payload=score_payload,
-            plot_config={**plot_config, "score_style": score_style},
-            output_path=png,
-            write_svg=True,
-        )
-        return config_path, vega_path, (svg_path if svg_path.is_file() else None), png
-
-    if (plot_config.get("publication_style") and plot_config.get("plot_type") in {"pca", "plsda", "oplsda"}
-            and plot_config.get("color_type") != "quantitative"):
-        from agent_c.plotting.publication_scores import render_publication_scores
-
-        rows = vega_spec["data"]["values"]
-        axis_names = vega_spec["usermeta"]["axis_names"]
-        # The spec already selected the requested two score columns.
-        render_config = {**plot_config, "components": [1, 2]}
-        render_publication_scores(scores=np.asarray([[r["x"], r["y"]] for r in rows]),
-                                  groups=[r["group"] for r in rows],
-                                  sample_names=[r["sample"] for r in rows], axis_names=axis_names,
-                                  plot_config=render_config, output_path=png)
+    if render_ranked_output(vega_spec, plot_config, png, data_dir, metadata_csv):
         return config_path, vega_path, svg_path, png
+    if render_score_output(vega_spec, plot_config, png, data_dir=data_dir):
+        return config_path, vega_path, (svg_path if svg_path.is_file() else None), png
+
+    if (export_other is not None and plot_config.get("plot_type") != "oplsda_permutation"
+            and plot_config.get("plot_type") not in TABLE_PLOT_TYPES):
+        svg = export_other(png, plot_config, vega_spec, png_renderer)
+        return config_path, vega_path, svg, png
 
     try:
         from agent_c.plotting.journal_export import export_vegalite_figure
@@ -2837,9 +3170,6 @@ def write_semantic_outputs(
     except Exception as exc:
         if png_renderer is None:
             raise RuntimeError(f"语义图表导出失败: {exc}") from exc
-
-    if png_renderer is None:
-        raise RuntimeError("缺少 vl-convert-python，无法导出语义图表")
 
     png_renderer(png)
     return config_path, vega_path, None, png

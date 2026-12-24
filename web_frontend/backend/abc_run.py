@@ -1,136 +1,104 @@
-"""命令行编排 A → B → C（三个独立入口依次调用，不合成一个 Agent）。"""
+"""从用户已确认的网页计划继续联调 Agent B、C。"""
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
 from pathlib import Path
 
-from dotenv import find_dotenv, load_dotenv
+from src.runtime_paths import load_project_environment
 
-from web_frontend.backend.agent_a.cli import default_project_root, main as agent_a_main
 from web_frontend.backend.agent_b.massomics_executor import stream_massomics_b_execution
-from web_frontend.backend.agent_c.cli import main as agent_c_main
+from agent_c.cli import main as agent_c_main
+from web_frontend.backend.agent_jobs import JobAlreadyActive, session_write_access
+from web_frontend.backend.plan_lock import validate_plan_lock
+from web_frontend.backend.session_storage import current_workspace_dirs
+
+
+def _check_inputs(project_root: Path, data: Path, output: Path):
+    from web_frontend.backend.metadata_editor import analysis_metadata_state
+
+    _, document = validate_plan_lock(output)
+    record = json.loads((output / "analysis_plan.json").read_text(encoding="utf-8"))
+    return analysis_metadata_state(project_root, data, output.name, document=document,
+                                   signature=record.get("metadata_signature"))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="依次调用独立的 Agent A、B、C（确认闸门由调用方保证；本 CLI 用于联调）"
+        description="从已确认的网页计划继续运行 B、C。新分析请在网页创建或运行 python main.py。"
     )
-    parser.add_argument("--data", required=True, help="inputspace 目录")
-    parser.add_argument("--outputspace", required=True, help="结果与计划目录")
-    parser.add_argument(
-        "--goal",
-        default="对上传的质谱数据进行代谢组学全流程分析",
-    )
-    parser.add_argument(
-        "--stop-after",
-        choices=("a", "b", "c"),
-        default="c",
-        help="跑完指定智能体后停止（默认 c=全程）",
-    )
-    parser.add_argument("--skip-a", action="store_true", help="已有 plan_*.json 时跳过 A")
-    parser.add_argument("--project-root", default="")
+    parser.add_argument("--skip-a", action="store_true", required=True, help="明确从已确认的计划继续")
+    parser.add_argument("--data", required=True, help="本次计划的输入目录")
+    parser.add_argument("--outputspace", required=True, help="本次已确认的计划目录")
+    parser.add_argument("--stop-after", choices=("b", "c"), default="c")
+    parser.add_argument("--resume-attempt", help="明确续跑当前会话上一次中断的 B 执行编号")
+    parser.add_argument("--project-root", help="仅接受当前项目根目录")
     args = parser.parse_args(argv)
+    project_root = Path(__file__).resolve().parents[2]
+    if args.project_root and Path(args.project_root).expanduser().resolve() != project_root:
+        parser.error("只能使用当前项目根目录")
+    load_project_environment(project_root)
 
-    project_root = (
-        Path(args.project_root).expanduser().resolve()
-        if str(args.project_root).strip()
-        else default_project_root()
-    )
-    env_path = project_root / ".env"
-    if env_path.is_file():
-        load_dotenv(env_path, override=False)
-    else:
-        load_dotenv(find_dotenv(), override=False)
+    data = (project_root / Path(args.data).expanduser()).absolute()
+    output = (project_root / Path(args.outputspace).expanduser()).absolute()
+    try:
+        inputs, session = current_workspace_dirs(project_root, output.name)
+        if (not inputs.is_dir() or data.is_symlink() or output.is_symlink()
+                or inputs != data.resolve() or session != output.resolve()):
+            raise ValueError("输入和输出必须来自当前项目的同一个网页会话")
+        with session_write_access(session, command=True):
+            _check_inputs(project_root, inputs, session)
+            return _run_confirmed(project_root, inputs, session, args.stop_after, resume_attempt=args.resume_attempt)
+    except JobAlreadyActive:
+        print("会话正在使用或清理中，请稍后重试", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+    return 1
 
-    data = Path(args.data)
-    output = Path(args.outputspace)
-    if not data.is_absolute():
-        data = (project_root / data).resolve()
-    if not output.is_absolute():
-        output = (project_root / output).resolve()
 
-    if not args.skip_a:
-        print("\n======== Agent A ========\n", flush=True)
-        code = agent_a_main(
-            [
-                "--data",
-                str(data),
-                "--outputspace",
-                str(output),
-                "--goal",
-                args.goal,
-                "--project-root",
-                str(project_root),
-            ]
-        )
-        if code != 0:
-            return code
-    else:
-        print("跳过 Agent A（--skip-a）", flush=True)
-
-    if args.stop_after == "a":
-        return 0
-
+def _run_confirmed(project_root, data, output, stop_after, *, resume_attempt=None):
     print("\n======== Agent B ========\n", flush=True)
 
-    async def _run_b() -> tuple[int, bool]:
+    async def _run_b() -> tuple[int, str | None]:
         had_error = False
-        execute_done = False
+        run = None
         async for event in stream_massomics_b_execution(
             paths={"upload": str(data), "inputspace": str(data), "outputspace": str(output)},
-            session_id="abc-cli",
-            project_root=project_root,
+            session_id=f"abc-cli-{output.name}",
+            resume_attempt=resume_attempt,
         ):
             if "delta" in event:
                 sys.stdout.write(str(event["delta"]))
                 sys.stdout.flush()
             if event.get("execute_done"):
-                execute_done = True
-            if event.get("error") and not execute_done:
+                run = event.get("run_dir")
+            if event.get("error") and not run:
                 had_error = True
                 print(f"\n❌ {event['error']}", file=sys.stderr)
             if event.get("had_tool_failure"):
                 had_error = True
-        return (1 if had_error else 0), execute_done
+        return (1 if had_error or not run else 0), run
 
-    b_code, b_done = asyncio.run(_run_b())
-    if args.stop_after == "b":
+    b_code, run = asyncio.run(_run_b())
+    if stop_after == "b":
         return b_code
-    if not b_done:
+    if not run:
         return b_code if b_code != 0 else 1
 
     print("\n======== Agent C ========\n", flush=True)
-    c_args = [
-        "--results-dir",
-        str(output),
-        "--project-root",
-        str(project_root),
-        "--figure-mode",
-        "plan_then_available",
-    ]
-    meta = data / "metadata.csv"
-    if meta.is_file():
-        c_args.extend(["--metadata-csv", str(meta)])
-    analysis = [
-        p
-        for p in (output / "analysis_plan.md", output / "analysis_plan.json")
-        if p.is_file()
-    ]
-    md_plans = sorted(output.glob("plan_*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
-    json_plans = sorted(output.glob("plan_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if analysis:
-        c_args.extend(["--plan", str(analysis[0])])
-    elif md_plans:
-        c_args.extend(["--plan", str(md_plans[0])])
-    elif json_plans:
-        c_args.extend(["--plan", str(json_plans[0])])
-    c_code = agent_c_main(c_args)
-    if b_code != 0 and c_code == 0:
-        print("Agent B 有失败阶段，Agent C 已按可用结果出图。", flush=True)
-        return 0
-    return c_code
+    try:
+        from src.run_directories import existing_run_directory
+        results = existing_run_directory(output, run)
+    except (ValueError, FileNotFoundError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    c_code = agent_c_main([
+        "--results-dir", str(results),
+        "--project-root", str(project_root),
+    ])
+    return b_code or c_code
 
 
 if __name__ == "__main__":

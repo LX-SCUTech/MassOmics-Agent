@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import uuid
+import warnings
 
 from plan.corpus import (
     PARSER_VERSION,
@@ -18,18 +19,10 @@ from plan.corpus import (
     deduplicate_chunks,
     normalize_source_path,
 )
-from plan.embedding import NGramEmbedding
-from plan.source_review import reviewed_source
+from plan.embedding import DIM, NGramEmbedding
+from plan.rag_index import COLLECTIONS, INDEX_DIRECTORY, INDEX_VERSION, SCHEMA_VERSION
+from plan.source_review import review_template
 
-
-INDEX_VERSION = "rag-v2.4.0"
-SCHEMA_VERSION = "rag-manifest-v2.4.0"
-COLLECTIONS = {
-    "workflow": "rag_v2_workflow",
-    "method_param": "rag_v2_method_param",
-    "figure_report": "rag_v2_figure_report",
-    "quarantine": "rag_v2_quarantine",
-}
 BATCH_SIZE = 128
 
 
@@ -43,45 +36,60 @@ def _read_sources(root: Path, prefix: str = ""):
         if path.suffix.casefold() not in {".txt", ".md"}:
             continue
         relative = f"{prefix}{path.name}" if prefix else path.name
-        yield CorpusSource(relative, path.read_text(encoding="utf-8", errors="replace"))
+        yield CorpusSource(relative, path.read_bytes().decode("utf-8"))
 
 
-def iter_sources(source_root: Path, cleaned_root: Path):
+def iter_sources(source_root: Path, cleaned_root: Path | None = None):
     yield from _read_sources(source_root)
     for directory in ("paper_workflows", "repro_recipes"):
         nested = source_root / directory
         if nested.is_dir():
             yield from _read_sources(nested, f"{directory}/")
-    if cleaned_root.is_dir():
+    if cleaned_root is not None:
         yield from _read_sources(cleaned_root, "cleaned_workflows/")
 
 
-def _upsert(collection, chunks, index_version: str, *, source_review_manifest: str | Path | None = None):
-    existing = set(collection.get(include=[])["ids"])
-    missing = [chunk for chunk in chunks if chunk.chunk_id not in existing]
+def _work_directory(target, resume, snapshot):
+    if resume is not None:
+        if not resume.is_dir():
+            raise FileNotFoundError(f"resume directory does not exist: {resume}")
+        if (resume.is_symlink() or resume.resolve().parent != target.resolve().parent
+                or not resume.name.startswith(target.name + ".build-")
+                or (resume / "index_manifest.json").exists()):
+            raise ValueError("resume must be an unpublished build directory for this target")
+        state = resume / "build_snapshot.json"
+        if state.is_file() and state.read_text(encoding="utf-8") == snapshot:
+            return resume
+        warnings.warn("Build snapshot missing or changed. Starting a fresh index and keeping the old work directory.")
+    work = target.with_name(f"{target.name}.build-{uuid.uuid4().hex[:8]}")
+    work.mkdir(parents=True)
+    (work / "build_snapshot.json").write_text(snapshot, encoding="utf-8")
+    return work
+
+
+def _upsert(collection, chunks, index_version):
+    expected = {chunk.chunk_id: chunk for chunk in chunks}
+    raw = collection.get(include=["documents", "metadatas"])
+    for key, text, metadata in zip(raw["ids"], raw["documents"], raw["metadatas"], strict=True):
+        chunk = expected.pop(key, None)
+        if not chunk or chunk.text != text or chunk.metadata(index_version=index_version) != metadata:
+            raise ValueError("Inconsistent partial index. Rebuild without --resume.")
+    missing = list(expected.values())
     for start in range(0, len(missing), BATCH_SIZE):
         batch = missing[start:start + BATCH_SIZE]
-        metadatas = []
-        for chunk in batch:
-            metadata = chunk.metadata(index_version=index_version)
-            review = reviewed_source(metadata, chunk.text, manifest_path=source_review_manifest)
-            metadata["generic_review_status"] = "approved" if review else "unreviewed"
-            if review:
-                metadata["reviewed_source_type"] = review["source_type"]
-                metadata["original_source"] = review["original_source"]
-                metadata["reviewed_by"] = review["reviewer"]
-                metadata["reviewed_at"] = review["reviewed_at"]
-                metadata["review_scope"] = review["scope"]
-            metadatas.append(metadata)
         collection.upsert(
             ids=[chunk.chunk_id for chunk in batch],
             documents=[chunk.text for chunk in batch],
-            metadatas=metadatas,
+            metadatas=[chunk.metadata(index_version=index_version) for chunk in batch],
         )
+    if collection.count() != len(chunks):
+        raise ValueError("Incomplete collection. Refusing to publish.")
 
 
-def build(source_root: Path, cleaned_root: Path, target: Path, *, index_version: str = INDEX_VERSION,
-          resume: Path | None = None, source_review_manifest: str | Path | None = None) -> dict:
+def build(source_root: Path, cleaned_root: Path | None = None, target: Path | None = None, *,
+          index_version: str = INDEX_VERSION, resume: Path | None = None) -> dict:
+    if target is None or not index_version.strip():
+        raise ValueError("A target and a nonempty index version are required")
     try:
         import chromadb
     except ImportError as exc:
@@ -90,30 +98,23 @@ def build(source_root: Path, cleaned_root: Path, target: Path, *, index_version:
         raise FileExistsError(f"target already exists; refusing to overwrite: {target}")
     if not source_root.is_dir():
         raise FileNotFoundError(f"knowledge source directory does not exist: {source_root}")
-    if not cleaned_root.is_dir():
+    if cleaned_root is not None and not cleaned_root.is_dir():
         raise FileNotFoundError(f"cleaned workflow directory does not exist: {cleaned_root}")
     sources = list(iter_sources(source_root, cleaned_root))
     if not sources:
         raise ValueError("knowledge sources are empty; refusing to publish an empty RAG index")
-    if resume is not None:
-        temp_target = resume
-        if not temp_target.is_dir():
-            raise FileNotFoundError(f"resume directory does not exist: {temp_target}")
-    else:
-        temp_target = target.with_name(f"{target.name}.build-{uuid.uuid4().hex[:8]}")
-        temp_target.mkdir(parents=True)
-
-    source_paths = []
-    source_hashes: dict[str, str] = {}
-    all_chunks = []
-    for source in sources:
-        normalized = normalize_source_path(source.relative_path)
-        source_paths.append(normalized)
-        # iter_sources decodes with errors="replace", so raw bytes are unavailable
-        # at this point; source_hashes cover the decoded text used for parsing.
-        source_hashes[normalized] = hashlib.sha256(source.text.encode("utf-8")).hexdigest()
-        all_chunks.extend(build_chunks(source))
-    chunks = deduplicate_chunks(all_chunks)
+    source_hashes = {normalize_source_path(item.relative_path): hashlib.sha256(item.text.encode()).hexdigest()
+                     for item in sources}
+    if len(source_hashes) != len(sources):
+        raise ValueError("Duplicate normalized source path")
+    source_paths = sorted(source_hashes)
+    chunks = deduplicate_chunks(chunk for source in sources for chunk in build_chunks(source))
+    if not chunks:
+        raise ValueError("No indexable text. Refusing to publish an empty index.")
+    snapshot = json.dumps({"index_version": index_version, "parser_version": PARSER_VERSION,
+                           "schema_version": SCHEMA_VERSION, "source_hashes": source_hashes,
+                           "embedding": NGramEmbedding.name(), "dimension": DIM}, sort_keys=True)
+    temp_target = _work_directory(target, resume, snapshot)
     client = chromadb.PersistentClient(path=str(temp_target))
     embedding = NGramEmbedding()
     grouped = {name: [] for name in COLLECTIONS}
@@ -127,7 +128,7 @@ def build(source_root: Path, cleaned_root: Path, target: Path, *, index_version:
             embedding_function=embedding,
             metadata={"index_version": index_version, "domain": label},
         )
-        _upsert(collection, grouped[label], index_version, source_review_manifest=source_review_manifest)
+        _upsert(collection, grouped[label], index_version)
 
     source_counts = Counter(chunk.source_type for chunk in chunks)
     evidence_counts = Counter(chunk.evidence_kind for chunk in chunks)
@@ -138,13 +139,15 @@ def build(source_root: Path, cleaned_root: Path, target: Path, *, index_version:
         chunk.chunk_id: chunk.content_hash for chunk in chunks
         if chunk.content_hash
     }
-    source_paths = sorted(set(source_paths))
+    (temp_target / "review_template.json").write_text(
+        json.dumps(review_template(source_hashes, chunks), ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     manifest = {
         "index_version": index_version,
         "built_at": datetime.now(timezone.utc).isoformat(),
-        "embedding": {"name": embedding.name(), "dimension": 512},
+        "embedding": {"name": embedding.name(), "dimension": DIM},
         "source_root": source_root.name or "source_root",
-        "cleaned_root": cleaned_root.name or "cleaned_workflows",
+        "cleaned_root": cleaned_root.name if cleaned_root else "",
         "source_count": len(source_paths),
         "sources": source_paths,
         "collections": {label: {"name": name, "count": len(grouped[label])}
@@ -180,18 +183,13 @@ def main() -> int:
 
     resource_root_value = os.environ.get("MOA_RESOURCE_ROOT", "").strip()
     resource_root = Path(resource_root_value).expanduser() if resource_root_value else None
-    if resource_root is None and any(
-        value is None for value in (args.source_root, args.cleaned_root, args.target)
-    ):
-        parser.error(
-            "MOA_RESOURCE_ROOT is required when --source-root, --cleaned-root, or --target is omitted"
-        )
+    if resource_root is None and (args.source_root is None or args.target is None):
+        parser.error("MOA_RESOURCE_ROOT is required when --source-root or --target is omitted")
     source_root = args.source_root or resource_root / "softwares_database"
-    cleaned_root = args.cleaned_root or resource_root / "phase1_output" / "cleaned_workflows"
-    target = args.target or resource_root / "chroma_v2_2"
+    target = args.target or resource_root / INDEX_DIRECTORY
     manifest = build(
         source_root,
-        cleaned_root,
+        args.cleaned_root,
         target,
         index_version=args.index_version,
         resume=args.resume,

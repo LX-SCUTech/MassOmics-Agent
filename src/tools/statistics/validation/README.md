@@ -23,4 +23,12 @@ execution. The producer's runtime audit must be checked for that evidence.
 ## Canonical validation source
 
 `_fold_validation.py` holds the unique fold splitting, preprocessing and permutation
-implementation. `src.tools.plsda_validation` aliases the same module object.
+implementation. The retired top-level `src.tools.plsda_validation` import path is not
+available. Callers use the validation package adapter or the canonical producer module.
+
+Fold CSV readers preserve literal `NA` labels in both Python and R. Public numeric
+options are validated before any integer or boolean conversion. Subject-exchange
+declarations require actual booleans, and infeasible nested subject splits are saved
+as explicit `inner_split` failures. The reference one-shot R backend has a bounded
+`MOA_FOLD_ROPLS_TIMEOUT_SECONDS` timeout and kills its owned process group on expiry.
+The MCP fold-validation entry runs the long operation in a worker thread.

@@ -1,37 +1,35 @@
-"""Present verified observations without rediscovering upstream data."""
-import json
-
-from .report_data_collector import collect_report_facts
+"""Format the executed design records used by the optional biology branch."""
 
 
-def design_audit(*, results_dir, **kwargs):
-    return collect_report_facts(results_dir=results_dir)
+def design_records(facts):
+    """Keep each executed comparison and its own sample count together."""
+    models = {}
+    for index, model in enumerate(facts.get("models", [])):
+        if model.get("owner"):
+            models.setdefault(model["owner"], []).append((index, model))
 
-
-def design_fact_text(audit):
-    return audit.get("objective", "")
-
-
-def audit_report_facts(facts):
-    issues = []
-    if facts.get("schema_version") != 2:
-        issues.append({"severity": "major", "code": "invalid_snapshot"})
-    return {"issues": issues, "blocking": bool(issues)}
-
-
-def load_boundaries(root, kv=None):
-    facts = collect_report_facts(results_dir=root)
-    return {key: facts[key] for key in ("annotations", "pathways")}
-
-
-def _display(key):
-    def render(facts, *, zh=True):
-        return "\n".join(json.dumps(row, ensure_ascii=False) for row in facts.get(key, []))
-    return render
-
-
-format_execution_markdown = _display("calls")
-format_annotation_markdown = _display("annotations")
-format_pathway_markdown = _display("pathways")
-format_validation_markdown = _display("models")
-format_quality_markdown = _display("quality")
+    for index, call in enumerate(facts.get("calls", [])):
+        owner = call.get("id")
+        if not owner:
+            continue
+        groups = call.get("groups") or []
+        contrast = call.get("contrast_id")
+        parts = []
+        sources = [f"report_facts.json#/calls/{index}"]
+        if groups:
+            parts.append(("比较组 " if contrast else "分组 ") + " / ".join(groups))
+        linked = models.get(owner, [])
+        if len(linked) == 1:
+            pos, model = linked[0]
+            count = model.get("n_samples")
+            if (model.get("scores") and type(count) is int and count > 0
+                    and model.get("contrast_id") == contrast
+                    and set(model.get("groups") or []) == set(groups)):
+                parts.append(f"样本数 {count}")
+                sources.append(f"report_facts.json#/models/{pos}")
+        if parts:
+            method = call.get("method") or call.get("tool")
+            if method:
+                parts.insert(0, method)
+            yield {"owner": owner, "contrast_id": contrast, "groups": groups,
+                   "text": "；".join(parts), "source": ", ".join(sources)}

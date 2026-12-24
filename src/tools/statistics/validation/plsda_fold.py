@@ -8,6 +8,15 @@ from pathlib import Path
 from typing import Any
 
 
+EXISTING_IMPLEMENTATION = "src.tools.statistics.validation._fold_validation.run_fold_preprocessing_validation"
+FORWARDED_PARAMETERS = (
+    "transform_method", "scale_method", "pred_components", "component_selection",
+    "max_components", "cv_folds", "inner_folds", "seed", "n_permutations",
+    "vip_threshold", "vip_strict", "preprocessing_config",
+    "preprocessor_applies_transform", "preprocessor_applies_scale",
+)
+
+
 def run_plsda_fold_validation(
     output_dir: str,
     *,
@@ -36,10 +45,15 @@ def run_plsda_fold_validation(
             "custom group columns are not supported"
         )
 
-    import pandas as pd
+    from src.table_contracts import read_table, sample_name
+    from src.metadata_roles import resolve_metadata_roles
 
-    metadata = pd.read_csv(metadata_csv)
-    declared_columns = {"Role", group_column}
+    metadata = read_table(metadata_csv)
+    roles, sample_column, _ = resolve_metadata_roles(metadata, [])
+    if roles is None:
+        raise ValueError("metadata is missing declared design columns: Role")
+    metadata["Role"] = metadata[sample_column].map(lambda value: roles[sample_name(value)])
+    declared_columns = {group_column}
     if subject_column is not None:
         declared_columns.add(subject_column)
     if time_column is not None:
@@ -66,7 +80,7 @@ def run_plsda_fold_validation(
     if (output / "plsda_validation_module_audit.json").exists():
         raise FileExistsError("validation module audit already exists; use a fresh run directory")
 
-    from src.tools.plsda_validation import run_fold_preprocessing_validation
+    from src.tools.statistics.validation._fold_validation import run_fold_preprocessing_validation
 
     result = run_fold_preprocessing_validation(
         output_dir,
@@ -78,7 +92,21 @@ def run_plsda_fold_validation(
         **parameters,
     )
     available = bool(result.get("available"))
+    reasons = []
+    if not available:
+        for failure in result.get("failures", []):
+            reason = failure.get("reason") or failure.get("error")
+            if reason:
+                reasons.append(f"{failure.get('stage', 'fold validation')}: {reason}")
+        if not reasons:
+            reasons.append("未完成全部外层验证，无法估计 Q2")
+    requested = result.get("n_permutations_requested", 0)
+    valid = result.get("n_permutations_valid", 0)
+    if valid < requested:
+        reasons.append(f"有效置换不足（{valid}/{requested}），无法计算置换 P 值")
+    explanation = {"reason": "；".join(dict.fromkeys(reasons))} if reasons else {}
     audit = {
+        **explanation,
         "validation_scope": "fold_preprocessing",
         "status": "available" if available else "unavailable",
         "method_identity": "PLS-DA fold preprocessing validation",
@@ -109,6 +137,7 @@ def run_plsda_fold_validation(
         handle.write("\n")
     return {
         **result,
+        **explanation,
         "status": audit["status"],
         "backend_identity": audit["backend_identity"],
         "design_audit": audit["declared_design"],

@@ -1,5 +1,0 @@
-/data3/luxiang/MOA_complete/inputspace/raw
-/data3/luxiang/MOA_complete/inputspace/metadata/DY_project_metadata.csv
-都匀毛尖五个等级茶样的非靶向LC-MS/MS原始数据，共31个Thermo .raw文件：DY-1至DY-5分别为尊品、珍品、特级、一级、二级，每等级3个重复，共15个实验样品；另有5个混合QC（DY-QC-1至DY-QC-5）和11个空白（BK-1至BK-11）。实验背景为Ultimate 3000 UPLC–Q-Exactive Focus Orbitrap、ESI正离子、Full MS/dd-MS²、70%甲醇提取；具体采集事实以文件诊断为准。样本ID、原始等级和QC/空白角色以metadata为准，保留原始标签；未提供独立活性、TPC/TFAA或感官实测表，进样顺序/批次不得按文件名或表格顺序臆造。
-分析不同等级都匀毛尖的非挥发性代谢组成、等级间相似性及候选差异成分。保留原始五等级标签；PCA包含QC，HCA保留原始样本标签。监督分析仅对实验样品做PLS-DA，不做OPLS-DA：将DY-1与DY-2合并，其余等级独立，固定4个预测成分、200次置换，以严格VIP>1.2筛选候选，额外显著性筛选另行报告。优先采用所附正文及补充材料中的MZmine和QC处理方法，所有谱库分析使用本地适配谱库；必要替代说明依据与限制。结合MS²注释和分子网络讨论成分及结构联系。
-/data3/luxiang/MOA_complete/docs/references/main_with_supplement_methods.md

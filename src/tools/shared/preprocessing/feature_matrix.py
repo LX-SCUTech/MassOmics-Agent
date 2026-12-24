@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from src.measurement_provenance import (
-    ACQUISITION_FILE, PROVENANCE_DIR,
+    ACQUISITION_FILE, PROVENANCE_DIR, EVENT_COLUMNS, EVENTS_FILE,
     load_feature_views, load_measurement_state, measurement_state_from_frame, write_measurement_provenance,
 )
 from src.table_contracts import normalize_feature_table, read_table, sample_name
@@ -17,7 +17,7 @@ from src.quantitative_matrix import SCHEMA_FILE
 from src.metadata_roles import (
     resolve_metadata_roles as _resolve_metadata_roles, roles_for_columns as _roles_for_columns,
 )
-from src.tools._artifact_resolve import resolve_feature_table_csv
+from src.tools.shared.artifact_resolve import resolve_feature_table_csv
 
 
 def _choice(value, name, choices):
@@ -30,6 +30,34 @@ def _number(value, name, low, high=None, *, strict_low=False):
         raise ValueError(f"{name} must be finite numeric")
     if (value <= low if strict_low else value < low) or (high is not None and value > high):
         raise ValueError(f"{name} outside permitted range")
+
+
+def carry_imputation_events(parents, output, features, samples, namespace):
+    """Keep earlier imputation events for retained identities, separate from local additions."""
+    history = []
+    for parent in parents:
+        path = parent / PROVENANCE_DIR / EVENTS_FILE
+        if not path.is_file():
+            continue
+        events = read_table(path, text_columns=EVENT_COLUMNS)
+        if tuple(events.columns) != EVENT_COLUMNS:
+            raise ValueError(f"填补事件字段不完整: {path}")
+        if events.empty:
+            continue
+        if not events.feature_namespace.isin(["", namespace]).all():
+            raise ValueError(f"填补事件的特征来源不一致: {path}")
+        history.append(events.loc[events.feature_id.isin(features) & events.sample_id.isin(samples)])
+    if not history:
+        return 0
+    combined = pd.concat(history, ignore_index=True)
+    directory = output / PROVENANCE_DIR
+    combined.to_csv(directory / EVENTS_FILE, index=False)
+    audit_path = directory / "processing_audit.json"
+    if audit_path.is_file():
+        audit = json.loads(audit_path.read_text(encoding="utf-8"))
+        audit.update(imputed_events=len(combined), imputation_events_path=str(directory / EVENTS_FILE))
+        audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
+    return len(combined)
 
 
 def preprocess_feature_matrix_impl(
@@ -49,6 +77,7 @@ def preprocess_feature_matrix_impl(
     normalization_method: str = "none",
     qc_rsd_max: float | None = None,
     min_intensity: float | None = None,
+    role_column: str | None = None,
 ) -> dict:
     """Filter, optionally fill per-feature missing values, and normalize total area.
 
@@ -140,7 +169,7 @@ def preprocess_feature_matrix_impl(
     if not metadata_path.is_file():
         raise ValueError("Explicit metadata sample roles required: supply metadata_csv or sibling metadata.csv")
     metadata = read_table(metadata_path)
-    roles, sample_col, role_col = _resolve_metadata_roles(metadata, samples)
+    roles, sample_col, role_col = _resolve_metadata_roles(metadata, samples, role_column=role_column)
     role_by_col, unresolved = _roles_for_columns(samples, roles)
     if unresolved:
         raise ValueError(f"Explicit metadata roles missing or invalid for samples: {unresolved}")
@@ -266,7 +295,10 @@ def preprocess_feature_matrix_impl(
         for sample in samples:
             denominators.append({"sample_id": sample, "denominator": float(sums[sample]),
                                  "feature_count": len(frame), "feature_ids": json.dumps(before)})
-        frame[samples] = frame[samples].div(sums, axis=1)
+        normalized = frame[samples].div(sums, axis=1)
+        if ((frame[samples] > 0) & normalized.eq(0)).any().any():
+            raise ValueError("total_area underflow: 归一化将正测值变为零")
+        frame[samples] = normalized
     record("normalization", before, samples, method=normalization_method, denominator_feature_ids=before)
     record("output", before, samples)
 
@@ -284,7 +316,6 @@ def preprocess_feature_matrix_impl(
     output.mkdir(parents=True, exist_ok=True)
     feature_path = output / "feature_table.csv"
     frame.to_csv(feature_path, index=False)
-    (output / "method_audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     pd.DataFrame([{"feature_id": feature, "retained": feature in frame.index,
                    "exclusion_reasons": json.dumps(reasons[feature]),
                    "metrics": json.dumps(metrics.get(feature, {}), allow_nan=False)} for feature in all_ids]).to_csv(output / "feature_decisions.csv", index=False)
@@ -300,6 +331,11 @@ def preprocess_feature_matrix_impl(
         operations={"method": "preprocess_feature_matrix", "normalization_method": normalization_method,
                     "normalization_history": audit["normalization_history"],
                     "intensity_scale": "linear", "quantity": audit["quantity"], "effective_parameters": parameters})
+    audit["new_imputed_events"] = len(events)
+    audit["cumulative_imputed_events"] = carry_imputation_events(
+        (parent, output), output, frame.index, samples, provenance["view"]["feature_namespace"]
+    )
+    (output / "method_audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     outputs = {name.removesuffix(".csv").removesuffix(".json"): str(output / name) for name in targets if name != "_provenance"}
     outputs.update({k: v for k, v in provenance.items() if isinstance(v, str)})
     return {"status": "success", "output_dir": str(output), "feature_table": str(feature_path),

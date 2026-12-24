@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
-import pandas as pd
+if TYPE_CHECKING:
+    import pandas as pd
 
 #: 单个表格 / 数组直接嵌入 JSON 的上限；超过时要求调用方先落盘再返回路径。
 INLINE_TABLE_LIMIT = 1000
@@ -31,13 +31,17 @@ EXTERNAL_EXECUTION_NOT_CLAIMED = (
 def _scalar(value: Any) -> Any:
     if value is None or isinstance(value, (bool, str)):
         return value
+    import numpy as np
+
     if isinstance(value, (np.bool_,)):
         return bool(value)
     if isinstance(value, (int, np.integer)):
         return int(value)
     if isinstance(value, (float, np.floating)):
         number = float(value)
-        return number if np.isfinite(number) else None
+        if np.isinf(number):
+            raise ValueError("Infinite numeric output cannot be represented as missing data")
+        return None if np.isnan(number) else number
     if isinstance(value, np.datetime64):
         return np.datetime_as_string(value)
     return value
@@ -50,6 +54,11 @@ def jsonable(value: Any, *, name: str = "result") -> Any:
         return value
     if isinstance(value, Path):
         return str(value)
+    import numpy as np
+    import pandas as pd
+
+    if value is pd.NA or value is pd.NaT:
+        return None
     if isinstance(value, pd.DataFrame):
         if len(value) > INLINE_TABLE_LIMIT:
             raise ValueError(
@@ -64,7 +73,7 @@ def jsonable(value: Any, *, name: str = "result") -> Any:
             "columns": columns,
             "index": [str(entry) for entry in value.index],
             "index_name": None if value.index.name is None else str(value.index.name),
-            "rows": [[_scalar(cell) for cell in row] for row in value.itertuples(index=False)],
+            "rows": [[jsonable(cell, name=name) for cell in row] for row in value.itertuples(index=False)],
         }
     if isinstance(value, pd.Series):
         return jsonable(value.to_frame(name=str(value.name or "value")), name=name)
@@ -114,6 +123,8 @@ def dataframe_from_table(table: Any, *, name: str) -> pd.DataFrame:
 
     只做形状与列名校验，不改数值：MCP 客户端传矩阵本身不会经过 CSV 往返丢失精度。
     """
+    import pandas as pd
+
     if isinstance(table, pd.DataFrame):
         frame = table
     elif isinstance(table, dict):
@@ -121,38 +132,62 @@ def dataframe_from_table(table: Any, *, name: str) -> pd.DataFrame:
         rows = table.get("rows")
         if not isinstance(columns, list) or not isinstance(rows, list):
             raise ValueError(f"{name} must provide 'columns' and 'rows' lists")
+        for index, row in enumerate(rows, 1):
+            if not isinstance(row, (list, tuple)) or len(row) != len(columns):
+                raise ValueError(f"{name} row {index} must contain exactly {len(columns)} cells")
         frame = pd.DataFrame([list(row) for row in rows], columns=[str(c) for c in columns])
     elif isinstance(table, list):
         if not table:
             raise ValueError(f"{name} must not be empty")
+        if not all(isinstance(row, dict) for row in table):
+            raise ValueError(f"{name} records must be objects")
         frame = pd.DataFrame.from_records(table)
     else:
         raise ValueError(f"{name} must be a list of records or an object with columns/rows")
-    if frame.columns.duplicated().any():
+    if len(set(map(str, frame.columns))) != len(frame.columns):
         raise ValueError(f"{name} has duplicate column labels")
     frame.columns = [str(column) for column in frame.columns]
     return frame
 
 
 def resolve_run_dir(output_dir: str) -> Path:
-    """校验调用方给出的是已分配的运行目录（索引 API 不创建目录、不复用运行）。"""
+    """检查现存步骤目录。目录归属与本次写出范围由执行器核对。"""
+    if not output_dir or not str(output_dir).strip():
+        raise ValueError("output_dir is required")
     path = Path(output_dir)
+    if path.is_symlink():
+        raise ValueError(f"output_dir cannot be a symbolic link: {path}")
     if not path.is_dir():
         raise FileNotFoundError(
-            f"output_dir 必须是已存在的运行目录（src.run_directories 分配）: {output_dir}"
+            f"output_dir 必须是已存在的运行目录或步骤结果目录: {output_dir}"
         )
     return path
 
 
 def write_frame(frame: pd.DataFrame, output_dir: str, filename: str) -> tuple[str, str]:
     """在调用方分配的运行目录内写出一个 CSV，返回 (路径, SHA256)。"""
-    import hashlib
+    from src.table_contracts import table_sha256
 
-    if Path(filename).name != filename:
-        raise ValueError("filename must be a plain file name inside output_dir")
+    if Path(filename).name != filename or Path(filename).suffix.lower() != ".csv":
+        raise ValueError("filename must be a plain CSV file name inside output_dir")
     target = resolve_run_dir(output_dir) / filename
-    if target.exists():
+    if len(set(map(str, frame.columns))) != len(frame.columns):
+        raise ValueError("duplicate output column labels")
+    import numpy as np
+    numeric = frame.select_dtypes(include="number")
+    if np.isinf(numeric.to_numpy(dtype=float, na_value=np.nan)).any():
+        raise ValueError(f"Infinite numeric output in {filename}")
+    if target.exists() or target.is_symlink():
         raise FileExistsError(f"refusing to overwrite an existing file: {target}")
-    frame.to_csv(target, index=False)
-    digest = hashlib.sha256(target.read_bytes()).hexdigest()
-    return str(target), digest
+    with target.open("x", encoding="utf-8", newline="") as stream:
+        frame.to_csv(stream, index=False)
+    return str(target), table_sha256(target)
+
+
+def frame_reference(frame: pd.DataFrame, output_dir: str | None, filename: str) -> dict[str, Any]:
+    """Record the exact table exported for this call."""
+    if not output_dir:
+        raise ValueError(f"{filename} requires output_dir for CSV export")
+    path, digest = write_frame(frame, output_dir, filename)
+    return {"csv_path": path, "sha256": digest, "rows": len(frame),
+            "size_bytes": Path(path).stat().st_size}

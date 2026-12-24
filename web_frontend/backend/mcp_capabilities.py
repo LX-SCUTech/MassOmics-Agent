@@ -24,21 +24,8 @@ _PROBE_SECONDS = 55
 _PROBE_SLOTS = asyncio.Semaphore(2)
 _RUNTIME_PARAMETERS = {"execution_mode", "openms_path", "mzmine_path", "mzmine_user", "engine"}
 _SKELETONS = {
-    "data_preprocessing_xcms": ("xcms", "MSnbase", "foreach", "doParallel", "BiocParallel"),
-    "data_preprocessing_mzmine": ("MZmine distribution", "Batch API", "headless licence"),
-    "data_transformation_proteowizard_batch": ("msconvert", "RAW reader or vendor libraries", "selected output writer"),
-    "convert_raw_to_mzml_msconvert": ("msconvert", "RAW reader or vendor libraries", "selected output writer"),
-    "data_transformation_proteowizard": ("msconvert", "RAW reader or vendor libraries", "selected output writer"),
-    "data_preprocessing_openms": ("OpenMS full binary set", "supported input/output plugins"),
-    "isotope_analysis_openms": ("OpenMS isotope tools", "OpenMS input/output plugins"),
-    "peak_picking_openms": ("OpenMS peak-picking binary", "OpenMS input/output plugins"),
-    "feature_detection_openms": ("OpenMS feature finder", "OpenMS input/output plugins"),
-    "peak_group_alignment_openms": ("OpenMS alignment binary set", "OpenMS input/output plugins"),
-    "convert_raw_to_mzml_OpenMS_FileConverter": ("OpenMS FileConverter", "OpenMS format plugins"),
-    "statistical_analysis_simca": ("ropls", "R package dependencies", "input contract"),
-    "statistical_analysis_mixomics": ("mixOmics", "R package dependencies", "input contract"),
-    "statistical_analysis_metax": ("metaX backend", "R and Python dependencies", "input contract"),
-    "data_preprocessing_xcms": ("xcms", "MSnbase", "foreach", "doParallel", "BiocParallel"),
+    "ms_preprocessing_openms": ("OpenMS input/output plugins",),
+    "convert_raw_to_mzml_msconvert": ("RAW reader or vendor libraries", "selected output writer"),
 }
 
 
@@ -51,16 +38,18 @@ def _root(params: Any) -> Path:
 
 
 def _identity(params: Any) -> str:
+    from src.runtime_identity import source_version
+
     root = _root(params)
-    sources = {}
-    for relative in ("src/tool_catalog.json", "src/mcp_server/server.py", "src/runtime_capabilities.py"):
-        path = root / relative
-        sources[relative] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    try:
+        sources = source_version(root)
+    except OSError as exc:
+        raise StaleInventory("工具文件暂时不可读，请重新获取清单") from exc
     value = [params.command, params.args, str(root), dict(os.environ if params.env is None else params.env), sources]
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def remember_inventory(params: Any, server: dict[str, Any]) -> str:
+def remember_inventory(params: Any, server: dict[str, Any], *, identity: str) -> str:
     """Keep a bounded, short-lived discovery snapshot; never expose its env."""
     now = time.monotonic()
     for token in list(_SNAPSHOTS):
@@ -70,7 +59,7 @@ def remember_inventory(params: Any, server: dict[str, Any]) -> str:
         _SNAPSHOTS.popitem(last=False)
     token = uuid.uuid4().hex
     _SNAPSHOTS[token] = {
-        "created": now, "params": params, "identity": _identity(params), "server_id": server["id"],
+        "created": now, "params": params, "identity": identity, "server_id": server["id"],
         "tools": [{"name": t["name"], "allowed": t["agent_b_allowed"], "parameters": {
             k: v["default"] for k, v in t.get("input_schema", {}).get("properties", {}).items()
             if k in _RUNTIME_PARAMETERS and "default" in v
@@ -160,7 +149,7 @@ async def get_mcp_capabilities(snapshot_id: str) -> dict[str, Any]:
     if snapshot is None or time.monotonic() - snapshot["created"] > _SNAPSHOT_TTL:
         raise StaleInventory("工具清单已过期，请刷新后重新检查依赖")
     params, _, _ = _server_parameters()
-    if _identity(params) != snapshot["identity"]:
+    if await asyncio.to_thread(_identity, params) != snapshot["identity"]:
         raise StaleInventory("工具执行环境已变化，请刷新工具清单")
     async with snapshot["lock"]:
         if "observations" not in snapshot:
@@ -170,7 +159,8 @@ async def get_mcp_capabilities(snapshot_id: str) -> dict[str, Any]:
                 )
             except (OSError, ValueError):
                 snapshot["observations"] = {}
-        if _identity(_server_parameters()[0]) != snapshot["identity"]:
+        if (time.monotonic() - snapshot["created"] > _SNAPSHOT_TTL
+                or await asyncio.to_thread(_identity, _server_parameters()[0]) != snapshot["identity"]):
             raise StaleInventory("依赖探测期间执行环境已变化，请刷新工具清单")
         rows = []
         for tool in snapshot["tools"]:
@@ -201,12 +191,12 @@ def _worker() -> None:
     output = sys.stdout
     tools = json.load(sys.stdin)
     with contextlib.redirect_stdout(sys.stderr):
-        from agent_c.compat.runtime_capabilities import inspect_candidates
+        from plan.runtime_capabilities import inspect_runtime_candidates
 
         def probe(tool: dict[str, Any]) -> dict[str, Any]:
             name = tool["name"]
             try:
-                row = inspect_candidates([name], parameters=tool["parameters"])[0]
+                row = inspect_runtime_candidates([name], parameters=tool["parameters"])[0]
                 # Shared probes sometimes observe presence only. Prove package
                 # loading for the reviewed local routes before declaring ready.
                 if row["status"] == "available":
@@ -221,13 +211,9 @@ def _worker() -> None:
                         except ImportError:
                             row["status"] = "unavailable"
                             row["reasons"] += [f"Python 依赖无法加载：{module}"]
-                    if row["status"] == "available" and (
-                        name.startswith("data_preprocessing_xcms") or name.startswith("peak_alignment_xcms")
-                    ):
-                        packages = ["R/xcms", "R/MSnbase", "R/BiocParallel"]
-                        if name == "data_preprocessing_xcms":
-                            packages += ["R/foreach", "R/doParallel"]
-                        extra = inspect_candidates(packages)
+                    if row["status"] == "available" and name == "ms_preprocessing_xcms":
+                        packages = ["R/MSnbase", "R/BiocParallel", "R/foreach", "R/doParallel"]
+                        extra = inspect_runtime_candidates(packages)
                         states = {r["status"] for r in extra}
                         row["status"] = (
                             "unavailable" if "unavailable" in states

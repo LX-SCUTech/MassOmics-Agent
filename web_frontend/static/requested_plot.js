@@ -8,11 +8,70 @@
   const result = el("requestedResult");
   const schema = el("requestedSchema");
   const use = el("requestedUse");
+  let editorView = null;
   let revision = 0, owner = "", profile = null, lastExample = "";
   let tableRequest = null;
+  const jobs = new Map();
+
+  function showResult(data) {
+    el("requestedImage").src = workspaceFileUrl(owner, data.preview);
+    el("requestedImage").alt = goal.value.trim();
+    el("requestedSvg").href = workspaceFileUrl(owner, data.figure);
+    el("requestedSource").href = workspaceFileUrl(owner, data.code);
+    el("requestedCode").textContent = JSON.stringify(data.program, null, 2);
+    result.hidden = false;
+    status.textContent = t("custom.done", {n: data.rows});
+  }
+
+  async function watch(token, job) {
+    if (!current(token)) return;
+    table.disabled = goal.disabled = true;
+    status.textContent = t(job ? "custom.running" : "custom.waiting");
+    updateActions();
+    if (job) {
+      await job.finished;
+      if (!current(token)) return;
+      if (job.conflict === "running") return watch(token, null);
+    } else {
+      // Another tab or a page reload may have lost the original response.
+      try {
+        while (current(token)) {
+          const res = await sessionFetch(`/api/sessions/${encodeURIComponent(owner)}/requested-plot/status`);
+          if (!res.ok) throw new Error(t("err.requestFailed", {status: res.status}));
+          if (!(await res.json()).running) break;
+          await new Promise(resolve => setTimeout(resolve, 1500));
+        }
+      } catch (err) {
+        if (current(token)) showError(err);
+        return;
+      }
+      if (!current(token)) return;
+      void loadWorkspaceFiles(owner);
+    }
+    table.disabled = !table.options.length;
+    goal.disabled = false;
+    if (job?.conflict === "table") {
+      await readTable(true);
+      if (current(token + 1) && profile) {
+        jobs.delete(editorView.key);
+        showError(job.error);
+      }
+      return;
+    }
+    if (job?.error) showError(job.error);
+    else if (job?.data) showResult(job.data);
+    else {
+      if (table.value && !profile) {
+        await readTable(true);
+        if (!current(token + 1) || !profile) return;
+      }
+      status.textContent = t("custom.finished");
+    }
+    updateActions();
+  }
 
   function current(token) {
-    return dialog.open && token === revision && owner === currentSessionId;
+    return editorView === activeView && dialog.open && token === revision && owner === currentSessionId;
   }
 
   // These are editable requests. The model still writes the program for each submission.
@@ -63,13 +122,15 @@
     el("requestedSuggestion").textContent = example(profile.columns);
   }
 
-  async function readTable() {
+  async function readTable(keepGoal = false) {
     const token = ++revision;
     tableRequest?.abort();
     tableRequest = new AbortController();
     profile = null;
-    if (lastExample && lastExample === goal.value) goal.value = "";
-    lastExample = "";
+    if (!keepGoal) {
+      if (lastExample && lastExample === goal.value) goal.value = "";
+      lastExample = "";
+    }
     result.hidden = true;
     showProfile();
     updateActions();
@@ -78,7 +139,7 @@
     const [source_kind, source_rel] = JSON.parse(table.value);
     const params = new URLSearchParams({source_kind, source_rel});
     try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(owner)}/requested-plot/table?${params}`, {signal: tableRequest.signal});
+      const res = await sessionFetch(`/api/sessions/${encodeURIComponent(owner)}/requested-plot/table?${params}`, {signal: tableRequest.signal});
       const data = await res.json();
       if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : t("err.requestFailed", {status: res.status}));
       if (!current(token)) return;
@@ -92,6 +153,8 @@
   el("openRequestedPlot").onclick = async () => {
     if (!currentSessionId || isSharedView) return;
     const token = ++revision;
+    if (sessionLocked()) return;
+    editorView = activeView;
     owner = currentSessionId;
     profile = null;
     lastExample = "";
@@ -105,8 +168,9 @@
     table.disabled = true;
     updateActions();
     dialog.showModal();
+    const key = editorView.key;
     try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(owner)}/workspace-files`);
+      const res = await sessionFetch(`/api/sessions/${encodeURIComponent(owner)}/workspace-files`);
       if (!res.ok) throw new Error(t("err.requestFailed", {status: res.status}));
       const files = await res.json();
       if (!current(token)) return;
@@ -120,6 +184,19 @@
         }
         if (group.children.length) table.append(group);
       }
+      const job = jobs.get(key);
+      if (job) {
+        goal.value = job.goal;
+        table.value = job.table;
+        profile = table.value ? job.profile : null;
+        showProfile();
+        return watch(token, job);
+      }
+      const state = await sessionFetch(`/api/sessions/${encodeURIComponent(owner)}/requested-plot/status`);
+      if (!state.ok) throw new Error(t("err.requestFailed", {status: state.status}));
+      const running = (await state.json()).running;
+      if (!current(token)) return;
+      if (running) return watch(token, null);
       table.disabled = !table.options.length;
       if (table.disabled) status.textContent = t("custom.none");
       else await readTable();
@@ -127,8 +204,9 @@
   };
   el("requestedClose").onclick = () => dialog.close();
   dialog.addEventListener("close", () => { revision++; tableRequest?.abort(); });
-  table.onchange = readTable;
+  table.onchange = () => { jobs.delete(editorView.key); readTable(); };
   goal.oninput = () => {
+    jobs.delete(editorView.key);
     result.hidden = true;
     if (profile) {
       status.classList.remove("is-error");
@@ -149,34 +227,28 @@
     const token = ++revision;
     const session = owner;
     const [source_kind, source_rel] = JSON.parse(table.value);
+    const key = editorView.key;
+    const job = {goal: goal.value, table: table.value, profile};
+    jobs.set(key, job);
     result.hidden = true;
     status.classList.remove("is-error");
-    table.disabled = goal.disabled = true;
-    updateActions();
-    status.textContent = t("custom.running");
-    try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(session)}/requested-plot`, {
-        method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({source_kind, source_rel, instruction: goal.value.trim(),
-          model: getEffectiveModelId(), ...getClientLlmPayload()}),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : t("err.requestFailed", {status: res.status}));
-      if (session === currentSessionId) void loadWorkspaceFiles(session, sessionViewToken);
-      if (!current(token)) return;
-      el("requestedImage").src = workspaceFileUrl(session, data.figure);
-      el("requestedImage").alt = goal.value.trim();
-      el("requestedSvg").href = el("requestedImage").src;
-      el("requestedSource").href = workspaceFileUrl(session, data.code);
-      el("requestedCode").textContent = JSON.stringify(data.program, null, 2);
-      result.hidden = false;
-      status.textContent = t("custom.done", {n: data.rows});
-    } catch (err) { if (current(token)) showError(err); }
-    finally {
-      if (current(token)) {
-        table.disabled = goal.disabled = false;
-        updateActions();
-      }
-    }
+    job.finished = (async () => {
+      try {
+        const res = await sessionFetch(`/api/sessions/${encodeURIComponent(session)}/requested-plot`, {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({source_kind, source_rel, source_sha256: job.profile.sha256,
+            instruction: job.goal.trim(), model: getEffectiveModelId(), ...getClientLlmPayload()}),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          job.conflict = res.headers.get("X-MOA-Conflict");
+          if (job.conflict === "running") jobs.delete(key);
+          throw new Error(typeof data.detail === "string" ? data.detail : t("err.requestFailed", {status: res.status}));
+        }
+        job.data = data;
+        if (activeView?.key === key) void loadWorkspaceFiles(session);
+      } catch (err) { job.error = err; }
+    })();
+    await watch(token, job);
   };
 })();

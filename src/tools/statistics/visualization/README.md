@@ -5,20 +5,24 @@
 
 | API | 渲染方式 | 输入 |
 |---|---|---|
-| `plots.render_volcano` | 调用既有 `src.tools.step8_statistical_analysis._plot_volcano` | 统计表（`feature_id, log2fc, pvalue, significant, …`） |
+| `plots.render_volcano` | `visualization/plots.py` 内执行 matplotlib 渲染 | 统计表须含 `feature_id, pvalue, significant` 和下述两组效应 |
 | `plots.render_heatmap` | 既有 OPLS/PLS-DA 热图的同一 `imshow` 逻辑与参数（`RdBu_r`, `aspect="auto"`） | 已变换的 feature×sample 矩阵 CSV（第一列为特征索引） |
+
+火山图优先读取 `log2fc`。缺少该列时，允许读取 `effect_size`，要求每行
+`fc_definition=difference_of_transformed_means`，且全表 `effect_size_scale` 相同、
+非空并且有实际定义。此时横轴显示所声明的尺度，`log2fc_threshold` 按该尺度绘制参考线。
 
 ## 硬性约束
 
-1. **不重复变换**：去掉后缀后矩阵原值直接交给渲染器；没有 log、中心化、缩放。
-   输入中的数值必须已经是生产者完成一次变换后的值。上游 `transform_history`
-   与 `intensity_scale` 必须由调用方显式声明并原样写进返回结果。
-2. **显式身份**：`feature_ids`、`sample_ids` 必须由调用方给出；与表不符、重复、
-   为空、缺列/缺行、含 NaN/Inf 都直接失败，不填补、不猜测。
-   火山图可额外给出 `expected_feature_ids` 用于逐项核对。
+1. **不重复变换**。调用方提供已处理的统计表或强度矩阵。两种图都返回
+   `transform_history`，由渲染器说明本次绘图未追加数据预处理，无需调用方传入此字段。
+   热图要求显式传入 `intensity_scale` 并原样返回。火山图不接收也不返回该字段。
+2. **显式身份**。热图要求提供 `feature_ids` 和 `sample_ids`。若编号重复、为空、
+   在矩阵中找不到或所选数值含 NaN/Inf，渲染会失败。
+   火山图可额外给出 `expected_feature_ids` 用于逐项核对。若来源表含 `contrast_id`，或有明确绑定当前文件的来源登记，`contrast` 必须与登记一致。
 3. **显式比较与方法身份**：`contrast`（如 `"Treatment vs Control"`）与
    `method_identity`（如 `"R/ropls PLS-DA (ropls 1.38.0)"` 或明确标为 Python 近似）
-   必须给出，写入返回结果与图标题；绘图不会把近似方法标成 R/ropls。
+   必须给出并写入返回结果。热图默认标题含方法身份与比较，火山图当前默认标题只含比较文字。绘图不会把近似方法标成 R/ropls。
 4. **显著性不改判**：火山图直接使用表中 `significant` 标签着色，阈值只绘制参考线。
    如需按其他规则着色，应先用 differential 入口重新生成带有对应标签的表。
 5. 输出目录由 `src.run_directories.create_run_directory` 分配；本 API 只在给定
@@ -26,9 +30,10 @@
 
 ## 返回值
 
-火山图返回 `plot_type, png, contrast, method_identity, thresholds, n_features,
-n_significant, feature_ids, renderer, values_transformed_by_renderer=False,
-transform_history`。
+火山图返回 `plot_type, png, contrast, method_identity, statistics_csv, effect_column,
+effect_label, thresholds, n_features,
+n_input_features, n_untestable, untestable_feature_ids, n_significant, feature_ids,
+renderer, values_transformed_by_renderer=False, transform_history`。
 
 热图返回 `plot_type, png, contrast, method_identity, matrix_csv, feature_ids,
 sample_ids, intensity_scale, colormap, matrix_shape, value_range, renderer,

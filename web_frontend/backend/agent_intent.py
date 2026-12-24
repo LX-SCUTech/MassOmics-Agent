@@ -1,4 +1,4 @@
-"""前端聊天意图：C（出图/改图/报告）vs B（分析计算，前端不执行）。"""
+"""提取网页聊天正文，识别分析、报告和图件操作。"""
 from __future__ import annotations
 
 import re
@@ -17,7 +17,8 @@ FrontendIntent = Literal["c_visual", "c_report", "c_from_results", "b_analysis",
 
 def intent_text(user_message: str) -> str:
     """去掉前端自动拼接的附件清单，避免 .raw 等文件名被当成分析意图。"""
-    text = (user_message or "").strip()
+    from .analysis_intent import mask_visual_text
+    text = mask_visual_text(user_message or "").strip()
     for marker in ATTACHMENT_MARKERS:
         idx = text.find(marker)
         if idx >= 0:
@@ -90,35 +91,28 @@ def looks_like_c_visual_request(user_message: str) -> bool:
 
 
 def classify_frontend_intent(user_message: str) -> FrontendIntent:
-    """前端只做 C：改图/拼图/出报告；计算类话术标为 b_analysis 供交接，不调 MCP。"""
     text = intent_text(user_message)
     if not text:
         return "chat"
     if looks_like_c_visual_request(text):
         return "c_visual"
-    if C_REPORT_RE.search(text):
+    # 单独重写报告时不要把“重新生成”或已有结果中的工具名当成重跑。
+    report = C_REPORT_RE.search(text)
+    if report and not re.search(
+        r"(?:开始|进行|执行|完成|重新|重跑|做|帮我)(?:一次|一下)?(?:分析|预处理|峰检测)|"
+        r"(?:重跑|先做|先跑|重新进行|重新做)|(?:运行|执行)(?!结果|记录|产物|过的|完成的|日志)|"
+        r"(?:分析|预处理|峰检测|差异分析|组间比较)(?:数据)?[，,。 ]*(?:并|再|然后|后|最后)|"
+        r"(?:run|perform) (?:an? )?analysis", text, re.I
+    ):
         return "c_report"
-    compute = bool(B_COMPUTE_RE.search(text))
-    rerun = bool(B_RERUN_RE.search(text))
-    from_results = bool(C_FROM_RESULTS_RE.search(text))
-    # 计算/重跑优先于「像分析的话术」；避免 COMPLETED 下误进 C 写报告
-    if compute or rerun:
+    if report or B_COMPUTE_RE.search(text) or B_RERUN_RE.search(text):
         return "b_analysis"
-    if from_results:
+    if C_FROM_RESULTS_RE.search(text):
         return "c_from_results"
     return "chat"
 
 
 def looks_like_agent_request(user_message: str) -> bool:
-    """C 能力或需要向 B 交接的分析话术，都进前端 Agent（后者只说明不执行）。"""
-    if not intent_text(user_message):
-        return False
-    if classify_frontend_intent(user_message) != "chat":
-        return True
-    return bool(
-        re.search(
-            r"确认计划|批准执行|按此执行|confirm(?:\s+the)?\s+plan",
-            intent_text(user_message),
-            re.IGNORECASE,
-        )
-    )
+    """附件列表不参与动作识别。确认判断由 workflow 统一负责。"""
+    from web_frontend.backend.workflow import is_plan_confirmation
+    return classify_frontend_intent(user_message) != "chat" or is_plan_confirmation(user_message)

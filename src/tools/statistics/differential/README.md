@@ -5,10 +5,9 @@
 | 能力 | 位置 | 是否筛选 |
 |---|---|---|
 | FDR + FC 规则、统计＋VIP 组合规则 | 本目录 `feature_selection.select_differential_features` | **是** |
-| 差异谱图提取（CSV → MGF 子集） | 既有 `src/tools/step9_differential_feature_extraction.extract_differential_features_impl` | 否，只做 ID→谱图映射 |
+| 差异谱图提取（CSV → MGF 子集） | 鉴定输入交接模块 `src/tools/shared/artifact_resolve.py` | 否，只做 ID→谱图映射 |
 
-step9 只引用已给出的 `significant`/筛选表，不计算统计量，因此**不能当筛选器**。
-本目录不复制谱图提取，也不读 MGF。
+本目录只负责统计筛选。`src.tools.shared.artifact_resolve.materialize_identification_dir` 按特征身份准备 `differential_spectra.mgf` 和 `differential_feature_table.csv`，供鉴定模块读取。
 
 ## 入口
 
@@ -18,40 +17,42 @@ from src.tools.statistics.differential.feature_selection import select_different
 audit = select_differential_features(
     input_dir, output_dir,                 # output_dir 来自 src.run_directories.create_run_directory
     metadata_csv=metadata_path,
-    contrast_id="Treatment_vs_Control",    # 必需的比较身份
-    contrast="A vs B",                     # 必须指名比较的分组等级
+    contrast_id="B_vs_A",                  # 必需的比较身份
+    comparison_groups=["A", "B"],          # 第二组相对第一组
+    contrast="B vs A",                     # 必须指名比较的分组等级
     fc_definition="log2_mean_ratio",       # 或 "difference_of_transformed_means"
     fdr_method="benjamini_hochberg",       # 或 "none"（use_fdr=False）
     test_method="welch_t",                 # 两组: welch_t / mannwhitney_u；多组: one_way_anova
     use_fdr=True,
     use_fc_threshold=True,
-    pvalue_threshold=0.05, padj_threshold=0.05, log2fc_threshold=0.58,
+    padj_threshold=0.05, log2fc_threshold=0.58,
     intensity_scale="linear peak area",    # log2_mean_ratio 需要线性强度源
     transform_method="log2p1",             # 本次唯一一次变换（显式）
 )
 ```
 
-`transform_method` 是唯一一次变换：本模块在其上执行检验，效应量方向按
-`_ropls_differential_stats` 的定义（两组按字母序 ``group2 - group1``）。
+两组方向以 `comparison_groups` 的顺序为准，省略时才按组名排序。均值差取第二组减第一组，比值取第二组除以第一组。`contrast` 只描述比较，实际方向见审计的 `effect_direction`。
 
 ### 显式规则，无隐式默认
 
 - `contrast_id`、`contrast`、`fc_definition`、`fdr_method` 必须显式给出；`use_fdr`
-  与 `fdr_method` 必须一致（FH 或 none）。
-- `fc_definition="log2_mean_ratio"`：组均值比的 log2（几何均值比），要求线性强度源，
+  与 `fdr_method` 必须一致（`benjamini_hochberg` 或 `none`）。
+- 多组总体检验须设 `fc_definition="not_applicable"`、`use_fc_threshold=false`。此时 `fc` 与
+  `effect_size` 留空，不生成 `log2fc`；上下调表仅保留表头。两组启用 FC 阈值时不得选择该定义。
+- `fc_definition="log2_mean_ratio"`：算术组均值比的 log2，要求线性强度源，
   由 `intensity_scale` 或上游 view 声明；否则报错，不把 log 空间均值差冒充比。
 - `fc_definition="difference_of_transformed_means"`：变换后均值差，`contrast` 必须
   声明变换尺度（如 `log2p1`）。
 - 两组用 Welch / Mann–Whitney；≥3 组只能用 one-way ANOVA（效应量无方向）。
-- FC 阈值只对两组比较有效。
-- `selection_rule="statistics_and_vip"` 需要上游真实的 `vip_selected` feature view；
-  缺失时报错，不伪造 VIP、也不静默降级为纯统计规则。
+- 启用 FDR 时提供 `padj_threshold`，关闭时提供 `pvalue_threshold`。只有两组比较可启用 FC 阈值，此时须提供 `log2fc_threshold`。
+- `use_fc_threshold=true` 时，每个入选特征的效应量必须有限，且绝对值达到阈值。若所有效应量均无效，则保留全量背景表，筛选结果为零行。只有显式关闭 FC 时才跳过该条件。
+- `selection_rule="statistics_and_vip"` 须显式指定 `vip_threshold` 和布尔值 `vip_strict`，还需要上游监督模型的完整 VIP 表、模型审计和
+  `statistics_input` view。只有已筛选的 `vip_selected` 子集不能作为完整证据；缺失时报错，
+  不伪造 VIP、也不静默降级为纯统计规则。
 
 ### 上游一致性
 
-若 `input_dir/_provenance/feature_views.json` 声明了 `transform_method` 或
-`transform_history`，请求的 `transform_method` 必须一致；本模块只做一次变换并
-记录历史，不二次变换。
+`_matrix.py::input_scale` 核对所选表的尺度证据与变换历史。对已知非线性来源不得再次取对数，冲突声明不能作为线性证明。
 
 ## 输出（每次运行一个比较）
 
@@ -73,9 +74,7 @@ audit = select_differential_features(
 
 ## 实现来源
 
-统计量、原始 p、BH-FDR 与筛选标签全部来自 step8 既有
-`_ropls_differential_stats` / `_bh_fdr` / `_significance`（与 R `p.adjust(method="fdr")`
-一致）；本模块不实现检验或 FDR 算法。
+`_stats.py::_ropls_differential_stats` 与 `_significance` 统一计算统计量、效应量和显著性。两组检验和 BH 校正复用 `univariate/_two_group_core.py`。Mann–Whitney U 使用 SciPy 的 `auto`，逐特征记录实际分支。BH 只纳入有有限 p 值的特征。
 
 ## 验证状态
 
@@ -83,17 +82,11 @@ audit = select_differential_features(
   覆盖两组方向、FDR 开关、阈值、零命中与背景保留。
 - 真实产物为纯 Python 计算，已由单元测试实测；不需要 R。
 
-## Legacy differential extraction
-
-`_legacy_extraction.py` holds the original differential-feature and spectra extraction
-implementation; `src.tools.step9_differential_feature_extraction` remains a module alias.
-
 ## 独立模型的 VIP 输入
 
-`selection_rule="statistics_and_vip"` 可显式提供 `vip_input_dir`，读取监督模型
-`statistical_analysis_simca_result.csv` 的完整VIP分数，避免上游已筛子集限制当前阈值。
-输入必须含完成的 `statistics_supervised_adapter.json`、`method_audit.json` 和
-`statistics_input` view；namespace、比较编号、分组与样本范围均须对应。
+`selection_rule="statistics_and_vip"` 必须显式提供 `vip_input_dir`。`statistical_analysis_simca_result.csv` 的 VIP 须完整覆盖 `statistics_input` 视图中的模型特征，且全部属于当前差异矩阵。未进入模型的特征仍保留在全量统计背景中，无法通过 VIP 联合筛选。
+
+`statistics_supervised_adapter.json` 的状态须为 `ok`，比较编号须匹配。`method_audit.json` 的分组、视图命名空间和样本集合须与本次比较一致。
 MCP规划可使用 `vip_input_dir="artifact://模型输出逻辑名"`，由执行器解析实际目录。
 单因素分析和监督建模可以分别执行；联合筛选使用它们对应同次比较的结果。
 
