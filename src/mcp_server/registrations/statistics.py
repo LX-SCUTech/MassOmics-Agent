@@ -320,6 +320,7 @@ def register_statistics(mcp) -> None:
     @mcp.tool(
         name="statistics_differential_selection",
         description="""[Category: differential_feature_extraction]
+    02 同时提供两张表时，外层 view 选择 linear（线性表）或 scaled（建模表）。
     03 差异特征筛选（FDR + FC 规则；selection_rule=statistics_and_vip 需要上游真实
     vip_input_dir 中的完整模型、vip_threshold 和 vip_strict）。每次运行只做一个显式比较。
     contrast_id / contrast / fc_definition / fdr_method 必须显式给出，use_fdr 必须与
@@ -354,11 +355,13 @@ def register_statistics(mcp) -> None:
         input_type: str = "feature_table",
         matrix_schema: dict | None = None,
         vip_input_dir: str | None = None,
+        view: Annotated[str | None, Field(json_schema_extra={"enum": ["linear", "scaled", None]})] = None,
     ) -> str:
+        source = _supervised_input(input_dir, view, {}) if view is not None else input_dir
         from src.tools.statistics.differential.feature_selection import select_differential_features
 
         audit = select_differential_features(
-            input_dir,
+            source,
             output_dir,
             metadata_csv=metadata_csv,
             contrast_id=contrast_id,

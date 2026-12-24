@@ -108,7 +108,13 @@ def _volcano_basis(call, files, selection_sources=()):
         return None
     if summary.get("n_groups") not in (None, 2) or len(call.get("groups") or []) > 2:
         return None
-    definition = stats.get("fc_definition") or stats.get("effect_size_method")
+    raw_method = stats.get("effect_size_method")
+    fallback_definition = (
+        raw_method
+        if raw_method in {"log2_mean_ratio", "difference_of_transformed_means", "not_applicable"}
+        else None
+    )
+    definition = stats.get("fc_definition") or fallback_definition
     contrast = call.get("contrast_id") or stats.get("contrast_id")
     n = hits = 0
     for n, row in enumerate(rows(table), 1):

@@ -1027,24 +1027,15 @@ def _validate_ms2_exports(csv_files: list[str], require_full_ms1: bool = False) 
         if not os.path.isfile(mgf):
             raise RuntimeError(f"MZmine LC-MS/MS 缺少 MGF: {mgf}")
         ids = _validate_feature_geometry(_read_feature_rows(table), "MZmine LC-MS/MS CSV")
-        spectra = list(read_spectra(mgf))
+        try:
+            spectra = list(read_spectra(mgf))
+        except ValueError as exc:
+            raise RuntimeError(f"MZmine LC-MS/MS MGF 无效: {exc}") from exc
         spectrum_ids = [spectrum.feature_id for spectrum in spectra]
         if (len(set(spectrum_ids)) != len(spectrum_ids) or set(ids) != set(spectrum_ids)):
             raise RuntimeError("MZmine LC-MS/MS CSV/MGF ID 不匹配或重复")
         if full_ids and not set(ids) <= full_ids:
             raise RuntimeError("MZmine LC-MS/MS 配对 ID 不在完整 MS1 特征表的 ID 集合中")
-        if any(
-            not spectrum.peaks
-            or spectrum.precursor_mz is None
-            or not math.isfinite(spectrum.precursor_mz)
-            or spectrum.precursor_mz <= 0
-            or any(
-                not math.isfinite(mz) or not math.isfinite(intensity) or mz <= 0 or intensity <= 0
-                for mz, intensity in spectrum.peaks
-            )
-            for spectrum in spectra
-        ):
-            raise RuntimeError("MZmine LC-MS/MS MGF 缺少前体或碎片峰")
 
 
 def _build_gridmass_batch_xml(

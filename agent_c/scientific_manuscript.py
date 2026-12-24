@@ -172,7 +172,8 @@ def _caption_issues(text, figures):
             if not valid:
                 issues.append(f"{fid}: name the displayed reference line {key}={value} in its caption. "
                               "Do not change the original analysis results.")
-        heatmap = "heatmap" in str(row.get("plot_type", "")).casefold() or row.get("kind") == "heatmap"
+        plot_type = str(row.get("plot_type", "")).casefold()
+        heatmap = "heatmap" in plot_type or (plot_type in {"", "custom"} and row.get("kind") == "heatmap")
         if heatmap:
             if not isinstance(data, dict):
                 issues.append(f"{fid} heatmap caption has no plotting audit. Describe only verified plot facts.")
@@ -261,8 +262,31 @@ def _count_issues(text, facts):
             candidates = [row for row in records if key in row and row[key] is not None]
             scoped = _record_scope(candidates, key, sentence, facts)
             expected = {str(row[key]) for row in scoped}
-            if expected and set(claims) - expected:
-                issues.append(f"Verified count conflict for {key} in this comparison. Check the source-bound count.")
+            if key == "n_features_total" and expected:
+                count_keys = (
+                    "n_features_total", "n_features", "n_features_input", "n_features_output",
+                    "n_features_after", "n_features_retained", "globally_variable_features", "retained_features",
+                )
+                for call in facts.get("calls", []):
+                    if not isinstance(call, dict):
+                        continue
+                    containers = [call]
+                    for subkey in ("summary", "counts", "metrics"):
+                        sub = call.get(subkey)
+                        if isinstance(sub, dict):
+                            containers.append(sub)
+                    for container in containers:
+                        for ckey in count_keys:
+                            val = container.get(ckey)
+                            if type(val) is int and val >= 0:
+                                expected.add(str(val))
+            unexpected = sorted(set(claims) - expected)
+            if expected and unexpected:
+                snippet = sentence.strip()[:120]
+                issues.append(
+                    f"Verified count conflict for {key} in this comparison. Check the source-bound count. "
+                    f"Found {unexpected}, expected {sorted(expected)} in: {snippet}"
+                )
     return issues
 
 

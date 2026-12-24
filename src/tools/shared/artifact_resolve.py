@@ -120,7 +120,7 @@ def resolve_feature_table_csv(
             if root.is_file():
                 views = [item for item in views if Path(item["path"]).resolve() == root.resolve()]
             if len(views) != 1:
-                raise ViewSelectionError("无法唯一确定 02 预处理视图，请按实际输入选择 linear 或 scaled")
+                raise ViewSelectionError("无法唯一确定 02 预处理视图，请在外层参数 view 中按实际输入选择 linear 或 scaled")
             return str(verified_view_path(views[0], root.parent if root.is_file() else root))
     except ValueError as exc:
         raise ViewSelectionError(str(exc)) from exc
@@ -439,7 +439,7 @@ def materialize_stats_dir(
         if not samples:
             raise ValueError("排除空白后没有可用样本")
         record_sample_selection(matrix_input, samples, roles)
-    frame = frame[[*([column for column in ("feature_id", "mz", "rt_med") if column in frame]), *samples]]
+    frame = frame[[*([column for column in ("feature_namespace", "feature_id", "mz", "rt_med") if column in frame]), *samples]]
     for name in ("feature_table_filtered_imputed.csv", "feature_table.csv"):
         frame.to_csv(dest / name, index=False)
     if (src.parent / "spectra.mgf").is_file():

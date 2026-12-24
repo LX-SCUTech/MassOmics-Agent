@@ -685,7 +685,7 @@ def _hca_view(figure: dict, root: Path, view_dir: Path, exclude, metadata_csv) -
     path = _find_unique(root, ["pca_scores.csv"], exclude=exclude, restrict=restrict)
     frame = read_table(path)
     mapping = _casefold_map(frame)
-    sample_col = mapping.get("sample")
+    sample_col = mapping.get("sample") or mapping.get("sample_id")
     if sample_col is None:
         # mixOmics/R write.csv puts the sample identity in the unnamed row-name column.
         sample_col = _rowname_sample_column(frame)
@@ -798,7 +798,7 @@ def _sample_roles(sample_cols: list[str], metadata_csv, root: Path, exclude, aud
         if pca is not None:
             frame = read_table(pca)
             mapping = _casefold_map(frame)
-            sample_col = mapping.get("sample")
+            sample_col = mapping.get("sample") or mapping.get("sample_id")
             role_col = mapping.get("role")
             group_col = mapping.get("originalgroup") or mapping.get("group")
             if sample_col is not None:
@@ -1304,7 +1304,7 @@ def _network_view(figure: dict, plot_type: str, root: Path, view_dir: Path, excl
     pairs: list[tuple[str, str]] = []
     degree = {node: 0 for node in node_ids}
     if plot_type == "annotated_network":
-        edges_path = _find_unique(base, ["fbmn_edges.csv", "network_edges.csv"], exclude=exclude)
+        edges_path = _find_unique(root, ["fbmn_edges.csv", "network_edges.csv"], exclude=exclude, restrict=[base])
         edges = read_table(edges_path)
         source_col = _find_col(edges, "source")
         target_col = _find_col(edges, "target")
@@ -1351,7 +1351,7 @@ def _network_view(figure: dict, plot_type: str, root: Path, view_dir: Path, excl
         keep_file = requested_norm in {
             None, "", "existing", "file", "layout", "layout_file", "layout_csv",
         }
-        layout_path = _find_optional(base, ["network_layout.csv"], exclude=exclude)
+        layout_path = _find_optional(root, ["network_layout.csv"], exclude=exclude, restrict=[base])
         coords: dict[str, tuple[float, float]] | None = None
         if keep_file and layout_path is not None:
             layout = _read_network(layout_path)

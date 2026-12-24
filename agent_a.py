@@ -262,10 +262,16 @@ def _finish_reporting(outcome):
         report = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
         outcome.setdefault("agent_c", report)
     status = report.get("status")
+    publication = report.get("publication")
+    pub_status = publication.get("status") if isinstance(publication, dict) else None
     if status != "ok":
         outcome["exit_code"] = outcome.get("exit_code") or 3
         if outcome["status"] == "completed":
             outcome["status"] = "partial" if status == "partial" else "report_failed"
+    elif pub_status in {"partial", "failed"}:
+        outcome["exit_code"] = outcome.get("exit_code") or 3
+        if outcome["status"] == "completed":
+            outcome["status"] = "partial" if pub_status == "partial" else "report_failed"
     if error := report.get("error"):
         outcome["report_error"] = error
         print(f"[C] 图表或报告生成失败: {error}")

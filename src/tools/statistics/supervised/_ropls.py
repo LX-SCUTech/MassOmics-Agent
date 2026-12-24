@@ -1683,6 +1683,7 @@ def _write_full_and_subset(output_dir: str, state: dict[str, Any], vip: np.ndarr
         "test_method": test_method,
         "use_fc_threshold": fc_enabled,
         "effect_size_method": effect_size_method,
+        "fc_definition": definition,
         "effect_size_scale": scale,
         "group_order": list(levels_y),
         "differential_statistics": {
@@ -1691,6 +1692,7 @@ def _write_full_and_subset(output_dir: str, state: dict[str, Any], vip: np.ndarr
                           "effect_size_method": effect_size_method},
             "effective_test_method": ("welch_t" if len(levels_y) == 2 else "one_way_anova") if test_method == "legacy" else test_method,
             "effect_size_method": effect_size_method,
+            "fc_definition": definition,
             "effect_label": "log2 mean ratio" if effect_size_method == "log2_mean_ratio" else "difference of transformed means",
             "use_fc_threshold": fc_enabled,
             "test_scale": "legacy R t.test equivalent Welch on scaled transformed matrix" if model_values is not None and test_method == "legacy" else "transformed, unscaled input",

@@ -1514,13 +1514,23 @@ def _run(recipe: str, params: dict[str, Any], prepare=None) -> dict[str, Any]:
     params["recipe"] = recipe
     views = load_feature_views(source)
     producer = select_table_view(source, views)
-    params["feature_namespace"] = producer.get("feature_namespace") or "feature-space:" + str(Path(source).parent)
     params["incompatible_scales"] = {
         str(view["intensity_scale"]).strip().casefold() for view in views
         if view.get("intensity_scale") and view.get("path") and Path(view["path"]).resolve() == Path(source)
     } - {"linear", "unknown", ""}
     # 已知非线性表在步骤 1 前统一报告尺度冲突，负对数值不按线性强度解释。
     frame, samples = _load_matrix(source, expect_linear=not params["incompatible_scales"])
+    frame_ns = None
+    if "feature_namespace" in frame:
+        ns_values = [v.strip() for v in frame["feature_namespace"].dropna().astype(str) if v.strip()]
+        unique_ns = list(dict.fromkeys(ns_values))
+        if len(unique_ns) != 1 or len(ns_values) != len(frame):
+            raise ValueError("矩阵 CSV feature_namespace 不唯一或包含空值")
+        frame_ns = unique_ns[0]
+    producer_ns = producer.get("feature_namespace")
+    if producer_ns and frame_ns and producer_ns != frame_ns:
+        raise ValueError("上游视图 feature_namespace 与矩阵 CSV 不一致")
+    params["feature_namespace"] = producer_ns or frame_ns or ("feature-space:" + str(Path(source).parent))
     metadata, role_by_col, unresolved, role_col = _metadata_roles(
         params["metadata_csv"], samples, params.get("role_column")
     )

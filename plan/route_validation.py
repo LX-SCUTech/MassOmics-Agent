@@ -210,7 +210,7 @@ def validate_route(plan, *, data_profile=None, original_plan=None, completed_ste
         if len(matched) != len(tools):
             reject("unknown_tool", number)
         tool_modules = {entry.get("module") for entry in matched}
-        if len(tool_modules) != 1:
+        if len(tool_modules) > 1:
             reject("mixed_module", number)
         module = next(iter(tool_modules), "")
         modules[number] = module

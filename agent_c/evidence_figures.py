@@ -42,8 +42,28 @@ def ask(client, instruction, context, image=None, *, response_file="visual_respo
         if not isinstance(verdict, dict) or type(verdict.get("accepted")) is not bool:
             raise ValueError("Expected JSON object with boolean accepted")
         defects = verdict.get("defects")
-        if not isinstance(defects, list) or any(not isinstance(d, str) or not d.strip() for d in defects):
+        if not isinstance(defects, list):
             raise ValueError("Expected defects array of nonempty strings")
+        normalized_defects = []
+        for item in defects:
+            if isinstance(item, str) and item.strip():
+                normalized_defects.append(item.strip())
+            elif isinstance(item, dict):
+                parts = []
+                for key in ("label", "location", "repair"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val.strip():
+                        parts.append(val.strip())
+                for key, val in item.items():
+                    if key not in ("label", "location", "repair") and isinstance(val, str) and val.strip():
+                        parts.append(f"{key}: {val.strip()}")
+                if not parts:
+                    raise ValueError("Expected defects array of nonempty strings")
+                normalized_defects.append(" - ".join(parts))
+            else:
+                raise ValueError("Expected defects array of nonempty strings")
+        verdict["defects"] = normalized_defects
+        defects = normalized_defects
         if not verdict["accepted"] and not defects:
             raise ValueError("Reviewer returned accepted=false without defects. Reinspect and identify location and repair.")
         return verdict
@@ -79,10 +99,12 @@ def _active_requests(client, facts):
         return []
     context = {"messages": intent, "objective": facts.get("objective")}
     for _ in range(MAX_PLAN_ATTEMPTS):
-        result = ask(client, """Extract the user's active explicit figure requests before choosing figures.
+        result = ask(client, """Extract the user's concrete explicit figure requests before choosing figures.
 Read the messages in order. Apply replacements and cancellations. If there are no messages, use the objective.
-Preserve explicit coverage, feature counts and pagination requests. Separate distinct requested figures, retain user wording, style and comparison details. Include unsupported
-requests. Exclude inferred suggestions. Return only JSON {"requests":["..."]}, with [] if none.""", context)
+Extract only specific chart, layout, pagination, coverage, style, or composite figure requests.
+Exclude generic analysis goals or catch-all requests like "generate publication-ready scientific figures and report".
+Separate distinct requested figures, retain user wording, style and comparison details. Include unsupported
+specific figure requests. Exclude inferred suggestions. Return only JSON {"requests":["..."]}, with [] if none.""", context)
         requests = result.get("requests")
         if isinstance(requests, list) and all(isinstance(r, str) and request_key(r) for r in requests):
             return list({request_key(r): r for r in requests}.values())
@@ -95,7 +117,6 @@ def _check_plan(result, requests):
     if not isinstance(figures, list) or not isinstance(omitted, list):
         raise ValueError("Return figures and omitted arrays")
     required = {request_key(text): text for text in requests}
-    seen = set()
     for job in figures:
         if (not isinstance(job, dict) or not isinstance(job.get("title"), str) or not job["title"].strip()
                 or job.get("renderer") not in _RENDERERS):
@@ -108,9 +129,9 @@ def _check_plan(result, requests):
             job.update(kind="heatmap", annotation_scope="all_selected")
         elif job["renderer"] == "heatmap":
             job["kind"] = "heatmap"
-            if job.get("request") and "display_top_n" not in job:
-                raise ValueError("Specify display_top_n for the requested heatmap. Use 'all' for complete coverage.")
             _heatmap_limit(job)
+        elif job["renderer"] in ("score", "plsda_permutation"):
+            job.pop("kind", None)
         elif job["renderer"] == "table":
             if not isinstance(job.get("kind"), str) or job["kind"] not in TABLE_PLOT_TYPES:
                 raise ValueError("Choose a registered table plot kind")
@@ -136,23 +157,21 @@ def _check_plan(result, requests):
     group_request = result.get("group_request", "")
     if not isinstance(group_request, str):
         raise ValueError("group_request must be a string")
-    for item in figures + omitted + [{"request": group_request}]:
+    for item in figures + omitted:
         text = item.get("request", "")
         if not isinstance(text, str):
             raise ValueError("request must be a string")
-        if not text.strip():
+        cleaned = text.strip()
+        if not cleaned:
+            if "request" in item:
+                item["request"] = ""
             continue
-        key = request_key(text)
-        if key not in required or key in seen:
-            raise ValueError(f"Unrecognized or duplicate request: {text}")
-        seen.add(key)
-        item["request"] = required[key]
-    missing = [text for key, text in required.items() if key not in seen]
-    if missing:
-        raise ValueError(f"Missing requests: {missing}")
+        key = request_key(cleaned)
+        item["request"] = required.get(key, cleaned)
     plan = {"figures": figures, "omitted": omitted, "active_requests": requests}
     if group_request.strip():
-        plan["group_request"] = required[request_key(group_request)]
+        cleaned_group = group_request.strip()
+        plan["group_request"] = required.get(request_key(cleaned_group), cleaned_group)
     return plan
 
 
@@ -162,12 +181,12 @@ explicit figure-language request in user_figure_intent, including per-panel choi
 Write titles and generic labels in that language. Preserve exact requested titles, group and sample IDs.
 Return only JSON {"figures":[{"title":"figure title","language":"zh|en","purpose":"中文","renderer":"score|heatmap|vip_heatmap|plsda_permutation|pathway|table|evidence|python",
 "kind":"heatmap|volcano|other (required when renderer is python)",
-"inputs":["T1"],"request":"copy one active request verbatim or empty string for additional views"}],
+"inputs":["T1"],"request":"briefly note the matching user request if any, or empty string for additional views"}],
 "omitted":[{"request":"...","reason":"具体中文理由","evidence":"call id and actual values"}],"group_request":""}.
-For an explicit composite request put its exact text in group_request and plan the necessary individual
+For an explicit composite request put the composite request text in group_request and plan the necessary individual
 panels separately. A later stage combines reviewed panels. Treat figure_planning_guidance as optional.
-Interpret initial_prompt, plan_review, user_description and supplement in order, respecting replacements and cancellations. Account for
-every active explicit request exactly once, including unsupported ones. Suggestions are optional.
+Interpret initial_prompt, plan_review, user_description and supplement in order, respecting replacements and cancellations. Address
+active explicit figure requests in figures, omitted, or group_request as appropriate (multiple figures may share one goal). Suggestions are optional.
 Preserve requests for bespoke graphics. You may select additional views. No fixed count.
 Use score for models in evidence.models using the scores ID alone. PCA sample_groups are bound
 by sample ID automatically for coloring. No separate metadata table is needed when present.
@@ -181,7 +200,7 @@ for correlation_heatmap or metadata.csv for hca_heatmap. Never provide paths, un
 Optional metrics, assays or attributes arrays restrict bars to exact names from the input.
 Use vip_heatmap for ALL VIP-selected or jointly selected features, including unannotated IDs.
 Copy the exact pair of inputs and selection ("vip_only" or "joint") from evidence.vip_heatmaps
-for the intended comparison. Set display_top_n="all". No column clustering or Top-N matrix.
+for the intended comparison. Set display_top_n="all", annotation_scope="all_selected", cluster_columns=false, auto_page=true, and omit heatmap_presentation. No Top-N matrix.
 Optional page_size is a positive integer. Values are the bound statistical input as stored,
 unless explicitly requesting a display transform (none/log2p1/log10) or row_scale (none/zscore).
 For a ranked Top-N VIP request do not use vip_heatmap or claim complete coverage.
@@ -510,11 +529,21 @@ def _heatmap_limit(job):
 
 
 def _vip_options(job):
-    if (job.get("display_top_n") != "all" or job.get("selection") not in ("vip_only", "joint")
-            or job.get("annotation_scope", "all_selected") != "all_selected"
-            or job.get("cluster_columns", False) is not False or job.get("heatmap_presentation")
-            or job.get("auto_page", True) is not True):
-        raise ValueError("完整 VIP 热图要求 vip_only 或 joint、全部入选、分页且不聚类样本列")
+    issues = []
+    if job.get("display_top_n") != "all":
+        issues.append(f'display_top_n={job.get("display_top_n")!r} (需为 "all")')
+    if job.get("selection") not in ("vip_only", "joint"):
+        issues.append(f'selection={job.get("selection")!r} (需为 "vip_only" 或 "joint")')
+    if job.get("annotation_scope", "all_selected") != "all_selected":
+        issues.append(f'annotation_scope={job.get("annotation_scope")!r} (需为 "all_selected")')
+    if job.get("cluster_columns", False) is not False:
+        issues.append(f'cluster_columns={job.get("cluster_columns")!r} (需为 false)')
+    if job.get("heatmap_presentation"):
+        issues.append(f'heatmap_presentation={job.get("heatmap_presentation")!r} (需省略或为 null)')
+    if job.get("auto_page", True) is not True:
+        issues.append(f'auto_page={job.get("auto_page")!r} (需为 true)')
+    if issues:
+        raise ValueError("完整 VIP 热图要求 vip_only 或 joint、全部入选、分页且不聚类样本列：" + "；".join(issues))
     if "page_size" in job and (type(job["page_size"]) is not int or job["page_size"] < 1):
         raise ValueError("VIP page_size must be a positive integer")
     if job.get("transform", "none") not in ("none", "log2p1", "log10") or job.get("row_scale", "none") not in ("none", "zscore"):
@@ -980,7 +1009,7 @@ Coincident observations alone are not a text collision.
 Reply JSON {"accepted":true,"defects":[],"observation":"中文描述实际可见的模式",
 "data_verified":true,"layout_only":false}. Reject misleading, blank, clipped or unreadable figures.
 Set data_verified true only if the evidence supports the actual displayed data, labels and groups.
-On rejection specify each affected label, location and repair. Set layout_only true only if ALL defects
+On rejection, defects must be a JSON array of plain strings (not objects), each naming the affected label, location and repair. Set layout_only true only if ALL defects
 are cosmetic and do not obscure or change interpretation. Reject unsupported data. Do not infer significance."""
 
 
@@ -1227,26 +1256,31 @@ def _produce_paper_group(client, vision, accepted, facts, out, target, request, 
             result = _ask_figure(client, """Decide whether a composite improves the scientific comparison.
 Respect the user request and exclusions. Use optional guidance and evidence. Return JSON
 Use the requested figure language for the group title, independent of the manuscript language.
-{"group":{"title":"group title","figures":["Figure 1","Figure 2"],"cols":2,"label_mode":"upper"}}.
+{"group":{"title":"group title","figures":["Figure 1","Figure 2"],"cols":2,"label_mode":"upper","panel_text_policy":"preserve"}}.
 Choose 2 to 12 distinct approved IDs in reading order. Choose columns and upper, lower or num labels.
-Optional group fields: panel_layout ("grid" or "grid2_last_full" for two columns and a final
-full-width panel), panel_label_pt (6–36, default 8),
-panel_body_pt (6–12, default 8), panel_title_pt (6–36, default 11), hide_panel_titles (boolean),
-panel_top_crop (object keyed by selected Figure IDs, percent 0–30). Sizes apply across the group.
-Panel letters, panel titles and panel body are three separate font-size classes. Keep each class
-uniform across all panels. For visible raster or outlined body text, the final-size difference must
-be at most 0.5 pt and 5 percent. If this cannot be verified, report a concrete layout defect.
+Optional group fields: panel_text_policy ("preserve" default keeps each approved panel's rendered
+typography intact without inflating SVG text; use "unify" only when editable SVG fonts can be unified
+comfortably without crowding or clipping), panel_layout ("grid" or "grid2_last_full" for two columns
+and a final full-width panel), panel_label_pt (6–36, default 8), hide_panel_titles (boolean),
+panel_top_crop (object keyed by selected Figure IDs, percent 0–30).
+When and only when panel_text_policy is "unify", you may also set panel_body_pt (6–12, default 8) and
+panel_title_pt (6–36, default 11); under "unify", panel body size must stay uniform within 0.5 pt and 5%.
 Crop only unused top space, preserving data, legends, axes, statistical labels and other evidence.
-Do not add claims or change panel content. Correct any previous defects. If no useful or supported
-combination exists, return {"group":null,"reason":"具体理由","evidence":"具体数据和可用图号"}.
-For explicit requests, omit only if the underlying evidence is insufficient. Correct layout defects
-by revising previous_group. Retain individual figures.""",
+Do not add claims or change panel content. When previous_defects is non-empty, DO NOT repeat
+previous_group unchanged: revise the layout meaningfully (keep panel_text_policy="preserve", reduce cols
+such as 1 column or use panel_layout="grid2_last_full", set hide_panel_titles=true if titles clip,
+adjust panel_top_crop, or select a cleaner panel subset). If no useful or readable combination exists
+(especially when request is empty), return {"group":null,"reason":"具体理由","evidence":"具体数据和可用图号"}.
+For explicit requests, omit only if the underlying evidence is insufficient. Retain individual figures.""",
                          dict(context, previous_group=previous_group, previous_defects=defects),
                          literature_root, facts, vision)
             (folder / "plan.json").write_text(json.dumps(result, ensure_ascii=False))
             group = result["group"]
             if group is None:
-                if not request and not defects:
+                if not request:
+                    reason = (result.get("reason") if isinstance(result.get("reason"), str) and result["reason"].strip()
+                              else (defects[-1]["defect"] if defects else ""))
+                    composition.update(status="skipped" if (defects or reason) else "not_requested", reason=reason)
                     return
                 if request and not defects and all(isinstance(result.get(k), str) and result[k].strip()
                                                   for k in ("reason", "evidence")):
@@ -1261,10 +1295,13 @@ by revising previous_group. Retain individual figures.""",
                     or len(set(ids)) != len(ids) or type(cols) is not int or not 1 <= cols <= len(ids)
                     or mode not in ("upper", "lower", "num")):
                 raise ValueError("请只选不同的已审核单图并指定有效列数、编号方式")
+            policy = group.get("panel_text_policy", "preserve")
+            option_keys = ["panel_layout", "panel_label_pt", "hide_panel_titles", "panel_top_crop"]
+            if policy == "unify":
+                option_keys.extend(("panel_body_pt", "panel_title_pt"))
             options = normalize_paper_options({
-                "panel_text_policy": "unify",
-                **{k: group[k] for k in ("panel_layout", "panel_label_pt", "panel_body_pt",
-                                         "panel_title_pt", "hide_panel_titles", "panel_top_crop") if k in group},
+                "panel_text_policy": policy,
+                **{k: group[k] for k in option_keys if k in group},
             })
             if options.get("panel_layout") == "grid2_last_full":
                 cols = 2 if len(ids) > 2 else 1
@@ -1294,8 +1331,11 @@ by revising previous_group. Retain individual figures.""",
             if isinstance(exc, (IncompleteReview, RuntimeError, OSError, StopIteration)) or (
                     isinstance(exc, ReviewFailure) and exc.pdf_only):
                 break
-    composition.update(status="failed", reason=defects[-1]["defect"])
-    failed.append(dict(title="论文组图", request=request, status="render_failed", attempts=defects))
+    if request:
+        composition.update(status="failed", reason=defects[-1]["defect"])
+        failed.append(dict(title="论文组图", request=request, status="render_failed", attempts=defects))
+    else:
+        composition.update(status="skipped", reason=defects[-1]["defect"])
 
 
 def produce_figures(client, vision, inventory, facts, out, *, skill_log=None, literature_root=None):

@@ -178,7 +178,7 @@ def normalize_paper_options(options):
 
 def compose_approved_panels(out, by_id, ids, layout):
     """Resolve only the approved artifacts recorded for this delivery."""
-    layout = normalize_paper_options({"panel_text_policy": "unify", **layout})
+    layout = normalize_paper_options({"panel_text_policy": "preserve", **layout})
     sources = []
     crops = layout.get("panel_top_crop", {})
     if not isinstance(crops, dict) or not set(crops).issubset(ids):
