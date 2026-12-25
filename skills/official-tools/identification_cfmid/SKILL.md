@@ -50,7 +50,7 @@ MCP 只有 3 个参数：`input_dir`（必填）· `output_dir`（必填）· `p
 
 **输入与失败语义**
 
-4. **必需输入**：`input_dir` 含 `differential_spectra.mgf` + `differential_feature_table.csv`（缺则 `FileNotFoundError`）；谱身份取 `FEATURE_ID` → `SCANS` → `TITLE`，为空 → `ValueError`；非 `FEATURE_ID` 身份重复 → `ambiguous repeated scan/title identity`；与候选无交集 → `no intersection with candidate structures`。**[本地]**
+4. **必需输入**：底层 `input_dir` 含 `differential_spectra.mgf` + `differential_feature_table.csv`（缺则 `FileNotFoundError`，MOA 中由执行器通过 `input_preparation=spectra_with_features` 自动从上游 `spectra.mgf` 与配套特征表准备）；谱身份取 `FEATURE_ID` → `SCANS` → `TITLE`，为空 → `ValueError`；非 `FEATURE_ID` 身份重复 → `ambiguous repeated scan/title identity`；与候选无交集 → `no intersection with candidate structures`。**[本地]**
 5. **候选结构必须显式提供**（`candidate_csv` / `cfmid_candidates.csv` / 特征表 SMILES 列）；**CFM-ID 不建库、不检索**（官方原文：candidate list 需由用户提供 **[官方]**）。候选来源按「显式候选表 → 特征表 SMILES 列」累加；回退路径 `Candidate_ID` 为空串（`_de_novo.py:1401`），**建议候选文件带非空 `Candidate_ID`**。**[本地]**
 6. **`precursor_mz` / `charge` 被解析但不参与打分**（`cfm-id` 的 Compound Identification 只用峰表 + 候选 **[官方源码·★下游推]**）⇒ 前体质量这一点全靠 `ionization` 二选一。**[本地]**
 7. **静默失败形态**：单谱超时 → `TIMEOUT:`、rc≠0 → `ERROR:`、rc=0 但无排名行 → `NO_RANKED_OUTPUT (stdout 尾部: …)`，**都写一行诊断并且流程继续、payload 仍 success**。**候选 SMILES 无法解析时 `cfm-id` 只写 stderr**（源码 `Identifier.cpp::rankCandidatesForSpecMatch`）**[官方源码·★下游推]**，该候选 score 记 0 ⇒ **0 分与「真 0 分」不可区分**，本地不解析 stderr。**[本地]**

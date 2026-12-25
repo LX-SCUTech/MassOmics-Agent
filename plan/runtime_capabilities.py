@@ -47,6 +47,10 @@ def _r_package(tool: str, package: str) -> Capability:
     roots = [Path(__file__).resolve().parents[1] / "rlib_B"]
     for key in ("MOA_R_LIBS", "MOA_RLIB_B", "R_LIBS_USER"):
         roots.extend(Path(p).expanduser() for p in os.environ.get(key, "").split(os.pathsep) if p)
+    if binary:
+        conda_lib = Path(binary).resolve().parents[1] / "lib" / "R" / "library"
+        if conda_lib not in roots:
+            roots.append(conda_lib)
     description = next((root / package / "DESCRIPTION" for root in roots
                         if (root / package / "DESCRIPTION").is_file()), None)
     if not binary:
@@ -277,18 +281,19 @@ def inspect_resources(tool: str, *, parameters: dict[str, Any] | None = None) ->
 
 _OPENMS_BINARIES = ("PeakPickerHiRes", "FileConverter", "FeatureFinderMetabo",
                     "MapAlignerPoseClustering", "FeatureLinkerUnlabeledQT", "TextExporter")
-_R_PACKAGE_LOAD_TIMEOUT_SECONDS = 10
-_XCMS_LOAD_TIMEOUT_SECONDS = 30
+_R_PACKAGE_LOAD_TIMEOUT_SECONDS = 45
+_XCMS_LOAD_TIMEOUT_SECONDS = 90
 _R_LIBRARY_PATHS_BEGIN = "__MOA_R_LIBRARY_PATHS_BEGIN__"
 _R_LIBRARY_PATHS_END = "__MOA_R_LIBRARY_PATHS_END__"
 
 
-def _probe(command: list[str], *, timeout: float = 5.0):
+def _probe(command: list[str], *, timeout: float = 5.0, env: dict[str, str] | None = None):
     """Run a bounded, read-only version/help or resource-inspection command."""
+    kwargs = {"capture_output": True, "text": True, "timeout": timeout}
+    if env is not None:
+        kwargs["env"] = env
     try:
-        return _run_resource_probe(
-            command, capture_output=True, text=True, timeout=timeout,
-        ), None
+        return _run_resource_probe(command, **kwargs), None
     except (OSError, TimeoutExpired) as exc:
         return None, f"probe could not complete: {type(exc).__name__}"
 
@@ -359,6 +364,8 @@ def _openms_capability(tool: str, parameters: dict | None = None) -> Capability:
     binaries = {}
     statuses = []
     reasons = []
+    openms_env = dict(os.environ)
+    openms_env.setdefault("OPENMS_DISABLE_UPDATE_CHECK", "ON")
     for binary in _OPENMS_BINARIES:
         executable = _resolve_openms_binary(binary, directory)
         executable = shutil.which(executable) if not os.path.isabs(executable) else executable
@@ -367,7 +374,7 @@ def _openms_capability(tool: str, parameters: dict | None = None) -> Capability:
             reasons.append(f"{binary} executable not observed in the configured execution path")
             continue
         binaries[binary] = os.path.abspath(executable)
-        result, error = _probe([executable, "--help"], timeout=8)
+        result, error = _probe([executable, "--help"], timeout=25, env=openms_env)
         statuses.append("available" if result is not None and result.returncode == 0 else "unknown")
         if error:
             reasons.append(f"{binary}: {error}")
@@ -406,6 +413,13 @@ def _probe_r_package(tool: str, package: str) -> Capability:
                            "library_paths": library_paths},))
 
 
+_ROPLS_SUPERVISED_TOOLS = {
+    "statistics_supervised_pls_da",
+    "statistics_supervised_opls_da",
+    "statistics_validation_plsda_fold",
+}
+
+
 def inspect_tool(tool: str, *, mzmine_user: str | None = None, detailed: bool = False,
                  parameters: dict[str, Any] | None = None) -> Capability:
     name = _canonical_tool(tool, parameters)
@@ -421,8 +435,10 @@ def inspect_tool(tool: str, *, mzmine_user: str | None = None, detailed: bool = 
     if detailed:
         if name.startswith("R/"):
             return _probe_r_package(name, name[2:])
-        if name in {"ms_preprocessing_xcms", "XCMS", "data_preprocessing_xcms"}:
+        if name in {"ms_preprocessing_xcms", "XCMS", "XCMS-Centwave", "data_preprocessing_xcms"}:
             return _probe_r_package(name, "xcms")
+        if name in _ROPLS_SUPERVISED_TOOLS:
+            return _probe_r_package(name, "ropls")
         if name in {"ms_preprocessing_openms", "OpenMS-FeatureFinder"}:
             return _openms_capability(name, parameters)
         if name in {"msconvert", "ProteoWizard"}:
@@ -463,8 +479,10 @@ def inspect_tool(tool: str, *, mzmine_user: str | None = None, detailed: bool = 
             return Capability(name, "MZmine launcher", launcher, "unavailable", ("configured mzuser file missing",))
         return Capability(name, "MZmine launcher", launcher, "unknown",
                           ("Version probe and headless batch/license acceptance require a bounded probe",))
-    if name in {"ms_preprocessing_xcms", "XCMS", "data_preprocessing_xcms"}:
+    if name in {"ms_preprocessing_xcms", "XCMS", "XCMS-Centwave", "data_preprocessing_xcms"}:
         return _r_package(name, "xcms")
+    if name in _ROPLS_SUPERVISED_TOOLS:
+        return _r_package(name, "ropls")
     if name in {"ms_preprocessing_openms", "OpenMS-FeatureFinder"}:
         binaries = _OPENMS_BINARIES
         directory = parameters.get("openms_path") or ""

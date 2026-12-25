@@ -25,7 +25,7 @@ MCP 共 **3 个参数、2 必填**（`input_dir`/`output_dir`）；`parameters` 
 
 | 参数 | 本地默认 | 上游 CLI 默认 | 要点 |
 |---|---|---|---|
-| `input_dir` | 必填 | — | 必含 `differential_spectra.mgf` 与 `differential_feature_table.csv`（缺一 `FileNotFoundError`）；**只喂这一个 MGF**，不看目录内其它 MGF |
+| `input_dir` | 必填 | — | 底层必含 `differential_spectra.mgf` 与 `differential_feature_table.csv`（缺一 `FileNotFoundError`）；在 MOA 中由执行器通过 `input_preparation=spectra_with_features` 自动从上游 `spectra.mgf` 与配套特征表准备；**只喂这一个 MGF**，不看目录内其它 MGF |
 | `output_dir` | 必填 | — | **必须已存在**（`resolve_run_dir`，否则 `FileNotFoundError`）；6.6 分支下 `sirius_project.sirius` 已存在即 `FileExistsError`（同一 `output_dir` **不可复跑**） |
 | `profile` | `orbitrap` | 6.6.4 `formulas --help`：`default` | 进 `formulas -p <profile>`；**本地默认 ≠ 官方 CLI 默认**。仪器档属 B 依真实数据决定，不得照抄本地默认 |
 | `database` | `pubchem` | 6.6.4 `structures --help`：`BIO` | 进 `structures --database`（**不用于公式阶段**）；**本地默认 ≠ 官方 CLI 默认**，本地默认更宽 |

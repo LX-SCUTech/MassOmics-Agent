@@ -33,6 +33,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from src.metadata_roles import statistical_metadata
+from src.table_contracts import check_sample_scope, sample_name
 from src.measurement_provenance import select_table_view, load_table_views
 from .._matrix import _load_feature_table, _resolve_metadata_csv, _ropls_transform, input_scale
 from ._ropls import (_validate_params, _r_libpaths_prefix, _run_ropls_script, _read_vip,
@@ -198,9 +199,15 @@ def run_ropls_oplsda(
     linear = input_scale(view, details, transform_method)
     samples = list(frame.attrs["sample_columns"])
     roles, _ = statistical_metadata(metadata_path)
-    roles = roles.set_index("Sample")
-    if roles.index.has_duplicates or set(roles.index) != set(samples):
-        raise ValueError("metadata and matrix sample IDs must match exactly")
+    roles = roles.assign(Sample=roles["Sample"].map(sample_name)).set_index("Sample")
+    if roles.index.has_duplicates:
+        raise ValueError("metadata sample identities are duplicated")
+    check_sample_scope(
+        samples,
+        roles.index.tolist(),
+        roles=roles["Role"].to_dict(),
+        allow_missing_blanks=True,
+    )
     roles = roles.loc[samples]
     groups = roles.Group.to_numpy()
     bio = roles.Role.to_numpy() == "sample"

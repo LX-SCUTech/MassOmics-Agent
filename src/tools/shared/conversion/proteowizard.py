@@ -154,25 +154,40 @@ def _run_conversion_and_validate(
     *,
     timeout: int | None = _DEFAULT_CONVERT_TIMEOUT_SECONDS,
     return_details: bool = False,
+    signal_retries: int = 1,
 ) -> int | dict:
     """顺序执行一个转换子进程，并校验其 mzML 输出；返回实际谱图数。
 
     任何失败（启动错误、超时、非零退出码、输出缺失/为空/截断/非法/零谱图）
-    都以异常抛出，调用方汇总后统一报错。输出文件不会被删除或修改。
+    都以异常抛出，调用方汇总后统一报错。仅对外部强杀信号（负退出码或 137/143）
+    在清理本次产生的半成品后自动重试最多 ``signal_retries`` 次。
     """
-    try:
-        result = subprocess.run(command, capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"转换超时（{timeout} 秒）: {command[0]}") from exc
-    except FileNotFoundError as exc:
-        raise RuntimeError(f"无法启动转换器: {command[0]}（{exc}）") from exc
-    except OSError as exc:
-        raise RuntimeError(f"无法启动转换器: {command[0]}（{exc}）") from exc
+    partial_path = output_path.with_name(f"{output_path.name}.partial")
+    for attempt in range(max(0, int(signal_retries)) + 1):
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"转换超时（{timeout} 秒）: {command[0]}") from exc
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"无法启动转换器: {command[0]}（{exc}）") from exc
+        except OSError as exc:
+            raise RuntimeError(f"无法启动转换器: {command[0]}（{exc}）") from exc
 
-    returncode = getattr(result, "returncode", None)
-    if returncode is None:
-        raise RuntimeError("转换器未返回退出码（子进程结果无效）")
-    if returncode != 0:
+        returncode = getattr(result, "returncode", None)
+        if returncode is None:
+            raise RuntimeError("转换器未返回退出码（子进程结果无效）")
+        if returncode == 0:
+            break
+        is_signal_kill = isinstance(returncode, int) and (returncode < 0 or returncode in {137, 143})
+        if is_signal_kill and attempt < max(0, int(signal_retries)):
+            for leftover in (partial_path, output_path):
+                try:
+                    if leftover.is_file() or leftover.is_symlink():
+                        leftover.unlink()
+                except OSError:
+                    pass
+            print(f" ⚠️ 收到强杀信号（退出码 {returncode}），自动重试 1 次...", end="", flush=True)
+            continue
         raise RuntimeError(
             _describe_process_failure(
                 returncode,

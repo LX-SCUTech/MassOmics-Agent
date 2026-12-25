@@ -1,5 +1,7 @@
 """Agent C chooses views of verified data and inspects each rendered image."""
 import base64
+import copy
+import csv
 import io
 import json
 import math
@@ -20,6 +22,9 @@ from agent_c.quality_gates.collision_detection import audit_pdf
 MAX_ATTEMPTS = 5
 _RENDERERS = ("score", "heatmap", "vip_heatmap", "plsda_permutation", "pathway", "table", "evidence", "python")
 MAX_PLAN_ATTEMPTS = 3
+SMALL_PAGINATION_FULL_REVIEW_LIMIT = 5
+MAX_MODEL_SELECTED_VISUAL_PAGES = 6
+_VISUAL_REVIEW_SCOPES = frozenset({"all", "important_pages", "essential"})
 
 
 def ask(client, instruction, context, image=None, *, response_file="visual_response.json"):
@@ -112,44 +117,86 @@ specific figure requests. Exclude inferred suggestions. Return only JSON {"reque
     raise ValueError("无法整理用户作图要求，模型未返回有效清单")
 
 
-def _check_plan(result, requests):
+def _bind_unique_vip_selection(job, vip_heatmaps):
+    if job.get("selection") is None and vip_heatmaps:
+        by_inputs = [
+            s for s in vip_heatmaps
+            if s.get("inputs") == job.get("inputs")
+            and job.get("contrast_id", s.get("contrast_id")) == s.get("contrast_id")
+        ]
+        if len(by_inputs) == 1 and by_inputs[0].get("selection") in ("vip_only", "joint"):
+            job["selection"] = by_inputs[0]["selection"]
+
+
+def _validate_figure_job(job, *, vip_heatmaps=None):
+    if (not isinstance(job, dict) or not isinstance(job.get("title"), str) or not job["title"].strip()
+            or job.get("renderer") not in _RENDERERS):
+        raise ValueError("Each figure needs a title and a valid renderer")
+    for field in ("pages", "page_reviews", "sha256", "quality"):
+        job.pop(field, None)
+    if "visual_review_scope" in job:
+        scope = job.get("visual_review_scope")
+        if scope is None:
+            job.pop("visual_review_scope", None)
+        elif not isinstance(scope, str) or scope not in _VISUAL_REVIEW_SCOPES:
+            raise ValueError("visual_review_scope must be 'all', 'important_pages', or 'essential'")
+    job["language"] = pl.normalize_language(job.get("language"))
+    if job["renderer"] == "vip_heatmap":
+        if vip_heatmaps is not None and not vip_heatmaps:
+            raise ValueError(
+                "当前运行未提供 evidence.vip_heatmaps，不可使用 renderer='vip_heatmap'；"
+                "请改用 heatmap、table 或 python，或移入 omitted 并说明原因"
+            )
+        _bind_unique_vip_selection(job, vip_heatmaps)
+        _vip_options(job)
+        if vip_heatmaps:
+            matches = [
+                s for s in vip_heatmaps
+                if s.get("inputs") == job.get("inputs")
+                and s.get("selection") == job.get("selection")
+                and job.get("contrast_id", s.get("contrast_id")) == s.get("contrast_id")
+            ]
+            if len(matches) != 1:
+                raise ValueError(
+                    "vip_heatmap 的 inputs/selection 与 evidence.vip_heatmaps 不唯一匹配；"
+                    "请原样复制 evidence.vip_heatmaps 中对应比较的 inputs 和 selection，或改用 heatmap/omitted"
+                )
+        job.update(kind="heatmap", annotation_scope="all_selected", display_top_n="all")
+    elif job["renderer"] == "heatmap":
+        job["kind"] = "heatmap"
+        _heatmap_limit(job)
+    elif job["renderer"] in ("score", "plsda_permutation"):
+        job.pop("kind", None)
+    elif job["renderer"] == "table":
+        if not isinstance(job.get("kind"), str) or job["kind"] not in TABLE_PLOT_TYPES:
+            raise ValueError("Choose a registered table plot kind")
+    elif job["renderer"] == "pathway":
+        from agent_c.pathway_evidence import KINDS
+
+        if job.get("kind") not in KINDS:
+            raise ValueError("Unknown pathway figure kind")
+    elif job["renderer"] == "evidence":
+        from agent_c.evidence_views import KINDS, OPTIONS, check_options
+        for key in list(job):
+            if key not in {
+                "renderer", "kind", "inputs", "title", "language", "purpose",
+                "request", "design", "visual_review_scope", *OPTIONS,
+            }:
+                del job[key]
+        if not isinstance(job.get("kind"), str) or job["kind"] not in KINDS:
+            raise ValueError("Unknown evidence figure kind")
+        check_options(job["kind"], job)
+    elif job["renderer"] == "python" and job.get("kind") not in {"heatmap", "volcano", "other"}:
+        raise ValueError("Custom figure plans must identify whether the figure is a heatmap")
+
+
+def _check_plan(result, requests, *, vip_heatmaps=None):
     figures, omitted = result.get("figures"), result.get("omitted")
     if not isinstance(figures, list) or not isinstance(omitted, list):
         raise ValueError("Return figures and omitted arrays")
     required = {request_key(text): text for text in requests}
     for job in figures:
-        if (not isinstance(job, dict) or not isinstance(job.get("title"), str) or not job["title"].strip()
-                or job.get("renderer") not in _RENDERERS):
-            raise ValueError("Each figure needs a title and a valid renderer")
-        for field in ("pages", "page_reviews", "sha256", "quality"):
-            job.pop(field, None)
-        job["language"] = pl.normalize_language(job.get("language"))
-        if job["renderer"] == "vip_heatmap":
-            _vip_options(job)
-            job.update(kind="heatmap", annotation_scope="all_selected")
-        elif job["renderer"] == "heatmap":
-            job["kind"] = "heatmap"
-            _heatmap_limit(job)
-        elif job["renderer"] in ("score", "plsda_permutation"):
-            job.pop("kind", None)
-        elif job["renderer"] == "table":
-            if not isinstance(job.get("kind"), str) or job["kind"] not in TABLE_PLOT_TYPES:
-                raise ValueError("Choose a registered table plot kind")
-        elif job["renderer"] == "pathway":
-            from agent_c.pathway_evidence import KINDS
-
-            if job.get("kind") not in KINDS:
-                raise ValueError("Unknown pathway figure kind")
-        elif job["renderer"] == "evidence":
-            from agent_c.evidence_views import KINDS, OPTIONS, check_options
-            for key in list(job):
-                if key not in {"renderer", "kind", "inputs", "title", "language", "purpose", "request", "design", *OPTIONS}:
-                    del job[key]
-            if not isinstance(job.get("kind"), str) or job["kind"] not in KINDS:
-                raise ValueError("Unknown evidence figure kind")
-            check_options(job["kind"], job)
-        elif job["renderer"] == "python" and job.get("kind") not in {"heatmap", "volcano", "other"}:
-            raise ValueError("Custom figure plans must identify whether the figure is a heatmap")
+        _validate_figure_job(job, vip_heatmaps=vip_heatmaps)
     for item in omitted:
         if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip()
                                                 for k in ("request", "reason", "evidence")):
@@ -181,6 +228,9 @@ explicit figure-language request in user_figure_intent, including per-panel choi
 Write titles and generic labels in that language. Preserve exact requested titles, group and sample IDs.
 Return only JSON {"figures":[{"title":"figure title","language":"zh|en","purpose":"中文","renderer":"score|heatmap|vip_heatmap|plsda_permutation|pathway|table|evidence|python",
 "kind":"heatmap|volcano|other (required when renderer is python)",
+"display_top_n":"all or positive integer (heatmap uses integer or 'all'; vip_heatmap always uses 'all')",
+"selection":"vip_only|joint (required for vip_heatmap; copy from evidence.vip_heatmaps)",
+"visual_review_scope":"all|important_pages|essential (optional for multi-page figures)",
 "inputs":["T1"],"request":"briefly note the matching user request if any, or empty string for additional views"}],
 "omitted":[{"request":"...","reason":"具体中文理由","evidence":"call id and actual values"}],"group_request":""}.
 For an explicit composite request put the composite request text in group_request and plan the necessary individual
@@ -198,9 +248,12 @@ For a matching published table use renderer table with its kind from table_plot_
 primary input ID. Optional second ID from the same execution and directory: correlation_pvalue.csv
 for correlation_heatmap or metadata.csv for hca_heatmap. Never provide paths, units or cutoffs.
 Optional metrics, assays or attributes arrays restrict bars to exact names from the input.
-Use vip_heatmap for ALL VIP-selected or jointly selected features, including unannotated IDs.
-Copy the exact pair of inputs and selection ("vip_only" or "joint") from evidence.vip_heatmaps
-for the intended comparison. Set display_top_n="all", annotation_scope="all_selected", cluster_columns=false, auto_page=true, and omit heatmap_presentation. No Top-N matrix.
+Use vip_heatmap ONLY when evidence.vip_heatmaps is non-empty AND complete paginated delivery of ALL VIP-selected or jointly selected features (including unannotated IDs) is scientifically needed or requested, or the selected feature count is modest.
+When thousands of features are selected, vip_heatmap generates dozens or hundreds of appendix pages; for routine exploratory overview figures, prefer heatmap with a compact display_top_n (e.g. 25-50) instead.
+If evidence.vip_heatmaps is missing or empty, do NOT use renderer "vip_heatmap"; use heatmap, table, python, or record the request in omitted.
+When choosing vip_heatmap, copy the exact pair of inputs and selection ("vip_only" or "joint") from evidence.vip_heatmaps
+for the intended comparison, set display_top_n="all", annotation_scope="all_selected", cluster_columns=false, auto_page=true, and omit heatmap_presentation. No Top-N matrix.
+For multi-page figures, optional visual_review_scope may be "all" (review every page visually), "important_pages" (mandatory first, last and geometry-warning pages plus model-selected key pages based on page content), or "essential" (bulk appendix pages: mandatory pages only). Single-page figures are always visually reviewed.
 Optional page_size is a positive integer. Values are the bound statistical input as stored,
 unless explicitly requesting a display transform (none/log2p1/log10) or row_scale (none/zscore).
 For a ranked Top-N VIP request do not use vip_heatmap or claim complete coverage.
@@ -304,13 +357,71 @@ def choose(client, inventory, facts, skill_log=None, literature_root=None, visio
                "table_plot_inputs": {kind: get_plot_spec(kind).data_files for kind in sorted(TABLE_PLOT_TYPES)},
                "figure_planning_guidance": _figure_guidance(facts, skill_log),
                "available_tables": list(table_specs(inventory).values())}
+    vip_heatmaps = facts.get("vip_heatmaps") or []
     for _ in range(MAX_PLAN_ATTEMPTS):
-        result = _ask_figure(client, _PLAN_INSTRUCTION, context, literature_root, facts, vision)
+        instruction = _PLAN_INSTRUCTION
+        if context.get("correction"):
+            instruction = (
+                "IMPORTANT RETRY CORRECTION — Your previous figure plan FAILED validation.\n"
+                f"Validation error: {context['correction']}\n"
+                "Fix the exact error above using previous_plan in context and return the corrected JSON. "
+                "Do NOT repeat the same invalid fields or invalid renderer.\n\n"
+                + _PLAN_INSTRUCTION
+            )
+        result = _ask_figure(client, instruction, context, literature_root, facts, vision)
         try:
-            return _check_plan(result, requests)
+            return _check_plan(result, requests, vip_heatmaps=vip_heatmaps)
         except ValueError as exc:
             context.update(previous_plan=result, correction=str(exc))
+    last_result = context.get("previous_plan")
+    degraded = _degrade_invalid_optional_figures(last_result, requests, vip_heatmaps=vip_heatmaps)
+    if degraded is not None:
+        return degraded
     raise ValueError("作图计划未能交代用户要求，最后一次核对结果为 " + context["correction"])
+
+
+def _degrade_invalid_optional_figures(last_result, requests, *, vip_heatmaps=None):
+    if (not isinstance(last_result, dict)
+            or not isinstance(last_result.get("figures"), list)
+            or not isinstance(last_result.get("omitted"), list)):
+        return None
+    required_keys = {request_key(text) for text in requests}
+    kept_figures = []
+    degraded_omitted = copy.deepcopy(last_result["omitted"])
+    dropped = 0
+    for job in last_result["figures"]:
+        candidate = copy.deepcopy(job)
+        try:
+            _validate_figure_job(candidate, vip_heatmaps=vip_heatmaps)
+        except ValueError as err:
+            req_text = str(job.get("request") or "").strip() if isinstance(job, dict) else ""
+            is_explicit = bool(req_text) and (
+                request_key(req_text) in required_keys or bool(requests)
+            )
+            if is_explicit:
+                return None
+            title = str(job.get("title") or "附加图表").strip() if isinstance(job, dict) else "附加图表"
+            renderer = job.get("renderer") if isinstance(job, dict) else None
+            inputs = job.get("inputs") if isinstance(job, dict) else None
+            degraded_omitted.append({
+                "request": title,
+                "reason": f"规划核对未通过，已自动跳过该附加图：{err}",
+                "evidence": f"renderer={renderer}, inputs={inputs}",
+            })
+            dropped += 1
+        else:
+            kept_figures.append(candidate)
+    if not dropped or (not kept_figures and requests):
+        return None
+    degraded_plan = {
+        "figures": kept_figures,
+        "omitted": degraded_omitted,
+        "group_request": last_result.get("group_request", ""),
+    }
+    try:
+        return _check_plan(degraded_plan, requests, vip_heatmaps=vip_heatmaps)
+    except ValueError:
+        return None
 
 
 def _revise_job(client, job, inventory, facts, defects):
@@ -530,7 +641,7 @@ def _heatmap_limit(job):
 
 def _vip_options(job):
     issues = []
-    if job.get("display_top_n") != "all":
+    if job.get("display_top_n") is not None and job.get("display_top_n") != "all":
         issues.append(f'display_top_n={job.get("display_top_n")!r} (需为 "all")')
     if job.get("selection") not in ("vip_only", "joint"):
         issues.append(f'selection={job.get("selection")!r} (需为 "vip_only" 或 "joint")')
@@ -549,12 +660,16 @@ def _vip_options(job):
     if job.get("transform", "none") not in ("none", "log2p1", "log10") or job.get("row_scale", "none") not in ("none", "zscore"):
         raise ValueError("VIP 热图显示变换无效")
     return dict({k: job[k] for k in ("title", "language", "page_size", "cluster_rows",
-                                      "selection", "display_top_n") if k in job},
+                                      "selection") if k in job},
+                display_top_n=job.get("display_top_n") or "all",
                 annotation_scope="all_selected", row_label="feature_id", cluster_columns=False,
                 transform=job.get("transform", "none"), row_scale=job.get("row_scale", "none"))
 
 
 def _vip_source(job, facts):
+    _bind_unique_vip_selection(job, facts.get("vip_heatmaps", []))
+    if job.get("display_top_n") is None:
+        job["display_top_n"] = "all"
     _vip_options(job)
     matches = [s for s in facts.get("vip_heatmaps", []) if s["inputs"] == job.get("inputs")
                and s["selection"] == job["selection"]
@@ -1109,7 +1224,15 @@ def review_svg(vision, svg, context, folder):
     return quality, image.read_bytes(), image.with_suffix(".pdf").read_bytes()
 
 
-def inspect_image(vision, image, context, *, pdf_error=None):
+_PAGE_REVIEW_SELECTION_PROMPT = """Select which additional pages of a multi-page figure warrant multimodal vision review.
+Mandatory pages (page 1, the last page, and any page with local geometry errors/warnings) are already included automatically.
+Review the candidate page summaries (page number, row range, annotated compound count, max label length, VIP range, sample labels)
+and select up to max_extra_pages pages that are scientifically most important or most likely to have label/layout crowding.
+You may select 0 pages if the mandatory pages are sufficient.
+Return only JSON {"selected_pages":[int,...],"reasons":{"<page>":"简短中文理由"},"summary":"简短中文总结"}."""
+
+
+def _local_page_check(image, *, pdf_error=None):
     from PIL import Image, ImageStat
 
     with Image.open(image) as im:
@@ -1122,6 +1245,185 @@ def inspect_image(vision, image, context, *, pdf_error=None):
     else:
         geometry, errors = _geometry(image.with_suffix(".pdf"))
     warnings = [f for f in geometry["findings"] if f.get("severity") == "WARN"]
+    return geometry, errors, warnings
+
+
+def _load_page_annotation_lookup(folder):
+    path = folder / "vip_view" / "feature_annotations.csv"
+    if not path.is_file():
+        return {}
+    lookup = {}
+    with path.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+        for row in csv.DictReader(handle):
+            fid = str(row.get("feature_id") or "").strip()
+            if not fid:
+                continue
+            name = str(row.get("compound_name") or "").strip()
+            annotated = bool(name) and name.lower() not in {"na", "nan", "none", "null", "unannotated", "unknown"}
+            vip_val = None
+            raw_vip = str(row.get("VIP") or "").strip()
+            if raw_vip:
+                try:
+                    parsed = float(raw_vip)
+                    if math.isfinite(parsed):
+                        vip_val = parsed
+                except ValueError:
+                    pass
+            lookup[fid] = {"label": name if annotated else fid, "annotated": annotated, "vip": vip_val}
+    return lookup
+
+
+def _build_page_review_summaries(pages, candidate_nums, lookup):
+    candidate_set = set(candidate_nums)
+    offset = 0
+    summaries = []
+    for page in pages:
+        n = page["page"]
+        fids = page["feature_ids"]
+        start, end = offset + 1, offset + len(fids)
+        offset = end
+        if n not in candidate_set:
+            continue
+        annotated_labels = []
+        vips = []
+        max_len = 0
+        for fid in fids:
+            info = lookup.get(str(fid))
+            if info:
+                label = info["label"]
+                max_len = max(max_len, len(label))
+                if info["annotated"]:
+                    annotated_labels.append(label)
+                if info["vip"] is not None:
+                    vips.append(info["vip"])
+            else:
+                max_len = max(max_len, len(str(fid)))
+        item = {
+            "page": n,
+            "row_range": f"{start}-{end}",
+            "n_rows": len(fids),
+            "annotated_count": len(annotated_labels),
+            "max_label_len": max_len,
+            "sample_labels": annotated_labels[:3] if annotated_labels else [str(f) for f in fids[:3]],
+        }
+        if vips:
+            item["vip_range"] = [round(min(vips), 4), round(max(vips), 4)]
+        summaries.append(item)
+    if len(summaries) <= 25:
+        return summaries
+    chosen = {}
+    for item in summaries[:8]:
+        chosen[item["page"]] = item
+    for item in sorted(summaries, key=lambda x: (-x["annotated_count"], x["page"]))[:8]:
+        chosen[item["page"]] = item
+    for item in sorted(summaries, key=lambda x: (-x["max_label_len"], x["page"]))[:5]:
+        chosen[item["page"]] = item
+    tail = summaries[8:]
+    if tail:
+        step = max(1, len(tail) // 4)
+        for item in tail[::step][:4]:
+            chosen[item["page"]] = item
+    return sorted(chosen.values(), key=lambda x: x["page"])[:25]
+
+
+def _select_visual_review_pages(client, job, pages, local_results, *, reviewed, folder):
+    explicit_scope = job.get("visual_review_scope")
+    scope = explicit_scope or (
+        "all" if len(pages) <= SMALL_PAGINATION_FULL_REVIEW_LIMIT else "important_pages"
+    )
+    mandatory = {1, len(pages)} | {
+        n for n, (_, _, errs, warns) in local_results.items() if errs or warns
+    }
+    if scope == "all":
+        meta = {
+            "scope": "all",
+            "mandatory_pages": sorted(mandatory),
+            "model_selected_pages": [],
+            "reasons": {},
+            "summary": "全页视觉审核",
+        }
+        return {p["page"] for p in pages}, meta
+    if scope == "essential":
+        meta = {
+            "scope": "essential",
+            "mandatory_pages": sorted(mandatory),
+            "model_selected_pages": [],
+            "reasons": {},
+            "summary": "仅审核默认必审页（首页、尾页及本地几何告警页）",
+        }
+        return mandatory, meta
+    candidate_nums = [p["page"] for p in pages if p["page"] not in mandatory and p["page"] not in reviewed]
+    if not candidate_nums:
+        meta = {
+            "scope": "important_pages",
+            "mandatory_pages": sorted(mandatory),
+            "model_selected_pages": [],
+            "reasons": {},
+            "summary": "全部页面均已纳入默认必审",
+        }
+        return mandatory, meta
+    lookup = _load_page_annotation_lookup(folder)
+    summaries = _build_page_review_summaries(pages, candidate_nums, lookup)
+    payload = {
+        "title": job.get("title", ""),
+        "purpose": job.get("purpose", ""),
+        "request": job.get("request", ""),
+        "total_pages": len(pages),
+        "mandatory_pages": sorted(mandatory),
+        "max_extra_pages": MAX_MODEL_SELECTED_VISUAL_PAGES,
+        "candidate_count": len(candidate_nums),
+        "candidates": summaries,
+    }
+    candidate_set = set(candidate_nums)
+    selected_extra = []
+    reasons = {}
+    summary = ""
+    try:
+        reply = ask(client, _PAGE_REVIEW_SELECTION_PROMPT, payload)
+        if not isinstance(reply, dict) or not isinstance(reply.get("selected_pages"), list):
+            raise ValueError("Invalid page selection JSON")
+        for item in reply["selected_pages"]:
+            if type(item) is int and item in candidate_set and item not in selected_extra:
+                selected_extra.append(item)
+                if len(selected_extra) >= MAX_MODEL_SELECTED_VISUAL_PAGES:
+                    break
+        raw_reasons = reply.get("reasons")
+        if isinstance(raw_reasons, dict):
+            reasons = {
+                str(n): str(raw_reasons.get(str(n)) or "").strip()
+                for n in selected_extra
+                if str(raw_reasons.get(str(n)) or "").strip()
+            }
+        summary = str(reply.get("summary") or "").strip() or (
+            f"模型按重要性额外选中 {len(selected_extra)} 页进行视觉审核"
+        )
+    except Exception:
+        if len(pages) <= SMALL_PAGINATION_FULL_REVIEW_LIMIT:
+            selected_extra = list(candidate_nums)
+            summary = "选页模型不可用，小分页自动回退为全页视觉审核"
+        else:
+            mid = len(pages) // 2
+            selected_extra = [mid] if mid in candidate_set else []
+            summary = "选页模型不可用，自动回退为中间页抽检加审"
+    meta = {
+        "scope": "important_pages",
+        "mandatory_pages": sorted(mandatory),
+        "model_selected_pages": selected_extra,
+        "reasons": reasons,
+        "summary": summary,
+    }
+    (folder / "visual_review_selection.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return mandatory | set(selected_extra), meta
+
+
+def inspect_image(vision, image, context, *, pdf_error=None, prechecked=None):
+    if prechecked is not None:
+        geometry, errors, warnings = prechecked
+        errors = list(errors)
+    else:
+        geometry, errors, warnings = _local_page_check(image, pdf_error=pdf_error)
     context = dict(context, geometry_review={
         "limited_pages": geometry.get("limited_pages", []),
         "warnings": warnings, "error": geometry.get("error"),
@@ -1410,17 +1712,76 @@ def produce_figures(client, vision, inventory, facts, out, *, skill_log=None, li
                 number = len(accepted) + 1
                 final = target / f"figure_{number:02d}.png"
                 if pages:
+                    local_results = {}
                     for page in pages:
                         n = page["page"]
                         if n in reviewed:
                             continue
-                        path = folder / page["rel"]
-                        svg = path.with_suffix(".svg")
+                        page_path = folder / page["rel"]
+                        svg = page_path.with_suffix(".svg")
                         if not svg.is_file() or not svg.stat().st_size:
                             raise ValueError(f"热图第 {n} 页未生成 SVG，不能复用本页")
+                        path = page_path
+                        geometry, errors, warnings = _local_page_check(page_path)
+                        local_results[n] = (page_path, geometry, errors, warnings)
+                    visual_pages, review_policy = _select_visual_review_pages(
+                        client, job, pages, local_results, reviewed=reviewed, folder=folder,
+                    )
+                    for page in pages:
+                        n = page["page"]
+                        if n in reviewed or n not in visual_pages:
+                            continue
+                        page_path, geometry, errors, warnings = local_results[n]
+                        path = page_path
                         details = dict(context, page=n, feature_ids=page["feature_ids"],
                                        transform=dict(transform, features=page["n_rows"]))
-                        reviewed[n] = (path, inspect_image(vision, path, details), page["feature_ids"])
+                        reviewed[n] = (
+                            page_path,
+                            inspect_image(vision, page_path, details, prechecked=(geometry, errors, warnings)),
+                            page["feature_ids"],
+                        )
+                    for page in pages:
+                        n = page["page"]
+                        if n in reviewed:
+                            continue
+                        page_path, geometry, errors, warnings = local_results[n]
+                        if (errors or warnings or geometry.get("auditable") is not True
+                                or geometry.get("summary", {}).get("fail") != 0):
+                            path = page_path
+                            details = dict(context, page=n, feature_ids=page["feature_ids"],
+                                           transform=dict(transform, features=page["n_rows"]))
+                            reviewed[n] = (
+                                page_path,
+                                inspect_image(vision, page_path, details, prechecked=(geometry, errors, warnings)),
+                                page["feature_ids"],
+                            )
+                            continue
+                        page_path.with_name("geometry.json").write_text(
+                            json.dumps(geometry, ensure_ascii=False, default=str)
+                        )
+                        quality_skipped = {
+                            "geometry": dict(
+                                geometry["summary"],
+                                auditable=True,
+                                verdict=geometry.get("verdict"),
+                                limited_pages=geometry.get("limited_pages", []),
+                                warnings=0,
+                                repaired=False,
+                            ),
+                            "visual": {
+                                "skipped": True,
+                                "review_mode": "geometry_only_importance_filtered",
+                                "reason": review_policy.get("summary") or "模型按重要性评估未列入额外视觉审核页",
+                                "selected_visual_pages": sorted(visual_pages),
+                            },
+                            "review_mode": "geometry_only_importance_filtered",
+                        }
+                        reviewed[n] = (page_path, quality_skipped, page["feature_ids"])
+                    if job.get("visual_review_scope") or any(
+                        reviewed[p["page"]][1].get("review_mode") == "geometry_only_importance_filtered"
+                        for p in pages
+                    ):
+                        transform["visual_review_policy"] = review_policy
                     quality = reviewed[1][1]
                 else:
                     quality = inspect_image(vision, path, context)

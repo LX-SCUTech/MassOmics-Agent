@@ -48,6 +48,13 @@ def _resolve_openms_binary(binary: str, openms_path: str = "") -> str:
     return binary
 
 
+def _openms_subprocess_env() -> dict[str, str]:
+    """返回调用 OpenMS TOPP 工具的子进程环境，默认禁用启动联网更新检查。"""
+    env = dict(os.environ)
+    env.setdefault("OPENMS_DISABLE_UPDATE_CHECK", "ON")
+    return env
+
+
 def _require_nonempty_file(path: str, description: str) -> None:
     """Require an OpenMS output file to exist and contain data."""
     if not os.path.isfile(path) or os.path.getsize(path) == 0:
@@ -501,7 +508,7 @@ def convert_raw_to_mzml_OpenMS_FileConverter_impl(
         if output_format.lower() == "mgf" and mgf_compact:
             cmd += ["-MGF_compact"]
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            result = subprocess.run(cmd, capture_output=True, text=True, check=True, env=_openms_subprocess_env())
             _require_nonempty_file(output_file, f"FileConverter output for {filename}")
             if output_format.lower().lstrip(".") == "mzxml":
                 _validate_mzxml_scan_count(input_file, output_file, input_format)
@@ -718,6 +725,7 @@ TextExporter \
                 text=True,
                 encoding='utf-8',
                 check=True,
+                env=_openms_subprocess_env(),
             )
         except subprocess.CalledProcessError as exc:
             stdout = (exc.stdout or exc.output or "").strip()
@@ -928,6 +936,7 @@ def peak_picking_openms_impl(
             cmd,
             capture_output=True,
             text=True,
+            env=_openms_subprocess_env(),
         )
 
         if result.returncode != 0:
@@ -956,7 +965,7 @@ def peak_picking_openms_impl(
             convert_cmd += ["-in", centroided_file]
             convert_cmd += ["-out", mgf_file]
 
-            convert_result = subprocess.run(convert_cmd, capture_output=True, text=True)
+            convert_result = subprocess.run(convert_cmd, capture_output=True, text=True, env=_openms_subprocess_env())
             if convert_result.returncode == 0 and os.path.isfile(mgf_file) and os.path.getsize(mgf_file) > 0:
                 mgf_size = os.path.getsize(mgf_file) / (1024 * 1024)
                 print(f"  MGF 导出: {os.path.basename(mgf_file)} ({mgf_size:.1f} MB)")
@@ -1121,7 +1130,7 @@ def feature_detection_openms_featurefinder_impl(
         if threads is not None:
             cmd += ["-threads", str(threads)]
 
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, env=_openms_subprocess_env())
 
         if result.returncode != 0:
             detail = result.stderr.strip() or result.stdout.strip()
@@ -1140,7 +1149,7 @@ def feature_detection_openms_featurefinder_impl(
         export_cmd += ["-out", feature_csv]
         export_cmd += ["-no_ids"]
 
-        export_result = subprocess.run(export_cmd, capture_output=True, text=True)
+        export_result = subprocess.run(export_cmd, capture_output=True, text=True, env=_openms_subprocess_env())
 
         if export_result.returncode == 0 and os.path.isfile(feature_csv) and os.path.getsize(feature_csv) > 0:
             print(f"  特征表已导出: {os.path.basename(feature_csv)}")
@@ -1293,7 +1302,7 @@ def isotope_analysis_openms_impl(
         if threads is not None and threads > 0:
             cmd += ["-threads", str(threads)]
 
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, env=_openms_subprocess_env())
         if result.returncode != 0:
             detail = _openms_result_detail(result)
             raise RuntimeError(
@@ -1312,7 +1321,7 @@ def isotope_analysis_openms_impl(
         export_cmd += ["-out", output_csv]
         export_cmd += ["-no_ids"]
 
-        export_result = subprocess.run(export_cmd, capture_output=True, text=True)
+        export_result = subprocess.run(export_cmd, capture_output=True, text=True, env=_openms_subprocess_env())
         if export_result.returncode != 0:
             detail = _openms_result_detail(export_result)
             raise RuntimeError(
@@ -1503,7 +1512,7 @@ def peak_group_alignment_openms_impl(
         align_cmd += ["-threads", str(threads)]
 
     print(f"  对齐 {len(feature_files)} 个特征图...")
-    result = subprocess.run(align_cmd, capture_output=True, text=True)
+    result = subprocess.run(align_cmd, capture_output=True, text=True, env=_openms_subprocess_env())
 
     if result.returncode != 0:
         detail = _openms_result_detail(result)
@@ -1551,7 +1560,7 @@ def peak_group_alignment_openms_impl(
     if threads is not None:
         link_cmd += ["-threads", str(threads)]
 
-    result = subprocess.run(link_cmd, capture_output=True, text=True)
+    result = subprocess.run(link_cmd, capture_output=True, text=True, env=_openms_subprocess_env())
 
     if result.returncode != 0:
         detail = _openms_result_detail(result)
@@ -1581,7 +1590,7 @@ def peak_group_alignment_openms_impl(
     export_cmd += ["-in", consensus_xml]
     export_cmd += ["-out", consensus_csv]
 
-    export_result = subprocess.run(export_cmd, capture_output=True, text=True)
+    export_result = subprocess.run(export_cmd, capture_output=True, text=True, env=_openms_subprocess_env())
 
     if export_result.returncode != 0:
         detail = _openms_result_detail(export_result)

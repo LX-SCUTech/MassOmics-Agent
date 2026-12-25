@@ -77,7 +77,9 @@ space" from "VIP not computable": a missing feature is never turned into 0.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import multiprocessing
 from pathlib import Path
 import os
 import signal
@@ -85,7 +87,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 import numpy as np
@@ -414,6 +416,7 @@ manifest_csv <- @@MANIFEST_CSV@@
 outdir <- @@OUTDIR@@
 scaleC <- @@SCALE_C@@
 levels_y <- @@LEVELS_Y@@
+compute_vip <- @@COMPUTE_VIP@@
 K <- length(levels_y)
 
 dir.create(outdir, showWarnings = FALSE, recursive = TRUE)
@@ -485,22 +488,24 @@ for (i in seq_len(nrow(manifest))) {
       dropped_y = length(fit$dropped_y), pre = sm(sdf, "pre"),
       R2X_cum = sm(sdf, "R2X(cum)"), R2Y_cum = sm(sdf, "R2Y(cum)"),
       Q2_cum = sm(sdf, "Q2(cum)"), stringsAsFactors = FALSE)
-    vip_raw <- getVipVn(fit$model)
-    if (!is.null(dim(vip_raw))) {
-      if (ncol(as.matrix(vip_raw)) == 1) {
-        vip_raw <- as.matrix(vip_raw)[, 1]
-      } else {
-        stop("ropls getVipVn returned multiple VIP columns")
+    if (isTRUE(compute_vip)) {
+      vip_raw <- getVipVn(fit$model)
+      if (!is.null(dim(vip_raw))) {
+        if (ncol(as.matrix(vip_raw)) == 1) {
+          vip_raw <- as.matrix(vip_raw)[, 1]
+        } else {
+          stop("ropls getVipVn returned multiple VIP columns")
+        }
       }
+      if (is.null(names(vip_raw))) names(vip_raw) <- colnames(fit$Xtr2)
+      vip_ids <- names(vip_raw)
+      if (length(vip_ids) != ncol(fit$Xtr2) || any(!is.finite(as.numeric(vip_raw)))) {
+        stop("ropls getVipVn did not return a finite VIP for every training variable")
+      }
+      vip_rows[[length(vip_rows) + 1]] <- data.frame(
+        request_id = rid, feature_id = vip_ids, vip = as.numeric(vip_raw[vip_ids]),
+        stringsAsFactors = FALSE)
     }
-    if (is.null(names(vip_raw))) names(vip_raw) <- colnames(fit$Xtr2)
-    vip_ids <- names(vip_raw)
-    if (length(vip_ids) != ncol(fit$Xtr2) || any(!is.finite(as.numeric(vip_raw)))) {
-      stop("ropls getVipVn did not return a finite VIP for every training variable")
-    }
-    vip_rows[[length(vip_rows) + 1]] <- data.frame(
-      request_id = rid, feature_id = vip_ids, vip = as.numeric(vip_raw[vip_ids]),
-      stringsAsFactors = FALSE)
     test_ids <- manifest$test_ids[i]
     test_csvs <- manifest$test_csvs[i]
     if (!is.na(test_ids) && nzchar(test_ids) && !is.na(test_csvs) && nzchar(test_csvs)) {
@@ -532,13 +537,22 @@ for (i in seq_len(nrow(manifest))) {
   })
 }
 
-write.csv(if (length(pred_rows)) do.call(rbind, pred_rows) else data.frame(),
+write.csv(if (length(pred_rows)) do.call(rbind, pred_rows) else data.frame(
+            request_id = character(), test_id = character(), sample = character(),
+            stringsAsFactors = FALSE),
           file.path(outdir, "ropls_fold_predictions.csv"), row.names = FALSE)
-write.csv(if (length(vip_rows)) do.call(rbind, vip_rows) else data.frame(),
+write.csv(if (length(vip_rows)) do.call(rbind, vip_rows) else data.frame(
+            request_id = character(), feature_id = character(), vip = numeric(),
+            stringsAsFactors = FALSE),
           file.path(outdir, "ropls_fold_vip.csv"), row.names = FALSE)
-write.csv(if (length(audit_rows)) do.call(rbind, audit_rows) else data.frame(),
+write.csv(if (length(audit_rows)) do.call(rbind, audit_rows) else data.frame(
+            request_id = character(), h = integer(), n_train = integer(),
+            n_features = integer(), rank_limit = integer(), dropped_x = integer(),
+            dropped_y = integer(), pre = integer(), R2X_cum = numeric(),
+            R2Y_cum = numeric(), Q2_cum = numeric(), stringsAsFactors = FALSE),
           file.path(outdir, "ropls_fold_model_audit.csv"), row.names = FALSE)
-write.csv(if (length(fail_rows)) do.call(rbind, fail_rows) else data.frame(),
+write.csv(if (length(fail_rows)) do.call(rbind, fail_rows) else data.frame(
+            request_id = character(), reason = character(), stringsAsFactors = FALSE),
           file.path(outdir, "ropls_fold_failures.csv"), row.names = FALSE)
 '''
 
@@ -628,7 +642,8 @@ def _render_worker_script(worker_dir: str) -> str:
 
 def _render_fold_script(manifest_path: str, outdir: str, scale_code: str,
                         levels_y: list[str], *, seed: int = 1,
-                        persistent: bool = False) -> str:
+                        persistent: bool = False,
+                        compute_vip: bool = True) -> str:
     from src.tools.statistics.supervised._ropls import _R_FIT_PREDICT_HELPERS, _r_libpaths_prefix
 
     replacements = {
@@ -640,6 +655,7 @@ def _render_fold_script(manifest_path: str, outdir: str, scale_code: str,
         "@@OUTDIR@@": _r_str(outdir),
         "@@SCALE_C@@": json.dumps(str(scale_code)),
         "@@LEVELS_Y@@": _r_vector(levels_y),
+        "@@COMPUTE_VIP@@": "TRUE" if compute_vip else "FALSE",
         "@@FIT_PREDICT_HELPERS@@": _R_FIT_PREDICT_HELPERS,
     }
     script = _R_FOLD_TEMPLATE
@@ -702,7 +718,8 @@ def _load_fold_backend_outputs(work_dir: str) -> dict[str, Any]:
 
 
 def _run_ropls_fold_backend(requests: list[dict], work_dir: str, scale_code: str,
-                            levels_y: list[str], *, seed: int = 1):
+                            levels_y: list[str], *, seed: int = 1,
+                            compute_vip: bool = True):
     """Reference backend: one fresh real R/ropls process per batch.
 
     Kept as the reference implementation and as an injectable backend.  The
@@ -719,7 +736,7 @@ def _run_ropls_fold_backend(requests: list[dict], work_dir: str, scale_code: str
     manifest.to_csv(manifest_path, index=False)
 
     script = _render_fold_script(manifest_path, work_dir, scale_code, levels_y,
-                                 seed=seed)
+                                 seed=seed, compute_vip=compute_vip)
     script_path = os.path.join(work_dir, "ropls_fold.R")
     with open(script_path, "w", encoding="utf-8") as handle:
         handle.write(script)
@@ -941,9 +958,10 @@ class _PersistentRRunner:
     def __init__(self, work_root, *, seed: int = 1,
                  startup_timeout: float = _R_WORKER_STARTUP_TIMEOUT_SECONDS,
                  batch_timeout: float = _R_BATCH_TIMEOUT_SECONDS,
-                 rscript: str | None = None, popen_factory=None):
+                 rscript: str | None = None, popen_factory=None,
+                 worker_subdir: str = _R_WORKER_SUBDIR):
         self._work_root = os.path.abspath(str(work_root))
-        self._worker_dir = os.path.join(self._work_root, _R_WORKER_SUBDIR)
+        self._worker_dir = os.path.join(self._work_root, worker_subdir)
         self._seed = int(seed)
         self._startup_timeout = float(startup_timeout)
         self._batch_timeout = float(batch_timeout)
@@ -955,7 +973,7 @@ class _PersistentRRunner:
 
     # -- backend-compatible entry point -------------------------------------
     def run(self, requests: list[dict], work_dir: str, scale_code: str,
-            levels_y: list[str]) -> dict[str, Any]:
+            levels_y: list[str], *, compute_vip: bool = True) -> dict[str, Any]:
         if not requests:
             return _empty_fold_backend_result()
         if self._closed:
@@ -965,7 +983,8 @@ class _PersistentRRunner:
         manifest_path = os.path.join(work_dir, "ropls_fold_manifest.csv")
         manifest.to_csv(manifest_path, index=False)
         script = _render_fold_script(manifest_path, work_dir, scale_code, levels_y,
-                                     seed=self._seed, persistent=True)
+                                     seed=self._seed, persistent=True,
+                                     compute_vip=compute_vip)
         script_path = os.path.join(work_dir, "ropls_fold.R")
         with open(script_path, "w", encoding="utf-8") as handle:
             handle.write(script)
@@ -1016,7 +1035,12 @@ class _PersistentRRunner:
         script_path = os.path.join(self._worker_dir, "ropls_worker.R")
         with open(script_path, "w", encoding="utf-8") as handle:
             handle.write(_render_worker_script(self._worker_dir))
+        worker_env = dict(os.environ)
+        for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+                     "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            worker_env.setdefault(_var, "1")
         worker = _RWorkerProcess([rscript, script_path],
+                                 env=worker_env,
                                  popen_factory=self._popen_factory)
         worker.start()
         try:
@@ -1264,15 +1288,21 @@ def _make_request(ctx: _PlanContext, split: dict[str, Any], group_of: dict[str, 
 # one label realisation (observed or permuted)
 # ---------------------------------------------------------------------------
 
-def _execute(ctx: _PlanContext, requests: list[dict], name: str) -> dict[str, Any]:
+def _execute(ctx: _PlanContext, requests: list[dict], name: str,
+             *, compute_vip: bool = True) -> dict[str, Any]:
     if not requests:
         return _normalise_backend_result({}, ctx.levels_y)
     work_dir = os.path.join(ctx.output_dir, _FOLD_RUNS_SUBDIR, name)
-    result = ctx.backend(requests, work_dir, ctx.scale_code, ctx.levels_y)
+    if getattr(ctx.backend, "__func__", None) is _REAL_PERSISTENT_RUN:
+        result = ctx.backend(requests, work_dir, ctx.scale_code, ctx.levels_y,
+                             compute_vip=compute_vip)
+    else:
+        result = ctx.backend(requests, work_dir, ctx.scale_code, ctx.levels_y)
     return _normalise_backend_result(result, ctx.levels_y)
 
 
-def _run_plan(ctx: _PlanContext, labels, tag: str) -> dict[str, Any]:
+def _run_plan(ctx: _PlanContext, labels, tag: str,
+              *, compute_vip: bool = True) -> dict[str, Any]:
     labels = np.asarray(labels, dtype=object)
     folds = _folds_for_samples(ctx, ctx.bio_samples, labels, ctx.cv_folds)
     group_of = {sample: str(group) for sample, group in zip(ctx.bio_samples, labels)}
@@ -1331,7 +1361,7 @@ def _run_plan(ctx: _PlanContext, labels, tag: str) -> dict[str, Any]:
                 inner_requests.append(_make_request(
                     ctx, inner_split, group_of, h, rid, "inner", fold_id,
                     inner_id, f"of{fold_id}_if{inner_id}"))
-    inner_result = _execute(ctx, inner_requests, f"{tag}_inner")
+    inner_result = _execute(ctx, inner_requests, f"{tag}_inner", compute_vip=False)
     for _, row in inner_result["failures"].iterrows():
         failures.append({"stage": "r_backend_inner", "request_id": str(row.get("request_id")),
                          "reason": str(row.get("reason"))})
@@ -1427,7 +1457,7 @@ def _run_plan(ctx: _PlanContext, labels, tag: str) -> dict[str, Any]:
         outer_requests.append(_make_request(
             ctx, split, group_of, h, rid, "outer", fold_id, None, f"of{fold_id}"))
         outer_h[fold_id] = h
-    outer_result = _execute(ctx, outer_requests, f"{tag}_outer")
+    outer_result = _execute(ctx, outer_requests, f"{tag}_outer", compute_vip=compute_vip)
     for _, row in outer_result["failures"].iterrows():
         failures.append({"stage": "r_backend_outer", "request_id": str(row.get("request_id")),
                          "reason": str(row.get("reason"))})
@@ -1653,6 +1683,100 @@ def _validate_run_parameters(
         raise ValueError("component_selection must be 'fixed' or 'cv'")
 
 
+
+_REAL_PERSISTENT_RUN = _PersistentRRunner.run
+
+
+def _resolve_permutation_workers(n_permutations: int) -> int:
+    """Auto-detect usable CPU cores for independent permutation workers."""
+    if n_permutations <= 1:
+        return 1
+    env_cap = os.environ.get("MOA_FOLD_MAX_WORKERS", "").strip()
+    if env_cap:
+        try:
+            parsed = int(env_cap)
+        except ValueError:
+            parsed = 1
+        return max(1, min(n_permutations, parsed))
+    try:
+        available = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        available = os.cpu_count() or 1
+    if available <= 2:
+        workers = 1
+    elif available < 8:
+        workers = available - 1
+    else:
+        # Use half of available cores on high-core shared hosts (e.g. 32 on 64-core)
+        # to stay fast without starving the web server or co-tenants.
+        workers = max(4, available // 2)
+    # Optional fixed hard ceiling (uncomment and tune if you want a strict upper bound):
+    # workers = min(workers, 16)
+    return max(1, min(n_permutations, workers))
+
+
+def _evaluate_permutation_result(index: int, plan: dict[str, Any]) -> tuple[dict[str, Any], float | None]:
+    if plan["available"] and plan["aggregate"]["q2_outer_global"] is not None:
+        value = float(plan["aggregate"]["q2_outer_global"])
+        return {"permutation": index, "Q2_global": value, "status": "ok", "reason": ""}, value
+    reasons = "; ".join(
+        f"{item.get('stage')}: {item.get('reason')}"
+        for item in plan["failures"][:3]
+    )
+    return {"permutation": index, "Q2_global": np.nan, "status": "unavailable", "reason": reasons}, None
+
+
+def _run_permutation_chunk_spawn(
+    ctx_fields: dict[str, Any],
+    runs_dir: str,
+    seed: int,
+    worker_id: int,
+    chunk: list[tuple[int, np.ndarray]],
+) -> list[tuple[int, dict[str, Any], float | None]]:
+    for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+                 "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ.setdefault(_var, "1")
+    fit, transform = _resolve_preprocessor(None, None)
+    loader = _resolve_state_loader(None)
+    base_ctx = _PlanContext(
+        **ctx_fields,
+        fit=fit,
+        transform=transform,
+        loader=loader,
+        backend=None,
+    )
+    return _run_permutation_chunk(base_ctx, runs_dir, seed, worker_id, chunk)
+
+
+def _run_permutation_chunk(
+    base_ctx: _PlanContext,
+    runs_dir: str,
+    seed: int,
+    worker_id: int,
+    chunk: list[tuple[int, np.ndarray]],
+) -> list[tuple[int, dict[str, Any], float | None]]:
+    runner = _PersistentRRunner(
+        runs_dir, seed=seed, worker_subdir=f"_r_worker_p{worker_id}")
+    worker_ctx = replace(base_ctx, backend=runner.run)
+    results: list[tuple[int, dict[str, Any], float | None]] = []
+    try:
+        for index, permuted in chunk:
+            try:
+                plan = _run_plan(worker_ctx, permuted, f"perm{index}", compute_vip=False)
+                row, valid_q2 = _evaluate_permutation_result(index, plan)
+                results.append((index, row, valid_q2))
+            except Exception as exc:  # backend/runtime failure must stay visible
+                results.append((
+                    index,
+                    {"permutation": index, "Q2_global": np.nan,
+                     "status": "failed", "reason": str(exc)},
+                    None,
+                ))
+    finally:
+        runner.close()
+    return results
+
+
 def run_fold_preprocessing_validation(
     output_dir: str,
     *,
@@ -1818,7 +1942,7 @@ def run_fold_preprocessing_validation(
 
     print("[fold] 矩阵级 fold_preprocessing 验证（每个 inner/outer split 重新 fit 预处理）...")
     try:
-        observed = _run_plan(ctx, labels, "observed")
+        observed = _run_plan(ctx, labels, "observed", compute_vip=True)
         stability, jaccard = _vip_stability(ctx, observed)
 
         permutation_rows: list[dict[str, Any]] = []
@@ -1832,6 +1956,8 @@ def run_fold_preprocessing_validation(
                                          "status": status,
                                          "reason": permutation_eligibility["reason"]})
             permutation_indices = ()
+
+        perm_tasks: list[tuple[int, np.ndarray]] = []
         for index in permutation_indices:
             if ctx.subject_of_sample is None:
                 rng = np.random.default_rng(ctx.seed * 100003 + index)
@@ -1840,25 +1966,81 @@ def run_fold_preprocessing_validation(
                 permuted = _permute_subject_labels(
                     labels, ctx.bio_samples, ctx.subject_of_sample,
                     ctx.seed * 100003 + index)
-            tag = f"perm{index}"
-            try:
-                plan = _run_plan(ctx, permuted, tag)
-            except Exception as exc:  # backend/runtime failure must stay visible
-                permutation_rows.append({"permutation": index, "Q2_global": np.nan,
-                                         "status": "failed", "reason": str(exc)})
-                continue
-            if plan["available"] and plan["aggregate"]["q2_outer_global"] is not None:
-                value = float(plan["aggregate"]["q2_outer_global"])
-                permutation_stats.append(value)
-                permutation_rows.append({"permutation": index, "Q2_global": value,
-                                         "status": "ok", "reason": ""})
-            else:
-                reasons = "; ".join(
-                    f"{item.get('stage')}: {item.get('reason')}"
-                    for item in plan["failures"][:3]
+            perm_tasks.append((index, permuted))
+
+        n_workers = _resolve_permutation_workers(len(perm_tasks))
+        use_parallel = (
+            persistent_runner is not None
+            and type(persistent_runner) is _PersistentRRunner
+            and len(perm_tasks) > 1
+            and n_workers > 1
+        )
+        if use_parallel:
+            # Release the observed worker before starting parallel permutation workers.
+            persistent_runner.close()
+            runs_dir = os.path.join(output_dir, _FOLD_RUNS_SUBDIR)
+            chunks = [perm_tasks[i::n_workers] for i in range(n_workers)]
+            chunks = [c for c in chunks if c]
+            collected: list[tuple[int, dict[str, Any], float | None]] = []
+            use_spawn = (
+                fit_preprocessor is None
+                and transform_preprocessor is None
+                and state_loader is None
+                and _PersistentRRunner.run is _REAL_PERSISTENT_RUN
+            )
+            if use_spawn:
+                # Spawn avoids both GIL contention in _prepare_split and fork() deadlocks
+                # inside multi-threaded asyncio/MCP servers.
+                print(
+                    f"[fold] 启用多核多进程并行置换：{len(perm_tasks)} 次置换 / "
+                    f"{len(chunks)} 个独立 Python+R 工作进程（跳过置换轮冗余 VIP 写出）"
                 )
-                permutation_rows.append({"permutation": index, "Q2_global": np.nan,
-                                         "status": "unavailable", "reason": reasons})
+                ctx_fields = {
+                    k: v for k, v in ctx.__dict__.items()
+                    if k not in {"fit", "transform", "loader", "backend"}
+                }
+                mp_ctx = multiprocessing.get_context("spawn")
+                with concurrent.futures.ProcessPoolExecutor(
+                    max_workers=len(chunks), mp_context=mp_ctx
+                ) as pool:
+                    futures = [
+                        pool.submit(
+                            _run_permutation_chunk_spawn, ctx_fields, runs_dir, int(seed), wid, chunk
+                        )
+                        for wid, chunk in enumerate(chunks)
+                    ]
+                    for fut in concurrent.futures.as_completed(futures):
+                        collected.extend(fut.result())
+            else:
+                print(
+                    f"[fold] 启用多核并行置换：{len(perm_tasks)} 次置换 / "
+                    f"{len(chunks)} 个独立 R 工作进程（跳过置换轮冗余 VIP 写出）"
+                )
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+                    futures = [
+                        pool.submit(_run_permutation_chunk, ctx, runs_dir, int(seed), wid, chunk)
+                        for wid, chunk in enumerate(chunks)
+                    ]
+                    for fut in concurrent.futures.as_completed(futures):
+                        collected.extend(fut.result())
+            collected.sort(key=lambda item: item[0])
+            for _idx, row, valid_q2 in collected:
+                permutation_rows.append(row)
+                if valid_q2 is not None:
+                    permutation_stats.append(valid_q2)
+        else:
+            for index, permuted in perm_tasks:
+                tag = f"perm{index}"
+                try:
+                    plan = _run_plan(ctx, permuted, tag, compute_vip=False)
+                except Exception as exc:  # backend/runtime failure must stay visible
+                    permutation_rows.append({"permutation": index, "Q2_global": np.nan,
+                                             "status": "failed", "reason": str(exc)})
+                    continue
+                row, valid_q2 = _evaluate_permutation_result(index, plan)
+                permutation_rows.append(row)
+                if valid_q2 is not None:
+                    permutation_stats.append(valid_q2)
         permutation_frame = pd.DataFrame(permutation_rows, columns=["permutation", "Q2_global", "status", "reason"])
         observed_q2 = observed["aggregate"]["q2_outer_global"]
         permutation_complete = (int(n_permutations) > 0

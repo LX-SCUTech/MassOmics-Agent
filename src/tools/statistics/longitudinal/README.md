@@ -15,6 +15,7 @@
 |---|---|---|
 | `two_factor_anova.py` | 独立观测：statsmodels OLS Type-II ANOVA；重复测量：statsmodels `AnovaRM` | 重复测量时两个因素都必须是组内因素，数据须平衡，每个受试者×因素组合恰一条观测；该模式不支持协变量 |
 | `mixed_effects.py` | statsmodels `MixedLM`，固定效应为两因素交互与数值协变量，随机截距按受试者分组 | 适用于组别×时间等不平衡/混合设计；至少 3 个受试者且存在重复观测，保留只有一条观测的受试者；模型不收敛或设计矩阵秩不足时失败 |
+| `batch.py` | 宽表特征矩阵批量封装：逐特征复用 `run_two_factor_anova` / `run_mixed_effects`，并按模型项执行 BH-FDR（`padj`） | 仅保留 `Role == "sample"` 生物样本（允许矩阵已排除空白列）；单特征失败记入 `failed_features` 不静默丢弃；传入 `output_dir` 时写出 `longitudinal_audit.json` |
 
 ## 示例
 
@@ -53,3 +54,9 @@ fixed_effects, model_audit = run_mixed_effects(
 
 测试位于 `tests/test_b_longitudinal_methods.py`。它验证接口与设计边界；真实数据的科学复核
 仍需独立选择具有适当重复测量设计的数据，并检查模型残差与适用假设。
+
+## 宽表批量模式（`batch.py`）
+
+当上游提供 `02` 预处理目录或宽表特征矩阵（行=特征、列=样本）及 `metadata_csv` 时，可调用
+`run_two_factor_anova_batch` 或 `run_mixed_effects_batch`（在 MCP 工具中省略 `outcome` 并提供 `metadata_csv`）。
+程序先预检一次样本级设计合法性，再逐特征调用上述单结局实现；输出表首列增加 `feature_id` 并按模型项（`effect` 或 `term`）计算 BH-FDR `padj`。

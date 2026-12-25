@@ -1505,6 +1505,10 @@ results <- lapply(seq_along(selected_ids), function(i) {{
             charge_line <- sprintf("CHARGE=%d%s", abs(charge), charge_sign)
         }}
     }}
+    ionmode_line <- character(0)
+    if (!is.na(pol)) {{
+        ionmode_line <- if (pol == 0L || pol < 0L) "IONMODE=Negative" else "IONMODE=Positive"
+    }}
 
     peak_str <- paste(
         paste(sp_mz[keep], sp_int[keep], sep = " "),
@@ -1515,6 +1519,7 @@ results <- lapply(seq_along(selected_ids), function(i) {{
         paste0("TITLE=", feature_id),
         sprintf("PEPMASS=%f", feature_def[feature_id, "mzmed"]),
         sprintf("RTINSECONDS=%f", feature_def[feature_id, "rtmed"]),
+        ionmode_line,
         charge_line,
         peak_str,
         "END IONS"
@@ -1659,6 +1664,22 @@ if (nrow(final_tab) == length(success_ids)) {{
     cat("CSV written without MS2 filtering:", output_csv, "\\n")
 }}
 
+# ============================= observed scan polarity =============================
+observed_polarity_label <- tryCatch({{
+    pol_vals <- unique(as.integer(polarity(raw_data)))
+    pol_vals <- pol_vals[!is.na(pol_vals)]
+    if (length(pol_vals) == 0L) {{
+        "unknown"
+    }} else if (all(pol_vals > 0L)) {{
+        "positive"
+    }} else if (all(pol_vals <= 0L)) {{
+        "negative"
+    }} else {{
+        "mixed"
+    }}
+}}, error = function(e) "unknown")
+qs_lines <- c(qs_lines, sprintf("Observed scan polarity: %s", observed_polarity_label))
+
 # ============================= write quality summary =============================
 writeLines(qs_lines, quality_summary_path)
 for (line in qs_lines) cat(line, "\\n")
@@ -1683,8 +1704,8 @@ cat("Quality summary written:", quality_summary_path, "\\n")
             print(f"\n[R ERROR] XCMS processing failed (exit code {result.returncode}):")
             print(result.stderr)
             print(result.stdout)
-            # 把 R 侧 stderr 尾部带入异常消息, 供调用方 (error.txt / MCP) 直接呈现具体报错
-            stderr = result.stderr[-3000:] if result.stderr else ""
+            # 过滤重复的 R 包加载提示并保留末尾真实错误行, 供调用方直接呈现具体报错
+            stderr = _summarize_r_stderr(result.stderr or "", limit=3000)
             raise RuntimeError(
                 f"Rscript (XCMS CentWave) 执行失败，退出码 {result.returncode}:\n{stderr}"
             )
@@ -1692,6 +1713,47 @@ cat("Quality summary written:", quality_summary_path, "\\n")
     finally:
         os.unlink(r_file)
     _finalize_xcms_provenance(output_dir, namespace)
+
+
+_R_BANNER_PREFIXES = (
+    "Loading required package:",
+    "Attaching package:",
+    "Welcome to Bioconductor",
+    "Vignettes contain introductory material",
+    "'browseVignettes()'",
+    "'citation(",
+    "citation(",
+    "This is xcms version",
+    "This is MSnbase version",
+    "Visit https://lgatto",
+    "Consider switching to the",
+    "packages - see https://RforMassSpectrometry",
+)
+
+
+def _summarize_r_stderr(stderr_text: str, limit: int = 3000) -> str:
+    """剔除 R/Bioconductor 包加载提示，优先保留末尾真实错误与堆栈信息。"""
+    raw = (stderr_text or "").strip()
+    if not raw:
+        return ""
+    kept: list[str] = []
+    skip_masked_block = False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("The following object"):
+            skip_masked_block = True
+            continue
+        if skip_masked_block:
+            if line.startswith((" ", "\t")):
+                continue
+            skip_masked_block = False
+        if any(stripped.startswith(prefix) for prefix in _R_BANNER_PREFIXES):
+            continue
+        kept.append(line)
+    filtered = "\n".join(kept).strip() or raw
+    return filtered[-limit:]
 
 
 def collect_output_metrics(output_dir):

@@ -372,7 +372,8 @@ def materialize_stats_dir(
     metadata_path: str | os.PathLike[str] | None = None,
     view: str | None = None,
     sample_names: Iterable[str] | None = None,
-    role_column=None, exclude_blanks=False, matrix_input=None,
+    role_column=None, exclude_blanks=False, allow_missing_blanks: bool | None = None,
+    matrix_input=None,
 ) -> str:
     """Write the same verified matrix under the statistical tools' legacy filenames."""
     from src.measurement_provenance import load_table_views, select_table_view
@@ -430,7 +431,8 @@ def materialize_stats_dir(
             raise ValueError("显式样本名与 metadata 不一致")
         expected = ids
     frame, samples = normalize_feature_table(
-        read_table(src), metadata_ids=expected, roles=roles, allow_missing_blanks=exclude_blanks,
+        read_table(src), metadata_ids=expected, roles=roles,
+        allow_missing_blanks=(exclude_blanks if allow_missing_blanks is None else allow_missing_blanks),
         view_ids=producer.get("sample_ids", []) if producer else None, audit=matrix_input)
     if producer and producer.get("feature_ids") != frame.feature_id.astype(str).tolist():
         raise ValueError("生产者视图 feature_ids 与实际 CSV 不一致")

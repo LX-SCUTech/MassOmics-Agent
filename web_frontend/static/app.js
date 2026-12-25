@@ -2459,8 +2459,135 @@ function setStreamingState(streaming) {
 }
 
 function forceStopStreamingUI() {
-  setStreamingState(false);
+  const previous = activeStreamAbort;
   activeStreamAbort = null;
+  setStreamingState(false);
+  if (previous) {
+    try {
+      previous.abort();
+    } catch {
+      /* ignore abort errors on view switch */
+    }
+  }
+}
+
+async function attachLiveStream(sessionId, view, { retryCount = 0 } = {}) {
+  if (!sessionId || !view || view !== activeView || isSharedView) return;
+  if (activeStreamAbort) forceStopStreamingUI();
+  const ctrl = new AbortController();
+  const isCurrent = () => ctrl === activeStreamAbort && view === activeView;
+  activeStreamAbort = ctrl;
+  setStreamingState(true);
+  const assistantEl = createMessageEl("assistant", "", "");
+  setAssistantLive(assistantEl, true);
+  let assistantText = "";
+  let sawPayload = false;
+  let reconnecting = false;
+  try {
+    const res = await sessionFetch(`/api/sessions/${sessionId}/live-stream`, {
+      method: "GET",
+      signal: ctrl.signal,
+    });
+    if (!res.ok || !res.body) {
+      assistantEl.div?.remove();
+      return;
+    }
+    await consumeSseStream(
+      res,
+      (delta) => {
+        if (!isCurrent()) return;
+        sawPayload = true;
+        assistantText += delta;
+        setMessageContent(assistantEl.contentEl, assistantText, {
+          markdown: true,
+          immediate: false,
+        });
+        scrollMessagesIfPinned();
+      },
+      async (payload) => {
+        if (!isCurrent()) return;
+        setAssistantLive(assistantEl, false);
+        if (payload?.reattached === false && !sawPayload) {
+          assistantEl.div?.remove();
+          if (payload?.workflow_status) updateWorkflowStatus(payload.workflow_status);
+          return;
+        }
+        if (assistantText) {
+          setMessageContent(assistantEl.contentEl, assistantText, {
+            markdown: true,
+            immediate: true,
+          });
+        }
+        applyCompletionStatus(payload);
+        if (payload?.workflow_status) updateWorkflowStatus(payload.workflow_status);
+        if (payload?.agent_c_report?.view_url) {
+          attachAgentCReportButton(assistantEl, currentSessionId);
+          await syncAgentCReportButton(sessionId);
+        }
+      },
+      (msg) => {
+        if (!isCurrent()) return;
+        sawPayload = true;
+        assistantText = [assistantText, msg].filter(Boolean).join("\n\n");
+        setMessageContent(assistantEl.contentEl, assistantText, {
+          markdown: true,
+          immediate: true,
+        });
+      },
+      ctrl.signal,
+      (img) => {
+        if (!isCurrent()) return;
+        sawPayload = true;
+        const entry = normalizeChatImageEntry(img);
+        if (entry) appendChatImageToMessage(assistantEl, currentSessionId, entry.file, entry.version);
+      },
+      (status) => {
+        if (!isCurrent()) return;
+        sawPayload = true;
+        updateWorkflowStatus(status);
+      }
+    );
+    if (!isCurrent()) return;
+    if (sawPayload) {
+      await fetchSessions();
+      if (!isCurrent()) return;
+      renderSessionList();
+      await loadSessionView(sessionId);
+    }
+  } catch (err) {
+    if (!isCurrent() || ctrl.signal.aborted) return;
+    assistantEl.div?.remove();
+    try {
+      const checkRes = await sessionFetch(`/api/sessions/${sessionId}`);
+      if (checkRes.ok) {
+        const data = await checkRes.json();
+        if (!isCurrent()) return;
+        if (data?.has_live_stream && retryCount < 5) {
+          reconnecting = true;
+          activeStreamAbort = null;
+          const delayMs = Math.min(1500 * (retryCount + 1), 6000);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          if (view === activeView && !activeStreamAbort) {
+            await attachLiveStream(sessionId, view, { retryCount: retryCount + 1 });
+          }
+          return;
+        }
+        if (!data?.has_live_stream) {
+          if (data?.session?.workflow_status) {
+            updateWorkflowStatus(data.session.workflow_status, data.session);
+          }
+          await loadSessionView(sessionId);
+        }
+      }
+    } catch {
+      /* 静默检查失败时不误报中断 */
+    }
+  } finally {
+    if (isCurrent() && !reconnecting) {
+      activeStreamAbort = null;
+      setStreamingState(false);
+    }
+  }
 }
 
 function applyCompletionStatus(payload) {
@@ -5801,6 +5928,9 @@ async function loadMessages(sessionId, token = null) {
   ensureMessagesSentinel();
   mounted.forEach((el) => observeMessageSize(el));
   scrollMessagesIfPinned(true);
+  if (data.has_live_stream && !isSharedView && (token == null || token === sessionViewToken)) {
+    attachLiveStream(sessionId, view);
+  }
 }
 
 let sessionViewToken = 0;
@@ -6353,22 +6483,50 @@ async function runAssistantStream({
       else if (isCurrent()) setStatus(err.message);
       return;
     }
+    let sessionData = null;
+    const retryDelays = [800, 1500, 2500, 4000];
+    for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+      if (!isCurrent() || ctrl.signal.aborted) return;
+      await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
+      if (!isCurrent() || ctrl.signal.aborted) return;
+      try {
+        const res = await sessionFetch(`/api/sessions/${sessionId}`);
+        if (res.ok) {
+          sessionData = await res.json();
+          break;
+        }
+      } catch {
+        /* 端口转发或网络瞬断时继续退避重试 */
+      }
+    }
+    if (!isCurrent() || ctrl.signal.aborted) return;
+    if (sessionData?.has_live_stream === true) {
+      assistantEl.div?.remove();
+      activeStreamAbort = null;
+      await attachLiveStream(sessionId, view);
+      return;
+    }
+    const wfStatus = sessionData?.session?.workflow_status;
+    if (
+      sessionData &&
+      !sessionData.has_live_stream &&
+      err.message === t("err.streamInterrupted") &&
+      ["COMPLETED", "PARTIAL", "FAILED"].includes(wfStatus)
+    ) {
+      assistantEl.div?.remove();
+      activeStreamAbort = null;
+      updateWorkflowStatus(wfStatus, sessionData.session);
+      await loadSessionView(sessionId);
+      return;
+    }
     statusText.className = "status-text status-error";
     setStatus(t("status.failed", { msg: err.message }));
     setMessageContent(assistantEl.contentEl, [assistantText, err.message].filter(Boolean).join("\n\n"), {
       markdown: true,
       immediate: true,
     });
-    try {
-      const res = await sessionFetch(`/api/sessions/${sessionId}`);
-      if (res.ok) {
-        const data = await res.json();
-        if (isCurrent() && data?.session?.workflow_status) {
-          updateWorkflowStatus(data.session.workflow_status, data.session);
-        }
-      }
-    } catch {
-      /* 失败时仍以服务端状态为准 */
+    if (wfStatus) {
+      updateWorkflowStatus(wfStatus, sessionData.session);
     }
   } finally {
     setAssistantLive(assistantEl, false);

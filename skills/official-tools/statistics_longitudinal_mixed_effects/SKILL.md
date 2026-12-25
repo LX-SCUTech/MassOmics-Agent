@@ -88,3 +88,10 @@ MCP 共 **11 个参数**，**7 个必填**（`data`/`outcome`/`factor_a`/`factor
 - [论文] Lindstrom & Bates 1988 *JASA* 83(404):1014 **10.2307/2290128**（statsmodels 自陈实现依据，仅题录，勘误 **10.2307/2291042**）
 - [论文] Laird & Ware 1982 *Biometrics* 38(4):963 **10.2307/2529876**；Pinheiro & Bates 2000 **10.1007/978-1-4419-0318-1**；Bates et al. 2015 *JSS* 67(1) **10.18637/jss.v067.i01**；Kenward & Roger 1997 *Biometrics* 53(3):983 **10.2307/2533558**（**均仅题录**）
 - [本地] `src/tools/statistics/longitudinal/mixed_effects.py:10-94`、`…/_design.py:11-93`、`src/mcp_server/registrations/statistics.py:490-515`、`src/module_handoff.py:27`、`src/tools/statistics/longitudinal/README.md:10,41-43`、`src/tool_catalog.json`（本入口条目）；完整逐条题录、原文句与未核实原因见同目录 `evidence.md`（**B 不读该文件**）。
+
+## 宽表批量模式（`batch.py`）
+
+- 当上游为 `02` 预处理目录或宽表特征矩阵（行=特征、列=样本）时，可省略 `outcome`，改为传入宽表路径（或目录）与 `metadata_csv`（可选 `view`: `linear` 或 `scaled`）。
+- 仅保留 `Role == "sample"` 的生物样本（允许矩阵已排除 `blank` 列），先预检一次设计合法性，再逐特征调用本工具原有单结局统计实现。
+- 结果表首列增加 `feature_id`，按模型项（ANOVA 按 `effect`，MixedLM 按 `term`）执行共享 BH-FDR 校正并输出 `padj`。
+- 单特征失败（如常量特征、单特征不收敛）会记入审计 `failed_features`（传入 `output_dir` 时写入 `longitudinal_audit.json`），不会静默丢弃；全部特征失败时直接报错。

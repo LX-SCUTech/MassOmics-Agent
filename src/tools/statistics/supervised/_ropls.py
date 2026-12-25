@@ -461,7 +461,10 @@ def _prepare_inputs(
             "metadata 未覆盖特征表样本（缺失即拒绝，不静默丢弃）: "
             f"{missing[:20]}{' ...' if len(missing) > 20 else ''}"
         )
-    extra = sorted(set(meta_by_sample) - set(sample_cols))
+    extra = sorted(
+        s for s, (_, role) in meta_by_sample.items()
+        if s not in set(sample_cols) and role != "blank"
+    )
 
     if extra:
         raise ValueError(f"metadata contains extra samples: {extra}")

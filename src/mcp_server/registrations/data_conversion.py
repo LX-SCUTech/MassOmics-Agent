@@ -58,7 +58,8 @@ def register_data_conversion(mcp) -> None:
     for name, function, backend in entries:
         mcp.tool(name=name, description=(
             "[Category: data_conversion] 00 RAW-to-mzML before 01 preprocessing: " + backend +
-            ". Skip for existing mzML. peak_picking=true uses centroid spectra; set false "
-            "for the current OpenMS pipeline, which requires profile mzML. Missing, partial "
+            ". Skip for existing mzML. peak_picking=true uses centroid spectra "
+            "(required by XCMS centWave and recommended for MZmine); set false to preserve "
+            "profile mzML only when the downstream route uses OpenMS PeakPickerHiRes. Missing, partial "
             "or failed conversions raise an error. Requires the actual converter runtime."
         ))(function)

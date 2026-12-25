@@ -19,7 +19,7 @@ tools:
   `FeatureFinderMetabo`、`MapAlignerPoseClustering`、`FeatureLinkerUnlabeledQT`、`TextExporter`）；
   MOA 不重写任何算法，只拼 bash 脚本并做本地校验。**[本地]+[官方]**
 - `requires_external_runtime=true` 的真实含义：这 6 个二进制必须在 `openms_path` 或系统 `PATH` 上存在。
-  **本机当前环境 6 个都未找到**（`which` 实测全空）→ 现在调用本入口必然失败。**[本地]**
+  运行前请以运行时能力探测结果为准（当前服务器已通过独立环境安装 OpenMS 3.6.0 TOPP 命令行工具并链接到 `moa/bin`）。**[本地]**
 - 可达分支：**1 条**。`dispatch.selector_parameters=[]`、`when {}`，**没有任何选择器**（无 `operation`/`backend`/`run_mode`）。**[本地]**
 - 归属划分：6 个可执行文件及其参数语义属上游 **[官方]**；「固定成这条链、对齐/链接阶段不暴露参数、本地校验、
   矩阵归一」属 MOA 自定义流程 **[本地]**——**不要**把这条链说成官方功能。
@@ -91,7 +91,7 @@ MCP 只暴露 3 个顶层参数：`input_dir`（str，必填）、`output_dir`�
 - **[未核实] 本机实际 OpenMS 版本的默认值**：官方 **3.5.0 版本化文档不可访问**（相关 release/doxygen URL 均 404），
   本轮能核的只有 **3.7.0-pre-nightly** 文档；本地代码 docstring 自称对照 OpenMS 3.5.0，故「3.5 与 3.7 默认值逐项
   一致」**只有部分证据**（仅覆盖本入口传出的参数）。→ **本文「上游默认」列请按 3.7.0-pre-nightly 理解。**
-- **[未核实] 未执行任何 OpenMS 程序**（本机没装）：已质心化输入报错还是产出损坏、6 步链在真实数据上的耗时/内存/结果、
+- **[未核实] 完整 6 步链端到端真实样本数据实测**：已质心化输入报错还是产出损坏、6 步链在真实数据上的耗时/内存/结果、
   `-threads 4` 在哪些工具上实际并行，全是代码路径 + 官方文档的静态推断。
 - **[未核实] 未传参数的跨版本一致性**：`epd:width_filtering`、`epd:scan_time`、`ffm:isotope_filtering_model`
   等本入口未传、走官方默认的参数，其 3.5 值未被版本化文档直接确认。

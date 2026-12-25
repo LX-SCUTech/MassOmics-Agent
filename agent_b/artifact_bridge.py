@@ -88,7 +88,7 @@ def prepare_tool_args(
             input_type=input_type, matrix_schema=out.get("matrix_schema"),
             metadata_path=out.get("metadata_csv") or out.get("metadata_path") or metadata_path,
             view=view, role_column=out.get("role_column"), exclude_blanks=statistics,
-            matrix_input=matrix_input,
+            allow_missing_blanks=True, matrix_input=matrix_input,
         )
         if input_type == "quantitative_matrix":
             # The executable now consumes the canonical view, whose mapping is

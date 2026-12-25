@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import sys
 import hashlib
 import json
 import re
@@ -220,6 +221,18 @@ def sample_name(value: object) -> str:
     return _FILE_EXTENSION.sub("", str(value).strip())
 
 
+def _ensure_csv_field_limit(path: str | Path) -> None:
+    """Raise csv.field_size_limit for files containing wide audit cells (e.g. feature_ids lists)."""
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        return
+    cap = min(sys.maxsize, 128 * 1024 * 1024)
+    needed = min(cap, max(csv.field_size_limit(), size + 1024))
+    if needed > csv.field_size_limit():
+        csv.field_size_limit(needed)
+
+
 def read_table_header(path: str | Path) -> tuple[str, list[str]]:
     with open(path, encoding="utf-8-sig", newline="") as handle:
         first_line = handle.readline()
@@ -237,6 +250,7 @@ def read_table_header(path: str | Path) -> tuple[str, list[str]]:
 
 def read_table(path: str | Path, *, nrows: int | None = None, text_columns=()) -> pd.DataFrame:
     """Read CSV/TSV (including mislabeled extensions) without losing numeric IDs."""
+    _ensure_csv_field_limit(path)
     delimiter, header = read_table_header(path)
     keys = [column_key(c) for c in header]
     if not all(keys) or len(keys) != len(set(keys)):

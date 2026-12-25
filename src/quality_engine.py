@@ -141,7 +141,11 @@ def _differential_selection_evidence(structured_result: dict, target: str = _DIF
         from src.tools.statistics.differential.feature_selection import IMPLEMENTATIONS
         if any(audit.get(key) != value for key, value in IMPLEMENTATIONS.items()):
             return None
-        if Path(structured_result.get("primary_artifact") or "").resolve() != selected_path:
+        raw_primary = structured_result.get("primary_artifact") or ""
+        primary_path = Path(raw_primary)
+        if raw_primary and not primary_path.is_absolute():
+            primary_path = selected_path.parent / primary_path
+        if not raw_primary or primary_path.resolve() != selected_path:
             return None
         for key, path in (("selected", selected_path), ("statistics", background_path)):
             if Path(audit.get("outputs", {}).get(key, "")).resolve() != path:

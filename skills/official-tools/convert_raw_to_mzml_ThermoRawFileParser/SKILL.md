@@ -41,7 +41,7 @@ tools:
 ### 3.1 `peak_picking` 与 profile 前提（与 msconvert 入口共享，主责在那份手册）
 
 1. 公开入口要求 B 根据原始谱型和下游需求明确填写 `peak_picking`。缺少选择时不执行转换。
-2. `ms_preprocessing_openms` 需要 **profile** 输入（`src/tools/ms_preprocessing/openms.py:883`：`PeakPickerHiRes requires profile spectra`）⇒ **00→01 的 profile 前提靠调用方显式传 `peak_picking=false`**，本入口不兜底、不告警、不自动改。`[本地]`
+2. 下游预处理工具对谱型要求不同，须对照 `route_context.downstream_steps` 对称选择：`ms_preprocessing_xcms`（centWave）**强制要求 centroid MS1 谱图**，收到 profile mzML 会直接报错终止（须传 `peak_picking=true`）；`ms_preprocessing_mzmine` 也推荐使用 centroid 输入，避免轮廓谱导致文件体积与内存占用成倍膨胀；**仅当下游明确采用 `ms_preprocessing_openms` 路线时**才需要 **profile** 输入（`src/tools/ms_preprocessing/openms.py:883`：`PeakPickerHiRes requires profile spectra`，此时才传 `peak_picking=false`）。本入口不兜底、不告警、不自动改。`[本地]`
 3. `peak_picking=false` 改的是上游 `ReadMZData(centroid)` 的取值路径与 `MS:1000127`/`MS:1000128` 谱型标注、以及是否写 `MS:1000035 peak picking` 处理方法（`MzMlSpectrumWriter.cs:356-365`：`NoPeakPicking.Count < AllLevels.Count` 才写；无值 `-p` 使两者同为 13，故不写）⇒ **是数值集合与元数据的真实差异，不只是注释**。`[官方]`
 4. **对已质心化的扫描不能「还原 profile」**：`centroid=False` 时按 `ScanDataType.Centroid/Profile` 原样取值并如实标注；数据本身已是 centroid 就无从还原。`[官方]`
 5. 上游 `-p` 是 `"p:|noPeakPicking:"`（可带值），无值缺省 `NoPeakPicking = AllLevels`（`MainClass.cs:548-553`）；本地只发无值形式 ⇒ 只能表达「全级别禁用」，混合需求（MS1 profile + MS2 centroid）在本入口**无法表达**。`[官方]`

@@ -178,6 +178,18 @@ def _assemble_parameters(
 # ---------------------------------------------------------------- 结果解析
 
 
+def _truncate_error_message(message: str, limit: int = 2000) -> str:
+    """保留错误头部来源说明与尾部关键异常，避免启动提示挤掉真正原因。"""
+    if len(message) <= limit:
+        return message
+    marker = "\n...[中间内容已省略]...\n"
+    head_len = min(450, limit // 3)
+    tail_len = max(200, limit - head_len - len(marker))
+    if head_len + len(marker) + tail_len > limit:
+        head_len = max(0, limit - len(marker) - tail_len)
+    return message[:head_len] + marker + message[-tail_len:]
+
+
 def _parse_tool_result(result: Any, tool_name: str) -> tuple[dict[str, Any], bool]:
     """把 M8 返回解析为结构化结果 dict（供 R1~R7 消费）+ MCP 协议级 isError。"""
     mcp_is_error = bool(getattr(result, "isError", False))
@@ -199,7 +211,7 @@ def _parse_tool_result(result: Any, tool_name: str) -> tuple[dict[str, Any], boo
         return structured, mcp_is_error
 
     message = result_text.strip() or "工具返回空结果"
-    raise ValueError(f"工具未返回 JSON 对象: {message[:2000]}")
+    raise ValueError(f"工具未返回 JSON 对象: {_truncate_error_message(message, 2000)}")
 
 
 # ---------------------------------------------------------------- 清理
@@ -508,11 +520,6 @@ def _prepare_attempt_parameters(st: Stage, tool_name: str, raw_parameters: dict[
         raise _RecoverablePreparationError(str(exc)) from exc
     if bool(st.extra.get("module_method")) and params.get("output_dir"):
         params["output_dir"] = os.path.abspath(params["output_dir"])
-    output = entry.get("primary_output", {})
-    if output.get("artifact_type") != "preprocessed_feature_table_directory":
-        from src.measurement_provenance import copy_acquisition_provenance
-
-        copy_acquisition_provenance(params.get("input_dir"), params.get("output_dir"))
     return params
 
 
@@ -828,6 +835,7 @@ async def _execute_stage(
                     "attempted_tool_names": list(st.extra.get("attempted_tool_names") or []),
                     "resume_error": st.extra.get("resume_error", ""),
                     "pending_steps": st.extra.get("_pending_steps", []),
+                    "downstream_steps": list(st.extra.get("_downstream_steps") or []),
                     "finished_stage_labels": st.extra.get("_finished_stage_labels", []),
                     "route_change_limit_reached": _route_change_limit_reached(stats),
                     "attempt": attempts, "last_result": last_qc or st.extra.get("resume_failure"),
@@ -836,8 +844,8 @@ async def _execute_stage(
                 prior_failure, previous_failure, repeated_hint = previous_failure, None, ""
                 action = str(decision.get("action") or "execute")
                 if action == "request_replan":
-                    if not evidence or not str(decision.get("reason") or "").strip():
-                        last_qc = {"passed": False, "issues": ["缺少需要修订路线的实际失败依据"]}
+                    if not str(decision.get("reason") or "").strip():
+                        last_qc = {"passed": False, "issues": ["request_replan 需要说明具体依据"]}
                         continue
                     stats["failed"] = stats.get("failed", 0) + 1
                     return StageResult(stage=st.stage, status="failed", tool_name=tool_name,
@@ -1000,6 +1008,10 @@ async def _execute_stage(
             structured, qc = _check_result(st, tool_name, params, result, actual_output, before_files)
             if qc["passed"]:
                 phase = "保存成功回执和登记产物"
+                if (current_entry or {}).get("primary_output", {}).get("artifact_type") != "preprocessed_feature_table_directory":
+                    from src.measurement_provenance import copy_acquisition_provenance
+
+                    copy_acquisition_provenance(params.get("input_dir"), actual_output)
                 outcome = _publish_success(st, vs, cfg, tool_name, params, inputs, call_paths,
                                            matrix_input, structured, qc, stage_output_dirs)
                 stats["success"] = stats.get("success", 0) + 1
@@ -1134,6 +1146,30 @@ async def _execute_with(
             - {s.extra.get("massomics_step_number") for s in prior
                if s.stage in finished})
         st.extra["_finished_stage_labels"] = sorted(finished)
+        current_step_no = st.extra.get("massomics_step_number")
+        downstream_steps = []
+        seen_downstream = set()
+        for future in plan_stages[stage_index + 1:]:
+            f_step = future.extra.get("massomics_step_number")
+            if current_step_no is not None and f_step == current_step_no:
+                continue
+            key = (f_step, future.stage)
+            if key in seen_downstream:
+                continue
+            seen_downstream.add(key)
+            f_candidates = []
+            for cand in [future.tool, *(future.extra.get("alternative_tools") or [])]:
+                if cand and cand not in f_candidates:
+                    f_candidates.append(cand)
+            downstream_steps.append({
+                "step_number": f_step,
+                "stage": future.stage,
+                "primary_tool": future.tool,
+                "candidate_tools": f_candidates,
+            })
+            if len(downstream_steps) >= 3:
+                break
+        st.extra["_downstream_steps"] = downstream_steps
         stage_result = await _execute_stage(st, vs, cfg, reg, call_tool, stage_output_dirs, stats)
         if stage_result.status == "route_changed":
             if _route_change_limit_reached(stats):

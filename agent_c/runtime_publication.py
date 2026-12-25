@@ -188,6 +188,27 @@ def checked_evidence_data(fig, root):
     return path
 
 
+def _page_review_valid(quality, *, number, total_pages, first_visual_ok, last_visual_ok, visual_passed):
+    geometry = quality.get("geometry", {})
+    if geometry.get("auditable") is not True or geometry.get("fail") != 0:
+        return False
+    visual = quality.get("visual")
+    if visual_passed(visual):
+        return True
+    return (
+        1 < number < total_pages
+        and first_visual_ok
+        and last_visual_ok
+        and quality.get("review_mode") == "geometry_only_importance_filtered"
+        and isinstance(visual, dict)
+        and visual.get("skipped") is True
+        and isinstance(visual.get("reason"), str)
+        and bool(visual["reason"].strip())
+        and geometry.get("warnings", 0) == 0
+        and geometry.get("repaired") is not True
+    )
+
+
 def checked_pages(fig, root):
     """Validate the new C page set against its reviewed originals, including the main page."""
     if fig.get("plot_type") not in ("heatmap_differential", "heatmap_vip_complete"):
@@ -211,13 +232,20 @@ def checked_pages(fig, root):
     if (main.parent != Path("figures") or main.suffix != ".png" or directory.is_symlink()
             or Path(fig["png"]).resolve() != directory / main.name):
         raise ValueError("分页主图不属于当前交付目录")
+    first_visual_ok = visual_passed(fig["quality"].get("visual"))
+    last_visual_ok = visual_passed(fig["page_reviews"][-1].get("visual"))
     for number, item in enumerate(pages, 1):
         ids = item["feature_ids"]
         quality = fig["quality"] if number == 1 else fig["page_reviews"][number - 2]
-        geometry = quality.get("geometry", {})
         if (item["page"] != number or not isinstance(ids, list) or not ids or len(ids) != item["n_rows"]
-                or not visual_passed(quality.get("visual")) or geometry.get("auditable") is not True
-                or geometry.get("fail") != 0):
+                or not _page_review_valid(
+                    quality,
+                    number=number,
+                    total_pages=len(pages),
+                    first_visual_ok=first_visual_ok,
+                    last_visual_ok=last_visual_ok,
+                    visual_passed=visual_passed,
+                )):
             raise ValueError(f"热图第 {number} 页数据或审核记录无效")
         seen.update(ids)
         rel = main if number == 1 else main.with_name(f"{main.stem}_page_{number:03d}.png")

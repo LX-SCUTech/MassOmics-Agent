@@ -9,7 +9,7 @@ import tempfile
 import pandas as pd
 
 from src.annotation_contracts import normalize_annotations
-from src.result_tables import resolve_result_table
+from src.result_tables import resolve_result_table, validate_result_table
 from src.table_contracts import read_table
 from src.tools.pathway_enrichment._input_evidence import (
     BIOCYC_COLUMNS, biocyc_columns, biocyc_ids, compound_key, database_compound_sets,
@@ -24,15 +24,6 @@ _RESULT_COLUMNS = [
     "pvalue", "p.adjust", "qvalue", "geneID", "Count",
 ]
 
-# 输入表候选文件名
-_INPUT_FILE_CANDIDATES = [
-    "differential_feature_table_library_match_clean&add.csv",
-    "differential_feature_table.csv",
-    "differential_feature_table_library_match.csv",
-    "kegg_annotation.csv",
-    "kegg_compound_annotation.csv",
-]
-
 # KEGG compound ID 候选列名
 _KEGG_COLUMN_CANDIDATES = [
     "kegg_id", "kegg", "keggid", "cpd_id", "cpd",
@@ -44,11 +35,16 @@ _CPD_ID_RE = re.compile(r"^C\d+$")
 
 
 def _find_input_table(input_dir: str) -> str | None:
-    """Resolve a controlled annotation/differential filename or explicit table."""
+    """Resolve a controlled annotation table or an annotated full statistics table."""
     try:
         return resolve_result_table(input_dir, role="annotation")
     except FileNotFoundError:
-        return None
+        try:
+            path = resolve_result_table(input_dir, role="statistics")
+            validate_result_table(path, "annotation")
+            return path
+        except (FileNotFoundError, ValueError):
+            return None
 
 
 def _detect_kegg_column(df: pd.DataFrame) -> str | None:

@@ -113,7 +113,7 @@
 1. **OpenMS 3.5.0（本地注释指向的版本）版本化官方文档**：release/doxygen URL 均 404，只有 nightly（3.7.0-pre-nightly）可访问
    ⇒ 「3.5 与 3.7 默认值逐项一致」只有部分证据（仅覆盖本入口传出的参数）。
    **另**：`epd:width_filtering`、`epd:scan_time`、`ffm:isotope_filtering_model` 等本入口未传但走官方默认的参数，其 3.5 值未被版本化文档直接确认。
-2. **未执行任何 OpenMS 程序**（本机未安装）：已质心化 mzML 会报错还是产出损坏、6 步链在真实数据上的耗时/内存/结果、
+2. **完整 6 步链在真实全量样本上的端到端运行尚未系统实测**（已验证 OpenMS 3.6.0 TOPP 命令行工具存在且可正常调用）：已质心化 mzML 会报错还是产出损坏、6 步链在真实数据上的耗时/内存/结果、
    `-threads 4` 在哪些工具上实际并行、`threads` 是否改变浮点聚合顺序 ⇒ 全部是代码路径 + 官方文档的**静态推断**。
 3. **PeakPickerHiRes 官方示例表的完整上下文**（图注 / 原始实验说明）未取；只取到「Q-TOF 2 / LTQ Orbitrap 0」示例值本身。
 4. **Röst 2016（P4）与 Weisser 2013（P6）全文未取回**：Röst 2016 无 PMC 记录（elink 无 `pubmed_pmc` 链接）；

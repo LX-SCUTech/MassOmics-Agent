@@ -37,7 +37,7 @@ tools:
 ### 3.1 `peak_picking` 与 profile 前提（共享事实主责）
 
 1. 公开入口要求 B 根据原始谱型和下游需求明确填写 `peak_picking`。缺少选择时不执行转换。
-2. `ms_preprocessing_openms` 需要 **profile** 输入（`src/tools/ms_preprocessing/openms.py:883` 的 `PeakPickerHiRes requires profile spectra`）。⇒ **00→01 的 profile 前提完全靠调用方显式传 `peak_picking=false`**；本入口不兜底、不告警、不自动改。`[本地]`
+2. 下游预处理工具对谱型要求不同，须对照 `route_context.downstream_steps` 对称选择：`ms_preprocessing_xcms`（centWave）**强制要求 centroid MS1 谱图**，收到 profile mzML 会直接报错终止（须传 `peak_picking=true`）；`ms_preprocessing_mzmine` 也推荐使用 centroid 输入，避免轮廓谱导致文件体积与内存占用成倍膨胀；**仅当下游明确采用 `ms_preprocessing_openms` 路线时**才需要 **profile** 输入（`src/tools/ms_preprocessing/openms.py:883` 的 `PeakPickerHiRes requires profile spectra`，此时才传 `peak_picking=false`）。本入口不兜底、不告警、不自动改。`[本地]`
 3. `peak_picking=false` **只等于「不装 peakPicking 过滤器」**，**不等于能还原 profile**；数据本身已质心化则无从「还原」。`[官方]`（filter 语义）+ `[本地]`（代码事实）
 4. 官方 filter 次序要求：`peakPicking vendor` 必须在 filter 列表**第一位**，因为 vendor 质心化直接作用于未变换的原始数据。本入口最多只传一个 `--filter`，次序天然满足；一旦将来在其前面再拼过滤器，语义会变。`[官方]`
 5. `vendor` 在**取不到厂商库**时**不报错而是回退**到「low-quality (non-vendor) local maxima algorithm」；`cwt` 在当前版本**未实现同样回退**、`snr=`/`peakSpace=` 仅为兼容而接受、**无效果**；省略具名参数时上游默认 `<PickerType>=vendor`、`<ms_levels>=1-`——与本地这条字面量一致。`[官方]`（本机 `--help` 与官方 master help 同句）

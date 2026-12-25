@@ -228,6 +228,22 @@ def _apply_final_plan_routes(document, run_dir, *, final=None):
     return {**document, "steps": restored}, completed
 
 
+from agent_b.data_probe import discover_local_spectral_libraries as _discover_local_spectral_libraries
+
+
+def _step_failure_matches_current_code(row: dict[str, Any], tool_name: str) -> bool:
+    """Return False only when a recorded failure clearly came from an older code version."""
+    recorded = str(row.get("code_version") or "").strip()
+    if not recorded:
+        return True
+    try:
+        from src.runtime_identity import producer_version
+        current = str(producer_version(tool_name) or "").strip()
+    except Exception:
+        return True
+    return (not current) or (recorded == current)
+
+
 def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str, Any], manifest, *, run_dir=None):
     """Seed the run manifest from verified receipts and omit completed tool calls."""
     facts = {int(step.get("step_number", 0)): step
@@ -266,7 +282,8 @@ def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str
                     fact["execution"] = pending
                 invalidated = True
             failures = [row for row in (invocations or {stage.tool: execution}).values()
-                        if row.get("status") == "failed" and row.get("tool_name") == stage.tool]
+                        if row.get("status") == "failed" and row.get("tool_name") == stage.tool
+                        and _step_failure_matches_current_code(row, stage.tool)]
             if failures:
                 stage.extra["resume_failure"] = {
                     "failure_kind": "engineering" if any(row.get("failure_kind") == "engineering"
@@ -452,7 +469,11 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
 
         probe_path, views = resolve_probe(str(context.get("data_probe_path") or ""))
         if len(views) > 1 and not raw_parameters.get("view"):
-            facts = {"status": "ambiguous_input", "previews": [summarize_input(v["path"]) for v in views[:4]]}
+            previews = [summarize_input(v["path"]) for v in views[:4]]
+            facts = {"status": "ambiguous_input", "previews": previews}
+            polarities = sorted({p for item in previews for p in (item.get("observed_polarities") or [])})
+            if polarities:
+                facts["observed_polarities"] = polarities
         else:
             facts = summarize_input(probe_path) if probe_path else {"status": "missing_input"}
         if views:
@@ -516,14 +537,20 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
         from src.artifact_manifest import missing_step_artifacts
 
         missing = missing_step_artifacts(context, artifact_manifest)
-        state["step"]["can_request_replan"] = bool(context.get("failure_evidence") or missing)
+        state["step"]["can_request_replan"] = True
         if missing:
             state["step"]["missing_input"] = missing
+        if context.get("downstream_steps"):
+            state["route_context"]["downstream_steps"] = list(context["downstream_steps"])
         if context.get("recovery_options"):
             state["route_context"]["recovery_options"] = [
                 {"tool": name, "description": registry[name].get("description", ""),
                  "input": _tool_entry(name)["primary_input"], "output": _tool_entry(name)["primary_output"]}
                 for name in context["recovery_options"] if name in candidate_names]
+        if "library_paths" in (info.get("params") or {}):
+            local_libs = _discover_local_spectral_libraries()
+            if local_libs:
+                state["route_context"]["local_spectral_libraries"] = local_libs
         probes = {}
         confirmed_selectors = {}
         contract = state["tool_contract"]
@@ -568,17 +595,57 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                 state["last_result"] = {"issues": [f"{action.action} requires a nonempty reason，请说明依据"]}
                 continue
             if action.action == "request_replan":
-                if not state["step"]["can_request_replan"]:
-                    state["last_result"] = {"issues": ["先尝试当前步骤，只有执行条件无法满足时才请 A 调整路线。"]}
-                    continue
                 return {"action": action.action, "reason": action.reason}
             if action.action == "inspect_data":
                 requested_path = next((action.parameters.get(key) for key in
                     ("path", "input_dir", "metadata_csv") if action.parameters.get(key)), None)
                 requested_path = str(requested_path or state.get("data_probe_path") or "")
+                if requested_path and not requested_path.startswith(("artifact://", "input://")) and "%" in requested_path:
+                    from urllib.parse import unquote
+                    if not Path(requested_path).expanduser().exists():
+                        decoded_path = unquote(requested_path)
+                        if Path(decoded_path).expanduser().exists():
+                            requested_path = decoded_path
                 allowed = {context.get("data_probe_path"), *dependencies, raw_parameters.get("metadata_csv")}
                 files = {**(context.get("external_files") or {}), **(context.get("optional_files") or {})}
-                if tool and requested_path not in allowed and requested_path not in files:
+                def _is_inside_allowed_dir(candidate: str) -> bool:
+                    if not candidate or candidate.startswith(("artifact://", "input://")):
+                        return False
+                    try:
+                        resolved_candidate = Path(candidate).expanduser().resolve()
+                    except OSError:
+                        return False
+                    root_dirs: list[Path] = []
+                    for root_item in (*allowed, *files.values()):
+                        text = str(root_item or "").strip()
+                        if not text:
+                            continue
+                        if text.startswith("artifact://"):
+                            if artifact_manifest is not None:
+                                rec = artifact_manifest.identity(text)
+                                if rec and rec.get("output_dir"):
+                                    root_dirs.append(Path(rec["output_dir"]))
+                            try:
+                                resolved_probe, _ = resolve_probe(text)
+                            except Exception:
+                                resolved_probe = ""
+                            if resolved_probe:
+                                rp = Path(resolved_probe).expanduser().resolve()
+                                root_dirs.append(rp if rp.is_dir() else rp.parent)
+                            continue
+                        if text.startswith("input://"):
+                            continue
+                        root_dirs.append(Path(text))
+                    for root_item in root_dirs:
+                        try:
+                            root_dir = root_item.expanduser().resolve()
+                            if root_dir.is_dir() and resolved_candidate.is_relative_to(root_dir):
+                                return True
+                        except (OSError, ValueError):
+                            continue
+                    return False
+
+                if tool and requested_path not in allowed and requested_path not in files and not _is_inside_allowed_dir(requested_path):
                     state["last_result"] = {"issues": ["只能查看本步骤已提供的输入编号或登记来源"]}
                     continue
                 probe_path, views = resolve_probe(files.get(requested_path, requested_path))

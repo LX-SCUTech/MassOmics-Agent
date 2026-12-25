@@ -618,12 +618,44 @@ def materialize_module_input(binding: dict, parameters: dict, *, manifest=None, 
         return params
     source, views = _bound_source(binding["source"], manifest)
     if name == "data":
-        if source_paths is not None:
-            source_paths.append(str(source))
+        if params.get("outcome") is not None and source.is_file() and not params.get("metadata_csv"):
+            if source_paths is not None:
+                source_paths.append(str(source))
+            frame = read_table(source)
+            params[name] = {"columns": frame.columns.tolist(), "rows": frame.values.tolist()}
+            return params
+        from src.measurement_provenance import select_table_view
+        from src.quantitative_matrix import require_unmapped_table
+        from src.tools.shared.artifact_resolve import resolve_feature_table_csv
+
+        requested_view = params.get("view")
+        kinds = {"linear": "preprocessing_linear", "scaled": "preprocessing_model"}
+        if requested_view is not None and requested_view not in kinds:
+            raise ViewSelectionError("view 必须是 linear 或 scaled")
+        if source.is_dir():
+            selected = Path(resolve_feature_table_csv(source, view=requested_view))
+            if not selected.resolve().is_relative_to(source.resolve()):
+                raise ViewSelectionError("生产者视图越过绑定输入目录")
+            source = selected
         if not source.is_file():
-            raise ValueError(f"{name} 输入必须明确绑定长表 CSV")
-        frame = read_table(source)
-        params[name] = {"columns": frame.columns.tolist(), "rows": frame.values.tolist()}
+            raise ValueError(f"{name} 输入文件不存在: {source}")
+        require_unmapped_table(source)
+        view = select_table_view(source, views, kind=kinds.get(requested_view))
+        if view:
+            if requested_view is None:
+                inferred = next((k for k, v in kinds.items() if v == view.get("kind")), None)
+                if inferred is not None:
+                    params["view"] = inferred
+            if view.get("feature_namespace") and not params.get("feature_namespace"):
+                params["feature_namespace"] = view["feature_namespace"]
+        if not params.get("metadata_csv"):
+            if not metadata_path:
+                raise ValueError("宽表批量模式必须提供 metadata_csv")
+            params["metadata_csv"] = str(Path(metadata_path).resolve())
+        if source_paths is not None:
+            source_paths.append(str(source.resolve()))
+            source_paths.append(str(Path(params["metadata_csv"]).resolve()))
+        params[name] = str(source.resolve())
         return params
     if name != "table":
         raise ValueError(f"未知集合输入: {name}")

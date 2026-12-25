@@ -414,6 +414,11 @@ def register_statistics(mcp) -> None:
 
             result = run_pls_da(input_dir=source, output_dir=output_dir,
                                 metadata_csv=metadata_csv, **options)
+            from src.measurement_provenance import load_feature_views
+
+            views = load_feature_views(output_dir, strict=True)
+            if isinstance(result, dict) and views:
+                result = {**result, "feature_views": views}
             return tool_payload("statistics_supervised_pls_da", result)
 
         return await asyncio.to_thread(execute)
@@ -441,6 +446,11 @@ def register_statistics(mcp) -> None:
 
             result = run_opls_da(input_dir=source, output_dir=output_dir,
                                 metadata_csv=metadata_csv, **options)
+            from src.measurement_provenance import load_feature_views
+
+            views = load_feature_views(output_dir, strict=True)
+            if isinstance(result, dict) and views:
+                result = {**result, "feature_views": views}
             return tool_payload("statistics_supervised_opls_da", result)
 
         return await asyncio.to_thread(execute)
@@ -492,68 +502,128 @@ def register_statistics(mcp) -> None:
         name="statistics_longitudinal_two_factor_anova",
         description="""[Category: statistical_analysis]
     03 两因素 ANOVA：独立设计用 statsmodels OLS Type-II ANOVA；声明 subject 时采用平衡
-    双因素组内 AnovaRM。输入为一行一条观测的长表；不填补、不变换、不静默删样本。
-    输出模型项、检验数值和设计审计。""",
+    双因素组内 AnovaRM。支持两种模式：(1) 单结局长表模式（传 outcome，不传 metadata_csv）；
+    (2) 宽表批量模式（省略 outcome，传宽表矩阵或 02 目录 + metadata_csv，可选 view，按项 BH-FDR）。
+    不填补、不变换、不静默删样本。""",
     )
     async def statistics_longitudinal_two_factor_anova_tool(
         data: Any,
-        outcome: str,
         factor_a: str,
         factor_b: str,
         feature_namespace: str,
         contrast_id: str,
+        outcome: str | None = None,
+        metadata_csv: str | None = None,
+        view: Annotated[str | None, Field(json_schema_extra={"enum": ["linear", "scaled", None]})] = None,
         subject: str | None = None,
         covariates: list[str] | None = None,
         output_dir: str | None = None,
         outputs_csv: str | None = None,
     ) -> str:
-        from src.tools.statistics.longitudinal.two_factor_anova import run_two_factor_anova
+        if outcome is not None and metadata_csv is not None:
+            raise ValueError("不能同时传 outcome 和 metadata_csv：单结局长表传 outcome，宽表批量传 metadata_csv")
+        if outcome is not None:
+            from src.tools.statistics.longitudinal.two_factor_anova import run_two_factor_anova
 
-        frame = dataframe_from_table(data, name="data")
-        table, meta = run_two_factor_anova(
-            frame, outcome=outcome, factor_a=factor_a, factor_b=factor_b,
-            subject=subject, covariates=tuple(covariates or ()),
-            feature_namespace=feature_namespace, contrast_id=contrast_id,
-        )
-        return tool_payload(
-            "statistics_longitudinal_two_factor_anova",
-            _emit(table, output_dir, outputs_csv, name="two-factor ANOVA"),
-            extra={"meta": meta},
-        )
+            frame = dataframe_from_table(data, name="data")
+            table, meta = run_two_factor_anova(
+                frame, outcome=outcome, factor_a=factor_a, factor_b=factor_b,
+                subject=subject, covariates=tuple(covariates or ()),
+                feature_namespace=feature_namespace, contrast_id=contrast_id,
+            )
+            return tool_payload(
+                "statistics_longitudinal_two_factor_anova",
+                _emit(table, output_dir, outputs_csv, name="two-factor ANOVA"),
+                extra={"meta": meta},
+            )
+        if not metadata_csv:
+            raise ValueError("宽表批量模式必须提供 metadata_csv；单结局长表模式必须提供 outcome")
+
+        def execute_batch():
+            from src.tools.statistics.longitudinal.batch import run_two_factor_anova_batch
+
+            source = data
+            if isinstance(data, str) and (Path(data).is_dir() or view is not None):
+                from src.tools.shared.artifact_resolve import resolve_feature_table_csv
+
+                source = resolve_feature_table_csv(data, view=view)
+            table, meta = run_two_factor_anova_batch(
+                source, metadata_csv=metadata_csv, factor_a=factor_a, factor_b=factor_b,
+                subject=subject, covariates=tuple(covariates or ()),
+                feature_namespace=feature_namespace, contrast_id=contrast_id,
+                output_dir=str(resolve_run_dir(output_dir)) if output_dir else None,
+            )
+            return tool_payload(
+                "statistics_longitudinal_two_factor_anova",
+                _emit(table, output_dir, outputs_csv, name="two-factor ANOVA"),
+                extra={"meta": meta},
+            )
+
+        return await asyncio.to_thread(execute_batch)
 
     @mcp.tool(
         name="statistics_longitudinal_mixed_effects",
         description="""[Category: statistical_analysis]
     03 纵向混合效应模型：statsmodels MixedLM，受试者随机截距，固定效应含两因素交互与
-    显式数值协变量。输入为一行一条观测的长表；缺失、秩不足或未收敛时明确失败，
-    不静默删样本或更换算法。""",
+    显式数值协变量。支持两种模式：(1) 单结局长表模式（传 outcome，不传 metadata_csv）；
+    (2) 宽表批量模式（省略 outcome，传宽表矩阵或 02 目录 + metadata_csv，可选 view，按项 BH-FDR）。
+    缺失、秩不足或未收敛时明确失败，不静默删样本或更换算法。""",
     )
     async def statistics_longitudinal_mixed_effects_tool(
         data: Any,
-        outcome: str,
         factor_a: str,
         factor_b: str,
         subject: str,
         feature_namespace: str,
         contrast_id: str,
+        outcome: str | None = None,
+        metadata_csv: str | None = None,
+        view: Annotated[str | None, Field(json_schema_extra={"enum": ["linear", "scaled", None]})] = None,
         covariates: list[str] | None = None,
         reml: bool = True,
         output_dir: str | None = None,
         outputs_csv: str | None = None,
     ) -> str:
-        from src.tools.statistics.longitudinal.mixed_effects import run_mixed_effects
+        if outcome is not None and metadata_csv is not None:
+            raise ValueError("不能同时传 outcome 和 metadata_csv：单结局长表传 outcome，宽表批量传 metadata_csv")
+        if outcome is not None:
+            from src.tools.statistics.longitudinal.mixed_effects import run_mixed_effects
 
-        frame = dataframe_from_table(data, name="data")
-        table, meta = run_mixed_effects(
-            frame, outcome=outcome, factor_a=factor_a, factor_b=factor_b,
-            subject=subject, covariates=tuple(covariates or ()),
-            feature_namespace=feature_namespace, contrast_id=contrast_id, reml=reml,
-        )
-        return tool_payload(
-            "statistics_longitudinal_mixed_effects",
-            _emit(table, output_dir, outputs_csv, name="longitudinal mixed effects"),
-            extra={"meta": meta},
-        )
+            frame = dataframe_from_table(data, name="data")
+            table, meta = run_mixed_effects(
+                frame, outcome=outcome, factor_a=factor_a, factor_b=factor_b,
+                subject=subject, covariates=tuple(covariates or ()),
+                feature_namespace=feature_namespace, contrast_id=contrast_id, reml=reml,
+            )
+            return tool_payload(
+                "statistics_longitudinal_mixed_effects",
+                _emit(table, output_dir, outputs_csv, name="longitudinal mixed effects"),
+                extra={"meta": meta},
+            )
+        if not metadata_csv:
+            raise ValueError("宽表批量模式必须提供 metadata_csv；单结局长表模式必须提供 outcome")
+
+        def execute_batch():
+            from src.tools.statistics.longitudinal.batch import run_mixed_effects_batch
+
+            source = data
+            if isinstance(data, str) and (Path(data).is_dir() or view is not None):
+                from src.tools.shared.artifact_resolve import resolve_feature_table_csv
+
+                source = resolve_feature_table_csv(data, view=view)
+            table, meta = run_mixed_effects_batch(
+                source, metadata_csv=metadata_csv, factor_a=factor_a, factor_b=factor_b,
+                subject=subject, covariates=tuple(covariates or ()),
+                feature_namespace=feature_namespace, contrast_id=contrast_id, reml=reml,
+                output_dir=str(resolve_run_dir(output_dir)) if output_dir else None,
+            )
+            return tool_payload(
+                "statistics_longitudinal_mixed_effects",
+                _emit(table, output_dir, outputs_csv, name="longitudinal mixed effects"),
+                extra={"meta": meta},
+            )
+
+        return await asyncio.to_thread(execute_batch)
 
     @mcp.tool(
         name="statistics_visualization_volcano",

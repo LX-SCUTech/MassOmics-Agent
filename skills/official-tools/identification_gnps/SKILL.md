@@ -50,7 +50,7 @@ tools:
 | 参数 | 本地默认 | 上游默认 | 要点 |
 |---|---|---|---|
 | `output_dir` | 必填 | — | 目录**必须已存在**（`resolve_run_dir`），否则 `FileNotFoundError`；产物一律写盘，返回只是文件清单 + CSV 列名/行数（行内表上限 1000 与本入口无关）**[本地]** |
-| `input_dir` | 必填（仅 `library_search`） | — | **传目录**，目录内须同时存在 `differential_spectra.mgf` 与 `differential_feature_table.csv`，缺任一在建 `output_dir` 之前 `FileNotFoundError` **[本地]** |
+| `input_dir` | 必填（仅 `library_search`） | — | **执行器托管目录**。底层要求目录内同时存在 `differential_spectra.mgf` 与 `differential_feature_table.csv`（缺任一在建 `output_dir` 之前 `FileNotFoundError`）；在 MOA 中由执行器通过 `input_preparation=spectra_with_features`（`materialize_identification_dir`）自动从上游 `spectra.mgf` 与配套特征表（全量或差异均可）生成，无需因上游文件名不含 `differential_` 前缀而拒跑 **[本地]** |
 | `input_mgf` | 必填（`classical_network`/`fbmn`） | mzML/mzXML/MGF **[官方]** | 读 `TITLE/FEATURE_ID/SCANS/PEPMASS/RTINSECONDS/CHARGE`；峰值需 `mz>0 且 intensity>0` **[本地]** |
 | `input_feature_table` | 必填（仅 `fbmn`） | 定量特征表 **[官方]** | `feature_id` 必须非空；`mz`/`rt` 可省（MGF 提供）；与 MGF 的 `feature_id` **必须有交集**，空集 `ValueError` **[本地]** |
 | `network_edges_csv`/`network_nodes_csv` | 必填（`annotation_propagation`） | — | 边表要 `source`/`target`；节点表要 `feature_id`；**可直接吃本入口 `classical_network`/`fbmn` 的边/节点表** **[本地]** |
@@ -82,7 +82,7 @@ tools:
 ## 3. 关键约束与易错点
 
 ### 3.1 `library_search` 的入口形态（catalog 自相矛盾，必须按目录传）
-- catalog 该路由 `primary_input.artifact_type=differential_feature_directory`，**但 `alternative_artifact_types=["mgf_file"]`**，与 `contract_note`（「目录内必须同时有 `differential_spectra.mgf` 与差异特征表」）和实现冲突。
+- catalog 该路由同时声明 `input_preparation=spectra_with_features` 与 `alternative_artifact_types=["mgf_file"]`：底层实现需要目录内同时有 `differential_spectra.mgf` 与 `differential_feature_table.csv`，由执行器 `materialize_identification_dir` 自动从上游 MGF 与配套特征表（或仅从 MGF 谱头生成 `feature_id`/`mz` 简表）准备完成。
 - 实测 `TypePlanner.available({mgf_file}, {"identification_gnps":{"operation":"library_search"}})` 返回本入口 ⇒ **规划期判「可用」、执行期 `FileNotFoundError`**（**规划层与实现层判定落差**）。**只给单个 MGF 一定失败**。 **[本地]**
 - 输入谱应为**差异谱**（不是全量 `spectra.mgf`，否则全对全比较量爆炸且网络难解释）；谱图数 > 500 时代码建议收紧输入范围或提高 `min_cosine`（**工程建议，非官方阈值**）。 **[本地]**
 

@@ -180,7 +180,7 @@ completed_paths <- character()
 # Register multicore parallel backend for matchSpectra.
 # When include_precursor=TRUE, matchSpectra uses bplapply to parallelize
 # per-query-spectrum matching against precursor-filtered library candidates.
-n_workers <- {n_cores if n_cores is not None else "max(1, parallel::detectCores() - 1)"}
+n_workers <- {n_cores if n_cores is not None else "min(16L, max(1L, parallel::detectCores() - 1L))"}
 register(MulticoreParam(workers = n_workers))
 bp <- bpparam()
 cat("Parallel backend registered with", n_workers, "workers\\n")
@@ -374,7 +374,7 @@ search_library <- function(lib_path, backend_type, lib_name) {{
     cat("  Loading:", lib_name, "(", lib_path, ")\\n")
 
     backend <- if (backend_type == "msp") MsBackendMsp() else MsBackendMgf()
-    lib_spectra <- tryCatch(Spectra(lib_path, source = backend), error=function(e) {{
+    lib_spectra <- tryCatch(Spectra(lib_path, source = backend, BPPARAM = SerialParam()), error=function(e) {{
         stop(paste("Cannot read spectral library:", lib_path, conditionMessage(e)))
     }})
 

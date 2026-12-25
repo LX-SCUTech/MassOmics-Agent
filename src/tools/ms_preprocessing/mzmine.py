@@ -2,6 +2,7 @@
 # MZmine 平台族业务实现（P03 模块身份迁移的唯一实现位置）。
 # 正式入口为 data_preprocessing_mzmine_impl。
 # 族内共享 MZmine 可执行/jar 定位封装 _resolve_mzmine_binary（FR-S.5）。
+import contextlib
 import csv
 import glob
 import json
@@ -674,14 +675,159 @@ def _effective_threads(version: str, n_files: int, threads: int | None) -> int |
     return threads
 
 
+_MZMINE_NOISE_MARKERS = (
+    "ResponseProcessCookies -- Invalid cookie header:",
+)
+
+
+def _detect_available_memory_bytes() -> int | None:
+    """探测当前进程可用内存上限（兼容 cgroup v2/v1 配额与宿主机物理内存）。"""
+    candidates: list[int] = []
+
+    def _parse_limit(path: str) -> None:
+        try:
+            raw = open(path, encoding="utf-8").read().strip()
+        except OSError:
+            return
+        if not raw or raw == "max":
+            return
+        try:
+            val = int(raw)
+        except ValueError:
+            return
+        # cgroup v1 常见无限制哨兵值（约 2^63）
+        if 0 < val < (1 << 60):
+            candidates.append(val)
+
+    # cgroup v2: 按当前进程所属路径逐级向上查找 memory.max
+    try:
+        cg_lines = open("/proc/self/cgroup", encoding="utf-8").read().splitlines()
+    except OSError:
+        cg_lines = []
+    for line in cg_lines:
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0":
+            rel = parts[2].strip("/")
+            cur = os.path.join("/sys/fs/cgroup", rel) if rel else "/sys/fs/cgroup"
+            while True:
+                _parse_limit(os.path.join(cur, "memory.max"))
+                if os.path.normpath(cur) == "/sys/fs/cgroup":
+                    break
+                parent = os.path.dirname(cur)
+                if parent == cur:
+                    break
+                cur = parent
+
+    _parse_limit("/sys/fs/cgroup/memory.max")
+    _parse_limit("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+
+    try:
+        for line in open("/proc/meminfo", encoding="utf-8"):
+            if line.startswith("MemTotal:"):
+                kb = int(line.split()[1])
+                if kb > 0:
+                    candidates.append(kb * 1024)
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+
+    return min(candidates) if candidates else None
+
+
+def _safe_mzmine_heap_mb(mem_limit_bytes: int | None) -> int | None:
+    """按可用配额为 JVM 预留内存映射页缓存空间（默认 45%，上限 32 GB）。"""
+    if mem_limit_bytes is None or mem_limit_bytes <= 0:
+        return None
+    total_mb = mem_limit_bytes // (1024 * 1024)
+    if total_mb <= 0:
+        return None
+    heap_mb = min(32768, max(2048, int(total_mb * 0.45)))
+    # 若容器本身配额极小，不超过配额的 60%
+    max_allowed = max(1, int(total_mb * 0.60))
+    return min(heap_mb, max_allowed)
+
+
+def _build_mzmine_java_tool_options(
+    *,
+    tmp_home: str | None = None,
+    tmp_dir: str | None = None,
+    mem_limit_bytes: int | None = None,
+    existing_opts: str | None = None,
+) -> str:
+    """构造 MZmine 启动用 JAVA_TOOL_OPTIONS（保留已有参数并补齐堆上限与临时目录）。"""
+    base = (os.environ.get("JAVA_TOOL_OPTIONS", "") if existing_opts is None else existing_opts).strip()
+    parts = [base] if base else []
+    if "-Xverify:" not in base:
+        parts.append("-Xverify:none")
+    if tmp_home and "-Duser.home=" not in base:
+        parts.append(f"-Duser.home={tmp_home}")
+    if tmp_dir and "-Djava.io.tmpdir=" not in base:
+        parts.append(f"-Djava.io.tmpdir={os.path.abspath(tmp_dir)}")
+    if "-Xmx" not in base:
+        heap_mb = _safe_mzmine_heap_mb(mem_limit_bytes)
+        if heap_mb is not None:
+            parts.append(f"-Xmx{heap_mb}m")
+    return " ".join(parts)
+
+
+def _filter_mzmine_noise(text: str) -> str:
+    """过滤无诊断价值的 HTTP Cookie 警告，突出真实任务与内存日志。"""
+    if not text:
+        return ""
+    kept = [
+        line for line in text.splitlines()
+        if not any(marker in line for marker in _MZMINE_NOISE_MARKERS)
+    ]
+    return "\n".join(kept).strip() or text.strip()
+
+
+def _format_mzmine_oom_hint(
+    returncode: int,
+    mem_limit_bytes: int | None,
+    heap_mb: int | None,
+    batch_file: str,
+) -> str:
+    """识别退出码 137/-9（SIGKILL，常见于内存配额超限）并生成可读诊断。"""
+    if returncode not in (137, -9):
+        return ""
+    file_count = 0
+    total_bytes = 0
+    try:
+        batch_text = open(batch_file, encoding="utf-8", errors="replace").read()
+        for match in re.findall(r"<file>([^<]+)</file>", batch_text):
+            fp = match.strip()
+            if fp and os.path.isfile(fp):
+                file_count += 1
+                total_bytes += os.path.getsize(fp)
+    except OSError:
+        pass
+    details = []
+    if mem_limit_bytes is not None:
+        details.append(f"探测内存配额 {mem_limit_bytes / (1024 ** 3):.1f} GB")
+    if heap_mb is not None:
+        details.append(f"JVM 堆上限 {heap_mb} MB")
+    if file_count > 0:
+        details.append(f"输入 {file_count} 个文件共 {total_bytes / (1024 ** 3):.2f} GB")
+    meta = f"（{'，'.join(details)}）" if details else ""
+    return (
+        f"进程疑似因内存超限被系统强杀（退出码 {returncode} / SIGKILL）{meta}。"
+        "若输入为未质心化轮廓谱，建议上游改用质心谱（peak_picking=true）、减小批处理规模，"
+        "或核查用户组内存配额。"
+    )
+
+
 def _write_error_txt(output_dir: str, label: str,
                      result: subprocess.CompletedProcess,
-                     secret: str | None = None) -> None:
-    """失败时写 error.txt（退出码 + 脱敏后的 stderr/stdout 尾部）。"""
+                     secret: str | None = None,
+                     oom_hint: str = "") -> None:
+    """失败时写 error.txt（退出码 + OOM 诊断 + 过滤噪声后的 stderr/stdout 尾部）。"""
     try:
-        tail = _redact_secret(((result.stderr or "") + (result.stdout or "")).strip(), secret)[-2000:]
+        raw = _redact_secret(((result.stderr or "") + (result.stdout or "")).strip(), secret)
+        tail = _filter_mzmine_noise(raw)[-2000:]
         with open(os.path.join(output_dir, "error.txt"), "w", encoding="utf-8") as f:
             f.write(f"MZmine {label} 批处理失败 (退出码 {result.returncode})\n\n")
+            if oom_hint:
+                f.write(oom_hint + "\n\n")
             f.write(tail)
     except OSError:
         pass
@@ -926,23 +1072,33 @@ def _run_mzmine_batch(binary: str, batch_file: str, version: str, label: str,
     # 环境变量便于在无交互运行时注入认证文件，不把凭据写入计划 JSON。
     if not mzmine_user:
         mzmine_user = os.environ.get("MZMINE_USER_FILE") or None
+    import tempfile as _tempfile
     cli_token = None if mzmine_user else _resolve_mzmine_cli_token()
-    cmd = _build_mzmine_cmd(
-        binary, batch_file, version, mzmine_memory, mzmine_temp, mzmine_user, threads,
-        ignore_parameter_warnings=ignore_parameter_warnings,
-        cli_token=cli_token,
-    )
+    mem_limit_bytes = _detect_available_memory_bytes()
+    heap_mb = _safe_mzmine_heap_mb(mem_limit_bytes)
     log_path = os.path.join(output_dir, f"{label}_mzmine_log.txt")
     params_path = os.path.join(output_dir, f"{label}_parameters.json")
     print(f"  执行 MZmine 批处理（{label}）...")
     try:
-        if cli_token and version == "4" and sys.platform.startswith("linux"):
-            import shutil as _shutil
-            import tempfile as _tempfile
-            with _tempfile.TemporaryDirectory(prefix="moa_mz_home_") as tmp_home:
+        with contextlib.ExitStack() as stack:
+            effective_temp = mzmine_temp or stack.enter_context(
+                _tempfile.TemporaryDirectory(prefix="moa_mz_tmp_")
+            )
+            cmd = _build_mzmine_cmd(
+                binary, batch_file, version, mzmine_memory, effective_temp, mzmine_user, threads,
+                ignore_parameter_warnings=ignore_parameter_warnings,
+                cli_token=cli_token,
+            )
+            if cli_token and version == "4" and sys.platform.startswith("linux"):
+                import shutil as _shutil
+                tmp_home = stack.enter_context(_tempfile.TemporaryDirectory(prefix="moa_mz_home_"))
                 run_env = {
                     **os.environ,
-                    "JAVA_TOOL_OPTIONS": f"-Xverify:none -Duser.home={tmp_home}",
+                    "JAVA_TOOL_OPTIONS": _build_mzmine_java_tool_options(
+                        tmp_home=tmp_home,
+                        tmp_dir=effective_temp,
+                        mem_limit_bytes=mem_limit_bytes,
+                    ),
                     "XDG_DATA_HOME": os.path.join(tmp_home, ".local", "share"),
                 }
                 if _shutil.which("dbus-run-session") and _shutil.which("gnome-keyring-daemon"):
@@ -954,9 +1110,15 @@ def _run_mzmine_batch(binary: str, batch_file: str, version: str, label: str,
                 else:
                     exec_cmd = cmd
                 result = subprocess.run(exec_cmd, capture_output=True, text=True, env=run_env)
-        else:
-            result = subprocess.run(cmd, capture_output=True, text=True,
-                                    env={**os.environ, "JAVA_TOOL_OPTIONS": "-Xverify:none"})
+            else:
+                run_env = {
+                    **os.environ,
+                    "JAVA_TOOL_OPTIONS": _build_mzmine_java_tool_options(
+                        tmp_dir=effective_temp,
+                        mem_limit_bytes=mem_limit_bytes,
+                    ),
+                }
+                result = subprocess.run(cmd, capture_output=True, text=True, env=run_env)
     except OSError as exc:
         # 启动失败（二进制不可执行/不存在）也保留日志与参数证据
         try:
@@ -1002,13 +1164,19 @@ def _run_mzmine_batch(binary: str, batch_file: str, version: str, label: str,
             raise _MZmineAuthError(combined[-2000:])
         raise RuntimeError(f"MZmine {label} 失败：退出码为 0 但日志包含致命错误: {combined[-1000:]}")
     if result.returncode != 0:
-        _write_error_txt(output_dir, label, result, secret=cli_token)
-        stderr_clean = stderr_text.strip()
+        oom_hint = _format_mzmine_oom_hint(
+            result.returncode, mem_limit_bytes, heap_mb, batch_file,
+        )
+        _write_error_txt(output_dir, label, result, secret=cli_token, oom_hint=oom_hint)
+        stderr_clean = _filter_mzmine_noise(stderr_text)
         print(f"  [stderr] {stderr_clean[-500:]}")
         if any(kw.lower() in combined.lower() for kw in _AUTH_KEYWORDS):
-            raise _MZmineAuthError((stderr_clean or combined)[-2000:])
-        tail = (stderr_clean or combined).strip()[-1000:]
+            raise _MZmineAuthError((stderr_clean or _filter_mzmine_noise(combined))[-2000:])
+        tail = (stderr_clean or _filter_mzmine_noise(combined)).strip()[-1000:]
         msg = f"MZmine {label} 失败 (退出码 {result.returncode})"
+        if oom_hint:
+            msg = f"{msg}: {oom_hint}"
+            raise RuntimeError(f"{msg}\n{tail}" if tail else msg)
         raise RuntimeError(f"{msg}: {tail}" if tail else msg)
     if critical_mismatches:
         # 关键参数在运行日志中与请求/序列化值不一致：该步骤不可用于下游，

@@ -269,7 +269,7 @@ def select_differential_features(
     from src.table_contracts import sample_name
     from src.metadata_roles import statistical_metadata
     from src.tools.shared.artifact_resolve import resolve_feature_table_csv
-    from src.table_contracts import normalize_feature_table, read_table
+    from src.table_contracts import check_sample_scope, normalize_feature_table, read_table
     from src.tools.statistics.differential._stats import _ropls_differential_stats, _significance
 
     os.makedirs(output_dir, exist_ok=True)
@@ -308,7 +308,13 @@ def select_differential_features(
     roles, _ = statistical_metadata(metadata_csv)
     role_frame = roles.assign(Sample=roles["Sample"].map(sample_name))
     _require(not role_frame["Sample"].duplicated().any(), "metadata sample identities are duplicated")
-    _require(set(sample_cols) == set(role_frame.Sample), "metadata and matrix sample IDs must match exactly")
+    check_sample_scope(
+        sample_cols,
+        role_frame["Sample"].tolist(),
+        roles=dict(zip(role_frame["Sample"], role_frame["Role"])),
+        allow_missing_blanks=True,
+    )
+    role_frame = role_frame[role_frame["Sample"].isin(sample_cols)].reset_index(drop=True)
     columns, levels = _comparison_samples(
         role_frame, sample_cols,
         comparison_groups,

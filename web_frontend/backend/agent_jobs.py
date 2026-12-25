@@ -353,3 +353,91 @@ def kill_session_processes(session_id: str | None) -> int:
         if kill_process_group(pid):
             killed += 1
     return killed
+
+
+class SessionStreamHub:
+    """In-memory event replay hub so long jobs keep running across client disconnects."""
+
+    def __init__(self, session_id: str, cancel_event: asyncio.Event, *, action: str) -> None:
+        self.session_id = session_id
+        self.cancel_event = cancel_event
+        self.action = action
+        self.events: list[dict[str, Any]] = []
+        self.done = False
+        self.task: asyncio.Task | None = None
+        self._subscribers: set[asyncio.Event] = set()
+
+    def _notify(self) -> None:
+        for waiter in list(self._subscribers):
+            waiter.set()
+
+    def publish(self, payload: dict[str, Any]) -> None:
+        self.events.append(dict(payload))
+        self._notify()
+
+    def finish(self) -> None:
+        self.done = True
+        self._notify()
+
+    async def subscribe(self, request=None, *, keepalive_seconds: float | None = None):
+        waiter = asyncio.Event()
+        self._subscribers.add(waiter)
+        cursor = 0
+        loop = asyncio.get_running_loop()
+        last_emit = loop.time()
+        try:
+            while True:
+                while cursor < len(self.events):
+                    payload = self.events[cursor]
+                    cursor += 1
+                    last_emit = loop.time()
+                    yield payload
+                if self.done:
+                    return
+                if request is not None:
+                    try:
+                        if await request.is_disconnected():
+                            return
+                    except Exception:
+                        pass
+                waiter.clear()
+                if cursor < len(self.events) or self.done:
+                    continue
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    if (
+                        keepalive_seconds is not None
+                        and keepalive_seconds > 0
+                        and (loop.time() - last_emit) >= keepalive_seconds
+                    ):
+                        last_emit = loop.time()
+                        yield None
+                    continue
+        finally:
+            self._subscribers.discard(waiter)
+
+
+_live_streams: Dict[str, SessionStreamHub] = {}
+
+
+def attach_stream_hub(
+    session_id: str, cancel_event: asyncio.Event, *, action: str
+) -> SessionStreamHub:
+    hub = SessionStreamHub(session_id, cancel_event, action=action)
+    _live_streams[session_id] = hub
+    return hub
+
+
+def get_live_stream(session_id: str) -> SessionStreamHub | None:
+    return _live_streams.get(session_id)
+
+
+def has_live_stream(session_id: str) -> bool:
+    hub = _live_streams.get(session_id)
+    return hub is not None and not hub.done
+
+
+def detach_stream_hub(session_id: str, hub: SessionStreamHub) -> None:
+    if _live_streams.get(session_id) is hub:
+        _live_streams.pop(session_id, None)

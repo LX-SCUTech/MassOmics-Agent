@@ -946,7 +946,8 @@
       "backend": "Python/statsmodels OLS Type-II ANOVA or balanced repeated-measures AnovaRM",
       "limitations": [
         "重复测量须平衡且每个受试者/因素组合只有一个观测",
-        "缺失和不完整设计明确报错"
+        "缺失和不完整设计明确报错",
+        "支持单结局长表（传 outcome）和宽表批量（省略 outcome 并传 metadata_csv，按项 BH-FDR 校正）"
       ],
       "primary_input": {
         "parameter": "data",
@@ -955,6 +956,10 @@
           "outcome",
           "factor_a",
           "factor_b"
+        ],
+        "alternative_artifact_types": [
+          "processed_matrix",
+          "feature_table_directory"
         ]
       },
       "output_filenames": {
@@ -966,11 +971,17 @@
       },
       "required_parameters": [
         "data",
-        "outcome",
         "factor_a",
         "factor_b",
         "feature_namespace",
         "contrast_id"
+      ],
+      "additional_inputs": [
+        {
+          "parameter": "metadata_csv",
+          "artifact_type": "sample_metadata_csv",
+          "contract_note": "宽表批量模式必填；单结局长表模式可省略。"
+        }
       ]
     },
     {
@@ -997,7 +1008,8 @@
       "backend": "Python/statsmodels MixedLM with random subject intercept",
       "limitations": [
         "至少三个受试者且每人至少两个观测",
-        "模型不收敛或固定效应设计秩不足时失败"
+        "模型不收敛或固定效应设计秩不足时失败",
+        "支持单结局长表（传 outcome）和宽表批量（省略 outcome 并传 metadata_csv，按项 BH-FDR 校正）"
       ],
       "primary_input": {
         "parameter": "data",
@@ -1007,6 +1019,10 @@
           "factor_a",
           "factor_b",
           "subject"
+        ],
+        "alternative_artifact_types": [
+          "processed_matrix",
+          "feature_table_directory"
         ]
       },
       "output_filenames": {
@@ -1018,12 +1034,18 @@
       },
       "required_parameters": [
         "data",
-        "outcome",
         "factor_a",
         "factor_b",
         "subject",
         "feature_namespace",
         "contrast_id"
+      ],
+      "additional_inputs": [
+        {
+          "parameter": "metadata_csv",
+          "artifact_type": "sample_metadata_csv",
+          "contract_note": "宽表批量模式必填；单结局长表模式可省略。"
+        }
       ]
     },
     {
@@ -1254,7 +1276,7 @@
               "alternative_artifact_types": [
                 "mgf_file"
               ],
-              "contract_note": "目录内必须同时有 differential_spectra.mgf 和差异特征表 differential_feature_table.csv。"
+              "contract_note": "底层目录需含 differential_spectra.mgf 与 differential_feature_table.csv；由执行器通过 input_preparation=spectra_with_features 自动从上游 spectra.mgf 及配套特征表（全量或差异均可）整理生成，无需因上游文件名无 differential_ 前缀而拒跑。"
             },
             "additional_inputs": [],
             "primary_output": {

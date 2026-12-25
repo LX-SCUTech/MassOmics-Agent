@@ -21,6 +21,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 from web_frontend.backend.agent_jobs import (
     JobAlreadyActive, is_current_job, job_is_cancelling, session_request, session_write_access,
     JobEvent, cancel_job, clear_job, has_active_job, is_cancelled, register_job, run_bound_executor,
+    attach_stream_hub, detach_stream_hub, get_live_stream, has_live_stream,
 )
 from web_frontend.backend.anti_hallucination import chat_guard_messages
 from web_frontend.backend.plot_versioning import distinct_chat_files
@@ -1684,9 +1685,35 @@ async def session_activity(session_id: str):
     pending = job_is_cancelling(session_id) or status == "CANCELLING"
     return JSONResponse({
         "pending": pending, "active": has_active_job(session_id),
+        "has_live_stream": has_live_stream(session_id),
         "workflow_status": "CANCELLING" if pending else status,
         "storage_slug": sess["storage_slug"],
     }, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/sessions/{session_id}/live-stream")
+async def session_live_stream(session_id: str, request: Request):
+    """只读重连会话正在运行的实时 SSE 流；连接断开不会取消后台任务。"""
+    sess = db_get_session(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="session not found")
+    headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    hub = get_live_stream(session_id)
+    if hub is None:
+        async def _inactive():
+            yield _sse_pack({
+                "done": True,
+                "reattached": False,
+                "finished": False,
+                "workflow_status": sess.get("workflow_status"),
+            })
+        return StreamingResponse(_inactive(), media_type="text/event-stream", headers=headers)
+
+    async def _replay():
+        async for payload in hub.subscribe(request, keepalive_seconds=15.0):
+            yield ": keepalive\n\n" if payload is None else _sse_pack(payload)
+
+    return StreamingResponse(_replay(), media_type="text/event-stream", headers=headers)
 
 
 @app.get("/api/shared/{share_id}")
@@ -1766,6 +1793,7 @@ def get_session_messages(session_id: str):
     from web_frontend.backend.agent_b.massomics_executor import interrupted_attempt, resume_option
     return JSONResponse({
         "restoring_inputs": bool(root and sess["workflow_status"] == "WAITING_INPUT" and interrupted_attempt(root)),
+        "has_live_stream": has_live_stream(session_id),
         "session": {**sess, "read_only": root is None},
         "resume_attempt": resume_option(root, review["identity"]) if review else None,
         "missing_inputs": bool(root and not session_upload_dir(session_id).is_dir()),
@@ -2275,6 +2303,25 @@ async def _stream_plain_sse_async(req: ChatStreamRequest, text: str):
     )
 
 
+async def _never_disconnected() -> bool:
+    return False
+
+
+def _publish_sse_pack(hub, pack: str) -> None:
+    for line in str(pack).splitlines():
+        if not line.startswith("data:"):
+            continue
+        raw = line[5:].strip()
+        if not raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(payload, dict):
+            hub.publish(payload)
+
+
 async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Request, *, action: str):
     from web_frontend.backend.workflow import (
         EXECUTING,
@@ -2287,90 +2334,103 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
     except RuntimeError as exc:
         yield _sse_pack({"done": True, "finished": False, "error": str(exc)})
         return
-    try:
+
+    hub = attach_stream_hub(req.session_id, cancel_event, action=action)
+
+    async def _run_orchestrated_background() -> None:
         try:
-            metadata_state = None
-            # Reports consume existing results and do not restart analysis.
-            if action != "report":
-                metadata_goal = None
-                if action == "plan":
-                    metadata_goal = req.goal or req.user_message
-                    if req.data_description:
-                        metadata_goal += "\n" + req.data_description
-                cancelled, metadata_state = await run_bound_executor(
-                    lambda: _analysis_metadata_state(req.session_id, metadata_goal),
-                    session_id=req.session_id, cancel_event=cancel_event, should_stop=request.is_disconnected,
-                )
-                if cancelled or is_cancelled(cancel_event):
-                    return
-                if action == "execute":
-                    _check_plan_metadata(req.session_id, metadata_state)
-        except MissingInputs as exc:
-            db_append_message(req.session_id, "assistant", str(exc))
-            yield _sse_pack({"delta": str(exc), "done": True, "finished": False, "input_required": "data"})
-            return
-        except ValueError as exc:
-            from web_frontend.backend.plan_lock import ReviewedPlanError
-            if is_cancelled(cancel_event):
+            try:
+                metadata_state = None
+                # Reports consume existing results and do not restart analysis.
+                if action != "report":
+                    metadata_goal = None
+                    if action == "plan":
+                        metadata_goal = req.goal or req.user_message
+                        if req.data_description:
+                            metadata_goal += "\n" + req.data_description
+                    cancelled, metadata_state = await run_bound_executor(
+                        lambda: _analysis_metadata_state(req.session_id, metadata_goal),
+                        session_id=req.session_id, cancel_event=cancel_event, should_stop=_never_disconnected,
+                    )
+                    if cancelled or is_cancelled(cancel_event):
+                        return
+                    if action == "execute":
+                        _check_plan_metadata(req.session_id, metadata_state)
+            except MissingInputs as exc:
+                db_append_message(req.session_id, "assistant", str(exc))
+                hub.publish({"delta": str(exc), "done": True, "finished": False, "input_required": "data"})
                 return
-            db_set_workflow(req.session_id, "WAITING_INPUT")
-            message_time = db_append_message(req.session_id, "assistant", str(exc))
-            yield _sse_pack({"delta": str(exc)})
-            yield _sse_pack({"done": True, "finished": False, "time": message_time,
+            except ValueError as exc:
+                from web_frontend.backend.plan_lock import ReviewedPlanError
+                if is_cancelled(cancel_event):
+                    return
+                db_set_workflow(req.session_id, "WAITING_INPUT")
+                message_time = db_append_message(req.session_id, "assistant", str(exc))
+                hub.publish({"delta": str(exc)})
+                hub.publish({"done": True, "finished": False, "time": message_time,
                              "input_required": "plan" if isinstance(exc, ReviewedPlanError) else "metadata",
                              "workflow_status": "WAITING_INPUT"})
-            return
-        if action == "plan":
-            from web_frontend.backend.workflow import AWAITING_APPROVAL, is_plan_revision
-            previous = db_get_session(req.session_id) or {}
-            is_plan_review = previous.get("workflow_status") == AWAITING_APPROVAL or (
-                bool(previous.get("plan_locked_at")) and is_plan_revision(req.user_message)
-            )
-            from web_frontend.backend.plan_lock import revoke_plan_confirmation
-            revoke_plan_confirmation(_session_metadata_paths(req.session_id)["outputspace"])
-            db_set_workflow(req.session_id, PLANNING, bump_plan=True)
-            yield _sse_pack({"workflow_status": PLANNING})
-            async for pack in _stream_agent_sse_async(
-                req, request, mode="plan", cancel_event=cancel_event,
-                input_signature=metadata_state["signature"] if metadata_state else None,
-                is_plan_review=is_plan_review,
-            ):
-                yield pack
-        elif action == "execute":
-            from web_frontend.backend.plan_lock import confirm_plan, validate_plan_lock
-            output_root = _session_metadata_paths(req.session_id)["outputspace"]
-            try:
-                confirm_plan(output_root, session=db_get_session(req.session_id) or {}, expected=req.plan_review)
-                validate_plan_lock(output_root)
-            except (ValueError, OSError) as exc:
-                yield _sse_pack({"done": True, "finished": False, "error": str(exc),
-                                 "input_required": "plan"})
                 return
-            db_set_workflow(req.session_id, EXECUTING, lock_plan=True)
-            yield _sse_pack({"workflow_status": EXECUTING})
-            async for pack in _stream_agent_sse_async(
-                req, request, mode="execute", chain_agent_c=True, cancel_event=cancel_event,
-                input_signature=metadata_state["signature"] if metadata_state else None,
-            ):
-                yield pack
-        else:
-            db_set_workflow(req.session_id, REPORTING)
-            yield _sse_pack({"workflow_status": REPORTING})
-            async for pack in _stream_agent_c_sse_async(req, request, intent="c_report", cancel_event=cancel_event):
-                yield pack
-    except Exception as exc:
-        if not is_cancelled(cancel_event):
-            error = f"任务未能完成：{exc}"
-            db_set_workflow(req.session_id, "FAILED")
-            message_time = db_append_message(req.session_id, "assistant", error)
-            yield _sse_pack({"delta": error})
-            yield _sse_pack({"done": True, "finished": False, "error": error,
+            if action == "plan":
+                from web_frontend.backend.workflow import AWAITING_APPROVAL, is_plan_revision
+                previous = db_get_session(req.session_id) or {}
+                is_plan_review = previous.get("workflow_status") == AWAITING_APPROVAL or (
+                    bool(previous.get("plan_locked_at")) and is_plan_revision(req.user_message)
+                )
+                from web_frontend.backend.plan_lock import revoke_plan_confirmation
+                revoke_plan_confirmation(_session_metadata_paths(req.session_id)["outputspace"])
+                db_set_workflow(req.session_id, PLANNING, bump_plan=True)
+                hub.publish({"workflow_status": PLANNING})
+                async for pack in _stream_agent_sse_async(
+                    req, request, mode="plan", cancel_event=cancel_event,
+                    input_signature=metadata_state["signature"] if metadata_state else None,
+                    is_plan_review=is_plan_review,
+                    detach_disconnect=True,
+                ):
+                    _publish_sse_pack(hub, pack)
+            elif action == "execute":
+                from web_frontend.backend.plan_lock import confirm_plan, validate_plan_lock
+                output_root = _session_metadata_paths(req.session_id)["outputspace"]
+                try:
+                    confirm_plan(output_root, session=db_get_session(req.session_id) or {}, expected=req.plan_review)
+                    validate_plan_lock(output_root)
+                except (ValueError, OSError) as exc:
+                    hub.publish({"done": True, "finished": False, "error": str(exc),
+                                 "input_required": "plan"})
+                    return
+                db_set_workflow(req.session_id, EXECUTING, lock_plan=True)
+                hub.publish({"workflow_status": EXECUTING})
+                async for pack in _stream_agent_sse_async(
+                    req, request, mode="execute", chain_agent_c=True, cancel_event=cancel_event,
+                    input_signature=metadata_state["signature"] if metadata_state else None,
+                    detach_disconnect=True,
+                ):
+                    _publish_sse_pack(hub, pack)
+            else:
+                db_set_workflow(req.session_id, REPORTING)
+                hub.publish({"workflow_status": REPORTING})
+                async for pack in _stream_agent_c_sse_async(req, request, intent="c_report", cancel_event=cancel_event):
+                    _publish_sse_pack(hub, pack)
+        except Exception as exc:
+            if not is_cancelled(cancel_event):
+                error = f"任务未能完成：{exc}"
+                db_set_workflow(req.session_id, "FAILED")
+                message_time = db_append_message(req.session_id, "assistant", error)
+                hub.publish({"delta": error})
+                hub.publish({"done": True, "finished": False, "error": error,
                              "time": message_time, "workflow_status": "FAILED"})
-    except (asyncio.CancelledError, GeneratorExit):
-        await cancel_job(req.session_id, cancel_event)
-        raise
-    finally:
-        await _finish_stream_job(req.session_id, cancel_event)
+        except asyncio.CancelledError:
+            await cancel_job(req.session_id, cancel_event)
+            raise
+        finally:
+            hub.finish()
+            detach_stream_hub(req.session_id, hub)
+            await _finish_stream_job(req.session_id, cancel_event)
+
+    hub.task = asyncio.create_task(_run_orchestrated_background())
+    # Disconnect only detaches this viewer; explicit POST /cancel terminates the job.
+    async for payload in hub.subscribe(request, keepalive_seconds=15.0):
+        yield ": keepalive\n\n" if payload is None else _sse_pack(payload)
 
 
 def _report_outcome(report, error, *, partial=False):
@@ -2493,6 +2553,7 @@ async def _stream_agent_sse_async(
     cancel_event,
     input_signature: str | None = None,
     is_plan_review: bool = False,
+    detach_disconnect: bool = False,
 ):
     """Agent A 规划或 Agent B 执行。chain_agent_c 时 B 成功后自动调用独立的 Agent C。"""
     from web_frontend.backend.agent_c.session_chat import stream_session_agent_c
@@ -2510,6 +2571,8 @@ async def _stream_agent_sse_async(
     llm_token = _apply_request_llm_override(req)
 
     async def _client_gone() -> bool:
+        if detach_disconnect:
+            return False
         try:
             return await request.is_disconnected()
         except Exception:
