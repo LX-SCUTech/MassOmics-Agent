@@ -513,7 +513,12 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
         state["step"]["pending_steps"] = context.get("pending_steps") or []
         state["step"]["mode"] = context.get("massomics_mode")
         state["step"]["allow_replacement"] = context.get("allow_replacement", False)
-        state["step"]["can_request_replan"] = bool(context.get("failure_evidence"))
+        from src.artifact_manifest import missing_step_artifacts
+
+        missing = missing_step_artifacts(context, artifact_manifest)
+        state["step"]["can_request_replan"] = bool(context.get("failure_evidence") or missing)
+        if missing:
+            state["step"]["missing_input"] = missing
         if context.get("recovery_options"):
             state["route_context"]["recovery_options"] = [
                 {"tool": name, "description": registry[name].get("description", ""),
@@ -563,7 +568,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                 state["last_result"] = {"issues": [f"{action.action} requires a nonempty reason，请说明依据"]}
                 continue
             if action.action == "request_replan":
-                if not context.get("failure_evidence"):
+                if not state["step"]["can_request_replan"]:
                     state["last_result"] = {"issues": ["先尝试当前步骤，只有执行条件无法满足时才请 A 调整路线。"]}
                     continue
                 return {"action": action.action, "reason": action.reason}

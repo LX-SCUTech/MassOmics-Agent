@@ -450,10 +450,12 @@ def inspect_tool(tool: str, *, mzmine_user: str | None = None, detailed: bool = 
                               ("Docker image existence and vendor-license image are not probed here",))
         return Capability(name, "msconvert", None, "unavailable", local.reasons + docker.reasons)
     if "mzmine" in name.casefold():
-        explicit_launcher = parameters.get("mzmine_path") or os.environ.get("MZMINE_PATH", "")
-        launcher = (explicit_launcher if explicit_launcher and os.path.isfile(explicit_launcher)
-                    and os.access(explicit_launcher, os.X_OK) else None)
-        launcher = launcher or shutil.which("mzmine") or shutil.which("MZmine")
+        from src.tools.ms_preprocessing.mzmine import _resolve_mzmine_binary
+
+        try:
+            launcher = shutil.which(_resolve_mzmine_binary(parameters.get("mzmine_path") or "mzmine"))
+        except ValueError as exc:
+            return Capability(name, "MZmine launcher", None, "unavailable", (str(exc),))
         if not launcher:
             return Capability(name, "MZmine launcher", None, "unavailable", ("MZmine launcher not found",))
         user_path = mzmine_user or parameters.get("mzmine_user") or os.environ.get("MZMINE_USER_FILE")

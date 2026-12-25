@@ -19,7 +19,7 @@ metadata:
 
 1. 仅对适用的 Thermo RAW 考虑该转换路线。已有适用 mzML 时可直接衔接后续预处理，其他厂商格式应选择其实际支持的路线。
 2. MOA 的 00 步已公开 `convert_raw_to_mzml_ThermoRawFileParser`，当前入口输出 mzML。论文讨论的其他写出形式不代表当前入口全部开放。
-3. 保留下游对 MS1/MS2 及 profile/centroid 状态的需求。当前 OpenMS 预处理需要 profile mzML，应在转换路线中说明该需求。
+3. 保留下游所需的 MS1/MS2。默认面向 XCMS 或 MZmine 输出质心化（centroid）mzML（`peak_picking=true`）。仅当明确选用 OpenMS 预处理路线时才保留 profile mzML（`peak_picking=false`）。OpenMS 仅列为候选时仍按默认路线转换。
 
 A 不选择具体工具参数。B 根据真实输入、当前官方文档及下游要求决定转换配置，执行器托管路径。是否可用取决于实际转换程序和厂商读取支持，不能只凭软件版本年份判断。
 

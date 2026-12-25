@@ -45,7 +45,7 @@ def _route_change_limit_reached(stats: dict[str, Any]) -> bool:
 
 from agent_b.artifact_bridge import prepare_tool_args
 from plan.param_domains import normalize_param
-from src.artifact_manifest import ARTIFACT_URI_PREFIX, ArtifactManifest
+from src.artifact_manifest import ARTIFACT_URI_PREFIX, ArtifactManifest, missing_step_artifacts
 from src.plan_parser import Stage
 from src.runtime_identity import RuntimeCapabilityError, assert_runtime_unchanged, pinned_runtime, verify_server_version
 from src.module_handoff import (
@@ -792,6 +792,10 @@ async def _execute_stage(
 
                 failed = tool_invoked or tool_name in st.extra.get("attempted_tool_names", [])
                 evidence = failed or preparation_failed or bool(st.extra.get("input_failure") or st.extra.get("resume_failure"))
+                missing = missing_step_artifacts(st.extra, cfg.artifact_manifest)
+                if missing:
+                    evidence = True
+                    last_qc = last_qc or {"passed": False, "issues": [f"missing_input: {uri}" for uri in missing]}
                 alternatives = available_tools(st, current_entry, reg, failed=failed)
                 decision = cfg.step_decision_callback({
                     "stage": st.stage, "tool_name": tool_name, "parameters": dict(current_parameters),

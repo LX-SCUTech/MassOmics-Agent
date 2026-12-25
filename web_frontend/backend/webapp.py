@@ -2349,7 +2349,8 @@ async def _stream_orchestrated_sse_async(req: ChatStreamRequest, request: Reques
             db_set_workflow(req.session_id, EXECUTING, lock_plan=True)
             yield _sse_pack({"workflow_status": EXECUTING})
             async for pack in _stream_agent_sse_async(
-                req, request, mode="execute", chain_agent_c=True, cancel_event=cancel_event
+                req, request, mode="execute", chain_agent_c=True, cancel_event=cancel_event,
+                input_signature=metadata_state["signature"] if metadata_state else None,
             ):
                 yield pack
         else:

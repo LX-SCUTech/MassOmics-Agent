@@ -560,8 +560,10 @@ def _finalize_xcms_provenance(output_dir: str, namespace: str, operations: dict 
     """
     try:
         from src.measurement_provenance import (
+            EVENT_COLUMNS,
             build_feature_view,
             load_measurement_state,
+            normalize_sample_id,
             write_feature_views,
             write_measurement_provenance,
         )
@@ -581,6 +583,41 @@ def _finalize_xcms_provenance(output_dir: str, namespace: str, operations: dict 
     try:
         frame, samples = normalize_feature_table(read_table(table), require_samples=True)
         states, _meta = load_measurement_state(root, frame.feature_id.tolist(), samples)
+        events_path = os.path.join(root, "_provenance", "imputation_events.csv")
+        if os.path.isfile(events_path) and not os.path.islink(events_path):
+            existing_events = read_table(events_path)
+            if list(existing_events.columns) == list(EVENT_COLUMNS) and not existing_events.empty:
+                final_features = set(frame.feature_id.tolist())
+                final_samples = set(samples)
+                ev_features = existing_events["feature_id"]
+                ev_samples = existing_events["sample_id"].map(normalize_sample_id)
+                keep_mask = ev_features.isin(final_features) & ev_samples.isin(final_samples)
+                if not keep_mask.all():
+                    prefilter_features = set(final_features)
+                    prefilter_samples = set(final_samples)
+                    values_path = os.path.join(root, "feature_values_into.csv")
+                    if os.path.isfile(values_path):
+                        vals_df = read_table(values_path)
+                        if "feature_id" in vals_df.columns:
+                            prefilter_features.update(vals_df["feature_id"].tolist())
+                        for col in vals_df.columns:
+                            if col not in ("feature_id", "mz", "rt", "rt_med"):
+                                prefilter_samples.add(normalize_sample_id(col))
+                    defs_path = os.path.join(root, "feature_definitions.csv")
+                    if os.path.isfile(defs_path):
+                        defs_df = read_table(defs_path)
+                        if "feature_id" in defs_df.columns:
+                            prefilter_features.update(defs_df["feature_id"].tolist())
+                    acq_path = os.path.join(root, "_provenance", "acquisition_samples.csv")
+                    if os.path.isfile(acq_path):
+                        acq_df = read_table(acq_path)
+                        for col in ("sample_id", "sample", "file", "filename"):
+                            if col in acq_df.columns:
+                                prefilter_samples.update(acq_df[col].dropna().map(normalize_sample_id).tolist())
+                    extra_features = set(ev_features[~keep_mask].tolist()) - final_features
+                    extra_samples = set(ev_samples[~keep_mask].tolist()) - final_samples
+                    if extra_features <= prefilter_features and extra_samples <= prefilter_samples:
+                        existing_events.loc[keep_mask].to_csv(events_path, index=False)
         applied_operations = dict(operations or {"producer": "xcms"})
         grouping_path = os.path.join(root, "grouping_audit.json")
         if os.path.isfile(grouping_path):
@@ -619,7 +656,7 @@ def _finalize_xcms_provenance(output_dir: str, namespace: str, operations: dict 
         print(f"  [provenance] 测量状态已核验写入: {result['state_path']}")
         return result
     except Exception as exc:  # noqa: BLE001
-        raise RuntimeError("XCMS measurement provenance contract failed") from exc
+        raise RuntimeError(f"XCMS measurement provenance contract failed: {exc}") from exc
 
 
 # Shared R helpers for MS2 stable-identity binding. Defined at module scope so
@@ -951,7 +988,7 @@ def data_preprocessing_xcms_impl(
     blank_ratio_threshold : float, default=2
         Official BlankFlag threshold for the sample-to-blank mean abundance ratio.
     n_cores : int or None, default=None
-        Number of CPU cores for parallel processing. If None, uses all available cores minus one.
+        Number of CPU cores for parallel processing. If None, uses at most four workers. Values <= 1 select serial execution.
     ppm : float, default=10
         Mass accuracy (ppm) for XCMS peak detection.
     peakwidth : tuple, default=(5, 20)
@@ -1025,7 +1062,9 @@ def data_preprocessing_xcms_impl(
     namespace = "xcms:centwave"
 
     if n_cores is None:
-        n_cores = max(1, os.cpu_count() - 1)  # type: ignore[operator]
+        n_cores = min(4, max(1, (os.cpu_count() or 1) - 1))
+    elif isinstance(n_cores, bool) or not isinstance(n_cores, numbers.Integral):
+        raise ValueError("n_cores must be an integer or None")
 
     r_file_pattern = _xcms_file_pattern(file_pattern)
 
@@ -1093,12 +1132,16 @@ if (length(mzml_files) == 0) {{
 
 {grouping_r_code}
 
+# Register before import so on-disk reads also respect the worker limit.
+register(if (n_cores <= 1L) SerialParam() else MulticoreParam(workers = n_cores))
 raw_data <- readMSData(mzml_files, msLevel. = 1:2, mode = "onDisk", verbose = FALSE)
 
 
 # ============================= peak detection =============================
-# Register multicore backend — findChromPeaks uses bpparam() at call time.
-register(MulticoreParam(workers = n_cores))
+ms1_centroided <- centroided(raw_data)[msLevel(raw_data) == 1L]
+if (any(!ms1_centroided, na.rm = TRUE)) {{
+    stop("XCMS centWave requires centroid MS1 spectra. Detected profile mzML. Reconvert with peak_picking=true.")
+}}
 cwp <- CentWaveParam(
     ppm = ppm,
     peakwidth = peakwidth,

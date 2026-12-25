@@ -178,6 +178,16 @@ def _published_path(value, output_dir):
     return str(path)
 
 
+def missing_step_artifacts(context, manifest):
+    """Only declared upstream references can establish missing input before execution."""
+    if not hasattr(manifest, "identity"):
+        return []
+    sources = [*(context.get("dependency_sources") or []), context.get("data_probe_path"),
+               (context.get("module_input_binding") or {}).get("source")]
+    return [source for source in dict.fromkeys(s for s in sources if isinstance(s, str))
+            if source.startswith(ARTIFACT_URI_PREFIX) and manifest.identity(source) is None]
+
+
 class ArtifactManifest:
     """Map planner-facing logical names to executor-owned physical outputs."""
 

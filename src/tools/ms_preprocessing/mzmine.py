@@ -23,6 +23,7 @@ from ..shared.runtime_helpers import glob_ci
 # classpath expected by the MZmine distribution.
 _MZMINE_LAUNCHER_GLOBS = (
     # MOA conda 环境中的版本与当前 Python/MCP 运行时一致，优先于历史便携版。
+    "~/.conda/envs/moa/bin/mzmine",
     "~/anaconda/envs/*/bin/mzmine",
     "~/MZmine*/bin/mzmine",
     "~/MZmine*/bin/MZmine",
@@ -34,6 +35,8 @@ _MZMINE_LAUNCHER_GLOBS = (
     "/opt/mzmine*/bin/MZmine",
     "/usr/local/MZmine*/bin/mzmine",
     "/usr/local/MZmine*/bin/MZmine",
+    # Local portable distribution. Only trust this known install, never arbitrary run outputs.
+    "~/MOA_LX_TST/outputspace/20261208_145342_872686/mzmine/app/bin/mzmine",
 )
 
 # GridMass "M/Z Tolerance" 官方默认值：绝对 m/z（DoubleParameter，非 ppm）。
@@ -61,7 +64,7 @@ def _resolve_mzmine_binary(mzmine_path: str) -> str:
                 "请传入发行版 bin/mzmine（或 bin/MZmine）launcher，而不是 .jar。"
             )
         return mzmine_path
-    path_binary = shutil.which("mzmine")
+    path_binary = shutil.which("mzmine") or shutil.which("MZmine")
     if path_binary:
         return path_binary
     env_path = os.environ.get("MZMINE_PATH")
@@ -604,12 +607,39 @@ def _mass_detection_steps(version: str, detector_name: str, ms1_noise: float,
     </batchstep>"""
 
 
+def _resolve_mzmine_cli_token() -> str | None:
+    """按环境变量或默认文件解析 MZmine 4.x 无头 CLI Token（不打印凭据）。"""
+    direct = os.environ.get("MZMINE_CLI_TOKEN", "").strip()
+    if direct:
+        return direct
+    token_file = os.environ.get("MZMINE_CLI_TOKEN_FILE", "").strip() or os.path.expanduser("~/.mzmine/cli_token.txt")
+    if not os.path.isfile(token_file):
+        return None
+    try:
+        with open(token_file, encoding="utf-8-sig") as handle:
+            raw = handle.read()
+    except OSError:
+        return None
+    lines = [ln.strip().strip("`").strip() for ln in raw.splitlines()
+             if ln.strip() and not ln.strip().startswith("```")]
+    lines = [ln for ln in lines if ln]
+    return lines[0] if len(lines) == 1 and " " not in lines[0] else None
+
+
+def _redact_secret(text: str, secret: str | None) -> str:
+    """将日志与异常消息中的 CLI Token 替换为占位符。"""
+    if secret and text:
+        return text.replace(secret, "<REDACTED_CLI_TOKEN>")
+    return text
+
+
 def _build_mzmine_cmd(binary: str, batch_file: str, version: str,
                       mzmine_memory: str = "none", mzmine_temp: str | None = None,
                       mzmine_user: str | None = None,
                       threads: int | None = None,
-                      ignore_parameter_warnings: bool = True) -> list[str]:
-    """按版本族构建 MZmine 命令行。--ignore-parameter-warnings 与 -user 仅 4.x 适用。"""
+                      ignore_parameter_warnings: bool = True,
+                      cli_token: str | None = None) -> list[str]:
+    """按版本族构建 MZmine 命令行。--ignore-parameter-warnings、-user 与 --cli-token 仅 4.x 适用。"""
     cmd = [binary, "-batch", batch_file]
     if version == "4" and ignore_parameter_warnings:
         cmd.append("--ignore-parameter-warnings")
@@ -622,6 +652,8 @@ def _build_mzmine_cmd(binary: str, batch_file: str, version: str,
             cmd.extend(["-user", os.path.abspath(mzmine_user)])
         else:
             print("  [警告] MZmine 3.x 无需用户认证，忽略 mzmine_user 参数", file=sys.stderr)
+    elif cli_token and version == "4":
+        cmd.extend(["--cli-token", cli_token])
     if threads is not None:
         cmd.extend(["--threads", str(threads)])
     return cmd
@@ -643,10 +675,11 @@ def _effective_threads(version: str, n_files: int, threads: int | None) -> int |
 
 
 def _write_error_txt(output_dir: str, label: str,
-                     result: subprocess.CompletedProcess) -> None:
-    """失败时写 error.txt（退出码 + stderr/stdout 尾部，XCMS 对齐）。"""
+                     result: subprocess.CompletedProcess,
+                     secret: str | None = None) -> None:
+    """失败时写 error.txt（退出码 + 脱敏后的 stderr/stdout 尾部）。"""
     try:
-        tail = ((result.stderr or "") + (result.stdout or "")).strip()[-2000:]
+        tail = _redact_secret(((result.stderr or "") + (result.stdout or "")).strip(), secret)[-2000:]
         with open(os.path.join(output_dir, "error.txt"), "w", encoding="utf-8") as f:
             f.write(f"MZmine {label} 批处理失败 (退出码 {result.returncode})\n\n")
             f.write(tail)
@@ -893,16 +926,37 @@ def _run_mzmine_batch(binary: str, batch_file: str, version: str, label: str,
     # 环境变量便于在无交互运行时注入认证文件，不把凭据写入计划 JSON。
     if not mzmine_user:
         mzmine_user = os.environ.get("MZMINE_USER_FILE") or None
+    cli_token = None if mzmine_user else _resolve_mzmine_cli_token()
     cmd = _build_mzmine_cmd(
         binary, batch_file, version, mzmine_memory, mzmine_temp, mzmine_user, threads,
         ignore_parameter_warnings=ignore_parameter_warnings,
+        cli_token=cli_token,
     )
     log_path = os.path.join(output_dir, f"{label}_mzmine_log.txt")
     params_path = os.path.join(output_dir, f"{label}_parameters.json")
     print(f"  执行 MZmine 批处理（{label}）...")
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True,
-                                env={**os.environ, "JAVA_TOOL_OPTIONS": "-Xverify:none"})
+        if cli_token and version == "4" and sys.platform.startswith("linux"):
+            import shutil as _shutil
+            import tempfile as _tempfile
+            with _tempfile.TemporaryDirectory(prefix="moa_mz_home_") as tmp_home:
+                run_env = {
+                    **os.environ,
+                    "JAVA_TOOL_OPTIONS": f"-Xverify:none -Duser.home={tmp_home}",
+                    "XDG_DATA_HOME": os.path.join(tmp_home, ".local", "share"),
+                }
+                if _shutil.which("dbus-run-session") and _shutil.which("gnome-keyring-daemon"):
+                    exec_cmd = [
+                        "dbus-run-session", "--", "sh", "-c",
+                        'eval "$(printf "\\n" | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null || true)"; exec "$@"',
+                        "_", *cmd,
+                    ]
+                else:
+                    exec_cmd = cmd
+                result = subprocess.run(exec_cmd, capture_output=True, text=True, env=run_env)
+        else:
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                    env={**os.environ, "JAVA_TOOL_OPTIONS": "-Xverify:none"})
     except OSError as exc:
         # 启动失败（二进制不可执行/不存在）也保留日志与参数证据
         try:
@@ -915,7 +969,9 @@ def _run_mzmine_batch(binary: str, batch_file: str, version: str, label: str,
             serialized_parameters=_collect_serialized_parameters(batch_file),
         )
         raise
-    combined = (result.stderr or "") + (result.stdout or "")
+    stderr_text = _redact_secret(result.stderr or "", cli_token)
+    stdout_text = _redact_secret(result.stdout or "", cli_token)
+    combined = stderr_text + stdout_text
     try:
         with open(log_path, "w", encoding="utf-8") as handle:
             handle.write(combined)
@@ -941,21 +997,23 @@ def _run_mzmine_batch(binary: str, batch_file: str, version: str, label: str,
         "java.util.concurrent.CancellationException",
     ))
     if result.returncode == 0 and (auth_failure or fatal_log):
-        _write_error_txt(output_dir, label, result)
+        _write_error_txt(output_dir, label, result, secret=cli_token)
         if auth_failure:
             raise _MZmineAuthError(combined[-2000:])
-        raise RuntimeError(f"MZmine {label} 失败：退出码为 0 但日志包含致命错误")
+        raise RuntimeError(f"MZmine {label} 失败：退出码为 0 但日志包含致命错误: {combined[-1000:]}")
     if result.returncode != 0:
-        _write_error_txt(output_dir, label, result)
-        stderr = result.stderr.strip()
-        print(f"  [stderr] {stderr[:500]}")
+        _write_error_txt(output_dir, label, result, secret=cli_token)
+        stderr_clean = stderr_text.strip()
+        print(f"  [stderr] {stderr_clean[-500:]}")
         if any(kw.lower() in combined.lower() for kw in _AUTH_KEYWORDS):
-            raise _MZmineAuthError(stderr or combined[:500])
-        raise RuntimeError(f"MZmine {label} 失败 (退出码 {result.returncode})")
+            raise _MZmineAuthError((stderr_clean or combined)[-2000:])
+        tail = (stderr_clean or combined).strip()[-1000:]
+        msg = f"MZmine {label} 失败 (退出码 {result.returncode})"
+        raise RuntimeError(f"{msg}: {tail}" if tail else msg)
     if critical_mismatches:
         # 关键参数在运行日志中与请求/序列化值不一致：该步骤不可用于下游，
         # 保留错误证据并显式失败，而不是只凭退出码 0 报告方法已落实。
-        _write_error_txt(output_dir, label, result)
+        _write_error_txt(output_dir, label, result, secret=cli_token)
         raise RuntimeError(
             f"MZmine {label} 参数审计失败（实际加载值与请求不一致）: "
             + json.dumps(critical_mismatches, ensure_ascii=False))
