@@ -24,6 +24,7 @@ import csv
 import glob
 import logging
 import os
+from pathlib import Path
 import re
 import shutil
 import shlex
@@ -827,6 +828,174 @@ def _sirius_version(
     return None
 
 
+def _read_positive_int_env(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _detect_available_memory_mb() -> int:
+    """Detect the tightest available memory budget (env override, cgroup v2/v1, MemAvailable)."""
+    override = _read_positive_int_env("MOA_SIRIUS_MAX_MEMORY_MB")
+    if override is not None:
+        return override
+
+    candidates: list[int] = []
+    # cgroup v2: walk from current cgroup upward to root
+    try:
+        cg_text = Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="ignore")
+        rel_path = ""
+        for line in cg_text.splitlines():
+            if line.startswith("0::"):
+                rel_path = line[3:].strip().lstrip("/")
+                break
+        cg_root = Path("/sys/fs/cgroup")
+        cur = cg_root / rel_path if rel_path else cg_root
+        visited: set[Path] = set()
+        while cur not in visited and (cur == cg_root or cg_root in cur.parents):
+            visited.add(cur)
+            max_file = cur / "memory.max"
+            cur_file = cur / "memory.current"
+            if max_file.is_file():
+                raw_max = max_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw_max.isdigit():
+                    limit = int(raw_max)
+                    used = 0
+                    if cur_file.is_file():
+                        raw_used = cur_file.read_text(encoding="utf-8", errors="ignore").strip()
+                        if raw_used.isdigit():
+                            used = int(raw_used)
+                    candidates.append(max(512, (limit - used) // (1024 * 1024)))
+            if cur == cg_root:
+                break
+            cur = cur.parent
+    except OSError:
+        pass
+
+    # cgroup v1 fallback
+    try:
+        lim_p = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        use_p = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+        if lim_p.is_file():
+            raw_lim = lim_p.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw_lim.isdigit():
+                limit = int(raw_lim)
+                if limit < (1 << 60):
+                    used = 0
+                    if use_p.is_file():
+                        raw_use = use_p.read_text(encoding="utf-8", errors="ignore").strip()
+                        if raw_use.isdigit():
+                            used = int(raw_use)
+                    candidates.append(max(512, (limit - used) // (1024 * 1024)))
+    except OSError:
+        pass
+
+    # /proc/meminfo MemAvailable
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    candidates.append(max(512, int(parts[1]) // 1024))
+                break
+    except OSError:
+        pass
+
+    return min(candidates) if candidates else 8192
+
+
+def _sirius_resource_plan(available_mb: int, cpu_count: int | None = None) -> dict[str, int]:
+    """Compute safe JVM heap, worker cores, and MGF batch size from available memory."""
+    mem = max(512, int(available_mb))
+    heap_mb = max(1536, min(10240, int(mem * 0.30)))
+    cpus = max(1, cpu_count if cpu_count is not None else (os.cpu_count() or 1))
+    cores_override = _read_positive_int_env("MOA_SIRIUS_CORES")
+    cores = cores_override if cores_override is not None else max(1, min(4, cpus, max(1, mem // 6144)))
+    batch_override = _read_positive_int_env("MOA_SIRIUS_BATCH_SIZE")
+    batch_size = batch_override if batch_override is not None else max(80, min(250, mem // 160))
+    return {
+        "available_mb": mem,
+        "heap_mb": heap_mb,
+        "cores": cores,
+        "batch_size": batch_size,
+    }
+
+
+def _split_mgf_spectra(mgf_path: str) -> list[str]:
+    """Split an MGF file into individual BEGIN IONS ... END IONS spectrum blocks."""
+    blocks: list[str] = []
+    current: list[str] = []
+    in_block = False
+    with open(mgf_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            stripped = line.strip().upper()
+            if stripped == "BEGIN IONS":
+                in_block = True
+                current = [line]
+            elif in_block:
+                current.append(line)
+                if stripped == "END IONS":
+                    blocks.append("".join(current))
+                    current = []
+                    in_block = False
+    return blocks
+
+
+def _merge_sirius_summary_dirs(batch_summary_dirs: list[str], target_summary_dir: str) -> None:
+    """Merge TSV/CSV summary files across SIRIUS batches preserving union headers."""
+    os.makedirs(target_summary_dir, exist_ok=True)
+    grouped: dict[str, list[str]] = {}
+    for sdir in batch_summary_dirs:
+        if not os.path.isdir(sdir):
+            continue
+        for fname in sorted(os.listdir(sdir)):
+            lower = fname.lower()
+            if not (lower.endswith(".tsv") or lower.endswith(".csv")):
+                continue
+            fpath = os.path.join(sdir, fname)
+            if os.path.isfile(fpath):
+                grouped.setdefault(fname, []).append(fpath)
+
+    for fname, files in sorted(grouped.items()):
+        delimiter = "\t" if fname.lower().endswith(".tsv") else ","
+        headers: list[str] = []
+        seen_headers: set[str] = set()
+        all_rows: list[dict[str, str]] = []
+        for fpath in files:
+            with open(fpath, newline="", encoding="utf-8", errors="replace") as fh:
+                reader = csv.DictReader(fh, delimiter=delimiter)
+                for col in reader.fieldnames or []:
+                    if col not in seen_headers:
+                        seen_headers.add(col)
+                        headers.append(col)
+                for row in reader:
+                    all_rows.append(row)
+        if not headers:
+            continue
+        out_path = os.path.join(target_summary_dir, fname)
+        with open(out_path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=headers, delimiter=delimiter, extrasaction="ignore")
+            writer.writeheader()
+            for row in all_rows:
+                writer.writerow({col: row.get(col, "") for col in headers})
+
+
+def _apply_sirius_jvm_opts(env: dict[str, str], heap_mb: int) -> None:
+    """Append safe -Xms/-Xmx to SIRIUS_OPTS unless caller already set -Xmx."""
+    existing_sirius = env.get("SIRIUS_OPTS", "")
+    existing_java = env.get("JAVA_OPTS", "")
+    if "-Xmx" in existing_sirius or "-Xmx" in existing_java:
+        return
+    init_mb = min(512, heap_mb)
+    extra = f"-Xms{init_mb}m -Xmx{heap_mb}m"
+    env["SIRIUS_OPTS"] = f"{existing_sirius} {extra}".strip()
+
+
 def _build_sirius_commands(
     bin_path: str,
     version: tuple[int, int, int] | None,
@@ -836,6 +1005,7 @@ def _build_sirius_commands(
     summary_dir: str,
     profile: str,
     database: str,
+    cores: int | None = None,
 ) -> list[list[str]]:
     """按 SIRIUS 版本生成子进程命令列表（6.6 在结构阶段包含 CANOPUS）。
 
@@ -852,28 +1022,29 @@ def _build_sirius_commands(
          属 SIRIUS Web 服务（自 5.0 起需登录）；
       3. write-summaries：把 project 内结果导出汇总文件（默认 TSV）。
     """
+    core_args = [f"--cores={int(cores)}"] if cores is not None and int(cores) > 0 else []
     if version and version >= (6, 6, 0):
-        project_args = [bin_path, f"--workspace={workspace}", "-o", project_dir]
+        project_args = [bin_path, f"--workspace={workspace}", *core_args, "-o", project_dir]
         return [
-            [bin_path, f"--workspace={workspace}", "-i", mgf_path,
+            [bin_path, f"--workspace={workspace}", *core_args, "-i", mgf_path,
              "-o", project_dir, "formulas", "-p", profile],
-            [bin_path, f"--workspace={workspace}", "--recompute", "-o", project_dir,
+            [bin_path, f"--workspace={workspace}", *core_args, "--recompute", "-o", project_dir,
              "fingerprints", "classes", "structures", "--database", database],
             [*project_args, "write-summaries", "-o", summary_dir],
         ]
     if version and version[0] >= 6:
         formula_cmd = [
-            bin_path, f"--workspace={workspace}",
+            bin_path, f"--workspace={workspace}", *core_args,
             "-i", mgf_path, "-o", project_dir,
             "formulas", "-p", profile,
         ]
         structure_cmd = [
-            bin_path, f"--workspace={workspace}",
+            bin_path, f"--workspace={workspace}", *core_args,
             "-i", mgf_path, "-o", project_dir,
             "fingerprints", "structures", "--database", database,
         ]
         summary_cmd = [
-            bin_path, f"--workspace={workspace}",
+            bin_path, f"--workspace={workspace}", *core_args,
             "-o", project_dir, "write-summaries", "-o", summary_dir,
         ]
     else:
@@ -1145,136 +1316,177 @@ def sirius_annotation_impl(
         if os.path.isfile(os.path.join(conda_prefix, "bin", "java")):
             env["JAVA_HOME"] = conda_prefix
 
-    commands = _build_sirius_commands(
-        bin_path, version, workspace_dir, mgf_path,
-        project_dir, summary_dir, profile, database,
-    )
+    resource_plan = _sirius_resource_plan(_detect_available_memory_mb())
+    _apply_sirius_jvm_opts(env, resource_plan["heap_mb"])
+    blocks = _split_mgf_spectra(mgf_path)
+    batch_size = resource_plan["batch_size"]
 
     print("\nPerforming SIRIUS annotation for unknown compounds...")
     print(f"  SIRIUS binary : {bin_path}  (version {version if version else 'unknown'})")
-    print(f"  Input         : {mgf_path}")
+    print(f"  Input         : {mgf_path}  ({len(blocks)} spectra)")
     print(f"  Project       : {project_dir}")
     print(f"  Workspace     : {workspace_dir}")
+    print(
+        f"  Resources     : available={resource_plan['available_mb']} MB, "
+        f"heap={resource_plan['heap_mb']} MB, cores={resource_plan['cores']}, "
+        f"batch_size={batch_size}"
+    )
 
     modern = bool(version and version >= (6, 6, 0))
     severe_pat = re.compile(r"SEVERE|Login ERROR|Unexpected Error|Could not (find|open)")
+    oom_pat = re.compile(r"OutOfMemoryError|Cannot allocate memory", re.I)
     login_markers = ("SEVERE", "Service URL is null", "No login Found")
     stage_names = (
         "阶段 1（formula，本地分子式注释）",
         "阶段 2（CSI:FingerID 指纹 + 结构数据库搜索，Web 服务）",
         "阶段 3（write-summaries 汇总导出）",
     )
-
     if modern:
-        stage_names = (stage_names[0], "阶段 2（CSI:FingerID 指纹、CANOPUS 与结构数据库搜索）",
-                       "阶段 3（汇总导出）")
+        stage_names = (
+            stage_names[0],
+            "阶段 2（CSI:FingerID 指纹、CANOPUS 与结构数据库搜索）",
+            "阶段 3（汇总导出）",
+        )
 
-    for stage_idx, cmd in enumerate(commands):
-        print(f"\n  >> {stage_names[stage_idx]}")
-        print(f"  Command       : {' '.join(cmd)}")
-        logger.info("[SIRIUS] %s: %s", stage_names[stage_idx], " ".join(cmd))
+    def _run_batch(batch_mgf: str, batch_project: str, batch_summary: str, label: str = "") -> None:
+        commands = _build_sirius_commands(
+            bin_path, version, workspace_dir, batch_mgf,
+            batch_project, batch_summary, profile, database,
+            cores=resource_plan["cores"],
+        )
+        prefix = f"[{label}] " if label else ""
+        for stage_idx, cmd in enumerate(commands):
+            print(f"\n  >> {prefix}{stage_names[stage_idx]}")
+            print(f"  Command       : {' '.join(cmd)}")
+            logger.info("[SIRIUS] %s%s: %s", prefix, stage_names[stage_idx], " ".join(cmd))
 
-        try:
-            result = subprocess.run(
-                cmd, capture_output=True, encoding="utf-8", timeout=timeout, env=env
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
-                f"SIRIUS {stage_names[stage_idx]} 运行超时（>{timeout}s），"
-                f"请分批或增大 timeout。{exc}"
-            ) from exc
-
-        if result.stdout:
-            print(result.stdout)
-        if result.stderr:
-            print(result.stderr, end="")
-
-        combined = f"{result.stdout}\n{result.stderr}"
-        severe = bool(severe_pat.search(combined))
-        if stage_idx == 0 and severe:
-            # SIRIUS 6.6 starts an asynchronous online version check before
-            # formula jobs. A network timeout there is logged as SEVERE even
-            # when the local formula workflow finishes successfully.
-            version_check_only = (
-                re.search(r"(?m)^SEVERE\s+.*Error getting version\s*$", combined)
-                and "Workflow has been finished" in combined
-            )
-            if version_check_only:
-                severe = any(
-                    "Error getting version" not in line
-                    for line in combined.splitlines()
-                    if severe_pat.search(line)
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=True, encoding="utf-8", timeout=timeout, env=env
                 )
-        argument_error = re.search(r"Unmatched arguments?|Unknown options?|Unknown command|Missing required", combined, re.I)
-        if argument_error:
-            raise RuntimeError(
-                f"SIRIUS {stage_names[stage_idx]} 参数错误（exit code {result.returncode}）\n"
-                f"{combined[-4000:]}"
-            )
-        if version and version >= (6, 6, 0) and re.search(
-            r"Login ERROR|Please Login|Not logged in|No login Found", combined, re.I
-        ):
-            login_command = shlex.join([bin_path, f"--workspace={workspace_dir}",
-                                        "login", "--email", "您的注册邮箱", "--password"])
-            raise RuntimeError(
-                f"SIRIUS 当前工作目录尚未登录。请在终端执行：{login_command}"
-            )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"SIRIUS {prefix}{stage_names[stage_idx]} 运行超时（>{timeout}s），"
+                    f"请分批或增大 timeout。{exc}"
+                ) from exc
 
-        if stage_idx == 0:
-            # 阶段 1：分子式失败 = 无任何可用结果，整链失败。在线版本检查
-            # 超时不影响已完成的本地公式计算。
-            if result.returncode != 0 or severe:
-                hint = ""
-                if version and version >= (6, 6, 0):
-                    hint = "\nSIRIUS 6.6 需要有效账户登录及许可，请检查登录状态与在线服务。"
-                elif version and version[0] >= 5:
-                    hint = (
-                        "\n提示：本地分子式注释（碎裂树 + 同位素）无需登录；"
-                        "CSI:FingerID 指纹预测与结构搜索、CANOPUS 属 SIRIUS Web 服务，"
-                        "需登录 SIRIUS 账户与许可（官方文档 account-and-license），"
-                        "登录缺失时阶段 2 会以 WARN 降级、不影响本阶段结果。"
+            if result.stdout:
+                print(result.stdout)
+            if result.stderr:
+                print(result.stderr, end="")
+
+            combined = f"{result.stdout}\n{result.stderr}"
+            if result.returncode in (-9, 137) or oom_pat.search(combined):
+                raise RuntimeError(
+                    f"SIRIUS {prefix}{stage_names[stage_idx]} 因内存超限被系统终止"
+                    f"（exit code {result.returncode}；"
+                    f"available={resource_plan['available_mb']} MB, "
+                    f"heap={resource_plan['heap_mb']} MB, "
+                    f"cores={resource_plan['cores']}, "
+                    f"batch_size={batch_size}）。"
+                    f"可通过 MOA_SIRIUS_BATCH_SIZE 或 MOA_SIRIUS_CORES 进一步调小批次/并发。"
+                )
+
+            severe = bool(severe_pat.search(combined))
+            if stage_idx == 0 and severe:
+                # SIRIUS 6.6 starts an asynchronous online version check before
+                # formula jobs. A network timeout there is logged as SEVERE even
+                # when the local formula workflow finishes successfully.
+                version_check_only = (
+                    re.search(r"(?m)^SEVERE\s+.*Error getting version\s*$", combined)
+                    and "Workflow has been finished" in combined
+                )
+                if version_check_only:
+                    severe = any(
+                        "Error getting version" not in line
+                        for line in combined.splitlines()
+                        if severe_pat.search(line)
                     )
+            argument_error = re.search(r"Unmatched arguments?|Unknown options?|Unknown command|Missing required", combined, re.I)
+            if argument_error:
                 raise RuntimeError(
-                    f"SIRIUS {stage_names[stage_idx]} 失败（exit code {result.returncode}）\n"
-                    f"output: {combined[-2000:]}{hint}"
+                    f"SIRIUS {prefix}{stage_names[stage_idx]} 参数错误（exit code {result.returncode}）\n"
+                    f"{combined[-4000:]}"
                 )
-        elif stage_idx == 1:
-            # 阶段 2：CSI:FingerID 为 Web 服务，无登录/单任务失败时出现 SEVERE
-            # 但整体退出码仍为 0（5.7.2 实测）；有阶段 1 的分子式结果保底，
-            # 一律 WARN 降级继续（SIR-8 部分结果）。
-            if result.returncode != 0:
+            if version and version >= (6, 6, 0) and re.search(
+                r"Login ERROR|Please Login|Not logged in|No login Found", combined, re.I
+            ):
+                login_command = shlex.join([bin_path, f"--workspace={workspace_dir}",
+                                            "login", "--email", "您的注册邮箱", "--password"])
                 raise RuntimeError(
-                    f"SIRIUS {stage_names[stage_idx]} 失败（exit code {result.returncode}）\n"
-                    f"stderr: {(result.stderr or '')[-2000:]}"
+                    f"SIRIUS 当前工作目录尚未登录。请在终端执行：{login_command}"
                 )
-            if severe:
-                login_hint = (
-                    "（检测到登录相关标记：SEVERE / Service URL is null / No login Found）"
-                    if any(marker in combined for marker in login_markers)
-                    else ""
-                )
-                print(
-                    f"  [WARN] {stage_names[stage_idx]} 出现 SEVERE{login_hint}，"
-                    f"该段结果可能缺失（如未登录 CSI:FingerID）；"
-                    f"保留阶段 1 的分子式结果继续。"
-                )
-                logger.warning(
-                    "[SIRIUS] %s 出现 SEVERE（%s），降级 WARN 继续",
-                    stage_names[stage_idx], login_hint or "未知原因",
-                )
-        else:
-            # 阶段 3：write-summaries 失败 = 无汇总结果可解析。
-            if result.returncode != 0:
-                raise RuntimeError(
-                    f"SIRIUS {stage_names[stage_idx]} 失败（exit code {result.returncode}）\n"
-                    f"stderr: {(result.stderr or '')[-2000:]}"
-                )
-            if severe:
-                print(
-                    f"  [WARN] {stage_names[stage_idx]} 出现 SEVERE 错误，"
-                    f"汇总结果可能不完整；继续尝试解析已有文件。"
-                )
-                logger.warning("[SIRIUS] %s 出现 SEVERE，降级 WARN 继续", stage_names[stage_idx])
+
+            if stage_idx == 0:
+                if result.returncode != 0 or severe:
+                    hint = ""
+                    if version and version >= (6, 6, 0):
+                        hint = "\nSIRIUS 6.6 需要有效账户登录及许可，请检查登录状态与在线服务。"
+                    elif version and version[0] >= 5:
+                        hint = (
+                            "\n提示：本地分子式注释（碎裂树 + 同位素）无需登录；"
+                            "CSI:FingerID 指纹预测与结构搜索、CANOPUS 属 SIRIUS Web 服务，"
+                            "需登录 SIRIUS 账户与许可（官方文档 account-and-license），"
+                            "登录缺失时阶段 2 会以 WARN 降级、不影响本阶段结果。"
+                        )
+                    raise RuntimeError(
+                        f"SIRIUS {prefix}{stage_names[stage_idx]} 失败（exit code {result.returncode}）\n"
+                        f"output: {combined[-2000:]}{hint}"
+                    )
+            elif stage_idx == 1:
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        f"SIRIUS {prefix}{stage_names[stage_idx]} 失败（exit code {result.returncode}）\n"
+                        f"stderr: {(result.stderr or '')[-2000:]}"
+                    )
+                if severe:
+                    login_hint = (
+                        "（检测到登录相关标记：SEVERE / Service URL is null / No login Found）"
+                        if any(marker in combined for marker in login_markers)
+                        else ""
+                    )
+                    print(
+                        f"  [WARN] {prefix}{stage_names[stage_idx]} 出现 SEVERE{login_hint}，"
+                        f"该段结果可能缺失（如未登录 CSI:FingerID）；"
+                        f"保留阶段 1 的分子式结果继续。"
+                    )
+                    logger.warning(
+                        "[SIRIUS] %s%s 出现 SEVERE（%s），降级 WARN 继续",
+                        prefix, stage_names[stage_idx], login_hint or "未知原因",
+                    )
+            else:
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        f"SIRIUS {prefix}{stage_names[stage_idx]} 失败（exit code {result.returncode}）\n"
+                        f"stderr: {(result.stderr or '')[-2000:]}"
+                    )
+                if severe:
+                    print(
+                        f"  [WARN] {prefix}{stage_names[stage_idx]} 出现 SEVERE 错误，"
+                        f"汇总结果可能不完整；继续尝试解析已有文件。"
+                    )
+                    logger.warning("[SIRIUS] %s%s 出现 SEVERE，降级 WARN 继续", prefix, stage_names[stage_idx])
+
+    if len(blocks) > batch_size:
+        batches_root = os.path.join(output_abs, "sirius_batches")
+        os.makedirs(batches_root, exist_ok=True)
+        batch_summary_dirs: list[str] = []
+        total_batches = (len(blocks) + batch_size - 1) // batch_size
+        print(f"  Batching      : splitting {len(blocks)} spectra into {total_batches} sequential batches")
+        for idx, start in enumerate(range(0, len(blocks), batch_size), 1):
+            chunk = blocks[start:start + batch_size]
+            batch_dir = os.path.join(batches_root, f"batch_{idx:03d}")
+            os.makedirs(batch_dir, exist_ok=True)
+            batch_mgf = os.path.join(batch_dir, "batch.mgf")
+            with open(batch_mgf, "w", encoding="utf-8") as bfh:
+                bfh.write("\n".join(b.rstrip("\n") for b in chunk) + "\n")
+            batch_project = os.path.join(batch_dir, "sirius_project.sirius")
+            batch_summary = os.path.join(batch_dir, "sirius_summary")
+            _run_batch(batch_mgf, batch_project, batch_summary, label=f"batch {idx}/{total_batches}")
+            batch_summary_dirs.append(batch_summary)
+        _merge_sirius_summary_dirs(batch_summary_dirs, summary_dir)
+    else:
+        _run_batch(mgf_path, project_dir, summary_dir)
 
     result_csv = _parse_sirius_summaries(summary_dir, feat_csv, output_abs)
     from src.tools.identification.consensus import publish_pathway_candidates

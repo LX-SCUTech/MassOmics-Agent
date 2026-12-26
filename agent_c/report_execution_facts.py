@@ -1,6 +1,7 @@
 """Link every figure to the published inputs and shared facts of this run."""
 from pathlib import Path
 
+from src.active_artifacts import allowed_run_roots, encode_run_source_path, resolve_run_source_path
 from src.table_contracts import table_sha256
 
 
@@ -17,6 +18,7 @@ def _fact_inputs(record):
 def bind_report_figures(figures, inventory, facts):
     """Use only the B handoff. Figure-specific transforms stay on each original panel."""
     root = Path(inventory["results_dir"])
+    allowed_roots = allowed_run_roots(root, inventory.get("plan"))
     catalog = {item["id"]: item for item in inventory["files"]}
     owners = {call["id"]: set(call["files"]) for call in inventory["calls"]}
     external_refs = set(inventory.get("external_files", ()))
@@ -49,7 +51,7 @@ def bind_report_figures(figures, inventory, facts):
             if not item or ref not in owners.get(item["owner"], set()):
                 raise ValueError(f"Unpublished input {ref} for {fid}")
             inputs.append(dict({k: item[k] for k in ("id", "name", "owner", "kind", "kinds")},
-                               relative_path=Path(item["path"]).relative_to(root).as_posix()))
+                               **encode_run_source_path(root, item["path"], allowed_roots=allowed_roots)))
             if item.get("sha256"):
                 inputs[-1]["sha256"] = item["sha256"]
             bindings[ref] = links.get(ref, [])
@@ -61,7 +63,7 @@ def bind_report_figures(figures, inventory, facts):
             if len(matched) != 1 or view["total_selected"] != matched[0]["n_selected"]:
                 raise ValueError(f"VIP heatmap source binding disagrees for {fid}")
             for item in inputs:
-                actual_hash = table_sha256(root / item["relative_path"])
+                actual_hash = table_sha256(resolve_run_source_path(root, item, allowed_roots=allowed_roots))
                 if actual_hash != view["source_sha256"][item["id"]]:
                     raise ValueError(f"VIP heatmap input changed for {fid}")
                 item["sha256"] = actual_hash
@@ -70,7 +72,7 @@ def bind_report_figures(figures, inventory, facts):
             if [source.get("id") for source in sources] != refs:
                 raise ValueError(f"Evidence source binding disagrees for {fid}")
             for item, source in zip(inputs, sources):
-                actual_hash = table_sha256(root / item["relative_path"])
+                actual_hash = table_sha256(resolve_run_source_path(root, item, allowed_roots=allowed_roots))
                 if (source.get("owner") != item["owner"] or source.get("sha256") != actual_hash
                         or item.get("sha256", actual_hash) != actual_hash):
                     raise ValueError(f"Evidence source changed or was rebound for {fid}: {item['id']}")

@@ -21,6 +21,77 @@ def _local_library_root() -> Path:
     return Path(__file__).resolve().parents[1] / "database_file"
 
 
+def _catalog_produced_types(entries: list[dict]) -> set[str]:
+    produced: set[str] = set()
+    for entry in entries:
+        primary_out = (entry.get("primary_output") or {}).get("artifact_type")
+        if primary_out:
+            produced.add(primary_out)
+        for key in ("additional_outputs", "conditional_outputs", "input_dependent_outputs"):
+            for port in entry.get(key) or []:
+                art = port.get("artifact_type")
+                if art:
+                    produced.add(art)
+        for route in (entry.get("dispatch") or {}).get("routes") or []:
+            route_out = (route.get("primary_output") or {}).get("artifact_type")
+            if route_out:
+                produced.add(route_out)
+            for port in route.get("additional_outputs") or []:
+                art = port.get("artifact_type")
+                if art:
+                    produced.add(art)
+    return produced
+
+
+def _annotate_input_port(port: dict, produced_types: set[str]) -> dict:
+    from src.type_planner import artifact_compatible
+
+    annotated = deepcopy(port)
+    if "artifact_type" in annotated:
+        wanted = [annotated["artifact_type"], *annotated.get("alternative_artifact_types", [])]
+        required_fields = annotated.get("required_fields", ())
+        compat = sorted(
+            actual
+            for actual in produced_types
+            if actual not in wanted
+            and any(artifact_compatible(actual, target, required_fields=required_fields) for target in wanted)
+        )
+        if compat:
+            annotated["compatible_types"] = compat
+    return annotated
+
+
+def _lightweight_catalog_row(entry: dict, produced_types: set[str]) -> dict:
+    row = {
+        "tool": entry["mcp_tools"][0],
+        "stage": entry["stage"],
+        "module": entry.get("module", ""),
+        "input": _annotate_input_port(entry.get("primary_input", {}), produced_types),
+        "output": deepcopy(entry.get("primary_output", {})),
+        "purpose": entry.get("backend", ""),
+    }
+    if entry.get("additional_inputs"):
+        row["additional_inputs"] = [_annotate_input_port(p, produced_types) for p in entry["additional_inputs"]]
+    for key in ("additional_outputs", "conditional_outputs", "input_dependent_outputs"):
+        if entry.get(key):
+            row[key] = deepcopy(entry[key])
+    dispatch = entry.get("dispatch") or {}
+    if dispatch.get("selector_parameters"):
+        routes = []
+        for route in dispatch.get("routes") or []:
+            item = {
+                "when": deepcopy(route.get("when", {})),
+                "input": _annotate_input_port(route["primary_input"], produced_types),
+                "output": deepcopy(route["primary_output"]),
+            }
+            if route.get("additional_inputs"):
+                item["additional_inputs"] = [_annotate_input_port(p, produced_types) for p in route["additional_inputs"]]
+            routes.append(item)
+        if routes:
+            row["routes"] = routes
+    return row
+
+
 class Planner:
     def __init__(self, kb: KnowledgeBase, memory=None, *, completion=None, analysis_context=None):
         self.kb = kb
@@ -177,10 +248,10 @@ class Planner:
 
     def _lightweight_tool_catalog_ctx(self) -> str:
         from src.tool_registry import planning_entries
-        rows = [{"tool": entry["mcp_tools"][0], "stage": entry["stage"],
-                 "module": entry.get("module", ""), "input": entry.get("primary_input", {}),
-                 "output": entry.get("primary_output", {}), "purpose": entry.get("backend", "")}
-                for entry in planning_entries()]
+
+        entries = planning_entries()
+        produced_types = _catalog_produced_types(entries)
+        rows = [_lightweight_catalog_row(entry, produced_types) for entry in entries]
         return json.dumps(rows, ensure_ascii=False)
 
     def generate(self, data_path: str, data_desc: str, goal: str,

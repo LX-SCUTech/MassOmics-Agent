@@ -244,7 +244,116 @@ def _step_failure_matches_current_code(row: dict[str, Any], tool_name: str) -> b
     return (not current) or (recorded == current)
 
 
-def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str, Any], manifest, *, run_dir=None):
+def _seed_completed_steps(prepared: dict[str, Any], seed_root: Path, seed_final: dict[str, Any]) -> set[int]:
+    """Identify steps from a prior run whose dependencies match and succeeded."""
+    seed_confirmed_path = seed_root / CONFIRMED_PLAN
+    seed_deps: dict[int, Any] = {}
+    if seed_confirmed_path.is_file():
+        try:
+            seed_confirmed = json.loads(seed_confirmed_path.read_text(encoding="utf-8"))
+            for item in seed_confirmed.get("steps") or []:
+                if isinstance(item, dict) and item.get("step_number") is not None:
+                    seed_deps[int(item["step_number"])] = list(item.get("depends_on") or [])
+        except (OSError, ValueError, TypeError):
+            seed_deps = {}
+    seed_facts = {
+        int(step["step_number"]): step
+        for step in seed_final.get("steps") or []
+        if isinstance(step, dict) and step.get("step_number") is not None
+    }
+    eligible: set[int] = set()
+    for step in prepared.get("steps") or []:
+        if not isinstance(step, dict) or step.get("step_number") is None:
+            continue
+        number = int(step["step_number"])
+        if number in seed_deps and seed_deps[number] != list(step.get("depends_on") or []):
+            continue
+        fact = seed_facts.get(number)
+        if not fact:
+            continue
+        invocations = fact.get("invocations") if fact.get("expected_invocations", True) else None
+        if invocations:
+            expected = fact.get("expected_invocations") or list(invocations)
+            if expected and all((invocations.get(k) or {}).get("status") == "success" for k in expected):
+                eligible.add(number)
+            continue
+        receipts = fact.get("tool_receipts") or {}
+        tools = list(step.get("tools") or [])
+        if receipts and any((receipts.get(t) or {}).get("status") == "success" for t in tools):
+            eligible.add(number)
+            continue
+        if (fact.get("execution") or {}).get("status") == "success":
+            eligible.add(number)
+    return eligible
+
+
+def _copy_seeded_step_facts(target_root: Path, seed_root: Path, seed_final: dict[str, Any],
+                            all_stages, pending_stages) -> None:
+    """Copy verified reused step receipts into the new run's plan_final.json read-only from seed_root."""
+    from copy import deepcopy
+    from agent_b.plan_facts import refresh_invocations
+
+    target_path = target_root / "plan_final.json"
+    target_final = json.loads(target_path.read_text(encoding="utf-8"))
+    target_final["seed_from_run_dir"] = str(seed_root)
+    seed_facts = {
+        int(step["step_number"]): step
+        for step in seed_final.get("steps") or []
+        if isinstance(step, dict) and step.get("step_number") is not None
+    }
+    target_steps = {
+        int(step["step_number"]): step
+        for step in target_final.get("steps") or []
+        if isinstance(step, dict) and step.get("step_number") is not None
+    }
+    pending_keys = {(s.extra.get("massomics_step_number"), s.tool) for s in pending_stages}
+    reused_by_step: dict[int, list[str]] = {}
+    for stage in all_stages:
+        num = stage.extra.get("massomics_step_number")
+        if num is None or (num, stage.tool) in pending_keys:
+            continue
+        reused_by_step.setdefault(int(num), []).append(stage.tool)
+
+    seed_tag = str(seed_root)
+    for num, tools in reused_by_step.items():
+        s_fact = seed_facts.get(num)
+        t_step = target_steps.get(num)
+        if not s_fact or not t_step:
+            continue
+        t_step["reused_from_run_dir"] = seed_tag
+        if s_fact.get("invocations") and s_fact.get("expected_invocations", True):
+            copied_inv = {}
+            for k, v in s_fact["invocations"].items():
+                if v.get("tool_name") in tools and v.get("status") == "success":
+                    row = deepcopy(v)
+                    row["reused_from_run_dir"] = seed_tag
+                    copied_inv[k] = row
+            if copied_inv:
+                t_step["invocations"] = copied_inv
+                t_step["expected_invocations"] = list(copied_inv)
+                refresh_invocations(t_step)
+                continue
+        s_receipts = s_fact.get("tool_receipts") or {}
+        t_receipts = t_step.setdefault("tool_receipts", {})
+        last_exec = None
+        for tool in tools:
+            rec = s_receipts.get(tool)
+            if not isinstance(rec, dict) or rec.get("status") != "success":
+                exec_rec = s_fact.get("execution") or {}
+                if exec_rec.get("tool_name") == tool and exec_rec.get("status") == "success":
+                    rec = exec_rec
+            if isinstance(rec, dict) and rec.get("status") == "success":
+                copied = deepcopy(rec)
+                copied["reused_from_run_dir"] = seed_tag
+                t_receipts[tool] = copied
+                last_exec = copied
+        if last_exec is not None:
+            t_step["execution"] = deepcopy(last_exec)
+            t_step["active_tools"] = list(t_receipts)
+    _atomic_json(target_path, target_final)
+
+
+def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str, Any], manifest, *, run_dir=None, seed_mode: bool = False):
     """Seed the run manifest from verified receipts and omit completed tool calls."""
     facts = {int(step.get("step_number", 0)): step
              for step in final_plan.get("steps", []) if isinstance(step, dict)}
@@ -281,9 +390,11 @@ def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str
                 if fact["execution"].get("tool_name") == stage.tool:
                     fact["execution"] = pending
                 invalidated = True
-            failures = [row for row in (invocations or {stage.tool: execution}).values()
-                        if row.get("status") == "failed" and row.get("tool_name") == stage.tool
-                        and _step_failure_matches_current_code(row, stage.tool)]
+            failures = [] if seed_mode else [
+                row for row in (invocations or {stage.tool: execution}).values()
+                if row.get("status") == "failed" and row.get("tool_name") == stage.tool
+                and _step_failure_matches_current_code(row, stage.tool)
+            ]
             if failures:
                 stage.extra["resume_failure"] = {
                     "failure_kind": "engineering" if any(row.get("failure_kind") == "engineering"
@@ -316,7 +427,7 @@ def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str
             module=str(stage.extra.get("module") or ""),
             submodule=str(stage.extra.get("submodule") or ""),
             parameters=execution.get("effective_parameters") or {})
-    if run_dir and invalidated:
+    if run_dir and invalidated and not seed_mode:
         _atomic_json(Path(run_dir) / "plan_final.json", final_plan)
         _save_manifest(Path(run_dir), manifest.to_dict())
     return keep
@@ -986,20 +1097,8 @@ def _read_route(root, requested):
 
 
 def _resume_version_warnings(final):
-    from agent_b.plan_facts import current_calls
-
-    warnings = []
-    for number, _, call in current_calls(final):
-        if call["status"] != "success":
-            continue
-        if "runtime_version" not in call:
-            reason = "没有历史代码指纹"
-        elif call["runtime_version"] != producer_version(call["tool_name"]):
-            reason = f"的 {call['tool_name']} 与上次执行时的代码版本不同"
-        else:
-            continue
-        warnings.append(f"步骤 {number} {reason}，继续核验输入、参数和产物后决定是否复用。")
-    return list(dict.fromkeys(warnings))
+    """Reuse decisions rely on inputs, parameters and actual output files, not code-version warning spam."""
+    return []
 
 
 def _receipt_paths(root, requested, receipt_path):
@@ -1036,7 +1135,7 @@ def run_execution(*, plan_path: str, data_path: str, metadata_path: str = "",
                   metadata_sources=(),
                   outputspace: str = "", goal: str = "", max_retries: int = RunConfig.max_retries,
                   run_output_dir: str = "", receipt_path: str = "", attempt_id: str = "",
-                  confirm_revision: str = "") -> dict:
+                  confirm_revision: str = "", seed_from_run_dir: str = "") -> dict:
     """One entry for CLI and Web, including all-reused runs and error receipts."""
     from agent_b.plan_facts import initialize_final_plan
 
@@ -1064,6 +1163,8 @@ def run_execution(*, plan_path: str, data_path: str, metadata_path: str = "",
                     or confirm_revision != record.get("revision_fingerprint")):
                 raise ValueError("请使用本次待确认计划和对应指纹，网页计划须在网页确认")
             root = create_run_directory(output_root)
+            if not seed_from_run_dir:
+                seed_from_run_dir = str(prior)
         else:
             root = _select_run_directory(output_root, requested, run_output_dir)
         paths = _receipt_paths(root, requested, receipt_path)
@@ -1095,6 +1196,22 @@ def run_execution(*, plan_path: str, data_path: str, metadata_path: str = "",
                 stages = _prime_completed_artifacts(stages, completed, final, manifest, run_dir=root)
                 if stages:
                     _archive_previous_summary(root)
+            elif seed_from_run_dir:
+                from copy import deepcopy
+                seed_root = Path(seed_from_run_dir).expanduser().resolve()
+                if (not seed_root.is_dir() or seed_root == root.resolve()
+                        or seed_root.parent != root.resolve().parent
+                        or not (seed_root / "plan_final.json").is_file()):
+                    raise ValueError("前置运行目录无效或不属于当前会话，无法复用历史步骤")
+                seed_final = json.loads((seed_root / "plan_final.json").read_text(encoding="utf-8"))
+                seed_completed = _seed_completed_steps(prepared, seed_root, seed_final)
+                if seed_completed:
+                    stages = _prime_completed_artifacts(
+                        stages, seed_completed, deepcopy(seed_final), manifest,
+                        run_dir=seed_root, seed_mode=True,
+                    )
+                    _copy_seeded_step_facts(root, seed_root, seed_final, all_stages, stages)
+                    _save_manifest(root, manifest.to_dict())
             receipt = paths
             validating = False
             if stages:
@@ -1266,7 +1383,19 @@ def _request_revision(root, final, requests):
     if verify_confirmation(root, original) != final["plan_fingerprint"]:
         raise ValueError("执行记录与确认计划不一致")
     current, _ = _apply_final_plan_routes(original, root, final=final)
-    completed = {number for number, _, call in current_calls(final) if call.get("status") == "success"}
+    by_step = {step["step_number"]: set() for step in final["steps"]}
+    for step in final["steps"]:
+        if step.get("execution", {}).get("status") in {"failed", "partial_failed"}:
+            by_step[step["step_number"]].add("failed")
+    for number, _, call in current_calls(final):
+        by_step.setdefault(number, set()).add(call.get("status", "missing"))
+    requested_steps = {item["step"] for item in requests if item.get("step") is not None}
+    completed = {
+        number for number, statuses in by_step.items()
+        if "success" in statuses
+        and not (statuses - {"success", "skipped", "scientific_infeasible"})
+        and number not in requested_steps
+    }
     planner = Planner(kb=None)
     try:
         draft = planner.orchestrator.revise_after_failure(PlanDocument.model_validate(current), requests, completed)
@@ -1373,7 +1502,7 @@ def _finish_run(root, stages, pending, res, manifest, document):
             outcome["error"] += f"。A 修订失败，原计划和执行进度已保留。{type(exc).__name__}: {exc}"
         else:
             outcome.update(status="awaiting_confirmation", revision_file=draft, revision_fingerprint=fingerprint,
-                           error=f"A 已生成待确认计划 {draft}。原执行记录已保留，确认后另开一次分析。")
+                           error=f"A 已生成待确认计划 {draft}。原执行记录已保留，确认后将复用前序未改动步骤产物继续执行。")
             print(outcome["error"])
     return outcome
 

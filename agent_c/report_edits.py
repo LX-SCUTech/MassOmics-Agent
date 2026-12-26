@@ -8,6 +8,7 @@ import shutil
 from pathlib import Path
 
 from agent_c.b_handoff import read_document
+from src.active_artifacts import allowed_run_roots, is_invalidated_artifact, resolve_run_source_path
 from agent_c.plotting.plot_edit_registry import (
     TABLE_COMPANIONS, TABLE_PLOT_TYPES, get_plot_spec, resolve_plot_data_file,
 )
@@ -40,7 +41,8 @@ def _check_sources(row, kind):
         if (spec is None or len(refs) != 2 or inputs[0].get("name") not in spec.data_files
                 or not companion or inputs[1].get("name") != companion
                 or any(item.get("owner") != inputs[0].get("owner") for item in inputs[1:])
-                or any(Path(item.get("relative_path", "")).parent != Path(inputs[0].get("relative_path", "")).parent
+                or any(item.get("source_run", "") != inputs[0].get("source_run", "")
+                       or Path(item.get("relative_path", "")).parent != Path(inputs[0].get("relative_path", "")).parent
                        for item in inputs[1:])):
             raise _UnusableEdit("sources")
         return
@@ -89,8 +91,10 @@ def _candidate(root, source, row, image):
         if not spec or (kind not in ("volcano", "pca", "plsda") and kind not in TABLE_PLOT_TYPES) \
                 or not original.is_relative_to(run):
             raise ValueError("无法核实此编辑图的数据来源")
+        allowed_roots = allowed_run_roots(run)
         folder = root / config["data_dir"] if revision else original.parent
-        if folder.resolve() != folder or not folder.is_relative_to(run):
+        if (folder.resolve() != folder or folder.is_symlink() or is_invalidated_artifact(folder)
+                or not any(folder.is_relative_to(base) for base in allowed_roots)):
             raise ValueError("图件来源目录异常")
         table_name = str(config.get("source_file") or spec.data_files[0])
         table = resolve_plot_data_file(folder, table_name)
@@ -98,15 +102,15 @@ def _candidate(root, source, row, image):
                          != hashlib.sha256(table.read_bytes()).hexdigest()):
             raise ValueError("编辑版来源表已改变")
         inputs = row.get("input_sources") or []
+        expected_first = resolve_run_source_path(run, inputs[0], allowed_roots=allowed_roots) if inputs else None
         if (not table or table.resolve() != table or row.get("plot_type") not in (kind, "custom")
-                or not inputs
-                or inputs[0]["relative_path"] != table.relative_to(run).as_posix()):
+                or expected_first is None or expected_first != table):
             raise ValueError("编辑图和报告图未使用同一份结果表")
         _check_sources(row, kind)
         if kind in TABLE_PLOT_TYPES:
-            for source in row.get("input_sources") or []:
-                path = run / source["relative_path"]
-                if (path.resolve() != path or path.parent != folder
+            for src_item in row.get("input_sources") or []:
+                path = resolve_run_source_path(run, src_item, allowed_roots=allowed_roots)
+                if (path.parent != folder
                         or config.get("input_sha256", {}).get(path.name)
                         != hashlib.sha256(path.read_bytes()).hexdigest()):
                     raise ValueError("编辑图的表格来源已改变")
@@ -246,7 +250,8 @@ def _table(config, row, image, inventory):
     kind = config["plot_type"]
     _check_sources(row, kind)
     root = Path(inventory["results_dir"])
-    inputs = [dict(source, path=root / source["relative_path"])
+    allowed_roots = allowed_run_roots(root, inventory.get("plan"))
+    inputs = [dict(source, path=resolve_run_source_path(root, source, allowed_roots=allowed_roots))
               for source in row.get("input_sources", ())]
     _rendered_kind, audit = render_table(dict(config, kind=kind), inputs, image, 1)
     return audit, {}
@@ -302,11 +307,13 @@ def _verified_inputs(row, inventory, facts, kind):
     catalog = {i["id"]: i for i in inventory["files"]}
     refs = row["inputs"]
     item = catalog[refs[0]]
+    allowed_roots = allowed_run_roots(inventory["results_dir"], inventory.get("plan"))
     for source in row["input_sources"]:
         current = catalog[source["id"]]
+        resolved_source = resolve_run_source_path(inventory["results_dir"], source, allowed_roots=allowed_roots)
         if (current["owner"] != item["owner"] or item["owner"] not in row["owners"]
                 or source.get("owner", item["owner"]) != item["owner"]
-                or Path(current["path"]) != Path(inventory["results_dir"]) / source["relative_path"]):
+                or Path(current["path"]).resolve() != resolved_source):
             raise ValueError("编辑图的数据与报告原始输入不一致")
     if len(refs) > 1:
         if kind in TABLE_PLOT_TYPES:

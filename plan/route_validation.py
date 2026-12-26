@@ -137,6 +137,44 @@ def profile_artifacts(profile: dict[str, Any] | None) -> set[str]:
     return values
 
 
+def _producer_output_types(producer_entries) -> set[str]:
+    outputs: set[str] = set()
+    for producer in producer_entries:
+        outputs.add(producer["primary_output"]["artifact_type"])
+        for key in ("additional_outputs", "conditional_outputs", "input_dependent_outputs"):
+            outputs.update(port["artifact_type"] for port in producer.get(key) or [])
+        outputs.update(
+            route["primary_output"]["artifact_type"]
+            for route in (producer.get("dispatch") or {}).get("routes") or []
+        )
+    return outputs
+
+
+def _expected_input_types(entries) -> list[str]:
+    wanted: list[str] = []
+    for entry in entries:
+        for route in (entry.get("dispatch") or {}).get("routes") or [entry]:
+            port = route.get("primary_input") or {}
+            for name in [port.get("artifact_type"), *port.get("alternative_artifact_types", [])]:
+                if name and name not in wanted:
+                    wanted.append(name)
+    return wanted
+
+
+def _compatible_upstream_steps(entries, mode, current_pos, positions, producers) -> list[int]:
+    candidates: list[int] = []
+    for other, pos in positions.items():
+        if pos >= current_pos:
+            continue
+        outs = _producer_output_types(producers[other])
+        if not outs:
+            continue
+        checks = [_accepts_inputs(entry, outs) for entry in entries]
+        if checks and (any(checks) if mode == "choice" else all(checks)):
+            candidates.append(other)
+    return sorted(candidates)
+
+
 def _accepts_inputs(entry, supplied):
     """A dispatch is feasible if at least one complete route accepts these inputs."""
     for route in (entry.get("dispatch") or {}).get("routes") or [entry]:
@@ -318,12 +356,7 @@ def validate_route(plan, *, data_profile=None, original_plan=None, completed_ste
         external = any(name not in output_owner for name in explicit)
         supplied = set(available) if external or not parents[number] else set()
         for dependency in parents[number]:
-            for producer in producers[dependency]:
-                supplied.add(producer["primary_output"]["artifact_type"])
-                for key in ("additional_outputs", "conditional_outputs"):
-                    supplied.update(port["artifact_type"] for port in producer.get(key, []))
-                supplied.update(route["primary_output"]["artifact_type"]
-                                for route in producer.get("dispatch", {}).get("routes", []))
+            supplied.update(_producer_output_types(producers[dependency]))
         if not supplied:
             kinds = set(profile.get("kinds") or [])
             if kinds and kinds <= {"table_metadata", "invalid_mgf", "table_other"}:
@@ -334,7 +367,15 @@ def validate_route(plan, *, data_profile=None, original_plan=None, completed_ste
         compatible = [_accepts_inputs(entry, supplied) for entry in resolved[number]]
         mode = execution_mode(step.get("mode", "sequential"), module, step.get("tools") or [], version)
         if compatible and not (any(compatible) if mode == "choice" else all(compatible)):
-            reject("input_type", number, f"输入类型 {sorted(supplied)} 无法满足该步骤，请核对输入或上游依赖")
+            expected = _expected_input_types(resolved[number])
+            candidates = _compatible_upstream_steps(resolved[number], mode, positions[number], positions, producers)
+            detail_parts = []
+            if expected:
+                detail_parts.append(f"需要 {expected}")
+            if candidates:
+                detail_parts.append(f"当前计划中步骤 {candidates} 可提供兼容输出")
+            suffix = f"（{'；'.join(detail_parts)}）" if detail_parts else ""
+            reject("input_type", number, f"输入类型 {sorted(supplied)} 无法满足该步骤{suffix}，请核对输入或上游依赖")
     multiple = len(profile.get("polarities") or []) >= 2 or len(profile.get("independent_datasets") or []) >= 2
     if not multiple:
         for module in ("01_ms_preprocessing", "02_pre_statistics"):

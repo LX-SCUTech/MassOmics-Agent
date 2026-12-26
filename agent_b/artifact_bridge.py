@@ -136,14 +136,26 @@ def prepare_tool_args(
                     f"{prefix}{role}.csv" for prefix in ("enhanced_", "fbmn_", "network_", "")))
             elif kind in {"annotation_csv", "annotation_candidates"}:
                 from src.result_tables import resolve_result_table
-                from src.annotation_contracts import best_annotations, normalize_annotations
+                from src.annotation_contracts import normalize_annotations, resolve_seed_annotations
                 from src.table_contracts import read_table
 
                 out[name] = resolve_result_table(str(path), role="annotation")
-                candidates = best_annotations(read_table(out[name]))
+                resolution = resolve_seed_annotations(read_table(out[name]))
+                candidates = resolution.selected
                 usable = [c for c in ("compound_name", "smiles", "chemical_class", "chemical_category", "classyfire_class") if c in candidates]
-                ids = candidates.loc[candidates[usable].notna().any(axis=1), "feature_id"]
+                ids = (
+                    candidates.loc[candidates[usable].notna().any(axis=1), "feature_id"]
+                    if usable and not candidates.empty
+                    else candidates.iloc[0:0]["feature_id"]
+                )
                 if ids.empty:
+                    unresolved_n = (
+                        int((resolution.audit["status"] == "unresolved").sum())
+                        if not resolution.audit.empty
+                        else 0
+                    )
+                    if unresolved_n:
+                        raise ValueError(f"登记注释未解析出任何唯一可用的传播种子（未决特征 {unresolved_n} 个）")
                     raise ValueError("登记注释缺少可用化合物名称或结构")
                 nodes = normalize_annotations(read_table(out["network_nodes_csv"]))
                 if not ids.isin(nodes.feature_id).any() and not out.get("id_mapping_csv"):

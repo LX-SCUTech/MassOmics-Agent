@@ -144,10 +144,19 @@ def writing_context(facts: dict) -> dict:
             return [project(item) for item in value]
         return value
 
+    from agent_c.evidence_projection import project_biological_evidence, project_biological_interpretation
+
     evidence = {k: project(facts[k]) for k in (
         "objective", "plan_goal", "user_figure_intent", "calls", "incomplete_calls", "models",
-        "statistics", "annotations", "pathways", "biological_evidence",
-        "biological_interpretation", "omitted", "validation_warnings") if k in facts}
+        "statistics", "annotations", "pathways", "omitted", "validation_warnings") if k in facts}
+    if "biological_evidence" in facts:
+        evidence["biological_evidence"] = project_biological_evidence(
+            facts["biological_evidence"], mode="writing"
+        )
+    if "biological_interpretation" in facts:
+        evidence["biological_interpretation"] = project_biological_interpretation(
+            facts["biological_interpretation"]
+        )
     for group in ("review_required", "failed"):
         evidence[group] = [{k: row[k] for k in ("title", "request", "status", "reason") if k in row}
                            for row in facts.get(group, [])]

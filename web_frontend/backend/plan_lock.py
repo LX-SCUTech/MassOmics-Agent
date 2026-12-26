@@ -29,7 +29,7 @@ def _read(path):
     return document
 
 
-def register_plan_candidate(output_dir, plan_path, *, markdown=None):
+def register_plan_candidate(output_dir, plan_path, *, markdown=None, revision_source_run_dir=None, revision_source_attempt_id=None):
     root = Path(output_dir).resolve()
     candidate = Path(plan_path).resolve()
     if not candidate.is_relative_to(root):
@@ -55,6 +55,10 @@ def register_plan_candidate(output_dir, plan_path, *, markdown=None):
         "plan_sha256": hashlib.sha256(content).hexdigest(),
         "confirmed": False,
     }
+    if revision_source_run_dir:
+        record["revision_source_run_dir"] = str(revision_source_run_dir)
+    if revision_source_attempt_id:
+        record["revision_source_attempt_id"] = str(revision_source_attempt_id)
     index = root / "analysis_plan.json"
     if markdown is None:
         _write(index, record)

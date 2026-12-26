@@ -41,7 +41,8 @@ def artifact_compatible(actual: str, expected: str, *, required_fields=()) -> bo
     }:
         return True
     if expected == "annotation_csv" and actual in {
-        "compound_annotation_directory", "annotated_feature_directory", "annotated_compound_directory",
+        "compound_annotation_directory", "annotated_feature_directory",
+        "annotated_compound_directory", "annotation_candidates",
     }:
         return True
     if expected == "ranked_feature_directory" and actual in {

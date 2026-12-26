@@ -388,14 +388,26 @@ def _generate(root, *, output_dir, language, goal_text, original_goal, user_desc
         try:
             from web_frontend.backend.agent_c.bio_literature import build_bio_evidence
 
+            external_ids = set(inventory.get("external_files") or ())
+            metadata_item = next(
+                (item for item in inventory.get("files", [])
+                 if item.get("name") == "metadata.csv" and item.get("id") in external_ids),
+                None,
+            ) or next(
+                (item for item in inventory.get("files", []) if item.get("name") == "metadata.csv"),
+                None,
+            )
+            metadata_path = metadata_item["path"] if metadata_item and Path(metadata_item["path"]).is_file() else None
             bio_pack = build_bio_evidence(
                 root,
                 out,
                 plan=inventory.get("plan"),
                 goal_text=goal_text,
+                metadata_csv=metadata_path,
                 mode=None if use_literature else "off",
                 snapshot=facts,
                 reference_records=references,
+                inventory=inventory,
             )
             facts["biological_evidence"] = bio_pack
         except Exception as exc:  # noqa: BLE001 - biological enhancement must not kill C
@@ -437,14 +449,26 @@ def _generate(root, *, output_dir, language, goal_text, original_goal, user_desc
             try:
                 from web_frontend.backend.agent_c.bio_interpretation import generate_bio_interpretation
 
-                facts["biological_interpretation"] = generate_bio_interpretation(
+                bio_interp = generate_bio_interpretation(
                     bio_pack,
                     out,
                     use_llm=True,
                     llm_client=client,
                     language=language,
                 )
-            except Exception as exc:  # noqa: BLE001 - preserve core report delivery
+                facts["biological_interpretation"] = bio_interp
+                src_state = bio_interp.get("source")
+                fb_reason = bio_interp.get("fallback_reason")
+                if fb_reason == "request_failed":
+                    detail = f"（{fb_reason}: {bio_interp['error']}）" if bio_interp.get("error") else f"（{fb_reason}）"
+                    facts.setdefault("validation_warnings", []).append(
+                        f"生物学解释已回退（source={src_state}）{detail}"
+                    )
+            except Exception as exc:  # noqa: BLE001 - preserve core report delivery except budget overflow
+                from src.llm_security import ContextBudgetError
+
+                if isinstance(exc, ContextBudgetError):
+                    raise
                 facts.setdefault("validation_warnings", []).append(
                     f"生物学解释生成未完成（{type(exc).__name__}），主报告继续使用核心事实"
                 )
@@ -466,6 +490,18 @@ def _generate(root, *, output_dir, language, goal_text, original_goal, user_desc
         if figure_edit is not None and current_delivery(base) != source:
             raise ValueError("报告已更新，本次改图未发布，请核对当前版本")
         manifest.update(facts_sha256=facts_digest, b_run_id=run_identity(root), handoff_sha256=handoff)
+        bio_interp_doc = facts.get("biological_interpretation")
+        if isinstance(bio_interp_doc, dict):
+            manifest["bio_interpretation"] = {
+                k: bio_interp_doc[k]
+                for k in ("source", "fallback_reason", "error")
+                if bio_interp_doc.get(k)
+            }
+            if bio_interp_doc.get("source") != "llm" and bio_interp_doc.get("fallback_reason") != "disabled":
+                detail = f"（{bio_interp_doc['fallback_reason']}: {bio_interp_doc['error']}）" if bio_interp_doc.get("error") else f"（{bio_interp_doc.get('fallback_reason')}）"
+                manifest.setdefault("warnings", []).append(
+                    f"生物学解释已回退（source={bio_interp_doc.get('source')}）{detail}"
+                )
         checked_facts(out, manifest)
         if handoff_digests(root) != handoff:
             raise ValueError("生成报告期间 B 交接文件发生变化，本版未发布")

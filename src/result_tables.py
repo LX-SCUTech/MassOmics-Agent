@@ -129,7 +129,7 @@ def resolve_result_table(input_path: str | Path, *, role: str) -> str:
     elif role == "enrichment_query":
         groups = [tuple(name for name in DIFFERENTIAL_NAMES if name not in ("differential_selection_up.csv", "differential_selection_down.csv")), FULL_STATISTICS_NAMES]
     elif role == "annotation":
-        groups = [("annotation_candidates.csv", *ANNOTATION_NAMES)]
+        groups = [("annotation_candidates.csv", *ANNOTATION_NAMES), ("result_candidates_long.csv",)]
     else:
         raise ValueError(f"Unknown table role: {role}")
     for names in groups:

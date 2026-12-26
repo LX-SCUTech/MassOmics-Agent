@@ -50,44 +50,9 @@ _INLINE_REF_RE = re.compile(r"(?<![A-Za-z0-9])([RCKLE]\d+)(?![A-Za-z0-9])")
 
 # ---------------------------------------------------------------- prompt
 def compact_pack(pack: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "identity_status": pack.get("identity_status"),
-        "identity_gap": pack.get("identity_gap"),
-        "grouping_conflict": pack.get("grouping_conflict"),
-        "comparison": pack.get("comparison"),
-        "figure_facts": pack.get("figure_facts") or [],
-        "matrices": [m.get("label") for m in pack.get("matrices") or []],
-        "result_facts": [{k: row[k] for k in ("id", "text", "contrast_id") if k in row}
-                         for row in pack.get("result_facts") or []],
-        "pathway_graphs": pack.get("pathway_graphs") or [],
-        "annotation_candidates": pack.get("annotation_candidates") or [],
-        "annotation_conflicts": pack.get("annotation_conflicts") or [],
-        "statistics_status": pack.get("statistics_status") or {},
-        "grouping_status": pack.get("grouping_status") or {},
-        "pathway_comparisons": pack.get("pathway_comparisons") or [],
-        "enrichment_outcomes": pack.get("enrichment_outcomes") or [],
-        "entities": [
-            {"id": e["entity_id"], "kind": e["kind"], "name": e["name"], "status": e.get("status"),
-             "result_refs": e.get("result_refs")}
-            for e in pack.get("entities") or []
-        ],
-        "cards": [
-            {"id": c["id"], "statement": c["statement"], "matched_entities": c["matched_entities"],
-             "role": c["role"], "refs": [f"{r.get('journal')} {r.get('year')}" for r in c["refs"]]}
-            for c in pack.get("cards") or []
-        ],
-        "kegg": [
-            {"id": k["id"], "entity": k["entity_id"], "compound": k["compound"],
-             "pathways": [p["name"] or p["pathway_id"] for p in k["pathways"]]}
-            for k in pack.get("kegg") or []
-        ],
-        "literature": [
-            {"id": lit["id"], "title": lit["title"], "year": lit["year"], "journal": lit["journal"],
-             "snippet": lit["snippet"], "matched_entities": lit["matched_entities"], "role": lit["role"],
-             "evidence_type": lit.get("evidence_type"), "relation": lit.get("relation")}
-            for lit in pack.get("literature") or []
-        ],
-    }
+    from agent_c.evidence_projection import project_biological_evidence
+
+    return project_biological_evidence(pack, mode="interpretation")
 
 
 def build_user_prompt(pack: dict[str, Any], *, zh: bool = True) -> str:
@@ -96,7 +61,7 @@ def build_user_prompt(pack: dict[str, Any], *, zh: bool = True) -> str:
     heading = "【研究目标，仅作背景】" if zh else "[Research objective, background only]"
     pack_heading = "【证据包】" if zh else "[Evidence pack]"
     return (f"{language}\n\n{heading}\n{objective}\n\n{pack_heading}\n"
-            + json.dumps(compact_pack(pack), ensure_ascii=False, indent=1))
+            + json.dumps(compact_pack(pack), ensure_ascii=False, separators=(",", ":")))
 
 
 # ---------------------------------------------------------------- validation
@@ -696,10 +661,18 @@ def generate_bio_interpretation(
             parsed = extract_first_json_object(str(raw or ""))
             if not parsed.get("findings") and not parsed.get("summary"):
                 payload["error"] = "LLM JSON 缺少 findings/summary"
+                payload["fallback_reason"] = "invalid_output"
                 parsed = None
-        except Exception as exc:  # noqa: BLE001 - fall back to deterministic text
+        except Exception as exc:  # noqa: BLE001 - fall back to deterministic text except budget overflow
+            from src.llm_security import ContextBudgetError
+
+            if isinstance(exc, ContextBudgetError):
+                raise
             payload["error"] = str(exc)[:300]
+            payload["fallback_reason"] = "request_failed"
             parsed = None
+    else:
+        payload["fallback_reason"] = "disabled"
     if parsed is not None:
         interp = validate_interpretation(parsed, pack, zh=zh)
         payload["source"] = "llm"
@@ -709,11 +682,18 @@ def generate_bio_interpretation(
             interp["validation_warnings"] = list(dict.fromkeys(
                 interp.get("validation_warnings", []) + fb.get("validation_warnings", [])))
             payload["source"] = "llm+fallback"
+            payload["fallback_reason"] = "validation_empty"
     else:
         interp = validate_interpretation(fallback_interpretation(pack, zh=zh), pack, zh=zh)
         payload["source"] = "fallback"
     payload.update(interp)
-    payload.setdefault("validation_warnings", [])
+    warnings_list = list(payload.get("validation_warnings") or [])
+    if payload.get("fallback_reason") in {"request_failed", "invalid_output", "validation_empty"}:
+        detail = f"（{payload['fallback_reason']}: {payload['error']}）" if payload.get("error") else f"（{payload['fallback_reason']}）"
+        notice = f"生物学解释已回退（source={payload.get('source')}）{detail}"
+        if notice not in warnings_list:
+            warnings_list.append(notice)
+    payload["validation_warnings"] = warnings_list
     payload["markdown"] = format_bio_markdown(pack, interp, zh=zh)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     payload["path"] = str(path)

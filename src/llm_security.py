@@ -40,6 +40,34 @@ class ModelRequestError(RuntimeError):
     """可安全显示的模型错误，只使用固定提示及经过校验的 HTTP 状态码。"""
 
 
+class ContextBudgetError(ModelRequestError):
+    """不可重试的上下文预算超限异常（本地发送前超限或服务端明确上下文/载荷超限）。"""
+
+
+def is_context_budget_error(exc: BaseException) -> bool:
+    """Return True when an exception indicates a hard request/context size overflow."""
+    if isinstance(exc, ContextBudgetError):
+        return True
+    status = getattr(exc, "status_code", None)
+    body = getattr(exc, "body", None)
+    error = body.get("error", body) if isinstance(body, dict) else {}
+    if not isinstance(error, dict):
+        error = {}
+    message = error.get("message") or getattr(exc, "message", None) or str(exc)
+    if type(status) is not int or not 400 <= status <= 599:
+        match = re.search(r"(?i)^(?:error code:\s*|http\s+|status(?:_code)?[=: ]+)?([45]\d\d)\b",
+                          str(message).strip())
+        status = int(match[1]) if match else None
+    code = error.get("code") or getattr(exc, "code", None)
+    hint = f"{type(exc).__name__} {code} {redact_secrets(message)}".lower()
+    if status == 413 or "payload too large" in hint:
+        return True
+    return any(word in hint for word in (
+        "context length", "context_length", "maximum context",
+        "prompt is too long", "input too long",
+    ))
+
+
 def format_llm_api_error(exc: BaseException) -> str:
     """仅用服务商错误做分类，不拼接响应正文、请求参数或异常原文。"""
     if isinstance(exc, ModelRequestError):
@@ -83,9 +111,13 @@ def model_request_errors():
     """在 SDK 边界截断原始异常链，避免日志和上层诊断重新输出载荷。"""
     try:
         yield
+    except ContextBudgetError:
+        raise
     except ModelRequestError:
         raise
     except Exception as exc:
+        if is_context_budget_error(exc):
+            raise ContextBudgetError(format_llm_api_error(exc)) from None
         raise ModelRequestError(format_llm_api_error(exc)) from None
 
 

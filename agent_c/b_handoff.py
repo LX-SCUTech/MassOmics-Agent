@@ -60,7 +60,8 @@ def verify_result_files(root, call, paths):
     hashes = call["result_sha256"]
     if not isinstance(hashes, dict):
         raise ValueError("Invalid B result hashes")
-    expected = {(root / key).resolve(): value for key, value in hashes.items()}
+    hash_root = Path(call["reused_from_run_dir"]).resolve() if call.get("reused_from_run_dir") else root
+    expected = {(hash_root / key).resolve(): value for key, value in hashes.items()}
     for path in paths:
         if path.suffix.lower() in {".csv", ".tsv", ".json"}:
             if expected.get(path) != table_sha256(path):
@@ -71,9 +72,14 @@ def bind_artifacts(root, plan, manifest, *, incomplete=None):
     if not isinstance(manifest.get("artifacts"), list) or not isinstance(manifest.get("feature_views"), list):
         raise ValueError("B manifest requires artifacts and feature_views")
 
+    from src.active_artifacts import allowed_run_roots
+
+    allowed_roots = allowed_run_roots(root, plan)
+
     def resolve(path):
         resolved = (root / path).resolve()
-        if not resolved.is_relative_to(root) or "_invalidated" in resolved.relative_to(root).parts:
+        owner = next((base for base in allowed_roots if resolved.is_relative_to(base)), None)
+        if owner is None or "_invalidated" in resolved.relative_to(owner).parts:
             raise ValueError(f"Artifact outside current run or archived: {resolved.name}")
         return resolved
 

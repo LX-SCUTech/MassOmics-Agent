@@ -14,7 +14,7 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 
-from src.annotation_contracts import best_annotations, is_id_mapping_header, normalize_annotations
+from src.annotation_contracts import is_id_mapping_header, normalize_annotations, resolve_seed_annotations
 from src.table_contracts import normalize_feature_table, read_table
 from src.table_contracts import sample_name as normalize_sample_name
 from src.tools.shared.runtime_helpers import (
@@ -2497,6 +2497,8 @@ def molecular_networking_molnetenhancer_impl(
 
     # --- 2c. 独立注释优先；先选候选，再按 feature/compound ID 桥接 ---
     count_direct = count_bridged = count_skipped = count_protected = 0
+    seed_audit_df: pd.DataFrame | None = None
+    n_seed_selected = n_seed_unresolved = 0
     if annotation_csv:
         anno_df = read_table(annotation_csv)
         if annotation_col != "compound_name":
@@ -2507,7 +2509,15 @@ def molecular_networking_molnetenhancer_impl(
             # Explicit annotation_col takes precedence over automatic name aliases.
             anno_df = anno_df.drop(columns=[c for c in (annotation_col, "match", "name")
                                            if c in anno_df and c != "compound_name"])
-        anno_df = best_annotations(anno_df)
+        seed_resolution = resolve_seed_annotations(anno_df)
+        seed_audit_df = seed_resolution.audit
+        anno_df = seed_resolution.selected
+        n_seed_selected = int(len(anno_df))
+        n_seed_unresolved = (
+            int((seed_audit_df["status"] == "unresolved").sum())
+            if not seed_audit_df.empty
+            else 0
+        )
         if anno_df.feature_id.duplicated().any():
             raise ValueError("网络节点编号对应多个数据集，请选择一个注释来源")
         anno_class_col = next(
@@ -2516,14 +2526,25 @@ def molecular_networking_molnetenhancer_impl(
         )
         available = [column for column in ("compound_name", "smiles") if column in anno_df]
         if not available and anno_class_col is None:
+            if n_seed_unresolved > 0:
+                raise ValueError(f"注释表未解析出任何唯一可用的传播种子（未决特征 {n_seed_unresolved} 个）")
             raise ValueError("Annotation table requires compound_name, SMILES or a chemical class")
         if not available:
             anno_df["compound_name"] = pd.NA
             available = ["compound_name"]
-        if not anno_df.empty and not anno_df[available].notna().any().any() and not (
-            anno_class_col is not None and anno_df[anno_class_col].notna().any()
-        ):
+        has_usable = (
+            not anno_df.empty
+            and (
+                anno_df[available].notna().any().any()
+                or (anno_class_col is not None and anno_df[anno_class_col].notna().any())
+            )
+        )
+        if not has_usable:
+            if n_seed_unresolved > 0:
+                raise ValueError(f"注释表未解析出任何唯一可用的传播种子（未决特征 {n_seed_unresolved} 个）")
             raise ValueError("Annotation table has no usable name, SMILES or external class")
+        if n_seed_unresolved > 0:
+            print(f"    种子消歧: 确定 {n_seed_selected} 个，未决跳过 {n_seed_unresolved} 个（见 annotation_seed_audit.csv）")
         usable_mask = anno_df[available].notna().any(axis=1)
         if anno_class_col:
             usable_mask |= anno_df[anno_class_col].notna()
@@ -2964,6 +2985,13 @@ def molecular_networking_molnetenhancer_impl(
     fam_df.to_csv(fam_out, index=False)
     print(f"    ✅ {fam_out} ({len(fam_df)} 行)")
 
+    # --- 传播种子审计表（仅当提供独立注释表时输出）---
+    seed_audit_out = None
+    if seed_audit_df is not None:
+        seed_audit_out = os.path.join(output_dir, "annotation_seed_audit.csv")
+        seed_audit_df.to_csv(seed_audit_out, index=False)
+        print(f"    ✅ {seed_audit_out} ({len(seed_audit_df)} 行)")
+
     # --- 传播日志（legacy 列保留 + 层级列）---
     if n_prop > 0:
         prop_out = os.path.join(output_dir, "annotation_propagation_log.csv")
@@ -3001,6 +3029,11 @@ def molecular_networking_molnetenhancer_impl(
         f"  边数: {len(G.edges())}",
         f"  分子家族数: {len(components)}",
         f"  直接注释节点: {total_annotated}",
+        *(
+            [f"  注释种子消歧: 确定 {n_seed_selected}，未决跳过 {n_seed_unresolved}"]
+            if seed_audit_df is not None
+            else []
+        ),
         f"  注释表直接匹配节点: {count_direct}，映射补充节点: {count_bridged}，"
         f"保留已有直接注释节点: {count_protected}，未匹配注释编号: {count_skipped}",
         f"  传播注释节点: {n_prop}",
@@ -3107,6 +3140,8 @@ def molecular_networking_molnetenhancer_impl(
         "n_edges": len(G.edges()),
         "n_families": len(components),
         "n_direct_annotated": total_annotated,
+        "n_seed_selected": n_seed_selected,
+        "n_seed_unresolved": n_seed_unresolved,
         "n_direct_matched": count_direct,
         "n_bridged": count_bridged,
         "n_skipped": count_skipped,
@@ -3127,7 +3162,7 @@ def molecular_networking_molnetenhancer_impl(
         "output_files": [
             nodes_out, graphml_out, os.path.join(output_dir, "enhanced_edges.csv"),
             dist_out, fam_out, summary_out,
-        ] + ([prop_out] if n_prop > 0 else []) + ([motif_out] if motif_out else []),
+        ] + ([seed_audit_out] if seed_audit_out else []) + ([prop_out] if n_prop > 0 else []) + ([motif_out] if motif_out else []),
     }
     return result
 

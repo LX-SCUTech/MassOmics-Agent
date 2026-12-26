@@ -425,9 +425,13 @@ def _review_manuscript(client, text, request, language, *, budget, retry_truncat
         context["current_instructions"] = request["current_instructions"]
     messages = [{"role": "system", "content": REVIEW_DIRECTIVE},
                 {"role": "user", "content": json.dumps(context, ensure_ascii=False)}]
+    from src.llm_security import ContextBudgetError
+
     try:
         raw = client.think_complete(messages, temperature=0, max_tokens=budget,
                                     retry_truncation=retry_truncation)
+    except ContextBudgetError:
+        raise
     except RuntimeError:
         return {"status": "unavailable", "reason": "request_failed"}
     if getattr(client, "last_finish_reason", None) == "length":
@@ -488,6 +492,10 @@ def write_manuscript(client, facts, out, language, *, warnings=None, report=None
                                               retry_truncation=n == 1) or "").strip()
                 write_budget = _applied_budget(client, write_budget)
             except RuntimeError as exc:
+                from src.llm_security import ContextBudgetError
+
+                if isinstance(exc, ContextBudgetError):
+                    raise
                 history.append({"attempt": n, "transport": type(exc).__name__})
                 continue
             text = sanitize_user_text(text)

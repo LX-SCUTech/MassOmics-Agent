@@ -746,6 +746,50 @@ def _publish_success(st, vs, cfg, tool_name, params, inputs, call_paths, matrix_
                        output_dir=output or None, warnings=warnings, qc=qc, metrics=metrics, structured=structured)
 
 
+_MISSING_COMPOUND_ID_MARKERS = (
+    "缺少 kegg_id",
+    "没有有效 KEGG 映射",
+    "没有有效 kegg_id",
+    "缺少 hmdb_id",
+    "缺少 compound",
+)
+
+
+def _unbound_annotation_candidates_hint(
+    stage: Stage,
+    params: dict[str, Any],
+    selected_sources: dict[str, str] | None,
+    manifest: Any,
+    issues: Sequence[str],
+) -> str:
+    joined = " ".join(str(item) for item in issues)
+    if not any(marker in joined for marker in _MISSING_COMPOUND_ID_MARKERS):
+        return ""
+    port = "parameters.annotation_candidates_dir"
+    if (selected_sources or {}).get(port):
+        return ""
+    nested = params.get("parameters")
+    if isinstance(nested, dict) and nested.get("annotation_candidates_dir"):
+        return ""
+    rows: list[dict[str, Any]] = []
+    if manifest is not None:
+        try:
+            from src.module_handoff import input_source_choices
+            choices = input_source_choices(stage, params, manifest)
+            rows = list(choices.get(port) or [])
+        except Exception:
+            rows = []
+    if not rows:
+        rows = list((stage.extra.get("ambiguous_inputs") or {}).get(port) or [])
+    refs = list(dict.fromkeys(str(r["reference"]) for r in rows if isinstance(r, dict) and r.get("reference")))
+    if not refs:
+        return ""
+    return (
+        f"本次调用未在 input_sources 中绑定可选注释端口 {port}（可用候选：{refs}）；"
+        "执行器不会自动绑定可选端口，请在 input_sources 中选择该端口后重试，不要直接重规划。"
+    )
+
+
 async def _execute_stage(
     st: Stage,
     vs: ValidatedStage,
@@ -1026,6 +1070,12 @@ async def _execute_stage(
             structured = {"tool": tool_name, "success": False, "errors": [message], "files_created": []}
             qc = {"passed": False, "tool_name": tool_name, "issues": [message],
                   "failure_kind": "engineering", "retry": {"action": "no_fix"}}
+            hint = _unbound_annotation_candidates_hint(
+                st, params, input_sources, cfg.artifact_manifest, qc["issues"]
+            )
+            if hint:
+                qc["issues"].append(hint)
+                qc["retry"] = {"action": "retry"}
         last_qc = qc
         preparation_failed = False
         engineering_error = qc.get("failure_kind") == "engineering"
@@ -1073,6 +1123,40 @@ async def _execute_stage(
 # ---------------------------------------------------------------- 主循环
 
 
+def _blocked_by_replan(
+    stage: Stage,
+    issues: Sequence[str],
+    blocked_steps: set[int],
+    manifest: Any,
+) -> bool:
+    if not blocked_steps:
+        return False
+    current_no = stage.extra.get("massomics_step_number")
+    active = set(blocked_steps)
+    if current_no is not None:
+        try:
+            active.discard(int(current_no))
+        except (TypeError, ValueError):
+            pass
+    if not active:
+        return False
+    for raw_dep in stage.extra.get("depends_on") or ():
+        try:
+            if int(raw_dep) in active:
+                return True
+        except (TypeError, ValueError):
+            continue
+    markers = tuple(f"__step_{n}_" for n in active)
+    if any(marker in str(issue) for issue in issues for marker in markers):
+        return True
+    for ref in stage.extra.get("dependency_sources") or ():
+        ref_text = str(ref)
+        if any(marker in ref_text for marker in markers):
+            if manifest is None or not ref_text.startswith(ARTIFACT_URI_PREFIX) or manifest.identity(ref_text) is None:
+                return True
+    return False
+
+
 async def _execute_with(
     plan_stages: list[Stage],
     cfg: RunConfig,
@@ -1091,6 +1175,7 @@ async def _execute_with(
     stage_output_dirs: list[dict[str, Any]] = []
     final_stages = []
     results: list[StageResult] = []
+    replan_blocked_steps: set[int] = set()
 
     for stage_index, st in enumerate(plan_stages):
         final_stages.append(st)
@@ -1105,12 +1190,20 @@ async def _execute_with(
                 if str(binding_source).startswith(ARTIFACT_URI_PREFIX) and cfg.artifact_manifest.identity(binding_source) is None:
                     raise ValueError(f"逻辑产物尚未生成: {binding_source}")
             except (OSError, ValueError, TypeError) as exc:
-                if not cfg.step_decision_callback:
+                issues = [str(exc)]
+                if not cfg.step_decision_callback or _blocked_by_replan(st, issues, replan_blocked_steps, cfg.artifact_manifest):
+                    reason = (
+                        f"上游步骤已触发重规划，缺少必需输入: {issues[0]}"
+                        if cfg.step_decision_callback and replan_blocked_steps
+                        else issues[0]
+                    )
                     results.append(StageResult(stage=st.stage, status="skipped", tool_name=st.tool,
-                                               skip_reason=str(exc), skip_kind="dependency_blocked"))
+                                               skip_reason=reason, skip_kind="dependency_blocked"))
                     stats["skipped"] += 1
+                    if cfg.step_decision_callback and replan_blocked_steps and st.extra.get("massomics_step_number") is not None:
+                        replan_blocked_steps.add(int(st.extra["massomics_step_number"]))
                     continue
-                st.extra["input_failure"] = {"passed": False, "issues": [str(exc)]}
+                st.extra["input_failure"] = {"passed": False, "issues": issues}
         # FR-2.x M3 程序化校验
         step_root = cfg.run_output_dir
         if st.extra.get("massomics_step_number") is not None:
@@ -1124,6 +1217,20 @@ async def _execute_with(
             raise ValueError("；".join(vs.parameter_issues))
 
         if vs.skipped and cfg.step_decision_callback and st.extra.get("massomics_step_number") and vs.tool_name in reg:
+            if _blocked_by_replan(st, [vs.skip_reason], replan_blocked_steps, cfg.artifact_manifest):
+                results.append(
+                    StageResult(
+                        stage=st.stage,
+                        status="skipped",
+                        tool_name=st.tool,
+                        skip_reason=f"上游步骤已触发重规划，缺少必需输入: {vs.skip_reason}",
+                        skip_kind="dependency_blocked",
+                        warnings=vs.warnings,
+                    )
+                )
+                stats["skipped"] += 1
+                replan_blocked_steps.add(int(st.extra["massomics_step_number"]))
+                continue
             st.extra.setdefault("input_failure", {"passed": False, "issues": [vs.skip_reason]})
             vs.skipped = False
         if vs.skipped:
@@ -1170,6 +1277,23 @@ async def _execute_with(
             if len(downstream_steps) >= 3:
                 break
         st.extra["_downstream_steps"] = downstream_steps
+        resume_failure = st.extra.get("resume_failure")
+        if resume_failure and cfg.step_decision_callback and _blocked_by_replan(
+            st, resume_failure.get("issues") or (), replan_blocked_steps, cfg.artifact_manifest
+        ):
+            results.append(
+                StageResult(
+                    stage=st.stage,
+                    status="skipped",
+                    tool_name=st.tool,
+                    skip_reason="上游步骤已触发重规划，跳过下游重试",
+                    skip_kind="dependency_blocked",
+                )
+            )
+            stats["skipped"] += 1
+            if st.extra.get("massomics_step_number") is not None:
+                replan_blocked_steps.add(int(st.extra["massomics_step_number"]))
+            continue
         stage_result = await _execute_stage(st, vs, cfg, reg, call_tool, stage_output_dirs, stats)
         if stage_result.status == "route_changed":
             if _route_change_limit_reached(stats):
@@ -1220,6 +1344,8 @@ async def _execute_with(
                 final_stages.pop()
                 stats["route_changes"] = stats.get("route_changes", 0) + 1
 
+        if (stage_result.structured or {}).get("request_replan") and st.extra.get("massomics_step_number") is not None:
+            replan_blocked_steps.add(int(st.extra["massomics_step_number"]))
         results.append(stage_result)
 
     # FR-7.2 中止判定：尝试执行但无任何成功阶段

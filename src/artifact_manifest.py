@@ -318,6 +318,14 @@ class ArtifactManifest:
                         raise ValueError(f"02 来源文件缺失或未登记在本次清单: {path}")
             return
 
+    @staticmethod
+    def _registered_primary_candidate_table(record, logical_name: str) -> str:
+        primary = record.primary_artifact
+        if (not primary or primary not in record.files or not Path(primary).is_file()
+                or not Path(primary).resolve().is_relative_to(Path(record.output_dir).resolve())):
+            raise ValueError(f"缺少已登记的候选结构主表 {logical_name}")
+        return primary
+
     def candidate_table(self, value: str):
         """Read only the view published for this source, checking its original IDs."""
         from src.annotation_contracts import candidate_tools, normalize_annotations
@@ -382,6 +390,8 @@ class ArtifactManifest:
                 raise ValueError(f"无法唯一解析 {logical_name} 的 {parameter}")
             return str(verified_view_path(matches[0], record.output_dir))
         if parameter == "annotation_csv":
+            if "annotation_candidates" in record.artifact_types:
+                return self._registered_primary_candidate_table(record, logical_name)
             path, _ = self.candidate_table(value)
             return str(path)
         if parameter == "annotation_candidates_dir" and set(record.artifact_types).intersection(
@@ -389,11 +399,7 @@ class ArtifactManifest:
             path, _ = self.candidate_table(value)
             return str(path)
         if parameter == "annotation_candidates_dir" and "annotation_candidates" in record.artifact_types:
-            primary = record.primary_artifact
-            if (not primary or primary not in record.files or not Path(primary).is_file()
-                    or not Path(primary).resolve().is_relative_to(Path(record.output_dir).resolve())):
-                raise ValueError(f"缺少已登记的候选结构主表 {logical_name}")
-            return primary
+            return self._registered_primary_candidate_table(record, logical_name)
         if parameter == "input_dir" or parameter.endswith("_input_dir") or parameter == "annotation_candidates_dir":
             if not os.path.isdir(record.output_dir):
                 raise ValueError(f"逻辑产物 {logical_name} 的输出不是目录: {record.output_dir}")

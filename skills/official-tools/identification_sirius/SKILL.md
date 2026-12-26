@@ -1,7 +1,7 @@
 ---
 name: identification_sirius
 kind: tool_documentation
-description: identification_sirius 的 B 参数决策参考——MOA 自有壳调用上游 SIRIUS 官方 CLI 子进程（三段 formulas/fingerprints+classes+structures/write-summaries），来源为 SIRIUS v6 官方文档与官方 README、MOA 本地编排契约、方法论文题录；本机 6.6.4 已装但**未登录**不可运行。
+description: identification_sirius 的 B 参数决策参考——MOA 自有壳调用上游 SIRIUS 官方 CLI 子进程（三段 formulas/fingerprints+classes+structures/write-summaries），来源为 SIRIUS v6 官方文档与官方 README、MOA 本地编排契约、方法论文题录；本机 6.6.4 已装；是否已登录以实际运行输出为准。
 tools:
   - identification_sirius
 ---
@@ -43,7 +43,7 @@ MCP 共 **3 个参数、2 必填**（`input_dir`/`output_dir`）；`parameters` 
 
 ## 3. 关键约束与易错点
 
-1. **[官方+本地] 未登录 ⇒ 本入口零产出，且这不是「无结果」**：本机 6.6.4 `login --show` 实测 `Not logged in.`；未登录时 **`formulas` 阶段启动即被拒**（`Login ERROR: Please Login to use the SIRIUS command line tool!`），代码 `:1248-1255` 将其抛为 `RuntimeError`。⇒ B **不得**把未登录导致的失败/空产物解释为「数据里没有可鉴定结构」。
+1. **[官方+本地] 未登录 ⇒ 本入口零产出，且这不是「无结果」**：若运行期未登录，SIRIUS 6.6.4 的 **`formulas` 阶段启动即被拒**（`Login ERROR: Please Login to use the SIRIUS command line tool!`），代码 `:1248-1255` 将其抛为 `RuntimeError`。⇒ B **不得**把未登录导致的失败/空产物解释为「数据里没有可鉴定结构」，也**不得**仅凭手册历史记录认定当前未登录而提前拒跑；应以当次实际执行输出为准，若确实报未登录再触发重规划。
 2. **[本地] 静默错配①（必须知道）**：`_de_novo.py:986-989` 读特征表的 `Feature_ID` 列，而 MOA 特征表用小写 `feature_id`（历史真实输入表头实测）——`if` 守卫**在先**，故**不抛 KeyError、只静默得空列表**（实测 `feature_ids` 长度 0）。后果：`mappingFeatureId` 无法裁成上游 id，输出保留 `<alignedFeatureId>_UNKNOWN_<TITLE>` 形式 ⇒ **下游按上游 `feature_id` 连接会全部失配**，需显式映射或改用候选表。
 3. **[本地] 静默错配②（必须知道）**：结构层 summary 的列名为 **`CSI:FingerIDScore`**（历史真实表头实测含该列），但解析器 `:1018` 的候选名只有 `SiriusScore`/`score`/`Score` ⇒ **结构阶段 `Score` 列为空**，结构候选的打分证据丢失（只剩 `SIRIUS_raw` 原串里可能带该列）。**「有 `Score` 列」不等于结构鉴定做了。**
 4. **[本地] 空结果 ≠ 阴性结构结论**：历史 50 特征成功运行（`formulas`/`summaries` exit 0）中 **`structure_identifications.tsv` 为 0 数据行（仅表头）**（本轮复核）⇒ 分子式有产出、结构检索无产出。且无注释文件时生产者写占位 CSV（`SIRIUS 运行成功但未生成注释汇总，请检查登录/网络与数据质量`），**不静默失败**。
@@ -71,7 +71,7 @@ MCP 共 **3 个参数、2 必填**（`input_dir`/`output_dir`）；`parameters` 
 ## 4. 未核实
 
 - **[未核实] SIRIUS 5.x 官方文档站未访问**（只核实 `v6.docs.sirius-ms.io` 可达）⇒ §2.1 的 5.x 命令写法依据**本机 6.x changelog 与工具代码注释**，非 5.x 文档原文；本机无 5.x 可执行文件，5.x 分支**未实测**。
-- **[未核实] 真实登录后的端到端行为**（阶段 2 是否产出结构行、`CSI:FingerIDScore` 实际值、`--database pubchem` 能否跑通）——受纪律约束未执行真实鉴定程序、未下载模型/数据库，且**当前无账户凭据**。
+- **[未核实] 真实登录后的端到端行为**（阶段 2 是否产出结构行、`CSI:FingerIDScore` 实际值、`--database pubchem` 能否跑通）——受纪律约束未执行真实鉴定程序、未下载模型/数据库，（2026-12-18 编写手册时尚未登录，当前是否登录以实测运行为准）。
 - **[未核实] 结构数据库本地副本**来源/大小/更新机制：本机未发现该目录；官方只称「本地副本、定期更新」。
 - **[未核实] 官方 allowlist 域名清单与代理配置细节**未逐一取回（faq 页仅外链「domains listed here」）。
 - **[未核实] 6.0–6.5 分支「`fingerprints structures` 无 `classes`」是否与那些版本实际行为一致**：无对应可执行文件可测，仅据 6.0.0 changelog「CANOPUS 自动随指纹预测执行」推断。
@@ -80,6 +80,6 @@ MCP 共 **3 个参数、2 必填**（`input_dir`/`output_dir`）；`parameters` 
 ## 5. 主要来源
 
 - [官方] SIRIUS 6 官方文档站（访问 **2026-12-18**，只读 curl）· Methods background `https://v6.docs.sirius-ms.io/methods-background/`（CSI:FingerID score 语义原文、COSMIC、分子式打分=同位素+碎裂树、CANOPUS、ZODIAC、expansive search）· CLI `/cli/`（工作流原则、`--recompute`、仪器档与 ppm、各子命令）· IO `/io/`（`all data must be centroided`、`mappingFeatureId` 规则、summary 文件）· Account and License `/account-and-license/`（本地 vs webservice 功能边界、`sirius login`）· Install `/install/`（账户与许可、系统要求）· FAQ `/faq/`（分数负值/归一化、confidence、数据流）· Changelog `/changelog/`（6.6.4 / 6.6.0「results can differ from 6.5」/ 6.0.0 / 5.8.0 breaking）· Quick start `/quick-start/`。官方 README（boecker-lab/sirius `stable`，徽标 **6.5.4**；AGPL v3、再分发与 webservice 学术限定）
-- [官方] 本机 **SIRIUS 6.6.4** 二进制自述（`--version`/`--help`/各子命令 `--help`/`login --show` 只读探测，2026-12-18）：`formulas -p` 默认 `default`、`structures -d` 默认 `BIO`、`summaries --format=TSV|ZIP|CSV|XLSX`、`login --show` = `Not logged in.`
+- [官方] 本机 **SIRIUS 6.6.4** 二进制自述（`--version`/`--help`/各子命令 `--help`/`login --show` 只读探测，2026-12-18）：`formulas -p` 默认 `default`、`structures -d` 默认 `BIO`、`summaries --format=TSV|ZIP|CSV|XLSX`（2026-12-18 快照时 `login --show` 曾返回 `Not logged in.`，不代表当前状态）
 - [论文] Dührkop K 等 2015 *PNAS* 112(41):12580-12585 **10.1073/pnas.1509788112**（CSI:FingerID）· Dührkop K 等 2019 *Nat Methods* 16:299-302 **10.1038/s41592-019-0344-8**（SIRIUS 4）· Böcker S 等 2009 *Bioinformatics* 25(2):218-224 **10.1093/bioinformatics/btn603**（SIRIUS 原始论文）· ZODIAC 实为 Ludwig M 等 2020 *Nat Mach Intell* 2:629-641 **10.1038/s42256-020-00234-6**（**任务起点所称「Dührkop 2021 ZODIAC」题录不存在**，已更正）；以上**仅题录核实**，正文/补充材料未取回
 - [本地] `src/tools/identification/_de_novo.py`（命令构造 `:868-933`、汇总解析 `:935-1062`、入口实现 `:1067-1319`；静默错配 `:986-989`、`:1018`；发布 `:1315-1316`）· `src/tools/identification/sirius.py:48` · `src/mcp_server/registrations/frontdoors.py:127-129,165` · `src/tool_catalog.json`（`identification_sirius` 条目）· `src/tools/identification/consensus.py:31-112` · 历史真实产物 `outputspace/20261208_163223_619362/`（50 特征运行、结构表 0 行）与 `20261208_155916_341233/`（1358 特征、exit `-9`）。完整来源题录、逐条定位与本轮探针记录见同目录 `evidence.md`。

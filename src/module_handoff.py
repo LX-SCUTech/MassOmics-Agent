@@ -357,7 +357,16 @@ def input_candidates(entry, params, extra, manifest):
 def check_input_sources(choices, selection):
     allowed = {k: [item["reference"] for item in rows] for k, rows in choices.items()}
     required = {k for k, rows in choices.items() if not rows or not all(row.get("optional") for row in rows)}
-    if (not isinstance(selection, dict) or not required <= selection.keys() <= allowed.keys()
+    if not isinstance(selection, dict):
+        raise ValueError("input_sources 必须是字典对象")
+    if not allowed:
+        if selection:
+            raise ValueError(
+                "当前步骤没有可由 input_sources 手动选择的输入端口，请留空 input_sources={}；"
+                "若缺少上游产物请检查上游步骤或请求重规划"
+            )
+        return
+    if (not required <= selection.keys() <= allowed.keys()
             or any(ref not in allowed[k] for k, ref in selection.items())):
         raise ValueError(f"必须在 input_sources 中为必选项 {sorted(required)} 选择已登记的 artifact:// 或 input:// 引用，可选项可省略，合法候选 {allowed}")
 

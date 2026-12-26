@@ -85,6 +85,7 @@ def inventory_results(results_dir):
         kind = view.get("kind")
         if kind and kind not in info["kinds"]:
             info["kinds"].append(kind)
+    artifact_context = {}
     for artifact in manifest["artifacts"]:
         primary = artifact.get("primary_artifact")
         if primary and "annotation_candidates" in (artifact.get("artifact_types") or []):
@@ -94,6 +95,21 @@ def inventory_results(results_dir):
             info = views.setdefault(path, {"kinds": []})
             if "annotation_candidates" not in info["kinds"]:
                 info["kinds"].append("annotation_candidates")
+        art_namespaces = {
+            str(view.get("feature_namespace")).strip()
+            for view in artifact.get("feature_views", [])
+            if isinstance(view, dict) and view.get("feature_namespace") and str(view.get("feature_namespace")).strip()
+        }
+        art_contrast = _declared_view_value(artifact.get("contrast_id"))
+        art_attempt = _declared_view_value(artifact.get("attempt_id"))
+        for raw_file in artifact.get("files", []):
+            fpath = (root / raw_file).resolve()
+            ctx = artifact_context.setdefault(fpath, {"namespaces": set(), "contrast_ids": set(), "attempt_ids": set()})
+            ctx["namespaces"].update(art_namespaces)
+            if art_contrast:
+                ctx["contrast_ids"].add(str(art_contrast))
+            if art_attempt:
+                ctx["attempt_ids"].add(str(art_attempt))
     files, calls = [], []
     for number, key, call, paths in bindings:
         hashes = {(root / k).resolve(): v for k, v in call.get("result_sha256", {}).items()}
@@ -111,20 +127,49 @@ def inventory_results(results_dir):
             kinds = view.get("kinds", [])
             ref = f"T{len(files) + 1}"
             refs.append(ref)
+            ctx = artifact_context.get(path, {})
+            namespace = view.get("feature_namespace")
+            view_conflicts = list(view.get("view_conflicts") or [])
+            if not namespace:
+                ns_values = ctx.get("namespaces") or set()
+                if len(ns_values) == 1:
+                    namespace = next(iter(ns_values))
+                elif len(ns_values) > 1 and "feature_namespace" not in view_conflicts:
+                    view_conflicts.append("feature_namespace")
             item = {"id": ref, "name": path.name, "path": str(path), "owner": key,
                     "kind": kinds[0] if len(kinds) == 1 else None, "kinds": kinds,
-                    "namespace": view.get("feature_namespace"),
+                    "namespace": namespace,
                     "feature_count": view.get("feature_count"), "size": path.stat().st_size}
             item.update({k: view[k] for k in VIEW_FIELDS if k in view})
-            if view.get("view_conflicts"):
-                item["view_conflicts"] = list(view["view_conflicts"])
+            if not item.get("contrast_id"):
+                c_values = ctx.get("contrast_ids") or set()
+                if len(c_values) == 1:
+                    item["contrast_id"] = next(iter(c_values))
+                elif call.get("contrast_id"):
+                    item["contrast_id"] = call["contrast_id"]
+            if not item.get("attempt_id"):
+                a_values = ctx.get("attempt_ids") or set()
+                if len(a_values) == 1:
+                    item["attempt_id"] = next(iter(a_values))
+            if view_conflicts:
+                item["view_conflicts"] = view_conflicts
             if path in roles:
                 item["evidence_role"] = roles[path]
             if path in hashes:
                 item["sha256"] = hashes[path]
             if path.suffix.lower() in (".csv", ".tsv"):
                 with path.open(encoding="utf-8-sig", newline="") as stream:
-                    item["columns"] = next(csv.reader(stream, delimiter=table_delimiter(path)), [])
+                    reader = csv.reader(stream, delimiter=table_delimiter(path))
+                    columns = next(reader, [])
+                    item["columns"] = columns
+                    if (not item.get("namespace") and "annotation_candidates" in kinds
+                            and "feature_namespace" in columns):
+                        ns_idx = columns.index("feature_namespace")
+                        row_ns = {row[ns_idx].strip() for row in reader if len(row) > ns_idx and row[ns_idx].strip()}
+                        if len(row_ns) == 1:
+                            item["namespace"] = next(iter(row_ns))
+                        elif len(row_ns) > 1:
+                            item["namespaces"] = sorted(row_ns)
             files.append(item)
         calls.append({"step": number, "id": key, "tool": call["tool_name"],
                       "method": call.get("method_identity") or call["tool_name"],

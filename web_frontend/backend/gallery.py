@@ -5,7 +5,7 @@ import hashlib
 import json
 import logging
 from agent_c.delivery_history import active_results_root, current_delivery
-from src.active_artifacts import current_artifact_paths, is_invalidated_artifact
+from src.active_artifacts import allowed_run_roots, current_artifact_paths, is_invalidated_artifact, resolve_run_source_path
 from src.run_directories import TIMESTAMP_PATTERN
 from .session_storage import readonly_workspace
 from pathlib import Path
@@ -88,14 +88,16 @@ def confirmed_binding(root, image):
     )
     if kind not in TABLE_PLOT_TYPES and not paired and (len(inputs) != 1 or len(spec.data_files) != 1):
         return None
+    allowed_roots = allowed_run_roots(run)
     tables = []
     for source in inputs:
-        rel = source.get("relative_path") if isinstance(source, dict) else None
-        if not isinstance(rel, str) or not rel or Path(rel).is_absolute():
+        if not isinstance(source, dict):
             return None
-        table = run / rel
-        if (table.resolve() != table or not table.is_relative_to(run)
-                or not _matches(table, source.get("sha256"))):
+        try:
+            table = resolve_run_source_path(run, source, allowed_roots=allowed_roots)
+        except ValueError:
+            return None
+        if not _matches(table, source.get("sha256")):
             return None
         tables.append(table)
     table = tables[0]

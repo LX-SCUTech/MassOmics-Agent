@@ -2,7 +2,36 @@
 from __future__ import annotations
 import time
 from typing import Any
+from src.llm_security import ContextBudgetError
 from src.model_transport import ModelTransport, get_llm_override
+
+_IMAGE_TOKEN_ALLOWANCE = 1024
+
+
+def _estimate_text_tokens(text: str) -> int:
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii = len(text) - ascii_chars
+    return int(ascii_chars / 3.5 + non_ascii * 1.2) + 1
+
+
+def _estimate_message_tokens(messages: list[dict[str, Any]]) -> int:
+    total = 0
+    for msg in messages or ():
+        total += 4  # framing overhead
+        content = msg.get("content") if isinstance(msg, dict) else msg
+        if isinstance(content, str):
+            total += _estimate_text_tokens(content)
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, str):
+                    total += _estimate_text_tokens(block)
+                elif isinstance(block, dict):
+                    btype = block.get("type")
+                    if btype in {"image_url", "input_image"}:
+                        total += _IMAGE_TOKEN_ALLOWANCE
+                    else:
+                        total += _estimate_text_tokens(str(block.get("text") or ""))
+    return total
 
 
 def _vision_model() -> str | None:
@@ -41,6 +70,37 @@ class WebLLMClient(ModelTransport):
             record["retry_skipped"] = "no_larger_budget"
         return budget
 
+    def _check_input_budget(self, messages: list[dict[str, Any]], output_budget: int,
+                            record: dict[str, Any]) -> None:
+        profile = getattr(self.llm, "profile", None) or {}
+        if not isinstance(profile, dict):
+            record["budget_check"] = "unbounded_no_profile"
+            return
+        max_input = profile.get("max_input_tokens")
+        context_window = profile.get("context_window")
+        has_input = type(max_input) is int and max_input > 0
+        has_window = type(context_window) is int and context_window > 0
+        if not has_input and not has_window:
+            record["budget_check"] = "unbounded_no_profile"
+            return
+        estimated = _estimate_message_tokens(messages)
+        record["estimated_input_tokens"] = estimated
+        if has_input:
+            record["max_input_tokens"] = max_input
+            if estimated > max_input:
+                record["budget_check"] = "exceeded_max_input_tokens"
+                raise ContextBudgetError(
+                    f"模型请求预计超过输入上限（估算约 {estimated} tokens，上限 {max_input}）。请精简输入证据。"
+                )
+        if has_window:
+            record["context_window"] = context_window
+            if estimated + output_budget > context_window:
+                record["budget_check"] = "exceeded_context_window"
+                raise ContextBudgetError(
+                    f"模型请求预计超过上下文窗口（估算输入约 {estimated} + 输出预留 {output_budget} tokens，上限 {context_window}）。请精简输入证据。"
+                )
+        record["budget_check"] = "passed"
+
     def think_complete(self, messages: list[dict[str, Any]], temperature: float = 0.0,
                        max_tokens: int = 8192, *, retry_truncation: bool = True) -> str | None:
         budget = {"requested": max_tokens, "applied": None, "status": "pending"}
@@ -49,6 +109,7 @@ class WebLLMClient(ModelTransport):
         started = time.monotonic()
         try:
             current = self._output_budget(max_tokens)
+            self._check_input_budget(messages, current, record)
             for attempt in range(2):
                 budget.update(applied=current, status="applied")
                 response = super().think_complete(messages, temperature=temperature,
@@ -71,6 +132,9 @@ class WebLLMClient(ModelTransport):
                 return None
             record["status"] = "completed"
             return text
+        except ContextBudgetError:
+            record.update(status="budget_exceeded", finish_reason=self.last_finish_reason)
+            raise
         except Exception:
             record.update(status="failed", finish_reason=self.last_finish_reason)
             raise

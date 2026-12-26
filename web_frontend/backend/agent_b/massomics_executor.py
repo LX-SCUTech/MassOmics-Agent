@@ -129,6 +129,74 @@ def _save_attempt(session, attempt, status, **fields):
     _atomic_json(_attempt_path(session, attempt["attempt_id"]), attempt)
 
 
+def _find_revision_seed(session, plan, record, identity):
+    """Locate the prior run inside the same session for a confirmed revised plan."""
+    import hashlib
+    from src.run_directories import existing_run_directory
+
+    session_root = Path(session).resolve()
+    plan_resolved = Path(plan).resolve()
+    plan_sha = record.get("plan_sha256") or ""
+
+    def _valid_seed(run_dir_raw, attempt_id_raw=None):
+        if not run_dir_raw:
+            return None, None
+        try:
+            seed_run = existing_run_directory(session_root, run_dir_raw)
+        except (OSError, ValueError, TypeError):
+            return None, None
+        if not (seed_run / "plan_final.json").is_file():
+            return None, None
+        if attempt_id_raw:
+            try:
+                src = _load(_attempt_path(session_root, attempt_id_raw))
+            except (OSError, ValueError, TypeError):
+                return None, None
+            if src.get("inputs") != identity["inputs"] or src.get("metadata") != identity["metadata"]:
+                return None, None
+            return str(seed_run), str(attempt_id_raw)
+        return str(seed_run), None
+
+    src_run = record.get("revision_source_run_dir")
+    src_att = record.get("revision_source_attempt_id")
+    if src_run:
+        found = _valid_seed(src_run, src_att)
+        if found[0]:
+            return found
+
+    attempts_dir = session_root / "agent_b_attempts"
+    if not attempts_dir.is_dir():
+        return None, None
+    candidates = []
+    for path in attempts_dir.glob("*.json"):
+        try:
+            data = _load(path)
+        except (OSError, ValueError, TypeError):
+            continue
+        if data.get("status") != "awaiting_confirmation" or not data.get("revision_file"):
+            continue
+        rev_path = Path(data["revision_file"])
+        matched = False
+        try:
+            if rev_path.resolve() == plan_resolved:
+                matched = True
+            elif plan_sha and rev_path.is_file():
+                matched = hashlib.sha256(rev_path.read_bytes()).hexdigest() == plan_sha
+        except OSError:
+            matched = False
+        if not matched:
+            continue
+        candidates.append((str(data.get("updated_at") or ""), data))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _, data in candidates:
+        if data.get("inputs") != identity["inputs"] or data.get("metadata") != identity["metadata"]:
+            continue
+        found = _valid_seed(data.get("run_dir"), data.get("attempt_id"))
+        if found[0]:
+            return found
+    return None, None
+
+
 def _prepare_attempt(session, attempt, upload, plan, document, resume_from, files):
     from src.run_directories import create_run_directory, existing_run_directory
     from agent_b.plan_facts import _atomic_json
@@ -151,9 +219,14 @@ def _prepare_attempt(session, attempt, upload, plan, document, resume_from, file
             raise ValueError("原进度已保留。请恢复原计划、输入与样本表后继续，或确认新计划重新分析")
         run = existing_run_directory(session, prior["run_dir"])
         verify_confirmation(run, document)
-    else:
+    seed_fields = {}
+    if not resume_from:
+        seed_run, seed_att = _find_revision_seed(session, plan, record, identity)
+        if seed_run:
+            seed_fields = {"seed_from_run_dir": seed_run, "seed_from_attempt": seed_att}
+    if not resume_from:
         run = create_run_directory(session)
-    _save_attempt(session, attempt, "running", run_dir=str(run), resume_from=resume_from, **identity)
+    _save_attempt(session, attempt, "running", run_dir=str(run), resume_from=resume_from, **seed_fields, **identity)
     pointer = session / "agent_b_current.json"
     current = {"attempt_id": attempt["attempt_id"]}
     if pointer.exists():
@@ -341,7 +414,11 @@ async def stream_massomics_b_execution(
         attempt["input_stamps"] = stamps
         run = _prepare_attempt(session, attempt, upload, plan, document, resume_attempt, files)
         action = "继续上次" if resume_attempt else "新建"
-        yield {"delta": f"- {action} B 运行目录：`{run}`\n- 执行编号：`{attempt['attempt_id']}`\n\n"}
+        seed_note = (
+            f"- 复用前置运行已完成步骤：`{attempt['seed_from_run_dir']}`\n"
+            if attempt.get("seed_from_run_dir") else ""
+        )
+        yield {"delta": f"- {action} B 运行目录：`{run}`\n{seed_note}- 执行编号：`{attempt['attempt_id']}`\n\n"}
         if await stop_requested():
             yield {"cancelled": True}
             return
@@ -402,10 +479,16 @@ async def stream_massomics_b_execution(
             if validate_plan_lock(session) != (plan, document):
                 raise ValueError("计划已更新，请查看最新版本")
             markdown = receipt["draft"].to_markdown()
-            register_plan_candidate(session, receipt["path"], markdown=markdown)
+            register_plan_candidate(
+                session,
+                receipt["path"],
+                markdown=markdown,
+                revision_source_run_dir=str(run),
+                revision_source_attempt_id=attempt["attempt_id"],
+            )
             _save_attempt(session, attempt, "awaiting_confirmation", revision_file=str(receipt["path"]))
             finished = True
-            yield {"plan_ready": True, "delta": "A 已调整未完成步骤。原运行已保留，请重新确认后开始新分析。\n" + markdown}
+            yield {"plan_ready": True, "delta": "A 已调整未完成步骤。原运行已保留，请重新确认；确认后将自动复用前序未改动且已完成步骤的产物并继续执行。\n" + markdown}
             return
         warnings = await _publish(session, attempt, receipt)
         finished = True

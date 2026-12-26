@@ -831,6 +831,30 @@ def _directory_table(result, tool, entry):
     return None
 
 
+def _annotation_propagation_direct_seed_count(structured_result: dict) -> int | None:
+    """Count direct annotation seeds from enhanced_nodes.csv (or result dict fallback)."""
+    try:
+        path = _registered_path(structured_result, "enhanced_nodes.csv")
+    except (OSError, ValueError, TypeError, KeyError):
+        path = None
+    if path is not None and path.is_file():
+        try:
+            with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+                reader = csv.DictReader(fh)
+                if reader.fieldnames and "has_direct_annotation" in reader.fieldnames:
+                    return sum(
+                        1
+                        for row in reader
+                        if str(row.get("has_direct_annotation", "")).strip().lower() in {"true", "1", "yes"}
+                    )
+        except OSError:
+            pass
+    fallback = (structured_result.get("result") or {}).get("n_direct_annotated")
+    if isinstance(fallback, int) and not isinstance(fallback, bool):
+        return fallback
+    return None
+
+
 def _pick_target_csv(structured_result: dict, target_name: str | None, *,
                      producer_tool: str, output_dir: str | None = None, params: dict | None = None):
     """显式目标优先。未点名时核对本次主产物、目录契约和已发布文件。"""
@@ -1077,6 +1101,11 @@ def run_quality_checks(
             and _differential_selection_evidence(structured_result) is None):
         r4 = False
         issues.append("R4: 差异筛选主表、完整背景与发布审计不一致")
+    if producer_tool == "identification_gnps/annotation_propagation" and r1 and r2 and r3:
+        direct_seeds = _annotation_propagation_direct_seed_count(structured_result)
+        if direct_seeds is not None and direct_seeds <= 0:
+            r4 = False
+            issues.append("R4: 注释传播未获得任何有效直接注释种子（直接注释节点=0），请核对注释表绑定或节点表直接注释")
     engineering = not (r1 and r2 and r3 and r4)
     try:
         target = _pick_target_csv(structured_result, thresholds.get("target_csv"), producer_tool=producer_tool,

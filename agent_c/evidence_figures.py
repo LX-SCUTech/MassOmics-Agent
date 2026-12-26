@@ -10,6 +10,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from src.llm_security import ContextBudgetError
+
 from agent_c.analysis_facts import rows, score_model
 from agent_c.results_inventory import has_kind, table_delimiter
 from agent_c.isolated_plot import run_plot
@@ -302,7 +304,18 @@ def _figure_guidance(facts, skill_log):
 
 
 def _figure_evidence(facts):
-    return {k: v for k, v in facts.items() if k != "figure_warnings"}
+    from agent_c.evidence_projection import project_biological_evidence, project_biological_interpretation
+
+    projected = {k: v for k, v in facts.items() if k != "figure_warnings"}
+    if "biological_evidence" in projected:
+        projected["biological_evidence"] = project_biological_evidence(
+            projected["biological_evidence"], mode="figure"
+        )
+    if "biological_interpretation" in projected:
+        projected["biological_interpretation"] = project_biological_interpretation(
+            projected["biological_interpretation"]
+        )
+    return projected
 
 
 def _ask_figure(client, instruction, context, literature_root, facts, vision=None):
@@ -333,6 +346,8 @@ Otherwise answer directly. Use references for design only, never for scientific 
         if offline_requested(intent + " " + (facts.get("objective") or "")):
             query += " offline"
         guidance = visual_guidance(literature_root, topic.strip()[:100], query, warnings, vision=vision)
+    except ContextBudgetError:
+        raise
     except Exception as exc:
         warnings.append(f"绘图文献检索不可用（{type(exc).__name__}），继续绘图。")
         guidance = ""
@@ -1026,7 +1041,7 @@ For a heatmap, after computing the exact plotted matrix, assign a JSON-serializa
 MOA_PLOT_AUDIT with displayed_features, selected_features, ranking, sort_direction and row_transform.
 Counts must come from the computed data, not an example row. Use "none" when there was no ranking,
 sorting, or row transformation. This runtime record is required for heatmaps.""" + instructions + "\n" + LABEL_RULES,
-                 {"design": job, "tables": details, "facts": facts, "defects": defects},
+                 {"design": job, "tables": details, "facts": _figure_evidence(facts), "defects": defects},
                  literature_root, run_facts)
     if labels is not None:
         labels.append(result.get("gallery"))
@@ -1397,6 +1412,8 @@ def _select_visual_review_pages(client, job, pages, local_results, *, reviewed, 
         summary = str(reply.get("summary") or "").strip() or (
             f"模型按重要性额外选中 {len(selected_extra)} 页进行视觉审核"
         )
+    except ContextBudgetError:
+        raise
     except Exception:
         if len(pages) <= SMALL_PAGINATION_FULL_REVIEW_LIMIT:
             selected_extra = list(candidate_nums)
@@ -1434,6 +1451,8 @@ def inspect_image(vision, image, context, *, pdf_error=None, prechecked=None):
             verdict = ask(vision, _VISUAL_REVIEW + "\nRecheck this same image. The previous answer lacked "
                           "a boolean data_verified. If unsupported, reject it and explain the defects.",
                           context, image, response_file="visual_response_retry.json")
+    except ContextBudgetError:
+        raise
     except Exception as exc:
         errors.append(f"Visual review error {type(exc).__name__}: {exc}. "
                       "请检查模型是否支持图片输入、MASSAGENT_VISION_MODEL 配置和返回的 JSON。")
@@ -1627,6 +1646,8 @@ For explicit requests, omit only if the underlying evidence is insufficient. Ret
                                  quality=quality, attempts=attempt, png=str(final),
                                  svg=str(final.with_suffix(".svg")), rel=final.relative_to(out).as_posix()))
             return
+        except ContextBudgetError:
+            raise
         except (ValueError, KeyError, TypeError, RuntimeError, OSError, StopIteration) as exc:
             defects.append(dict(attempt=attempt, defect=str(exc) or type(exc).__name__))
             (folder / "defect.json").write_text(json.dumps(defects[-1], ensure_ascii=False))
@@ -1809,6 +1830,8 @@ def produce_figures(client, vision, inventory, facts, out, *, skill_log=None, li
                         [job["title"], job.get("purpose"), transform], heatmap=kind == "heatmap_custom")
                 accepted.append(dict(record, png=str(final), svg=str(final.with_suffix(".svg")), rel=final.relative_to(out).as_posix()))
                 break
+            except ContextBudgetError:
+                raise
             except (ValueError, RuntimeError, OSError, KeyError, TypeError, StopIteration, subprocess.TimeoutExpired) as exc:
                 if isinstance(exc, NoFigureData):
                     omission = dict(request=job.get("request") or job["title"],

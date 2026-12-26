@@ -114,8 +114,8 @@ class PlanningOrchestrator:
         from plan.route_validation import validate_route
         from plan.schema import execution_mode
 
-        locked = set(completed)
         failed = {item["step"] for item in failures if item.get("step") is not None}
+        locked = set(completed) - failed
         inputs = self.plan_inputs(plan)
         inputs["validation_errors"] = [*failures, {"type": "locked_steps",
             "note": "Preserve the goal, user constraints, comparison scope and completed steps. "

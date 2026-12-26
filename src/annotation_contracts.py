@@ -131,6 +131,230 @@ def best_annotations(df: pd.DataFrame) -> pd.DataFrame:
     return pd.concat(selected, ignore_index=True)
 
 
+SEED_AUDIT_COLUMNS = (
+    "feature_namespace",
+    "feature_id",
+    "sources",
+    "raw_candidate_count",
+    "top_candidate_count",
+    "structure_identities",
+    "status",
+    "identity_basis",
+    "unresolved_reason",
+    "selected_compound_name",
+)
+
+
+@dataclass(frozen=True)
+class SeedAnnotationResolution:
+    """Deterministic per-feature propagation seed selection plus full audit."""
+
+    selected: pd.DataFrame
+    audit: pd.DataFrame
+
+
+def _nonempty_mask(frame: pd.DataFrame, column: str) -> pd.Series:
+    if column not in frame.columns:
+        return pd.Series(False, index=frame.index)
+    return frame[column].astype("string").str.strip().replace("", pd.NA).notna()
+
+
+def _pick_representative(frame: pd.DataFrame) -> pd.DataFrame:
+    has_smiles = _nonempty_mask(frame, "smiles")
+    has_name = _nonempty_mask(frame, "compound_name")
+    both = frame.loc[has_smiles & has_name]
+    if not both.empty:
+        return both.iloc[[0]]
+    only_smiles = frame.loc[has_smiles]
+    if not only_smiles.empty:
+        return only_smiles.iloc[[0]]
+    only_name = frame.loc[has_name]
+    if not only_name.empty:
+        return only_name.iloc[[0]]
+    return frame.iloc[[0]]
+
+
+def _normalized_text_frame(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+    return frame[columns].astype("string").apply(lambda col: col.str.strip().replace("", pd.NA))
+
+
+def _select_within_scope(
+    sub: pd.DataFrame,
+    sub_ids: pd.Series,
+    rank_col: str | None,
+    score_col: str | None,
+    text_identity_cols: list[str],
+):
+    ranked = sub
+    had_rank_or_score = False
+    if rank_col:
+        ranks = pd.to_numeric(ranked[rank_col], errors="coerce")
+        valid = ranks.notna() & np.isfinite(ranks) & (ranks >= 1)
+        if valid.any():
+            had_rank_or_score = True
+            ranked = ranked.loc[valid & ranks.eq(ranks[valid].min())]
+    if len(ranked) > 1 and score_col:
+        scores = pd.to_numeric(ranked[score_col], errors="coerce")
+        valid = scores.notna() & np.isfinite(scores)
+        if valid.any():
+            had_rank_or_score = True
+            ranked = ranked.loc[valid & scores.eq(scores[valid].max())]
+    r_ids = sub_ids.loc[ranked.index]
+    non_null_ids = list(dict.fromkeys(r_ids.dropna().tolist()))
+    if len(non_null_ids) == 1 and r_ids.notna().all():
+        return ("selected", _pick_representative(ranked), non_null_ids[0], "structure_identity", "", ranked)
+    if len(ranked) == 1:
+        has_id = bool(non_null_ids)
+        return (
+            "selected",
+            ranked.iloc[[0]],
+            non_null_ids[0] if has_id else None,
+            "structure_identity" if has_id else "name_or_class_only",
+            "",
+            ranked,
+        )
+    if (
+        len(non_null_ids) <= 1
+        and text_identity_cols
+        and len(_normalized_text_frame(ranked, text_identity_cols).drop_duplicates()) == 1
+    ):
+        has_id = bool(non_null_ids) and r_ids.notna().all()
+        return (
+            "selected",
+            _pick_representative(ranked),
+            non_null_ids[0] if has_id else None,
+            "structure_identity" if has_id else "name_or_class_only",
+            "",
+            ranked,
+        )
+    reason = "tied_top_score" if had_rank_or_score else "unranked_ambiguity"
+    return ("unresolved", None, None, "unresolved", reason, ranked)
+
+
+def resolve_seed_annotations(df: pd.DataFrame) -> SeedAnnotationResolution:
+    """Resolve deterministic per-feature seeds without failing the whole table on local ambiguity.
+
+    1. Group by ``feature_namespace`` (when present) and ``feature_id``.
+    2. Inside each comparable scope (tool / source / library_source / mode / scoring method),
+       select top candidate(s) by valid ascending rank, then descending score.
+    3. Across scopes, require exact full-InChIKey agreement among each scope's top selection
+       (or identical name/class text when no scope carries a full InChIKey).
+    4. Unresolved features are excluded from ``selected`` and recorded in ``audit`` with reason.
+    """
+    df = normalize_annotations(df)
+    if df.empty:
+        return SeedAnnotationResolution(df.copy(), pd.DataFrame(columns=SEED_AUDIT_COLUMNS))
+    identities = structure_identities(df)
+    columns = {_key(str(column)): column for column in df.columns}
+    group_keys = [c for c in ("feature_namespace", "feature_id") if c in df.columns]
+    rank_col = next((columns[k] for k in ("candidaterank", "rank", "refrank") if k in columns), None)
+    score_col = next((columns[k] for k in ("consensusscore", "score", "siriusscore") if k in columns), None)
+    scope_cols = list(
+        dict.fromkeys(
+            columns[k]
+            for k in ("tool", "source", "platform", "librarysource", "library", "mode", "scoremethod", "scoringmethod")
+            if k in columns
+        )
+    )
+    text_identity_cols = [
+        c
+        for c in df.columns
+        if _key(str(c))
+        in {
+            "compoundname",
+            "smiles",
+            "candidateid",
+            "refid",
+            "molecularformula",
+            "formula",
+            "chemicalclass",
+            "chemicalcategory",
+            "classyfireclass",
+        }
+    ]
+    selected_rows: list[pd.DataFrame] = []
+    audit_rows: list[dict] = []
+
+    for group_vals, candidates in df.groupby(group_keys, sort=False, dropna=False):
+        vals = group_vals if isinstance(group_vals, tuple) else (group_vals,)
+        group_map = dict(zip(group_keys, vals))
+        namespace = "" if pd.isna(group_map.get("feature_namespace", "")) else str(group_map.get("feature_namespace", ""))
+        feature_id = "" if pd.isna(group_map.get("feature_id", "")) else str(group_map.get("feature_id", ""))
+
+        scope_items = []
+        source_labels: list[str] = []
+        if scope_cols:
+            for scope_vals, sub in candidates.groupby(scope_cols, sort=False, dropna=False):
+                sv = scope_vals if isinstance(scope_vals, tuple) else (scope_vals,)
+                label = "|".join(str(v).strip() for v in sv if pd.notna(v) and str(v).strip())
+                if label and label not in source_labels:
+                    source_labels.append(label)
+                scope_items.append(sub)
+        else:
+            scope_items.append(candidates)
+
+        outcomes = [
+            _select_within_scope(sub, identities.loc[sub.index], rank_col, score_col, text_identity_cols)
+            for sub in scope_items
+        ]
+        top_frames = pd.concat([o[5] for o in outcomes], ignore_index=False)
+        top_ids = list(dict.fromkeys(identities.loc[top_frames.index].dropna().tolist()))
+
+        chosen = None
+        if len(outcomes) == 1:
+            status, chosen, _, basis, reason, _ = outcomes[0]
+        else:
+            all_resolved = all(o[0] == "selected" for o in outcomes)
+            if all_resolved:
+                winners = pd.concat([o[1] for o in outcomes], ignore_index=False)
+                winner_ids = [o[2] for o in outcomes]
+                non_null_winner_ids = list(dict.fromkeys(w for w in winner_ids if w is not None))
+                if len(non_null_winner_ids) == 1 and all(w is not None for w in winner_ids):
+                    status, chosen, basis, reason = "selected", _pick_representative(winners), "structure_identity", ""
+                elif (
+                    not non_null_winner_ids
+                    and text_identity_cols
+                    and len(_normalized_text_frame(winners, text_identity_cols).drop_duplicates()) == 1
+                ):
+                    status, chosen, basis, reason = "selected", _pick_representative(winners), "name_or_class_only", ""
+                else:
+                    status, chosen, basis, reason = "unresolved", None, "unresolved", "cross_scope_conflict"
+            else:
+                unresolved_reasons = [o[4] for o in outcomes if o[0] != "selected" and o[4]]
+                if "tied_top_score" in unresolved_reasons:
+                    reason = "tied_and_cross_scope_conflict"
+                else:
+                    reason = unresolved_reasons[0] if unresolved_reasons else "unresolved"
+                status, chosen, basis = "unresolved", None, "unresolved"
+
+        selected_name = ""
+        if status == "selected" and chosen is not None:
+            selected_rows.append(chosen)
+            if "compound_name" in chosen.columns:
+                raw_name = chosen.iloc[0]["compound_name"]
+                if pd.notna(raw_name):
+                    selected_name = str(raw_name).strip()
+
+        audit_rows.append(
+            {
+                "feature_namespace": namespace,
+                "feature_id": feature_id,
+                "sources": "; ".join(source_labels),
+                "raw_candidate_count": int(len(candidates)),
+                "top_candidate_count": int(len(top_frames)),
+                "structure_identities": "; ".join(top_ids),
+                "status": status,
+                "identity_basis": basis,
+                "unresolved_reason": reason,
+                "selected_compound_name": selected_name,
+            }
+        )
+
+    selected_df = pd.concat(selected_rows, ignore_index=True) if selected_rows else df.iloc[0:0].copy()
+    audit_df = pd.DataFrame(audit_rows, columns=SEED_AUDIT_COLUMNS)
+    return SeedAnnotationResolution(selected=selected_df, audit=audit_df)
+
+
 @dataclass(frozen=True)
 class AnnotationConsensus:
     """Lossless candidate evidence plus per-feature exact-identity agreement."""

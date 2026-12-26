@@ -386,13 +386,14 @@ def build_bio_evidence(
     fetcher: Fetcher | None = None,
     snapshot: dict[str, Any] | None = None,
     reference_records: list[dict[str, Any]] | None = None,
+    inventory: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble R/C/K/L evidence and write ``bio_evidence/bio_evidence.json``."""
     results = Path(results_dir)
     evidence_dir = Path(out_dir) / EVIDENCE_DIRNAME
     evidence_dir.mkdir(parents=True, exist_ok=True)
     mode_eff = resolve_mode(results, mode)
-    targets = build_bio_targets(results, metadata_csv=metadata_csv, snapshot=snapshot)
+    targets = build_bio_targets(results, metadata_csv=metadata_csv, snapshot=snapshot, inventory=inventory)
     matrices = detect_matrices(study_text(plan, goal_text))
     no_identity = targets["identity_status"] == "no_identity"
     entities = targets["entities"]
@@ -509,6 +510,7 @@ def build_bio_evidence(
         "annotation_conflicts": targets.get("annotation_conflicts", []),
         "statistics_status": targets.get("statistics_status", {}),
         "grouping_status": targets.get("grouping_status", {}),
+        "grouping_conflict": targets.get("grouping_conflict"),
         "pathway_comparisons": targets.get("pathway_comparisons", []),
         "enrichment_outcomes": targets.get("enrichment_outcomes", []),
         "cards": cards,

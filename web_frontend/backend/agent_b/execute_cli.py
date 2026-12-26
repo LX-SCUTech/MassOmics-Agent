@@ -43,6 +43,7 @@ def _execute_confirmed_plan(session, run, attempt, document, plan, data, metadat
         plan_path=str(confirmed), data_path=str(data), metadata_path=metadata,
         metadata_sources=tuple(metadata_candidates(data).values()),
         outputspace=str(session), run_output_dir=str(run), attempt_id=attempt["attempt_id"],
+        seed_from_run_dir=str(attempt.get("seed_from_run_dir") or ""),
     )
     if outcome.get("error"):
         print(f"[Agent B] {outcome['error']}", flush=True)

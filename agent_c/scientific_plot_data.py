@@ -132,13 +132,14 @@ def _matching(path: Path, patterns: list[str], exclude: list[Path]) -> bool:
 
 def _find_unique(root: Path, patterns: list[str], *, exclude=(), restrict=None, explicit=None) -> Path:
     """Return the one matching file; explicit paths stay inside the run root."""
-    from src.active_artifacts import current_artifact_filter
+    from src.active_artifacts import allowed_run_roots, current_artifact_filter
+    allowed = allowed_run_roots(root)
     is_current = current_artifact_filter(root)
     if explicit is not None:
         path = Path(explicit)
         if not path.is_absolute():
             path = Path(root) / path
-        if not _is_within(path, Path(root)):
+        if not any(_is_within(path, base) for base in allowed):
             raise ViewError(f"显式路径不在run根内: {explicit}")
         if not path.is_file():
             raise ViewError(f"显式文件不存在: {explicit}")
@@ -152,7 +153,9 @@ def _find_unique(root: Path, patterns: list[str], *, exclude=(), restrict=None, 
     for base in bases:
         candidates = [base] if base.is_file() else (base.iterdir() if base.is_dir() else [])
         for candidate in candidates:
-            if not _matching(candidate, patterns, exclude) or not _is_within(candidate, root) or not is_current(candidate):
+            if (not _matching(candidate, patterns, exclude)
+                    or not any(_is_within(candidate, base_root) for base_root in allowed)
+                    or not is_current(candidate)):
                 continue
             key = str(candidate.resolve())
             if key not in seen:
@@ -173,12 +176,14 @@ def _find_optional(root: Path, patterns: list[str], **kwargs) -> Path | None:
 
 
 def _resolve_dir(value: object, root: Path) -> Path:
+    from src.active_artifacts import allowed_run_roots
+    allowed = allowed_run_roots(root)
     path = Path(value)
     if not path.is_absolute():
         path = Path(root) / path
     if not path.exists() or not path.is_dir():
         raise ViewError(f"目录不存在: {value}")
-    if not _is_within(path, Path(root)):
+    if not any(_is_within(path, base) for base in allowed):
         raise ViewError(f"显式目录不在run根内: {value}")
     return path
 

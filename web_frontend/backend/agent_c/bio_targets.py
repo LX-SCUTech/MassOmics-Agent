@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from src.active_artifacts import allowed_run_roots, current_artifact_paths, is_invalidated_artifact, relative_to_allowed_root
 from src.tools.shared.pathway_resources.names import kegg_compound_names, kegg_pathway_names
 from src.result_tables import FULL_STATISTICS_NAMES, PATHWAY_RESULT_NAMES, validate_result_table
 from .report_audit import design_records
@@ -70,40 +71,65 @@ def _text(value: Any) -> str:
     return "" if s.casefold() in {"na", "nan", "none", "null"} else s
 
 
-def _iter_files(root: Path):
-    from src.active_artifacts import current_artifact_paths
+class _BioContext:
+    """Resolve published artifacts consistently from inventory or allowed run roots."""
 
-    yield from sorted(current_artifact_paths(root))
+    def __init__(self, root: Path, inventory: dict[str, Any] | None = None):
+        self.root = root.resolve()
+        self.inventory = inventory if isinstance(inventory, dict) else None
+        plan = self.inventory.get("plan") if self.inventory else None
+        self.allowed_roots = allowed_run_roots(self.root, plan)
+        self.by_path: dict[Path, dict[str, Any]] = {}
+        self.files: list[Path] = []
+        if self.inventory is not None and isinstance(self.inventory.get("files"), list):
+            seen: set[Path] = set()
+            for item in self.inventory["files"]:
+                if not isinstance(item, dict) or not item.get("path"):
+                    continue
+                if item.get("owner") == "external_upload":
+                    continue
+                raw = Path(item["path"])
+                if raw.is_symlink():
+                    continue
+                resolved = raw.resolve()
+                if not resolved.is_file() or is_invalidated_artifact(resolved):
+                    continue
+                try:
+                    relative_to_allowed_root(self.root, resolved, allowed_roots=self.allowed_roots)
+                except ValueError:
+                    continue
+                self.by_path[resolved] = item
+                if resolved not in seen:
+                    seen.add(resolved)
+                    self.files.append(resolved)
+            self.files.sort()
+        else:
+            self.files = sorted(current_artifact_paths(self.root, plan=plan))
+        self._manifest_cache: dict[str, Any] | None = None
+
+    def details(self, path: Path) -> dict[str, str]:
+        resolved = path.resolve()
+        item = self.by_path.get(resolved)
+        if item is not None:
+            out: dict[str, str] = {}
+            for key in ("contrast_id", "attempt_id", "intensity_scale", "owner"):
+                if item.get(key):
+                    out[key] = str(item[key])
+            if item.get("namespace"):
+                out["feature_namespace"] = str(item["namespace"])
+            return out
+        return _manifest_details(self.root, resolved, self._get_manifest())
+
+    def _get_manifest(self) -> dict[str, Any]:
+        if self._manifest_cache is None:
+            try:
+                self._manifest_cache = json.loads((self.root / "artifact_manifest.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                self._manifest_cache = {}
+        return self._manifest_cache
 
 
-def _rank_path(root: Path, path: Path) -> tuple[int, int, str]:
-    rel = path.relative_to(root)
-    contract_copy = any(part.startswith("_") for part in rel.parts[:-1])
-    return (int(contract_copy), len(rel.parts), str(rel))
-
-
-def find_result_file(root: Path, names: tuple[str, ...]) -> Path | None:
-    hits = [p for p in _iter_files(root) if p.name in names]
-    if not hits:
-        return None
-    order = {name: i for i, name in enumerate(names)}
-    return sorted(hits, key=lambda p: (order[p.name], *_rank_path(root, p)))[0]
-
-
-def _result_files(root: Path, names: tuple[str, ...]) -> list[Path]:
-    order = {name: i for i, name in enumerate(names)}
-    return sorted(
-        (path for path in _iter_files(root) if path.name in order),
-        key=lambda path: (order[path.name], *_rank_path(root, path)),
-    )
-
-
-def _artifact_details(root: Path, path: Path) -> dict[str, str]:
-    try:
-        manifest = json.loads((root / "artifact_manifest.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    resolved = path.resolve()
+def _manifest_details(root: Path, resolved: Path, manifest: dict[str, Any]) -> dict[str, str]:
     for record in manifest.get("artifacts", []):
         if any((root / value).resolve() == resolved for value in record.get("files", [])):
             details = {
@@ -117,8 +143,59 @@ def _artifact_details(root: Path, path: Path) -> dict[str, str]:
             }
             if len(namespaces) == 1:
                 details["feature_namespace"] = next(iter(namespaces))
+            for view in record.get("feature_views", []):
+                if (isinstance(view, dict) and view.get("path")
+                        and (root / view["path"]).resolve() == resolved
+                        and view.get("intensity_scale")):
+                    details["intensity_scale"] = str(view["intensity_scale"])
+                    break
             return details
     return {}
+
+
+def _iter_files(root: Path, ctx: _BioContext | None = None):
+    if ctx is not None:
+        yield from ctx.files
+        return
+    yield from sorted(current_artifact_paths(root))
+
+
+def _rank_path(root: Path, path: Path, ctx: _BioContext | None = None) -> tuple[int, int, str]:
+    allowed = ctx.allowed_roots if ctx is not None else allowed_run_roots(root)
+    try:
+        owner, rel = relative_to_allowed_root(root, path, allowed_roots=allowed)
+        is_reused = int(owner != Path(root).resolve())
+    except ValueError:
+        rel = Path(path.name)
+        is_reused = 1
+    contract_copy = any(part.startswith("_") for part in rel.parts[:-1])
+    return (int(contract_copy), len(rel.parts), f"{is_reused}:{rel.as_posix()}")
+
+
+def find_result_file(root: Path, names: tuple[str, ...], *, ctx: _BioContext | None = None) -> Path | None:
+    hits = [p for p in _iter_files(root, ctx) if p.name in names]
+    if not hits:
+        return None
+    order = {name: i for i, name in enumerate(names)}
+    return sorted(hits, key=lambda p: (order[p.name], *_rank_path(root, p, ctx)))[0]
+
+
+def _result_files(root: Path, names: tuple[str, ...], *, ctx: _BioContext | None = None) -> list[Path]:
+    order = {name: i for i, name in enumerate(names)}
+    return sorted(
+        (path for path in _iter_files(root, ctx) if path.name in order),
+        key=lambda path: (order[path.name], *_rank_path(root, path, ctx)),
+    )
+
+
+def _artifact_details(root: Path, path: Path, ctx: _BioContext | None = None) -> dict[str, str]:
+    if ctx is not None:
+        return ctx.details(path)
+    try:
+        manifest = json.loads((root / "artifact_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return _manifest_details(root, path.resolve(), manifest)
 
 
 def _pathway_method(name: str) -> str:
@@ -171,13 +248,19 @@ def _pathway_outcome(path: Path, dataframe) -> dict[str, Any]:
     }
 
 
-def _rel(root: Path, path: Path | None) -> str:
+def _rel(root: Path, path: Path | None, ctx: _BioContext | None = None) -> str:
     if path is None:
         return ""
+    root_dir = Path(root).resolve()
+    allowed = ctx.allowed_roots if ctx is not None else allowed_run_roots(root_dir)
     try:
-        return str(path.relative_to(root))
+        owner, rel = relative_to_allowed_root(root_dir, path, allowed_roots=allowed)
+        return rel.as_posix() if owner == root_dir else f"{owner.name}/{rel.as_posix()}"
     except ValueError:
-        return str(path)
+        try:
+            return path.relative_to(root).as_posix()
+        except ValueError:
+            return str(path)
 
 
 def _read_csv(path: Path | None):
@@ -286,10 +369,23 @@ def _sample_groups(metadata_csv: str | Path | None) -> dict[str, str]:
         return {}
     cols = list(df.columns)
     s_col = _pick(cols, ("sample", "sample_id", "sample_name", "filename", "file"))
-    g_col = _pick(cols, ("group", "class", "condition", "treatment"))
+    g_col = _pick(cols, ("analysisgroup", "group", "class", "condition", "treatment"))
+    r_col = _pick(cols, ("role", "sample_type", "type"))
     if not s_col or not g_col:
         return {}
-    return {_text(s): _text(g) for s, g in zip(df[s_col], df[g_col]) if _text(s) and _text(g)}
+    out: dict[str, str] = {}
+    for _, row in df.iterrows():
+        sample = _text(row[s_col])
+        group = _text(row[g_col])
+        role = _text(row[r_col]).casefold() if r_col else ""
+        if not sample or not group:
+            continue
+        if role and role not in {"sample", "biological", "bio"}:
+            continue
+        if group.upper() in {"QC", "BLANK", "BK_QC"}:
+            continue
+        out[sample] = group
+    return out
 
 
 def _group_of(sample: str, groups: dict[str, str]) -> str:
@@ -300,41 +396,154 @@ def _group_of(sample: str, groups: dict[str, str]) -> str:
     return ""
 
 
-def _group_means(root: Path, metadata_csv) -> tuple[dict[str, dict[str, float]], str]:
-    path = find_result_file(root, ("heatmap_differential_matrix.csv", "heatmap_top_vip_matrix.csv"))
-    df = _read_csv(path)
-    if df is None or df.empty:
-        return {}, ""
-    df = df.set_index(df.columns[0])
-    groups = _sample_groups(metadata_csv)
-    if not groups:
-        return {}, ""
-    by_group: dict[str, list[str]] = {}
-    for col in df.columns:
-        g = _group_of(str(col), groups)
-        if g.upper() in {"QC", "BLANK", "BK_QC"} or str(col).upper().find("QC") >= 0:
+def _pick_group_matrix_candidates(root: Path, ctx: _BioContext | None) -> list[tuple[Path, str]]:
+    """Prefer formal producer statistics_input / preprocessing views before filtered heatmap matrices."""
+    selected: list[tuple[Path, str]] = []
+    seen: set[Path] = set()
+    if ctx is not None and ctx.by_path:
+        for role_kind in ("statistics_input", "preprocessing_linear", "preprocessing_model"):
+            matches = [
+                p for p in ctx.files
+                if p.suffix.lower() == ".csv"
+                and (role_kind == ctx.by_path.get(p, {}).get("kind")
+                     or role_kind in (ctx.by_path.get(p, {}).get("kinds") or []))
+            ]
+            for p in sorted(matches, key=lambda item: _rank_path(root, item, ctx)):
+                if p not in seen:
+                    seen.add(p)
+                    scale = str(ctx.by_path.get(p, {}).get("intensity_scale") or role_kind)
+                    selected.append((p, scale))
+    if not selected:
+        for p in _result_files(root, ("statistical_input_features.csv", "feature_table_linear.csv",
+                                      "feature_table_model.csv"), ctx=ctx):
+            if p not in seen:
+                seen.add(p)
+                det = _artifact_details(root, p, ctx)
+                selected.append((p, det.get("intensity_scale") or "unspecified"))
+    if not selected:
+        for p in _result_files(root, ("heatmap_differential_matrix.csv", "heatmap_top_vip_matrix.csv"), ctx=ctx):
+            if p not in seen:
+                seen.add(p)
+                selected.append((p, "heatmap_matrix"))
+    return selected
+
+
+def _resolve_producer_metadata(root: Path, matrix_path: Path, ctx: _BioContext | None) -> Path | None:
+    """Locate sample/group metadata bound to the same producer owner as the formal matrix."""
+    matrix_owner = _artifact_details(root, matrix_path, ctx).get("owner")
+    candidates = _result_files(root, ("ropls_metadata.csv", "sample_role_metadata.csv", "metadata.csv"), ctx=ctx)
+    if matrix_owner:
+        owned = [p for p in candidates if _artifact_details(root, p, ctx).get("owner") == matrix_owner]
+        if owned:
+            return owned[0]
+    return candidates[0] if candidates else None
+
+
+def _group_means(
+    root: Path,
+    metadata_csv,
+    *,
+    ctx: _BioContext | None = None,
+    preferred_contrasts: set[str] | None = None,
+) -> tuple[dict[Any, dict[str, Any]], str, dict[str, Any]]:
+    candidates = _pick_group_matrix_candidates(root, ctx)
+    if preferred_contrasts:
+        candidates = sorted(
+            candidates,
+            key=lambda pair: (
+                0 if _artifact_details(root, pair[0], ctx).get("contrast_id") in preferred_contrasts else 1,
+                1 if "pre_imputation" in pair[0].name else 0,
+                1 if pair[1] == "heatmap_matrix" else 0,
+            ),
+        )
+    if not candidates:
+        return {}, "", {"scale": "", "conflict": None, "sources": []}
+    external_groups = _sample_groups(metadata_csv)
+    out: dict[Any, dict[str, Any]] = {}
+    used_sources: list[str] = []
+    primary_source = ""
+    primary_scale = ""
+    conflict_info: dict[str, Any] | None = None
+    _non_sample_cols = {"mz", "rt", "rt_med", "rtmed", "feature_id", "feature", "row_id", "id",
+                        "pvalue", "p_value", "padj", "fdr", "vip", "log2fc", "fc"}
+    for path, scale in candidates:
+        df = _read_csv(path)
+        if df is None or df.empty:
             continue
-        by_group.setdefault(g, []).append(col)
-    if len(by_group) < 2:
-        return {}, ""
-    out: dict[str, dict[str, float]] = {}
-    for feature, row in df.iterrows():
-        means = {}
-        for g, cols in by_group.items():
-            vals = [_num(row[c]) for c in cols]
-            vals = [v for v in vals if v is not None]
-            if vals:
-                means[g] = sum(vals) / len(vals)
-        if means:
-            out[str(feature)] = means
-    return out, _rel(root, path)
+        producer_meta = _resolve_producer_metadata(root, path, ctx)
+        producer_groups = _sample_groups(producer_meta) if producer_meta else {}
+        if external_groups and producer_groups:
+            disagreements = {
+                s: {"external": external_groups[s], "producer": producer_groups[s]}
+                for s in set(external_groups) & set(producer_groups)
+                if external_groups[s] != producer_groups[s]
+            }
+            if disagreements:
+                conflict_info = {
+                    "reason": "外部 metadata 与统计生产者元数据对生物样本分组不一致",
+                    "samples": disagreements,
+                    "producer_source": _rel(root, producer_meta, ctx),
+                }
+                continue
+        groups = external_groups or producer_groups
+        if not groups:
+            continue
+        fcol = _feature_col(df)
+        if not fcol:
+            continue
+        by_group: dict[str, list[str]] = {}
+        for col in df.columns:
+            col_s = str(col)
+            if col == fcol or col_s.casefold() in _non_sample_cols:
+                continue
+            g = _group_of(col_s, groups)
+            if not g or g.upper() in {"QC", "BLANK", "BK_QC"}:
+                continue
+            by_group.setdefault(g, []).append(col)
+        if len(by_group) < 2:
+            continue
+        details = _artifact_details(root, path, ctx)
+        ns = details.get("feature_namespace", "")
+        cid = details.get("contrast_id", "")
+        rel_src = _rel(root, path, ctx)
+        used_sources.append(rel_src)
+        if not primary_source:
+            primary_source = rel_src
+            primary_scale = scale
+        for _, row in df.iterrows():
+            fid = _text(row[fcol])
+            if not fid:
+                continue
+            means: dict[str, float] = {}
+            counts: dict[str, int] = {}
+            for g, cols in by_group.items():
+                vals = [_num(row[c]) for c in cols]
+                vals = [v for v in vals if v is not None]
+                if vals:
+                    means[g] = sum(vals) / len(vals)
+                    counts[g] = len(vals)
+            if means:
+                entry = {"means": means, "n": counts, "scale": scale, "source": rel_src}
+                out[(ns, cid, fid)] = entry
+                if (ns, "", fid) not in out:
+                    out[(ns, "", fid)] = entry
+                if not ns and fid not in out:
+                    out[fid] = entry
+        if primary_source and scale != "heatmap_matrix":
+            # Keep scanning only if we have another distinct namespace/contrast
+            continue
+    return out, primary_source, {
+        "scale": primary_scale,
+        "conflict": conflict_info,
+        "sources": used_sources,
+    }
 
 
-def _load_stats(root: Path) -> tuple[dict[str, dict[str, Any]], list[str], dict[str, str]]:
+def _load_stats(root: Path, *, ctx: _BioContext | None = None) -> tuple[dict[str, dict[str, Any]], list[str], dict[str, str]]:
     stats: dict[str, dict[str, Any]] = {}
     sources: list[str] = []
     candidates = []
-    for path in _result_files(root, FULL_STATISTICS_NAMES):
+    for path in _result_files(root, FULL_STATISTICS_NAMES, ctx=ctx):
         try:
             validate_result_table(path, "statistics")
         except (OSError, ValueError):
@@ -342,7 +551,7 @@ def _load_stats(root: Path) -> tuple[dict[str, dict[str, Any]], list[str], dict[
         candidates.append(path)
     full_path = candidates[0] if candidates else None
     paths = candidates if len(candidates) > 1 else ([full_path] if full_path else [])
-    vip_path = find_result_file(root, ("vip_scores.csv",))
+    vip_path = find_result_file(root, ("vip_scores.csv",), ctx=ctx)
     if vip_path and vip_path not in paths:
         paths.append(vip_path)
     for path in paths:
@@ -351,7 +560,8 @@ def _load_stats(root: Path) -> tuple[dict[str, dict[str, Any]], list[str], dict[
         df = _read_csv(path)
         if df is None or df.empty:
             continue
-        sources.append(_rel(root, path))
+        rel_src = _rel(root, path, ctx)
+        sources.append(rel_src)
         cols = list(df.columns)
         fcol = _feature_col(df)
         vip = _pick(cols, ("vip", "VIP"))
@@ -360,7 +570,7 @@ def _load_stats(root: Path) -> tuple[dict[str, dict[str, Any]], list[str], dict[
         padj = _pick(cols, ("padj", "p.adjust", "fdr", "qvalue"))
         mz = _pick(cols, ("mz", "m/z", "mzmed", "precursor_mz"))
         rt = _pick(cols, ("rt_med", "rt", "rtmed", "retention_time"))
-        details = _artifact_details(root, path)
+        details = _artifact_details(root, path, ctx)
         contrast_id = details.get("contrast_id", "")
         attempt_id = details.get("attempt_id", "")
         feature_namespace = details.get("feature_namespace", "")
@@ -368,30 +578,30 @@ def _load_stats(root: Path) -> tuple[dict[str, dict[str, Any]], list[str], dict[
             fid = _text(row[fcol])
             if not fid:
                 continue
-            key = "::".join(part for part in (contrast_id, attempt_id, fid) if part) or fid
+            key = "::".join(part for part in (feature_namespace, contrast_id, attempt_id, fid) if part) or fid
             rec = stats.setdefault(key, {"feature_id": fid, "contrast_id": contrast_id,
                                          "attempt_id": attempt_id, "feature_namespace": feature_namespace,
-                                         "source": _rel(root, path)})
-            for key, col in (("vip", vip), ("log2fc", fc), ("pvalue", pv), ("padj", padj), ("mz", mz), ("rt", rt)):
-                if col and rec.get(key) is None:
-                    rec[key] = _num(row[col])
+                                         "source": rel_src})
+            for metric_key, col in (("vip", vip), ("log2fc", fc), ("pvalue", pv), ("padj", padj), ("mz", mz), ("rt", rt)):
+                if col and rec.get(metric_key) is None:
+                    rec[metric_key] = _num(row[col])
     if len(candidates) > 1:
         return stats, sources, {
             "status": "present_multiple",
             "source": ", ".join(sources),
-            "reason": "多份全量统计表已按比较和尝试分别保留，未任取一份覆盖其他结果",
+            "reason": "多份全量统计表已按命名空间、比较和尝试分别保留，未任取一份覆盖其他结果",
         }
     return stats, sources, {
         "status": "present" if full_path is not None else "absent",
-        "source": _rel(root, full_path) if full_path is not None else "",
+        "source": _rel(root, full_path, ctx) if full_path is not None else "",
         "reason": "" if full_path is not None else "未找到有效的全量统计表；筛选子集不会作为全量背景",
     }
 
 
 # ---------------------------------------------------------------- annotation
-def _annotation_candidates(root: Path) -> list[Path]:
+def _annotation_candidates(root: Path, *, ctx: _BioContext | None = None) -> list[Path]:
     hits = []
-    for path in _iter_files(root):
+    for path in _iter_files(root, ctx):
         if path.suffix.lower() != ".csv":
             continue
         name = path.name.casefold()
@@ -402,13 +612,13 @@ def _annotation_candidates(root: Path) -> list[Path]:
             if "candidate_" in name or "query_audit" in name:
                 continue
             hits.append(path)
-    return sorted(hits, key=lambda p: (0 if "clean&add" in p.name else 1, *_rank_path(root, p)))
+    return sorted(hits, key=lambda p: (0 if "clean&add" in p.name else 1, *_rank_path(root, p, ctx)))
 
 
-def _candidate_audit_status(root: Path) -> dict[str, str]:
+def _candidate_audit_status(root: Path, *, ctx: _BioContext | None = None) -> dict[str, str]:
     """Only an explicit ``verified``/``confirmed`` audit row upgrades a library hit."""
     status: dict[str, str] = {}
-    for path in _iter_files(root):
+    for path in _iter_files(root, ctx):
         if not path.name.endswith("_candidate_audit.csv"):
             continue
         df = _read_csv(path)
@@ -444,11 +654,11 @@ def _usable_name(name: str, ref_id: str) -> bool:
     return len(name) >= 3
 
 
-def load_annotations(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
+def load_annotations(root: Path, *, ctx: _BioContext | None = None) -> tuple[dict[str, dict[str, Any]], list[str]]:
     annotations: dict[str, dict[str, Any]] = {}
     sources: list[str] = []
-    audit = _candidate_audit_status(root)
-    for path in _annotation_candidates(root):
+    audit = _candidate_audit_status(root, ctx=ctx)
+    for path in _annotation_candidates(root, ctx=ctx):
         if path.name in {"result_candidates_long.csv", "result_conflicts.csv"}:
             continue
         df = _read_csv(path)
@@ -466,9 +676,10 @@ def load_annotations(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
         sc = _pick(cols, _SCORE_COLS)
         fm = _pick(cols, _FORMULA_COLS)
         ref = _pick(cols, _REF_ID_COLS)
-        details = _artifact_details(root, path)
+        details = _artifact_details(root, path, ctx)
         context = (details.get("contrast_id", ""), details.get("attempt_id", ""),
                    details.get("feature_namespace", ""))
+        rel_src = _rel(root, path, ctx)
         used = False
         for _, row in df.iterrows():
             fid = _text(row[fcol])
@@ -486,7 +697,7 @@ def load_annotations(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
                 "kegg_id": kegg if _KEGG_CPD.match(kegg) else "",
                 "formula": _text(row[fm]) if fm else "",
                 "score": score,
-                "source": _rel(root, path),
+                "source": rel_src,
                 "status": audit.get(fid, "unverified_library_match"),
                 "contrast_id": context[0], "attempt_id": context[1],
                 "feature_namespace": context[2],
@@ -514,52 +725,76 @@ def load_annotations(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
                     old[k] = old.get(k) or rec[k]
             used = True
         if used:
-            sources.append(_rel(root, path))
+            sources.append(rel_src)
     # Consensus rows carry independent identities, scores and MSI evidence.
     # A selected legacy annotation must not conceal their unresolved conflict.
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    conflicts: dict[str, list[dict[str, Any]]] = {}
-    for path in _result_files(root, ("result_candidates_long.csv", "result_conflicts.csv")):
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    conflicts: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for path in _result_files(root, ("result_candidates_long.csv", "result_conflicts.csv"), ctx=ctx):
         frame = _read_csv(path)
         if frame is None or "feature_id" not in frame.columns:
             continue
-        source = _rel(root, path)
-        details = _artifact_details(root, path)
+        source = _rel(root, path, ctx)
+        details = _artifact_details(root, path, ctx)
         for _, row in frame.iterrows():
             fid = _text(row["feature_id"])
             if not fid:
                 continue
             evidence = {str(key): _text(value) for key, value in row.items()}
-            record = {"evidence": evidence, "source": source, **details}
+            row_ns = evidence.get("feature_namespace") or details.get("feature_namespace", "")
+            rec_details = dict(details)
+            if row_ns:
+                rec_details["feature_namespace"] = row_ns
+            record = {"evidence": evidence, "source": source, **rec_details}
             target = grouped if path.name == "result_candidates_long.csv" else conflicts
-            target.setdefault(fid, []).append(record)
+            target.setdefault((row_ns, fid), []).append(record)
         if not frame.empty:
             sources.append(source)
-    for fid, candidates in grouped.items():
+    by_fid: dict[str, list[dict[str, Any]]] = {}
+    for (row_ns, fid), candidates in grouped.items():
         def evidence_group(record):
-            return (record["evidence"].get("feature_namespace", ""),
+            return (record.get("feature_namespace") or record["evidence"].get("feature_namespace", ""),
                     record.get("contrast_id", ""), record.get("attempt_id", ""),
                     str(Path(record["source"]).parent))
 
+        ns_conflicts = conflicts.get((row_ns, fid), [])
         for candidate in candidates:
-            candidate["conflicts"] = [conflict for conflict in conflicts.get(fid, [])
+            candidate["conflicts"] = [conflict for conflict in ns_conflicts
                                       if evidence_group(conflict) == evidence_group(candidate)]
         evidence = candidates[0]["evidence"]
-        ambiguous = len(candidates) > 1 or bool(conflicts.get(fid))
+        ambiguous = len(candidates) > 1 or bool(ns_conflicts)
         names = list(evidence)
         name_col = _pick(names, _NAME_COLS)
         name = evidence.get(name_col, "") if not ambiguous else ""
         kegg = evidence.get(_pick(names, _KEGG_COLS), "") if not ambiguous else ""
-        annotations[fid] = {
+        contrast_id = candidates[0].get("contrast_id", "")
+        attempt_id = candidates[0].get("attempt_id", "")
+        ann_rec = {
             "feature_id": fid, "name": name, "searchable": not ambiguous and _usable_name(name, ""),
             "inchikey": evidence.get(_pick(names, _INCHIKEY_COLS), "") if not ambiguous else "",
             "kegg_id": kegg if _KEGG_CPD.match(kegg) else "",
             "formula": evidence.get(_pick(names, _FORMULA_COLS), "") if not ambiguous else "",
             "score": None, "source": candidates[0]["source"],
-            "status": "conflicting_candidates" if conflicts.get(fid) else "multiple_candidates" if ambiguous else "unverified_consensus_candidate",
-            "candidates": candidates, "conflicts": conflicts.get(fid, []),
-            "annotation_context": ("", "", "consensus"),
+            "status": "conflicting_candidates" if ns_conflicts else "multiple_candidates" if ambiguous else "unverified_consensus_candidate",
+            "candidates": candidates, "conflicts": ns_conflicts,
+            "contrast_id": contrast_id, "attempt_id": attempt_id, "feature_namespace": row_ns,
+            "annotation_context": (contrast_id, attempt_id, row_ns or "consensus"),
         }
+        by_fid.setdefault(fid, []).append(ann_rec)
+    for fid, ns_records in by_fid.items():
+        if len(ns_records) == 1:
+            annotations[fid] = ns_records[0]
+        else:
+            annotations[fid] = {
+                "feature_id": fid, "name": "", "searchable": False,
+                "inchikey": "", "kegg_id": "", "formula": "",
+                "score": None, "source": ns_records[0]["source"],
+                "status": "multiple_contexts",
+                "candidates": [c for rec in ns_records for c in rec.get("candidates", [])],
+                "conflicts": [c for rec in ns_records for c in rec.get("conflicts", [])],
+                "contexts": ns_records,
+                "annotation_context": "multiple",
+            }
     kegg_names = kegg_compound_names()
     for rec in annotations.values():
         if not rec["name"] and rec["kegg_id"]:
@@ -573,14 +808,14 @@ def load_annotations(root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
 
 
 # ---------------------------------------------------------------- enrichment
-def load_enrichment(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
+def load_enrichment(root: Path, *, ctx: _BioContext | None = None) -> tuple[list[dict[str, Any]], list[str]]:
     rows: list[dict[str, Any]] = []
     sources: list[str] = []
     names = kegg_pathway_names()
     result_names = tuple(dict.fromkeys((*PATHWAY_RESULT_NAMES, *_LEGACY_PATHWAY_RESULT_NAMES)))
-    for result_path in _result_files(root, result_names):
+    for result_path in _result_files(root, result_names, ctx=ctx):
         df = _read_csv(result_path)
-        rel = _rel(root, result_path)
+        rel = _rel(root, result_path, ctx)
         sources.append(rel)
         if df is None:
             continue
@@ -604,7 +839,7 @@ def load_enrichment(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
         except OSError:
             summary_text = ""
         degenerate_run = bool(re.search(r"\bdegenerate[=:]\s*(?:true|yes|1)\b", summary_text, re.I))
-        details = _artifact_details(root, result_path)
+        details = _artifact_details(root, result_path, ctx)
         for _, record in df.iterrows():
             pid = normalize_pathway_id(_text(record[idc]) if idc else "")
             if not pid:
@@ -640,20 +875,20 @@ def load_enrichment(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
     return rows, sources
 
 
-def load_pathway_graphs(root: Path) -> list[dict[str, Any]]:
+def load_pathway_graphs(root: Path, *, ctx: _BioContext | None = None) -> list[dict[str, Any]]:
     """Read current graph results separately from enrichment significance."""
     names = ("pathway_topology_result.csv", "pathway_network_result.csv")
-    current = set(_iter_files(root))
+    current = set(_iter_files(root, ctx))
     graphs = []
     numeric = {"impact", "mapping_coverage", "input_unique_features", "input_unique_compounds",
                "mapped_unique_compounds", "hit_unique_compounds", "hit_mapped_compounds"}
     identity = ("role", "method", "status", "species", "pathway_id", "release",
                 "centrality_definition", "impact_status", "archive_sha256", "member_sha256")
-    for path in _result_files(root, names):
+    for path in _result_files(root, names, ctx=ctx):
         role = path.name.removesuffix("_result.csv")
         audit_path = path.with_name(role + "_audit.json")
-        graph = {"role": role, "source": _rel(root, path),
-                 "audit_source": _rel(root, audit_path), **_artifact_details(root, path),
+        graph = {"role": role, "source": _rel(root, path, ctx),
+                 "audit_source": _rel(root, audit_path, ctx), **_artifact_details(root, path, ctx),
                  "status": "unverified", "impact": None, "flux_inference": False}
         try:
             frame = _read_csv(path)
@@ -715,16 +950,16 @@ def pathway_graph_text(graph: dict[str, Any]) -> str:
             f"；模型反应方向不能推断样本 flux；未计算富集显著性。")
 
 
-def load_enrichment_outcomes(root: Path) -> list[dict[str, Any]]:
+def load_enrichment_outcomes(root: Path, *, ctx: _BioContext | None = None) -> list[dict[str, Any]]:
     """Report each current enrichment result's recorded state without inferring from an empty CSV."""
     outcomes = []
     result_names = tuple(dict.fromkeys((*PATHWAY_RESULT_NAMES, *_LEGACY_PATHWAY_RESULT_NAMES)))
-    for path in _result_files(root, result_names):
+    for path in _result_files(root, result_names, ctx=ctx):
         df = _read_csv(path)
         outcome = _pathway_outcome(path, df)
-        outcome.update(_artifact_details(root, path))
-        outcome["source"] = _rel(root, path)
-        outcome["summary_source"] = _rel(root, Path(outcome["summary_source"])) if outcome["summary_source"] else ""
+        outcome.update(_artifact_details(root, path, ctx))
+        outcome["source"] = _rel(root, path, ctx)
+        outcome["summary_source"] = _rel(root, Path(outcome["summary_source"]), ctx) if outcome["summary_source"] else ""
         outcomes.append(outcome)
     return outcomes
 
@@ -774,22 +1009,49 @@ def _annotation_context(record: dict[str, Any]) -> tuple[str, str, str]:
 
 
 def _annotation_for_record(annotations: dict[str, dict[str, Any]], record: dict[str, Any]) -> dict[str, Any] | None:
-    """Select an annotation only when its producer context matches the statistic."""
+    """Select an annotation only when feature_namespace and declared contrast match the statistic."""
     annotation = annotations.get(record.get("feature_id"))
     if annotation is None:
         return None
-    target = _record_context(record)
+    target_contrast, _target_attempt, target_ns = _record_context(record)
     contexts = annotation.get("contexts") or [annotation]
-    matches = [item for item in contexts if _annotation_context(item) == target]
-    if matches:
-        return matches[0]
+    exact = [
+        item for item in contexts
+        if _annotation_context(item)[2] == target_ns
+        and (not _annotation_context(item)[0] or _annotation_context(item)[0] == target_contrast)
+        and (_annotation_context(item)[0] == target_contrast or _annotation_context(item)[2] != "")
+    ]
+    if exact:
+        same_contrast = [item for item in exact if _annotation_context(item)[0] == target_contrast]
+        if len(same_contrast) == 1:
+            return same_contrast[0]
+        if len(exact) == 1:
+            return exact[0]
+    unscoped_consensus = [
+        item for item in contexts
+        if _annotation_context(item) == ("", "", "consensus")
+    ]
+    if unscoped_consensus and len(contexts) == 1:
+        return unscoped_consensus[0]
     generic = [item for item in contexts if _annotation_context(item) == ("", "", "")]
     if generic:
         return generic[0]
-    if _annotation_context(annotation) == ("", "", "consensus"):
-        return annotation
-    if not any(target) and len(contexts) == 1:
+    if not any((target_contrast, target_ns)) and len(contexts) == 1:
         return contexts[0]
+    return None
+
+
+def _lookup_group_summary(
+    group_map: dict[Any, dict[str, Any]],
+    context: tuple[str, str, str],
+    fid: str,
+) -> dict[str, Any] | None:
+    contrast_id, _attempt_id, feature_namespace = context
+    for key in ((feature_namespace, contrast_id, fid), (feature_namespace, "", fid)):
+        if key in group_map:
+            return group_map[key]
+    if not feature_namespace and fid in group_map:
+        return group_map[fid]
     return None
 
 
@@ -798,9 +1060,11 @@ def build_bio_targets(
     *,
     metadata_csv: str | Path | None = None,
     snapshot: dict[str, Any] | None = None,
+    inventory: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Collect deterministic, citable result facts (R*) for biological interpretation."""
     root = Path(results_dir)
+    ctx = _BioContext(root, inventory=inventory)
     if snapshot is None:
         try:
             snapshot = load_report_facts(root)
@@ -810,12 +1074,13 @@ def build_bio_targets(
             # empty snapshot here preserves B-derived facts without inventing a
             # report or reading an unrelated historical directory.
             snapshot = {}
-    stats, stat_sources, statistics_status = _load_stats(root)
-    means, means_source = _group_means(root, metadata_csv)
-    annotations, ann_sources = load_annotations(root)
-    pathways, enr_sources = load_enrichment(root)
-    enrichment_outcomes = load_enrichment_outcomes(root)
-    pathway_graphs = load_pathway_graphs(root)
+    stats, stat_sources, statistics_status = _load_stats(root, ctx=ctx)
+    preferred_contrasts = {r.get("contrast_id") for r in stats.values() if r.get("contrast_id")}
+    means, means_source, group_meta = _group_means(root, metadata_csv, ctx=ctx, preferred_contrasts=preferred_contrasts)
+    annotations, ann_sources = load_annotations(root, ctx=ctx)
+    pathways, enr_sources = load_enrichment(root, ctx=ctx)
+    enrichment_outcomes = load_enrichment_outcomes(root, ctx=ctx)
+    pathway_graphs = load_pathway_graphs(root, ctx=ctx)
     cpd_paths = kegg_compound_pathways()
     path_names = kegg_pathway_names()
 
@@ -842,7 +1107,8 @@ def build_bio_targets(
         if top and means:
             tally: dict[str, int] = {}
             for rec in top:
-                m = means.get(rec["feature_id"])
+                summary = _lookup_group_summary(means, context, rec["feature_id"])
+                m = summary["means"] if summary else None
                 if m and len(m) == 2:
                     g = max(m.items(), key=lambda kv: kv[1])[0]
                     tally[g] = tally.get(g, 0) + 1
@@ -874,7 +1140,11 @@ def build_bio_targets(
                 annotated_ranked.append((record, annotation))
     for fid, ann in annotations.items():
         if not any(record.get("feature_id") == fid for record, _ in annotated_ranked):
-            annotated_ranked.append(({"feature_id": fid}, ann))
+            annotated_ranked.append((
+                {"feature_id": fid, "contrast_id": ann.get("contrast_id", ""),
+                 "attempt_id": ann.get("attempt_id", ""), "feature_namespace": ann.get("feature_namespace", "")},
+                ann,
+            ))
     seen: set[tuple[tuple[str, str, str], str]] = set()
     counts: dict[tuple[str, str, str], int] = {}
     for rec, ann in annotated_ranked:
@@ -885,7 +1155,9 @@ def build_bio_targets(
             continue
         seen.add(identity)
         counts[context] = counts.get(context, 0) + 1
-        direction = _direction(rec, means.get(fid))
+        group_summary = _lookup_group_summary(means, context, fid)
+        feat_means = group_summary["means"] if group_summary else None
+        direction = _direction(rec, feat_means)
         status_label = {
             "verified": "审计已核验",
             "rejected": "审计已拒绝",
@@ -915,14 +1187,20 @@ def build_bio_targets(
             feature_namespace=feature_namespace,
             annotation_source=ann.get("source", ""),
         )
-        features.append({
+        feat_item = {
             **{k: rec.get(k) for k in ("feature_id", "mz", "rt", "vip", "log2fc", "pvalue", "padj",
                                       "contrast_id", "attempt_id", "feature_namespace", "source")},
             "direction": direction,
             "annotation": ann,
             "kegg_pathways": kegg_paths[:15],
             "result_ref": rid,
-        })
+        }
+        if group_summary:
+            feat_item["group_means"] = group_summary["means"]
+            feat_item["group_n"] = group_summary["n"]
+            feat_item["group_scale"] = group_summary["scale"]
+            feat_item["group_means_source"] = group_summary["source"]
+        features.append(feat_item)
         for candidate in ann.get("candidates") or []:
             evidence = candidate["evidence"]
             label = evidence.get("compound_name") or evidence.get("inchikey") or "未命名候选"
@@ -1075,10 +1353,16 @@ def build_bio_targets(
         "pathway_comparisons": pathway_comparisons,
         "statistics_status": statistics_status,
         "grouping_status": {
-            "status": "present" if means else "unknown",
+            "status": "conflict" if group_meta.get("conflict") and not means else ("present" if means else "unknown"),
             "source": means_source,
-            "reason": "" if means else "没有明确 metadata 映射，未根据样本名猜测分组方向",
+            "scale": group_meta.get("scale", ""),
+            "reason": (
+                group_meta["conflict"]["reason"]
+                if group_meta.get("conflict") and not means
+                else ("" if means else "没有明确 metadata 映射，未根据样本名猜测分组方向")
+            ),
         },
+        "grouping_conflict": group_meta.get("conflict"),
         "enrichment_outcomes": enrichment_outcomes,
         "pathway_graphs": pathway_graphs,
         "result_facts": facts,
