@@ -177,6 +177,16 @@ def stage_signature(stage, effective, manifest):
     payload = {"plan": _public_parameters(planned), "required_outputs": stage.extra.get("required_output_options"), "effective": _public_parameters(effective),
                "binding": stage.extra.get("module_input_binding"),
                "dependencies": stage.extra.get("depends_on"), "sources": stage.extra.get("dependency_sources")}
+    if stage.tool == "ms_preprocessing_xcms" or stage.tool.startswith("pre_statistics_"):
+        payload["measurement_contract"] = "linear_area_with_blank_evidence_v2"
+    if stage.tool.startswith("pre_statistics_"):
+        payload["background_contract"] = "explicit_blank_only_v1"
+    if stage.tool in {"ms_preprocessing_openms", "peak_group_alignment_openms"}:
+        payload["sample_binding"] = "centroid_map_identity_v1"
+    if stage.tool == "pre_statistics_qc_pipeline":
+        payload["qc_contract"] = "observed_qc_paired_holdout_v4"
+    if stage.tool == "identification_gnps":
+        payload["spectra_contract"] = "paired_view_and_metadata_roles_v2"
     if (stage.tool == "identification_gnps" and effective.get("operation") == "library_search"
             or stage.tool == "pathway_enrichment_ora"):
         from src.runtime_identity import producer_version

@@ -257,7 +257,7 @@ def _caption_issues(text, figures):
             transform = str(data.get("row_transform") or data.get("display") or "").casefold()
             if transform and not any(token in transform for token in ("none", "unknown", "未记录")):
                 if "z-score" in transform or "zscore" in transform:
-                    if not re.search(r"z[- ]?score|zscore|z标准化", caption, re.I):
+                    if not re.search(r"z[\s‐‑–-]?(?:score|分数|标准化)", caption, re.I):
                         issues.append(f"{fid} caption must state the recorded row z-score transformation")
                 elif transform not in caption.casefold():
                     issues.append(f"{fid} caption must state the recorded row transformation {transform}")

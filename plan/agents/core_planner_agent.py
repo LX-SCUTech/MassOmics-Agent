@@ -18,11 +18,12 @@ class CorePlannerAgent(BasePlanningAgent):
         'These meanings apply to every module. Step order alone sets execution order. '
         'depends_on lists ONLY producers whose data is consumed. For the same input reuse the same '
         'dependencies, even if the user says first and then. Never make a result an input for order alone. '
-        'Set allow_replacement=true for a replaceable method if failure permits an equivalent alternative '
+        'Use choice for unresolved prerequisites when acceptable methods differ. Keep method assumptions in assumptions, only user requirements in constraints. '
+        'Set allow_replacement=true if verified inapplicability or failure permits an equivalent alternative '
         'outside the list. Set false for an explicit method restriction, required method-specific result, '
         'closed list or mandatory set. A single suggestion alone is not a user restriction. '
         'Leave selected_output_tool empty unless a downstream source '
-        'was explicitly requested. Use observed input checks from the data profile directly. '
+        'was explicitly requested. Current producer facts take precedence over preflight assessments and earlier input gaps. '
         'Cover each user objective in objective_evidence using its research_objectives label when available, exact artifact_type and route selectors, '
         'or explain the unsupported part in limitations. Interpret complete chronological source_boundaries. '
         'Only user_input/user_feedback can grant supervised_scope.permission. Later corrections revoke earlier permissions. '
@@ -104,5 +105,5 @@ class CorePlannerAgent(BasePlanningAgent):
                 'tool_parameters': {tools[0]: step.selectors} if step.selectors and tools else {},
                 'supervised_scope': step.supervised_scope.model_dump() if step.supervised_scope else None,
                 'expected_output': step.purpose, 'tools': tools, 'depends_on': step.depends_on})
-        return {'tool_selection_version': 2, 'goal': route.goal, 'constraints': route.constraints, 'risks': route.limitations, 'steps': steps,
+        return {'tool_selection_version': 3, 'goal': route.goal, 'constraints': route.constraints, 'assumptions': route.assumptions, 'risks': route.limitations, 'steps': steps,
                 'figure_hints': [item.model_dump(mode='json') for item in route.figure_hints]}

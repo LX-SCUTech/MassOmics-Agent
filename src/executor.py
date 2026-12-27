@@ -698,6 +698,16 @@ def _check_result(st, tool_name, params, result, output_dir, before):
         reason = failure.get("reason") if isinstance(failure, dict) else producer.get("reason")
         issue = f"当前方法不适用（not_applicable）：{reason or '未提供具体原因'}。请选择其他合法方法或申请修订计划。"
         qc.update(passed=False, failure_kind="not_applicable", issues=[issue], retry={"action": "no_fix"})
+    if (not mcp_error and tool_name.startswith("pre_statistics_")
+            and producer.get("status") in {"blocked", "not_applicable"} and producer.get("failure")):
+        failure = producer["failure"]
+        qc.update(passed=False, issues=[failure["reason"]], failure_kind="input_not_satisfied",
+                  retry={"action": "no_fix"})
+        if producer.get("recipe") == "qc_rlsc_v1" and failure["step"] == 3:
+            audit = producer["steps"][2]["audit"]
+            qc["failure_kind"] = "method_review" if audit.get("qc_validation") else "method_prerequisite"
+            qc["method_evidence"] = {k: audit[k] for k in ("qc_summary", "qc_validation", "qc_warning",
+                                      "qc_state_counts", "qc_statistical_imputations", "order_source") if k in audit}
     return structured, qc
 
 
@@ -841,7 +851,7 @@ async def _execute_stage(
         call_paths = {}
         if cfg.step_decision_callback is not None:
             try:
-                from agent_b.route_editor import available_tools
+                from agent_b.route_editor import available_tools, preflight_evidence
 
                 failed = tool_invoked or tool_name in st.extra.get("attempted_tool_names", [])
                 evidence = failed or preparation_failed or bool(st.extra.get("input_failure") or st.extra.get("resume_failure"))
@@ -849,8 +859,18 @@ async def _execute_stage(
                 if missing:
                     evidence = True
                     last_qc = last_qc or {"passed": False, "issues": [f"missing_input: {uri}" for uri in missing]}
-                alternatives = available_tools(st, current_entry, reg, failed=failed)
+                approved = set(st.extra.get("tool_candidates") or [tool_name])
+                proof = None
+                if (not failed and st.extra.get("allow_replacement")
+                        and st.extra.get("tool_selection_version", 0) >= 3 and current_entry
+                        and current_entry["module"] != "02_pre_statistics"):
+                    exports = st.extra.get("output_options_by_tool")
+                    proof = preflight_evidence(tool_name, current_parameters,
+                        missing_exports=bool(exports and tool_name not in exports))
+                alternatives = available_tools(st, current_entry, reg, failed=failed, evidence=proof)
                 decision = cfg.step_decision_callback({
+                    "replacement_evidence": proof,
+                    "single_batch_declaration": st.extra.get("single_batch_declaration"),
                     "stage": st.stage, "tool_name": tool_name, "parameters": dict(current_parameters),
                     "step_number": st.extra.get("massomics_step_number"),
                     "supervised_scope": st.extra.get("supervised_scope"),
@@ -896,8 +916,11 @@ async def _execute_stage(
                         continue
                     stats["failed"] = stats.get("failed", 0) + 1
                     return StageResult(stage=st.stage, status="failed", tool_name=tool_name,
-                        issues=list((last_qc or {}).get("issues") or [st.extra.get("resume_error") or "步骤无法继续"]),
-                        structured={"request_replan": decision["reason"]})
+                        issues=list(dict.fromkeys([decision["reason"], *((last_qc or {}).get("issues") or [])])),
+                        structured={"request_replan": decision["reason"], "tool_invoked": tool_invoked,
+                                    "method_evidence": (last_qc or {}).get("method_evidence"),
+                                    "failure_kind": (last_qc or {}).get("failure_kind") or
+                                    ("execution_failure" if tool_invoked else "preflight_replan")})
                 if action == "skip_scientific":
                     if engineering_error or preparation_failed:
                         last_qc = last_qc or st.extra.get("resume_failure")
@@ -943,6 +966,10 @@ async def _execute_stage(
                     change = {"action": action, "step_number": st.extra.get("massomics_step_number"),
                               "previous_tool": tool_name, "tool_name": requested_tool,
                               "parameters": overrides, "reason": decision["reason"]}
+                    if not failed and st.extra.get("tool_selection_version", 0) >= 3:
+                        change["preflight"] = True
+                        if requested_tool not in approved:
+                            change["evidence"] = proof
                     if cfg.accepted_switch_callback:
                         try:
                             replacement_stage = cfg.accepted_switch_callback(change)
@@ -1206,7 +1233,7 @@ async def _execute_with(
                     if cfg.step_decision_callback and replan_blocked_steps and st.extra.get("massomics_step_number") is not None:
                         replan_blocked_steps.add(int(st.extra["massomics_step_number"]))
                     continue
-                st.extra["input_failure"] = {"passed": False, "issues": issues}
+                st.extra["input_failure"] = {"passed": False, "failure_kind": "input_not_satisfied", "issues": issues}
         # FR-2.x M3 程序化校验
         step_root = cfg.run_output_dir
         if st.extra.get("massomics_step_number") is not None:
@@ -1234,7 +1261,7 @@ async def _execute_with(
                 stats["skipped"] += 1
                 replan_blocked_steps.add(int(st.extra["massomics_step_number"]))
                 continue
-            st.extra.setdefault("input_failure", {"passed": False, "issues": [vs.skip_reason]})
+            st.extra.setdefault("input_failure", {"passed": False, "failure_kind": "input_not_satisfied", "issues": [vs.skip_reason]})
             vs.skipped = False
         if vs.skipped:
             results.append(
@@ -1340,6 +1367,8 @@ async def _execute_with(
                     if binding := switched.extra.get("module_input_binding"):
                         switched.extra["module_input_binding"] = {**binding, "tool_name": replacement,
                             "requires_rows": "rows" in reg[replacement].get("required", [])}
+                if st.extra.get("tool_selection_version", 0) >= 3:
+                    switched.extra["switched_from"] = [*st.extra.get("switched_from", []), st.tool]
                 switched.extra["attempted_tool_names"] = sorted(set(st.extra.get("attempted_tool_names", []))
                     | set(stage_result.structured["attempted_tool_names"])
                     | set(switched.extra.get("attempted_tool_names", [])))

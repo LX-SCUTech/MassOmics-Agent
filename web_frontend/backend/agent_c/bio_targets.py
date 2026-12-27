@@ -624,7 +624,10 @@ def _annotation_candidates(root: Path, *, ctx: _BioContext | None = None) -> lis
                 continue
             hits.append(path)
     canonical = [p for p in _iter_files(root, ctx) if p.name == "annotation_candidates.csv"]
-    hits = canonical + [p for p in hits if p.parent not in {c.parent for c in canonical}]
+    # Propagated network labels summarize the upstream hits. They are not an
+    # independent library or a new comparison, even when their namespace is absent.
+    hits = canonical + [p for p in hits if p.parent not in {c.parent for c in canonical}
+                        and not (canonical and p.name == "enhanced_nodes.csv")]
     return sorted(hits, key=lambda p: (0 if "clean&add" in p.name else 1, *_rank_path(root, p, ctx)))
 
 
@@ -1433,7 +1436,7 @@ def build_bio_targets(
         "annotation_candidates": [candidate for ann in annotations.values() for candidate in ann.get("candidates", [])],
         "annotation_conflicts": (
             [conflict for ann in annotations.values() for conflict in ann.get("conflicts", [])]
-            + [{"feature_id": ann["feature_id"], "reason": "same feature ID appears in multiple comparisons",
+            + [{"feature_id": ann["feature_id"], "reason": "same feature ID in distinct annotation contexts; check comparison, attempt and namespace",
                 "contexts": ann.get("contexts", [])}
                for ann in annotations.values() if ann.get("status") == "multiple_contexts"]
         ),

@@ -104,7 +104,7 @@ def prepare_tool_args(
         record = manifest.identity(mgf) if manifest else None
         if record:
             source = "artifact://" + record["logical_name"]
-            tables = list(manifest.file_options(source, "feature_table").values())
+            tables = list(manifest.file_options(source, "input_feature_table").values())
             if paired_table is not None and paired_table not in tables:
                 raise ValueError("所选特征表与谱图不属于同一来源")
             if paired_table is None and len(tables) > 1:

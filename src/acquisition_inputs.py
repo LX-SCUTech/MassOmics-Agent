@@ -45,3 +45,8 @@ def acquisition_inputs(input_path: str | Path) -> list[Path]:
         return [source]
     return sorted(path for path in source.iterdir() if not path.name.startswith(".")
                   and (is_acquisition_file(path) or is_acquisition_container(path)))
+
+
+def is_internal_input(path: Path) -> bool:
+    """Web session bookkeeping shared by planning and execution."""
+    return path.name in {"metadata.user_locked", "metadata_alignment_note.txt"}

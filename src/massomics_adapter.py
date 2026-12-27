@@ -471,6 +471,7 @@ def adapt_massomics_plan(
                     "tool_candidates": candidate_tools,
                     "requires_tool_choice": choose_one and not selected,
                     "resume_error": str(raw_step.get("resume_error") or ""),
+                    "switched_from": list(raw_step.get("switched_from") or []),
                     "attempted_tool_names": list(raw_step.get("attempted_tool_names") or []),
                 },
             ))

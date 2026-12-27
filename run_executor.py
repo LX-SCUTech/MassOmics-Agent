@@ -194,20 +194,21 @@ def _apply_final_plan_routes(document, run_dir, *, final=None):
         selected = (switch or {}).get("tool_name") or fact.get("selected_tool")
         if selected:
             _tool_entry(selected)
-        if selected and (switch or not receipts and not fact.get("invocations")):
-            if document.get("tool_selection_version") == 2:
+        if selected:
+            if document.get("tool_selection_version", 0) >= 2:
                 alternatives = {find_entry(None, t)["mcp_tools"][0] for t in step["tools"]}
                 fixed = step.get("selected_output_tool")
                 if fixed and selected != find_entry(None, fixed)["mcp_tools"][0]:
                     raise ValueError(f"步骤 {number} 不能替换指定的输出工具")
-                if selected not in alternatives:
-                    from agent_b.route_editor import replacement_compatible
+                if switch:
+                    from agent_b.route_editor import replay_switches
 
-                    previous = (switch or {}).get("previous_tool")
-                    if not (step.get("allow_replacement") and previous in attempted
-                            and replacement_compatible(_tool_entry(previous), _tool_entry(selected))):
-                        raise ValueError(f"步骤 {number} 没有获准的失败后替换记录")
-            step.update(selected_tool=selected, tools=[selected], mode="sequential")
+                    step["switched_from"] = replay_switches(
+                        step, changes, attempted, document["tool_selection_version"])
+                elif selected not in alternatives:
+                    raise ValueError(f"步骤 {number} 未授权的工具选择")
+            if switch or not receipts and not fact.get("invocations"):
+                step.update(selected_tool=selected, tools=[selected], mode="sequential")
 
         parameters = (switch or {}).get("parameters") or fact.get("parameters")
         if parameters:
@@ -357,7 +358,7 @@ def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str
             if failures:
                 stage.extra["resume_failure"] = {
                     "failure_kind": "engineering" if any(row.get("failure_kind") == "engineering"
-                                                          for row in failures) else "",
+                                                          for row in failures) else failures[-1].get("failure_kind", ""),
                     "issues": [row["error"] for row in failures if row.get("error")],
                     "previous_attempts": [
                         {"tool_name": stage.tool, "contrast_id": row.get("contrast_id"),
@@ -460,7 +461,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
         return None
     import config as cfg
     from openai import OpenAI
-    from agent_b.data_probe import probe_table, summarize_input
+    from agent_b.data_probe import probe_table, summarize_input, qc_decision_issue
     from agent_b.decision_agent import (SingleStepDecisionAgent, merge_parameters, normalize_decision_parameters,
                                         apply_reference_options, reference_options)
     from agent_b.route_editor import apply_action
@@ -535,8 +536,11 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
             primary = (selected_entry or {}).get("primary_input", {})
             view = ("pre_imputation" if primary.get("artifact_type") == "preprocessed_feature_table_directory"
                     else str(raw_parameters.get("view") or ""))
+            parameter = str(context.get("data_probe_parameter") or "")
+            if tool.startswith("pre_statistics_") and parameter == "input_dir":
+                parameter = "feature_table"
             resolved = _decision_probe_path(
-                path, str(context.get("data_probe_parameter") or ""),
+                path, parameter,
                 view, artifact_manifest, available_views=views)
             return resolved, views
 
@@ -549,6 +553,12 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                 facts["observed_polarities"] = polarities
         else:
             facts = summarize_input(probe_path) if probe_path else {"status": "missing_input"}
+        measured = {}
+        if (tool or "").startswith("pre_statistics_") and probe_path:
+            from agent_b.data_probe import preprocessing_evidence
+            measured = preprocessing_evidence(probe_path, raw_parameters.get("metadata_csv"),
+                                              declaration=context.get("single_batch_declaration"))
+            facts.update(measured)
         if views:
             facts["available_feature_views"] = views
         try:
@@ -596,6 +606,8 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                         {"issues": [context.get("resume_error")]}
                         if context.get("resume_error") else None),
             "repeated_error_hint": context.get("repeated_error_hint", "")}
+        if tool == "pre_statistics_qc_pipeline" and not state["last_result"]:
+            state["last_result"] = qc_decision_issue(measured, raw_parameters)
         if exports := context.get("output_options_by_tool"):
             state["step"]["required_exports"] = {
                 "instruction": "只能选择下列满足下游产物要求的工具，导出选项由执行器设置。",
@@ -615,6 +627,8 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
             state["step"]["missing_input"] = missing
         if context.get("downstream_steps"):
             state["route_context"]["downstream_steps"] = list(context["downstream_steps"])
+        if context.get("replacement_evidence"):
+            state["route_context"]["replacement_evidence"] = context["replacement_evidence"]
         if context.get("recovery_options"):
             state["route_context"]["recovery_options"] = [
                 {"tool": name, "description": registry[name].get("description", ""),
@@ -743,7 +757,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                     except (OSError, ValueError) as exc:
                         facts = {"status": "read_error", "path": probe_path, "reason": str(exc)}
                     probes[probe_key] = facts
-                state["data_facts"] = {**facts, "available_feature_views": views} if views else facts
+                state["data_facts"] = {**measured, **facts, **({"available_feature_views": views} if views else {})}
                 continue
             if action.action == "read_tool_manual":
                 try:
@@ -814,6 +828,11 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                     if not action.parameters:
                         return {"action": action.action, "tool_name": requested_tool,
                                 "parameters": {}, "reason": action.reason}
+                if requested_tool == "pre_statistics_qc_pipeline":
+                    issue = qc_decision_issue(measured, {**raw_parameters, **action.parameters})
+                    if issue:
+                        state["last_result"] = issue
+                        continue
                 requested_info = registry.get(requested_tool) or {}
                 entry = next((item for item in CATALOG_ENTRIES
                               if requested_tool in item.get("mcp_tools", [])), None)
@@ -1004,6 +1023,9 @@ def _adapt_execution_route(source_document, data_path, metadata_path, metadata_s
                     for index, item in enumerate(source_document.get("steps") or [], 1)}
     approved_steps = {row["step_number"]: row for row in (approved or {}).get("steps", [])}
     instructions = _user_instructions(source_document)
+    from src.tools.shared.acquisition import verified_batch_declaration
+    declaration = verified_batch_declaration(
+        (source_document.get("method_trace") or {}).get("input_provenance"), metadata_path, dataset=data_path)
     for stage in stages:
         number = stage.extra.get("massomics_step_number")
         source_step = source_steps.get(int(number)) if number is not None else None
@@ -1017,6 +1039,12 @@ def _adapt_execution_route(source_document, data_path, metadata_path, metadata_s
             if mode == "choice" and not prior.get("selected_output_tool"):
                 names = [find_entry(None, t)["mcp_tools"][0] for t in prior["tools"]]
                 stage.extra["tool_candidates"] = list(dict.fromkeys([stage.tool, *names]))
+        if stage.tool == "pre_statistics_qc_pipeline":
+            stage.parameters.pop("single_batch_declaration", None)
+            if declaration:
+                stage.parameters["single_batch_declaration"] = declaration
+        if declaration and stage.tool.startswith("pre_statistics_"):
+            stage.extra["single_batch_declaration"] = declaration
         sources = stage.extra.get("dependency_sources") or []
         stage.extra.update({
             "user_instructions": instructions,
@@ -1189,7 +1217,8 @@ def run_execution(*, plan_path: str, data_path: str, metadata_path: str = "",
                                document.get("goal") or goal, max_retries, metadata_sources)
             else:
                 res = RunResult([], [], {})
-            outcome = _finish_run(root, all_stages, stages, res, manifest, document)
+            outcome = _finish_run(root, all_stages, stages, res, manifest, document,
+                                  inputs=(data_path, metadata_path, metadata_sources))
     except (Exception, KeyboardInterrupt) as exc:
         outcome = _error_receipt(exc, validating)
         if outcome.get("runtime_blocked") and root and not validating:
@@ -1314,6 +1343,10 @@ def _execute(root, stages, manifest, source_document, data_path, metadata_path, 
     res.stats["executed_invocations"] = len(executed_invocations)
     print(f"aborted: {res.aborted} {res.abort_reason or ''}")
     for r in res.results:
+        if (r.structured or {}).get("request_replan"):
+            print(f"  申请修订 {r.stage} | {'已调用' if r.structured['tool_invoked'] else '未调用'} "
+                  f"{r.tool_name} | {r.structured['request_replan']}")
+            continue
         print(f"  {r.status:8s} {r.stage} | tool={r.tool_name} | out={r.output_dir}")
         if r.status == "failed":
             # D4：failed 必须打印具体 issue（QC 失败原因），不能只有 rule_hits
@@ -1340,7 +1373,7 @@ def _execute(root, stages, manifest, source_document, data_path, metadata_path, 
     return res
 
 
-def _request_revision(root, final, requests):
+def _request_revision(root, final, requests, *, inputs=None):
     """Persist a draft separately. The current confirmation remains immutable."""
     from agent_b.plan_facts import current_calls
     from plan.planner import Planner
@@ -1364,8 +1397,16 @@ def _request_revision(root, final, requests):
         and not (statuses - {"success", "skipped", "scientific_infeasible"})
         and number not in requested_steps
     }
+    from agent_b.data_probe import revision_profile
+    from plan.inspect_data import inspect_planning_inputs
+
+    data, metadata, sources = inputs or ("", "", ())
+    profile = inspect_planning_inputs(data, metadata, recursive=True, metadata_sources=sources)["overall"] if data else {}
+    if data:
+        profile["dataset_path"] = data
     planner = Planner(kb=None)
     try:
+        planner._data_profile = revision_profile(final, requests, metadata=metadata, original=profile)
         draft = planner.orchestrator.revise_after_failure(PlanDocument.model_validate(current), requests, completed)
     finally:
         if planner.client:
@@ -1376,7 +1417,7 @@ def _request_revision(root, final, requests):
     return target.name, plan_fingerprint(payload)
 
 
-def _finish_run(root, stages, pending, res, manifest, document):
+def _finish_run(root, stages, pending, res, manifest, document, *, inputs=None):
     from agent_b.plan_facts import current_calls
 
     final = json.loads((root / "plan_final.json").read_text(encoding="utf-8"))
@@ -1409,8 +1450,15 @@ def _finish_run(root, stages, pending, res, manifest, document):
     order = {stage.stage: i for i, stage in enumerate(stages)}
     res.results.sort(key=lambda item: -1 if item.status == "route_changed" else order.get(item.stage, len(order)))
     stats = {"total_stages": len(by_step), "success": 0, "failed": 0, "skipped": 0, "pending": 0}
-    for statuses in by_step.values():
-        if statuses & {"failed", "partial_failed"}:
+    stage_numbers = {stage.stage: stage.extra["massomics_step_number"] for stage in stages}
+    preflight = {_result_step_number(r, stage_numbers) for r in res.results
+                 if (r.structured or {}).get("request_replan") and not r.structured.get("tool_invoked")}
+    if preflight:
+        stats["preflight_replans"] = len(preflight)
+    for number, statuses in by_step.items():
+        if number in preflight:
+            stats["pending"] += 1
+        elif statuses & {"failed", "partial_failed"}:
             stats["failed"] += 1
         elif not statuses or statuses - {"success", "skipped", "scientific_infeasible"}:
             stats["pending"] += 1
@@ -1419,7 +1467,6 @@ def _finish_run(root, stages, pending, res, manifest, document):
         else:
             stats["skipped"] += 1
     reused_labels = {stage.stage for stage in reused}
-    stage_numbers = {stage.stage: stage.extra["massomics_step_number"] for stage in stages}
     for result in res.results:
         key = _result_step_number(result, stage_numbers), result.tool_name
         if key in comparisons and result.status == "success":
@@ -1431,7 +1478,8 @@ def _finish_run(root, stages, pending, res, manifest, document):
             result.qc = None
             result.warnings = details["warnings"]
     executed_numbers = {_result_step_number(result, stage_numbers) for result in res.results
-                        if result.status in {"success", "failed"} and result.stage not in reused_labels}
+                        if result.status in {"success", "failed"} and result.stage not in reused_labels
+                        and _result_step_number(result, stage_numbers) not in preflight}
     resume_stats = {
         "reused_steps": len(reused_numbers),
         "executed_steps": len(executed_numbers - {None}),
@@ -1440,6 +1488,8 @@ def _finish_run(root, stages, pending, res, manifest, document):
         "tool_calls": res.stats.get("tool_calls", 0),
     }
     execution_status = classify_execution(res)
+    if any((r.structured or {}).get("request_replan") for r in res.results):
+        execution_status = "revision_requested"
     if execution_status == "completed" and (stats["failed"] or stats["pending"]):
         execution_status = "failed"
     stats["execution_status"] = execution_status
@@ -1459,18 +1509,21 @@ def _finish_run(root, stages, pending, res, manifest, document):
                    for issue in result.issues or (result.structured or {}).get("errors", [])]
         reasons.extend(r.skip_reason for r in res.results if r.status == "skipped" and r.skip_reason)
         outcome["error"] = res.abort_reason or "; ".join(reasons) or execution_status
-    requests = [{"type": "execution_failure", "step": _result_step_number(r, stage_numbers),
-                 "reason": r.structured["request_replan"], "issues": r.issues}
+    requests = [{"type": r.structured.get("failure_kind", "execution_failure"),
+                 "tool_invoked": bool(r.structured.get("tool_invoked")), "step": _result_step_number(r, stage_numbers),
+                 "reason": r.structured["request_replan"], "issues": r.issues,
+                 "method_evidence": r.structured.get("method_evidence")}
                 for r in res.results if (r.structured or {}).get("request_replan")]
     if requests:
         outcome["revision_requests"] = requests
         try:
-            draft, fingerprint = _request_revision(root, final, requests)
+            draft, fingerprint = _request_revision(root, final, requests, inputs=inputs)
         except Exception as exc:
             outcome["error"] += f"。A 修订失败，原计划和执行进度已保留。{type(exc).__name__}: {exc}"
         else:
             outcome.update(status="awaiting_confirmation", revision_file=draft, revision_fingerprint=fingerprint,
-                           error=f"A 已生成待确认计划 {draft}。原执行记录已保留，确认后将复用前序未改动步骤产物继续执行。")
+                           error=" / ".join(f"步骤 {q['step']}（{'已调用' if q['tool_invoked'] else '未调用'}）{q['reason']}" for q in requests)
+                           + f"。A 已生成待确认计划 {draft}。原执行记录已保留。")
             print(outcome["error"])
     return outcome
 
@@ -1511,7 +1564,8 @@ def _record_unreported_results(run_dir, stages, results):
                                         error=result.skip_reason or "科学条件不满足")
                 continue
             if step["execution"]["status"] not in {"skipped", "scientific_infeasible"}:
-                mark_skipped(run_dir, number, reason=result.skip_reason or "执行层跳过")
+                mark_skipped(run_dir, number, reason=result.skip_reason or "执行层跳过",
+                             skip_kind=result.skip_kind)
             continue
         tool = str(result.tool_name or "")
         recorded = step.get("tool_receipts", {}).get(tool) or {}
@@ -1519,7 +1573,10 @@ def _record_unreported_results(run_dir, stages, results):
             continue
         errors = (result.structured or {}).get("errors") or []
         message = "; ".join(str(item) for item in [*result.issues, *errors] if item)
-        record_step_failure(run_dir, number, error=message or "执行失败", tool_name=tool)
+        details = result.structured or {}
+        record_step_failure(run_dir, number, error=message or "执行失败", tool_name=tool,
+                            tool_invoked=bool(details.get("tool_invoked")),
+                            failure_kind=details.get("failure_kind", ""))
 
 
 def main(argv: list[str] | None = None, *, run_output_dir: str = "") -> int:

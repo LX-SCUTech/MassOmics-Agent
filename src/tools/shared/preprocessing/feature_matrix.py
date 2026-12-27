@@ -32,8 +32,8 @@ def _number(value, name, low, high=None, *, strict_low=False):
         raise ValueError(f"{name} outside permitted range")
 
 
-def carry_imputation_events(parents, output, features, samples, namespace):
-    """Keep earlier imputation events for retained identities, separate from local additions."""
+def retained_imputation_events(parents, features, samples, namespace):
+    """Read verified events within the current matrix axes."""
     history = []
     for parent in parents:
         path = parent / PROVENANCE_DIR / EVENTS_FILE
@@ -47,9 +47,14 @@ def carry_imputation_events(parents, output, features, samples, namespace):
         if not events.feature_namespace.isin(["", namespace]).all():
             raise ValueError(f"填补事件的特征来源不一致: {path}")
         history.append(events.loc[events.feature_id.isin(features) & events.sample_id.isin(samples)])
-    if not history:
+    return pd.concat(history, ignore_index=True) if history else pd.DataFrame(columns=EVENT_COLUMNS)
+
+
+def carry_imputation_events(parents, output, features, samples, namespace):
+    """Keep earlier imputation events for retained identities, separate from local additions."""
+    combined = retained_imputation_events(parents, features, samples, namespace)
+    if combined.empty:
         return 0
-    combined = pd.concat(history, ignore_index=True)
     directory = output / PROVENANCE_DIR
     combined.to_csv(directory / EVENTS_FILE, index=False)
     audit_path = directory / "processing_audit.json"

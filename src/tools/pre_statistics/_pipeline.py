@@ -223,7 +223,8 @@ def _metadata_roles(metadata_csv: str, samples: Sequence[str], role_column=None)
     path = Path(metadata_csv)
     if not path.is_file():
         raise FileNotFoundError(f"metadata_csv 不存在: {metadata_csv}")
-    metadata = read_table(path)
+    from src.metadata_roles import read_sample_sheet
+    metadata, _ = read_sample_sheet(path)
     roles, sample_col, role_col = _resolve_metadata_roles(
         metadata, list(samples), role_column=role_column
     )
@@ -403,6 +404,8 @@ def _prepare_common_params(*, recipe: str, **params) -> dict[str, Any]:
                 or not math.isfinite(value)):
             raise ValueError(f"{name} 必须是有限数值")
         params[name] = float(value)
+    if "qc_rlsc_frac" in params and not 0 < params["qc_rlsc_frac"] <= 1:
+        raise ValueError("qc_rlsc_frac 必须位于 (0, 1]")
     if params["presence_filter"] and not 0 <= params["min_presence"] <= 1:
         raise ValueError("min_presence 必须位于 [0, 1]")
     if params["blank_ratio_threshold"] <= 0:
@@ -481,6 +484,8 @@ def _step1_filter_impute(frame, samples, metadata, params, out_dir, step, log, s
     if zero_as_missing:
         working[parties] = working[parties].mask(working[parties].eq(0))
     states = None
+    if "qc_rlsc_frac" in params and not 0 < params["qc_rlsc_frac"] <= 1:
+        raise ValueError("qc_rlsc_frac 必须位于 (0, 1]")
     if params["presence_filter"] and basis != "legacy_finite":
         states, state_meta = load_measurement_state(
             source, frame.feature_id.tolist(), samples
@@ -785,14 +790,13 @@ def _step3_qc_rlsc(frame, samples, params, out_dir, step, log):
         _mark(step, "failed", f"步骤 2 输出有 {bad} 个非正/非有限单元；ln 无定义，禁止加常数或裁剪")
         return None
     log_values = np.log(values)
+    from src.tools.pre_statistics.qc_pipeline import qc_observations, record_qc_evaluation
+
     try:
-        fitted = _shared("fit_qc_rlsc_on_log")(
-            log_values,
-            qc_mask,
-            order,
-            frac=float(params["qc_rlsc_frac"]),
-            it=int(params["qc_rlsc_it"]),
-        )
+        observations = qc_observations(params, frame, qc, step)
+        fit = _shared("fit_qc_rlsc_on_log")
+        fitted = fit(log_values, qc_mask, order, frac=float(params["qc_rlsc_frac"]),
+                     it=int(params["qc_rlsc_it"]), observed_qc=observations)
     except ValueError as exc:
         _mark(step, "failed", f"fit_qc_rlsc_on_log 拒绝输入: {exc}")
         return None
@@ -820,6 +824,10 @@ def _step3_qc_rlsc(frame, samples, params, out_dir, step, log):
         return None
     out = frame[["feature_id", *[c for c in frame.columns if c not in samples and c != "feature_id"]]].copy()
     out[samples] = corrected
+    if not record_qc_evaluation(frame, observations, fitted, step, out_dir):
+        return None
+    retained = fitted["fit_status"] != "corrected"
+    out.loc[retained, samples] = values.T[retained]
     drift = trend[qc_mask] - ref
     step["audit"].update(
         {
@@ -1280,8 +1288,9 @@ def _consumer_views(params, module_dir, *, samples):
     audit_path = str(module_dir / "_provenance" / AUDIT_FILE)
     contrast = params["contrast_id"]
     if params["recipe"] == "qc_rlsc_v1":
-        linear_quantity = "qc_rlsc_corrected_intensity"
-        transform_history = ["total_area", "qc_rlsc", "log2", "uv"]
+        partial = params["qc_summary"]["baseline_features"] > 0
+        linear_quantity = "partially_qc_rlsc_corrected_intensity" if partial else "qc_rlsc_corrected_intensity"
+        transform_history = ["total_area", "partial_qc_rlsc" if partial else "qc_rlsc", "log2", "uv"]
     elif params["recipe"] == "batch_ratio_v1":
         linear_quantity = "batch_ratio_corrected_relative_area"
         transform_history = ["total_area", "batch_ratio", "log2", "uv"]
@@ -1392,8 +1401,12 @@ def _publish_success(params, paths, steps, samples, log, raw_frame):
         target.parent.mkdir(exist_ok=True)
         shutil.copyfile(state, target)
         params["raw_state_path"] = str(target)
+    if params["recipe"] == "qc_rlsc_v1":
+        params["qc_summary"] = steps[2]["audit"]["qc_summary"]
     views = _consumer_views(params, module_dir, samples=samples)
     for view in views:
+        if params.get("qc_summary") and view["kind"] in {"preprocessing_model", "preprocessing_linear"}:
+            view["qc_correction"] = params["qc_summary"]
         view["sha256"] = _sha256(view["path"])
     write_feature_views(str(module_dir), views)
     copy_acquisition_provenance(str(Path(params["source"]).parent), str(module_dir))
@@ -1463,6 +1476,11 @@ def _write_outputs(paths, result, params, log):
             "published_paths": result["published_paths"],
             "steps": [{"step": item["step"], "method": item["method"], "status": item["status"]}
                       for item in result["steps"]],
+            "qc_validation": result["steps"][2]["audit"].get("qc_validation"),
+            "qc_correction": params.get("qc_summary"),
+            "order_source": params["effective_parameters"].get("order_source"),
+            "batch_source": params["effective_parameters"].get("batch_source"),
+            "qc_warning": result["steps"][2]["audit"].get("qc_warning"),
             "normalization_history": result["steps"][1]["audit"]["normalization_history"],
             "preprocessing_leakage": result["preprocessing_leakage"],
         }
@@ -1613,6 +1631,16 @@ def _execute_steps(recipe, params, paths, frame, samples, metadata, steps, log, 
         log.append(steps[0]["reason"])
         return
     all_na = _all_na_features(frame, params["numeric_samples"])
+    blanks = [s for s in samples if params["role_by_col"][s] == "blank"]
+    if all_na and blanks and params["background_ratio_filter"]:
+        candidates = frame.loc[frame.feature_id.isin(all_na)]
+        signal = candidates[blanks]
+        supported = (np.isfinite(signal) & signal.gt(0)).any(axis=1)
+        blank_only = candidates.loc[supported, "feature_id"].tolist()
+        steps[0]["audit"].update(blank_only_features=blank_only, blank_only_count=len(blank_only),
+                                 blank_only_reason="positive blank signal, all nonblank values missing")
+        # Leave supported rows in the original table for the shared background filter.
+        all_na = candidates.loc[~supported, "feature_id"].tolist()
     if all_na:
         _mark(
             steps[0],
@@ -1647,7 +1675,7 @@ def _execute_steps(recipe, params, paths, frame, samples, metadata, steps, log, 
         return
     numeric = params["numeric_samples"]
     if recipe == "qc_rlsc_v1":
-        step3 = _step3_qc_rlsc(step2, numeric, params, stage_dirs[3], steps[2], log)
+        step3 = _step3_qc_rlsc(step2, numeric, {**params, "qc_original": frame}, stage_dirs[3], steps[2], log)
     elif recipe == "batch_ratio_v1":
         step3 = _step3_batch_ratio(step2, numeric, params, stage_dirs[3], steps[2], log)
     else:

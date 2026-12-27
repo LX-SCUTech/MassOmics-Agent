@@ -81,8 +81,9 @@ def resume_option(session, review):
 
 def input_files(upload):
     """Only user inputs, including the real sample table, belong to a run."""
+    from src.acquisition_inputs import is_internal_input
     for path in sorted(upload.iterdir()):
-        if path.name.startswith(".") or path.name in {"metadata.user_locked", "metadata_alignment_note.txt"}:
+        if path.name.startswith(".") or is_internal_input(path):
             continue
         if path.is_symlink():
             raise ValueError("请将原始输入文件直接上传至本会话")
@@ -271,7 +272,7 @@ def _read_result(session, attempt, code):
         draft = PlanDocument.model_validate(payload)
         if draft.plan_version != document.get("plan_version", 1) + 1:
             raise ValueError("修订版本与原计划不一致")
-        return {"draft": draft, "path": run / name}
+        return {"draft": draft, "path": run / name, "reason": execution.get("error", "")}
     partial = status == "partial"
     if (status not in {"completed", "partial"} or code != (1 if partial else 0)
             or execution.get("exit_code") != (3 if partial else 0)):
@@ -488,7 +489,7 @@ async def stream_massomics_b_execution(
             )
             _save_attempt(session, attempt, "awaiting_confirmation", revision_file=str(receipt["path"]))
             finished = True
-            yield {"plan_ready": True, "delta": "A 已调整未完成步骤。原运行已保留，请重新确认；确认后将自动复用前序未改动且已完成步骤的产物并继续执行。\n" + markdown}
+            yield {"plan_ready": True, "delta": (receipt.get("reason") or "A 已调整未完成步骤，请重新确认。") + "\n" + markdown}
             return
         warnings = await _publish(session, attempt, receipt)
         finished = True

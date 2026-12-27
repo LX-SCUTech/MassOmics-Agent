@@ -79,7 +79,13 @@ def render(inputs, inventory, facts, path, job):
         raise ValueError('Choose the recorded HCA input pair from clusterings')
     directory = path.parent / (path.stem + '_tree')
     directory.mkdir(exist_ok=True)
-    pd.DataFrame(tree, columns=['left','right','distance','count']).to_csv(directory / 'hca_linkage.csv', index=False)
+    linkage = pd.DataFrame(tree, columns=['left','right','distance','count'])
+    linkage.to_csv(directory / 'hca_linkage.csv', index=False)
+    # Preserve both the merge indices and the leaf-to-sample mapping in the figure companion.
+    labels = list(model['sample_groups'])
+    for side in ('left', 'right'):
+        linkage[side + '_sample'] = [labels[int(i)] if i < len(labels) else '' for i in linkage[side]]
+    linkage.to_csv(path.with_suffix('.csv'), index=False)
     pd.DataFrame(model['sample_groups'].items(), columns=['Sample','Group']).to_csv(directory / 'hca_samples.csv', index=False)
     render_hca_dendrogram(directory, path, job)
     sources = [dict(id=i['id'], owner=i['owner'], sha256=table_sha256(Path(i['path']))) for i in inputs]

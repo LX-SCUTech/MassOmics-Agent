@@ -16,7 +16,7 @@ import pandas as pd
 
 from src.annotation_contracts import is_id_mapping_header, normalize_annotations, resolve_seed_annotations
 from src.table_contracts import normalize_feature_table, read_table
-from src.table_contracts import sample_name as normalize_sample_name
+from src.metadata_roles import statistical_metadata
 from src.tools.shared.runtime_helpers import (
     _apply_network_topk,
     _apply_precursor_window_filter,
@@ -396,22 +396,11 @@ def molecular_networking_fbmn_impl(
 
     group_map = {}
     correlation_cols = sample_cols
-    role_col = None
     excluded_roles = set()
     if metadata_csv:
-        meta = read_table(metadata_csv)
-        if "Sample" not in meta or "Group" not in meta:
-            raise ValueError("FBMN metadata 必须包含 Sample 和 Group")
-        meta["Sample"] = meta["Sample"].map(normalize_sample_name)
-        if meta["Sample"].duplicated().any():
-            raise ValueError("FBMN metadata 样本名重复")
-        role_col = next((c for c in ("SampleType", "sample_type") if c in meta), None)
-        if role_col:
-            roles = meta[role_col].astype(str).str.strip().str.casefold()
-            excluded_roles = set(meta.loc[roles.isin(
-                {"qc", "quality control", "pool", "blank", "solvent"}), "Sample"])
-            meta = meta.loc[~roles.isin({"qc", "quality control", "pool", "blank", "solvent"})].copy()
-        meta = meta.dropna(subset=["Group"]).copy()
+        meta, _ = statistical_metadata(metadata_csv)
+        excluded_roles = set(meta.loc[meta["Role"] != "sample", "Sample"])
+        meta = meta.loc[meta["Role"] == "sample"].copy()
         meta["Group"] = meta["Group"].astype(str).str.strip()
         meta = meta.loc[meta["Sample"].isin(sample_cols) & meta["Group"].ne("")]
         group_map = dict(zip(meta["Sample"], meta["Group"]))

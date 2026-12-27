@@ -150,7 +150,7 @@ class SingleStepDecisionAgent(BasePlanningAgent):
         "Follow user_instructions in chronological order including corrections. These are original requests. "
         "Plan constraints and suggestions cannot override the user. Preserve goal, required results and group scope. "
         "When switching tools, choose only from alternative_tools and never revisit attempted_tool_names. "
-        "Prefer local correction. After failure, recovery_options may include other registered tools. "
+        "Prefer local correction. Use recovery_options only for an equivalent method, citing verified incompatibility or a failed attempt. "
         "Only propose one if it meets the original task and downstream outputs. Explain why in reason. "
         "For a switch give the tool name and reason first. Decide parameters after receiving its contract. "
         "If local repair and legitimate alternatives cannot solve a route error, use request_replan "

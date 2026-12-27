@@ -98,10 +98,18 @@ def inspect_planning_metadata(path: str, *, strict: bool = False) -> tuple[dict,
     if roles is not None:
         observed("sample_roles", {name: role if role != "unknown" else None
                                   for name, role in zip(names, resolved)})
-    for key, aliases in (("batches", ("batch",)), ("injection_order", ("injection_order", "run_order", "order"))):
-        field = next((column for column in aliases if column in frame), None)
-        if field:
-            observed(key, dict(zip(frame[sample_col], frame[field])))
+    from src.tools.shared.acquisition import metadata_series
+    indexed = frame.set_index(names)
+    participants = names[resolved.ne("blank")].tolist()
+    for key, kind in (("batches", "batch"), ("injection_order", "order")):
+        try:
+            field, values = metadata_series(indexed, participants, kind, partial_batch=True)
+            if field:
+                observed(key, values)
+                if kind == "batch" and len(values) < len(participants):
+                    facts[key].update(status="partial", reason="批次列未覆盖全部非空白样本")
+        except ValueError as exc:
+            facts[key].update(status="conflict", reason=str(exc))
 
     design = {"sample_ids": frame[sample_col].str.strip().tolist(), "filename": os.path.basename(path), "columns": header, "n_samples": len(frame),
               "biological_groups": counts, "roles": resolved.value_counts().to_dict(),

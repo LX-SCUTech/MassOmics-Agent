@@ -54,6 +54,10 @@ def build_run_summary(stage_results, tasks, goal_description, run_output_dir,
         }
 
         if result:
+            usage.update({key: result[key] for key in ("request_replan", "tool_invoked", "failure_kind", "method_evidence")
+                          if result.get(key) is not None})
+            if result.get("request_replan") and not result.get("tool_invoked"):
+                usage["status"] = "preflight_replan"
             usage["summary_contents"] = dict(result.get("summary_contents") or {})
             usage["total_files"] = result.get("total_files")
             if "qc_by_contrast" in result:
@@ -94,6 +98,7 @@ def build_run_summary(stage_results, tasks, goal_description, run_output_dir,
     failed_stages = sum(1 for usage in tool_usage if usage["status"] == "failed")
     skipped_stages = sum(1 for usage in tool_usage if usage["status"] == "skipped")
 
+    preflight = sum(item["status"] == "preflight_replan" for item in tool_usage)
     return {
         "run_id": os.path.basename(run_output_dir),
         "timestamp": timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -111,6 +116,7 @@ def build_run_summary(stage_results, tasks, goal_description, run_output_dir,
             "total_stages": total_stages,
             "successful": successful_stages,
             "failed": failed_stages,
+            **({"preflight_replans": preflight} if preflight else {}),
             "skipped": skipped_stages,
             "tools_used": list(dict.fromkeys(item["tool"] for item in dispatches)),
         },

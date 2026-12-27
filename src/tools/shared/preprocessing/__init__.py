@@ -103,6 +103,42 @@ def _check_frac_it(frac, it) -> tuple[float, int]:
 # ---------------------------------------------------------------------------
 # QC-RLSC（ln 域）
 # ---------------------------------------------------------------------------
+def _qc_holdout(y, t, frac, it, lowess):
+    """Paired errors, using only the training observations in each interior fold."""
+    if len(t) < _MIN_QC + 1:
+        return [], []
+    errors, baseline = [], []
+    for k in np.linspace(1, len(t)-2, min(9, len(t)-2), dtype=int):
+        keep = np.arange(len(t)) != k
+        x, train = t[keep], y[keep]
+        curve = lowess(train, x, frac=frac, it=it, return_sorted=False)
+        prediction = np.interp(t[k], x, curve)
+        if not np.isfinite(prediction):
+            raise ValueError("QC 留出预测非有限")
+        errors.append(abs(float(prediction - y[k])))
+        baseline.append(abs(float(np.median(train) - y[k])))
+    return errors, baseline
+
+
+def _prediction_summary(errors, baseline, folds, variable, exact, interpolation):
+    result = dict(holdout_count=max(folds, default=0), tested_features=len(folds),
+                  variable_features=variable, exact_variable_features=exact,
+                  interpolates_qc=bool(interpolation), interpolation_risk_features=interpolation,
+                  predictions=len(errors), validation="unavailable",
+                  scope="interior QC holdout after normalization, not external validation",
+                  baseline="training QC log median, same feature and fold")
+    if errors:
+        model, constant = float(np.median(errors)), float(np.median(baseline))
+        verdict = "no_improvement"
+        if model < constant and not np.isclose(model, constant, atol=1e-10, rtol=1e-9):
+            verdict = "improved"
+        elif model > constant and np.all(np.asarray(errors) > np.asarray(baseline) + 1e-10):
+            verdict = "consistently_worse"
+        result.update(median_absolute_log_error=model, median_baseline_log_error=constant,
+                      validation=verdict, worse_predictions=int(np.sum(np.asarray(errors) > np.asarray(baseline))))
+    return result
+
+
 def fit_qc_rlsc_on_log(
     log_values: np.ndarray,
     qc_mask: np.ndarray,
@@ -110,6 +146,8 @@ def fit_qc_rlsc_on_log(
     *,
     frac: float = 0.67,
     it: int = 3,
+    validation_features=None,
+    observed_qc=None,
 ) -> dict:
     """在 **ln 域** 逐特征拟合 QC 漂移趋势并给出全样本校正结果与审计。
 
@@ -126,6 +164,9 @@ def fit_qc_rlsc_on_log(
         LOWESS 窗口占比（工程默认，见模块 docstring）。
     it : int, keyword-only, default 3
         LOWESS 稳健重加权迭代次数。
+    observed_qc : bool array, optional
+        原始 QC 行 × 特征的可用观测掩码。提供时逐特征核验首尾与内部留出，
+        无支持的特征保持基准。未提供时保留纯拟合接口用于数值诊断。
 
     返回
     ----
@@ -171,23 +212,74 @@ def fit_qc_rlsc_on_log(
     fit_idx = qc_idx[order]
     t_fit = t[fit_idx]
 
-    trend = np.empty((n_samples, n_features), dtype=float)
+    guarded = observed_qc is not None
+    valid = np.ones((len(qc_idx), n_features), dtype=bool) if not guarded else np.asarray(observed_qc)
+    if valid.shape != (len(qc_idx), n_features) or valid.dtype != bool:
+        raise ValueError("QC 观测掩码与矩阵不一致")
+    valid = valid[order]
+    eligible = np.ones(n_features, dtype=bool) if validation_features is None else np.asarray(validation_features, dtype=bool)
+    if eligible.shape != (n_features,):
+        raise ValueError("QC 验证特征范围与输入矩阵不一致")
+    trend = np.zeros((n_samples, n_features), dtype=float)
+    status = np.full(n_features, "corrected", dtype=object)
+    errors, baseline, folds = [], [], []
+    variable = exact = interpolation = 0
+    error_by_feature = np.full((n_features, 2), np.nan)
+    paired = np.full((n_features, 3), np.nan)
     for j in range(n_features):
-        y = L[fit_idx, j]
+        nodes = fit_idx[valid[:, j]]
+        if len(nodes) < _MIN_QC:
+            status[j] = "too_few_observations"
+            continue
+        if nodes[0] != fit_idx[0] or nodes[-1] != fit_idx[-1]:
+            status[j] = "endpoint_missing"
+            continue
+        y, x = L[nodes, j], t[nodes]
         try:
-            smoothed = lowess(y, t_fit, frac=frac, it=it, return_sorted=True)
+            smoothed = lowess(y, x, frac=frac, it=it, return_sorted=True)
         except Exception as exc:  # 不吞异常：转成带上下文的 ValueError
             raise ValueError(
                 f"{method_name}: 特征列 {j} LOWESS 拟合失败 ({type(exc).__name__}: {exc})"
             ) from exc
         smoothed = np.asarray(smoothed, dtype=float)
-        if smoothed.shape != (fit_idx.size, 2) or not np.isfinite(smoothed).all():
+        if smoothed.shape != (len(nodes), 2) or not np.isfinite(smoothed).all():
             raise ValueError(
                 f"{method_name}: 特征列 {j} LOWESS 返回形状/有限性非法 "
                 f"(shape={smoothed.shape}, finite={bool(np.isfinite(smoothed).all())})"
             )
-        # 只在 LOWESS 节点范围内插值；范围外用端点值（np.interp 钳制），不做外推。
-        trend[:, j] = np.interp(t, smoothed[:, 0], smoothed[:, 1])
+        if eligible[j]:
+            changing = bool(np.ptp(y) > 1e-10)
+            matches = changing and np.max(np.abs(y - smoothed[:, 1])) < 1e-10
+            # Exact reproduction of an affine trend alone is not pointwise overfit.
+            line = np.interp(x, x[[0, -1]], y[[0, -1]])
+            risky = matches and np.max(np.abs(y - line)) > 1e-10
+            variable += int(changing)
+            exact += int(matches)
+            interpolation += int(risky)
+            e, b = _qc_holdout(y, x, frac, it, lowess)
+            if e:
+                errors.extend(e)
+                baseline.extend(b)
+                folds.append(len(e))
+                error_by_feature[j] = np.median(e), np.median(b)
+                # Folds share training points. This is a stability screen, not a test.
+                gain = np.subtract(b, e)
+                paired[j] = len(gain), gain.mean(), gain.std(ddof=1) / np.sqrt(len(gain))
+            if guarded:
+                if risky:
+                    status[j] = "interpolation_risk"
+                elif not e:
+                    status[j] = "insufficient_validation"
+                elif np.all(np.asarray(e) > np.asarray(b) + 1e-10):
+                    status[j] = "consistently_worse"
+                elif error_by_feature[j, 0] + 1e-10 >= error_by_feature[j, 1]:
+                    status[j] = "no_improvement"
+                elif paired[j, 1] <= paired[j, 2] + 1e-10:
+                    status[j] = "uncertain_improvement"
+        elif guarded:
+            status[j] = "not_evaluated"
+        if status[j] == "corrected":
+            trend[:, j] = np.interp(t, smoothed[:, 0], smoothed[:, 1])
 
     if not np.isfinite(trend).all():
         raise ValueError(f"{method_name}: 趋势含非有限值")
@@ -205,7 +297,12 @@ def fit_qc_rlsc_on_log(
             f"{int((~(corrected_linear > 0)).sum())} 非正）；拒绝输出不可用线性值"
         )
 
+    diagnostics = _prediction_summary(errors, baseline, folds, variable, exact, interpolation)
     return {
+        "diagnostics": diagnostics,
+        "fit_status": status,
+        "feature_errors": error_by_feature,
+        "paired_improvement": paired,
         "trend": trend,
         "ref": ref,
         "corrected_log": corrected_log,

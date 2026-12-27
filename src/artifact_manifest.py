@@ -153,8 +153,11 @@ def _feature_tables(files, views, root, *, require_ids=False):
 
     from src.measurement_provenance import verified_view_path
 
-    raw = {str(verified_view_path(v, root)) for v in views
-           if v.get("kind") in {"ms1_full", "statistics_input"} and v.get("path")}
+    # A published spectrum-paired view takes precedence only for spectrum consumers.
+    kinds = {"ms1_full", "statistics_input"}
+    if require_ids and any(v.get("kind") == "ms2_paired" for v in views):
+        kinds = {"ms2_paired"}
+    raw = {str(verified_view_path(v, root)) for v in views if v.get("kind") in kinds}
     paths = complete_feature_views(
         Path(p) for p in files if (not raw or p in raw) and Path(p).suffix.lower() == ".csv"
         and Path(p).name not in SKIP_PEAK_TABLE_BASENAMES

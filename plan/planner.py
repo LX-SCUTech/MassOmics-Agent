@@ -70,6 +70,9 @@ def _lightweight_catalog_row(entry: dict, produced_types: set[str]) -> dict:
         "output": deepcopy(entry.get("primary_output", {})),
         "purpose": entry.get("backend", ""),
     }
+    from src.tools.shared.acquisition import METHOD_REQUIREMENTS
+    if row["tool"] in METHOD_REQUIREMENTS:
+        row["prerequisites"] = METHOD_REQUIREMENTS[row["tool"]]
     if (row["output"].get("artifact_type") == "feature_table_directory" and
             any(p["artifact_type"] == "mgf_file" for p in entry.get("conditional_outputs", []))):
         row["paired_table"] = {"artifact_type": "feature_table_csv", "requires": "published matching MGF and feature IDs"}

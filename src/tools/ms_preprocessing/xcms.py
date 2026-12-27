@@ -551,7 +551,8 @@ def _finalize_group_mass_audit(output_dir: str):
     return actual
 
 
-def _finalize_xcms_provenance(output_dir: str, namespace: str, operations: dict | None = None):
+def _finalize_xcms_provenance(output_dir: str, namespace: str, operations: dict | None = None,
+                              input_dir: str | None = None):
     """用共享 API 核验并包装 R 写出的 XCMS 状态 sidecar。
 
     R 侧只按真实 ``peakidx`` + ``is_filled`` 归属写状态；这里读回、按 feature/sample
@@ -564,6 +565,7 @@ def _finalize_xcms_provenance(output_dir: str, namespace: str, operations: dict 
             build_feature_view,
             load_measurement_state,
             normalize_sample_id,
+            copy_acquisition_provenance,
             write_feature_views,
             write_measurement_provenance,
         )
@@ -619,6 +621,8 @@ def _finalize_xcms_provenance(output_dir: str, namespace: str, operations: dict 
                     if extra_features <= prefilter_features and extra_samples <= prefilter_samples:
                         existing_events.loc[keep_mask].to_csv(events_path, index=False)
         applied_operations = dict(operations or {"producer": "xcms"})
+        applied_operations.update(blank_subtracted=False, background_filter_scope="ms2_candidates",
+                                  quantity="integrated peak area", intensity_scale="linear")
         grouping_path = os.path.join(root, "grouping_audit.json")
         if os.path.isfile(grouping_path):
             with open(grouping_path, encoding="utf-8") as handle:
@@ -639,7 +643,7 @@ def _finalize_xcms_provenance(output_dir: str, namespace: str, operations: dict 
             view_id=f"{feature_namespace}:ms1_full", path=table, kind="ms1_full",
             feature_ids=frame.feature_id.tolist(), sample_ids=samples,
             namespace=feature_namespace, quantity="integrated peak area", intensity_scale="linear",
-            rt_unit="seconds", extra={"scope": "aligned MS1 after declared extraction/blank flag"})
+            rt_unit="seconds", extra={"scope": "aligned MS1 including blanks before background filtering"})
         views = [full, result["view"]]
         paired_path = os.path.join(root, "feature_table_ms2.csv")
         if os.path.isfile(paired_path):
@@ -653,6 +657,8 @@ def _finalize_xcms_provenance(output_dir: str, namespace: str, operations: dict 
                 quantity="integrated peak area", intensity_scale="linear", rt_unit="seconds",
                 extra={"mgf_path": os.path.join(root, "spectra.mgf")}))
         write_feature_views(root, views)
+        if input_dir:
+            copy_acquisition_provenance(input_dir, root)
         print(f"  [provenance] 测量状态已核验写入: {result['state_path']}")
         return result
     except Exception as exc:  # noqa: BLE001
@@ -1296,7 +1302,7 @@ feature_def <- featureDefinitions(xdata)
 
 write_measurement_state(xdata, output_dir, colnames(feature_matrix))
 
-# ============================= official blank flag + compatibility correction =============================
+# ============================= background flag for MS2 candidates =============================
 if (length(blank_idx) > 0) {{
     # XCMS BlankFlag semantics: flag features whose mean abundance in study
     # samples is below threshold times the mean abundance in blanks. The
@@ -1316,22 +1322,7 @@ if (length(blank_idx) > 0) {{
 possible_contaminants[is.na(possible_contaminants)] <- FALSE
 keep_final <- !possible_contaminants
 
-if (length(blank_idx) > 0) {{
-    blank_means <- rowMeans(feature_matrix[, blank_idx, drop = FALSE], na.rm = TRUE)
-    blank_means[!is.finite(blank_means)] <- 0
-    intensity_corrected <- sweep(
-        feature_matrix[, sample_idx, drop = FALSE],
-        1,
-        blank_means,
-        FUN = "-"
-    )
-    intensity_corrected[intensity_corrected < 0] <- 0
-    qs_lines <- c(qs_lines, "Blank-corrected matrix written as compatibility data")
-}} else {{
-    intensity_corrected <- NULL
-    qs_lines <- c(qs_lines, "No blank samples detected; official BlankFlag skipped")
-}}
-
+qs_lines <- c(qs_lines, "MS1 full linear areas include blanks. Blank flag selects MS2 candidates only.")
 qs_lines <- c(qs_lines, sprintf(
     "Features passing official blank flag: %d / %d",
     sum(keep_final), nrow(feature_matrix)))
@@ -1363,18 +1354,13 @@ writeLines(
 
 selected_ids <- rownames(feature_matrix)[keep_final]
 
-if (length(selected_ids) == 0) {{
-    stop("No features passed blank filtering")
+if (extract_ms2 && length(selected_ids) == 0) {{
+    stop("No features passed blank filtering for MS2")
 }}
-
-ms1_mat <- if (!is.null(intensity_corrected)) {{
-    intensity_corrected[selected_ids, , drop = FALSE]
-}} else {{
-    feature_matrix[selected_ids, , drop = FALSE]
-}}
+ms1_ids <- rownames(feature_matrix)
 ms1_tab <- data.frame(
-    feature_id = selected_ids, mz = feature_def[selected_ids, "mzmed"],
-    rt_med = feature_def[selected_ids, "rtmed"], ms1_mat, check.names = FALSE
+    feature_id = ms1_ids, mz = feature_def[ms1_ids, "mzmed"],
+    rt_med = feature_def[ms1_ids, "rtmed"], feature_matrix, check.names = FALSE
 )
 write.csv(ms1_tab, output_csv, row.names = FALSE)
 write.csv(ms1_tab, output_ms1_csv, row.names = FALSE)
@@ -1385,7 +1371,7 @@ write.csv(data.frame(
     background_status = if (length(blank_idx))
         ifelse(rowSums(is.finite(feature_matrix[, blank_idx, drop = FALSE])) > 0,
                "observed_blank", "no_observed_blank") else "no_blank_samples",
-    retained = keep_final
+    retained_for_ms2 = keep_final
 ), file.path(output_dir, "feature_background_audit.csv"), row.names = FALSE)
 
 
@@ -1594,37 +1580,11 @@ cat("MGF written:", output_mgf, "\\n")
 
 # CSV 表格 只保留有 MS2 图谱的特征, 保证 CSV 行数 = MGF 条目数, 一一对应，不会错乱
 
-if (exists("intensity_corrected") &&
-    !is.null(intensity_corrected)) {{
-
-    final_mat <- intensity_corrected[
-        success_ids,
-        ,
-        drop = FALSE
-    ]
-
-    final_tab <- data.frame(
-        feature_id = rownames(final_mat),
-        mz = feature_def[success_ids, "mzmed"],
-        rt_med = feature_def[success_ids, "rtmed"],
-        final_mat,
-        stringsAsFactors = FALSE,
-        check.names = FALSE
-    )
-
-}} else {{
-    raw_quant <- feature_matrix[success_ids, , drop = FALSE]
-    # 构建最终表格
-    final_tab <- data.frame(
-        feature_id = rownames(raw_quant),
-        mz = feature_def[success_ids, "mzmed"],
-        rt_med = feature_def[success_ids, "rtmed"],
-        raw_quant,
-        stringsAsFactors = FALSE,
-        check.names = FALSE
-    )
-}}
-
+final_tab <- data.frame(
+    feature_id = success_ids, mz = feature_def[success_ids, "mzmed"],
+    rt_med = feature_def[success_ids, "rtmed"],
+    feature_matrix[success_ids, sample_idx, drop = FALSE], check.names = FALSE
+)
 # Only the network table is restricted to features with MS2 evidence.
 write.csv(final_tab, file = output_ms2_csv, row.names = FALSE)
 
@@ -1645,21 +1605,6 @@ if (nrow(final_tab) == length(success_ids)) {{
 
 
 }} else {{
-    if (exists("intensity_corrected") && !is.null(intensity_corrected)) {{
-        final_mat <- intensity_corrected[selected_ids, , drop = FALSE]
-    }} else {{
-        final_mat <- feature_matrix[selected_ids, , drop = FALSE]
-    }}
-    final_tab <- data.frame(
-        feature_id = rownames(final_mat),
-        mz = feature_def[selected_ids, "mzmed"],
-        rt_med = feature_def[selected_ids, "rtmed"],
-        final_mat,
-        stringsAsFactors = FALSE,
-        check.names = FALSE
-    )
-    write.csv(final_tab, file = output_ms1_csv, row.names = FALSE)
-    write.csv(final_tab, file = output_csv, row.names = FALSE)
     qs_lines <- c(qs_lines, "MS2 association skipped (extract_ms2=FALSE)")
     cat("CSV written without MS2 filtering:", output_csv, "\\n")
 }}
@@ -1712,7 +1657,7 @@ cat("Quality summary written:", quality_summary_path, "\\n")
 
     finally:
         os.unlink(r_file)
-    _finalize_xcms_provenance(output_dir, namespace)
+    _finalize_xcms_provenance(output_dir, namespace, input_dir=input_dir)
 
 
 _R_BANNER_PREFIXES = (

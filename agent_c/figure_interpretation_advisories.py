@@ -128,6 +128,8 @@ def check_figure_percentages(markdown: str, figure_facts: list[dict[str, Any]], 
         numbers = []
         for match in _PERCENT.finditer(sentence):
             before, after = sentence[:match.start()], sentence[match.end():]
+            if re.search(r'(?:占[^，。；;]{0,20}(?:差异特征|注释特征|被注释特征)(?:的)?(?:约)?|注释比例(?:约)?为)\s*$', before, re.I):
+                continue
             if re.search(r'(?:置信|confidence|准确率|accuracy|[QR][²2][XY]?)\s*(?:水平|区间)?[ =为]*$', before, re.I) or re.match(
                     r'\s*(?:置信|confidence|CI\b)', after, re.I):
                 continue

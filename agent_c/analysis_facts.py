@@ -54,7 +54,8 @@ def selection(files):
     check(evidence["n_features_tested"] + evidence["n_untestable"] == len(ids), "tested count")
     keys = ("test_method", "group_order", "group_mapping", "sample_groups", "effect_direction", "comparison_samples", "comparison_group_sizes", "n_features_total", "n_features_tested",
             "n_significant", "n_selected", "n_untestable", "use_fc_threshold", "fc_definition",
-            "use_fdr", "fdr_method", "selection_rule", "transform_method")
+            "use_fdr", "fdr_method", "selection_rule", "transform_method",
+            "vip_threshold", "vip_operator")
     result = {k: evidence[k] for k in keys if k in evidence}
     if evidence.get("contrast_id"):
         check(selected.get("contrast_id") in (None, evidence["contrast_id"]), "selection comparison")
@@ -192,7 +193,8 @@ def _validation(files):
         "validation": "internal fixed-fold cross-validation", "folds": folds,
         "sources": {name: sources[name]["id"] for name in names[:3] if name in sources}}}
     if method.get("validation_scope") == "fold_preprocessing" or names[3] in sources:
-        perm = audit(names[3]).get("permutation", {})
+        fold = audit(names[3])
+        perm = fold.get("permutation", {})
         requested, valid = perm.get("requested"), perm.get("valid")
         q, p = _number(perm.get("observed_q2")), _number(perm.get("pQ2"))
         status = "missing"
@@ -202,6 +204,9 @@ def _validation(files):
             elif requested > 0 and perm.get("complete") is True and p is not None and 0 <= p <= 1:
                 status = "performed"
         result["fold_preprocessing"] = {
+            "folds": fold.get("cv_folds"), "component_selection": fold.get("component_selection"),
+            "chosen_components": (fold.get("observed") or {}).get("chosen_h_by_fold"),
+            "transform": (fold.get("preprocessing") or {}).get("transform_method"),
             "status": status, "Q2": q, "pQ2": p if status == "performed" else None,
             "requested_permutations": requested, "valid_permutations": valid,
             "protocol": perm.get("protocol"), "source": sources.get(names[3], {}).get("id")}
@@ -456,6 +461,25 @@ def _pathways(files, call):
             item = only(companion, name)
             record[field] = item["id"]
             record["sources"].append(item["id"])
+    inputs = [item for item in files if item["name"] == "pathway_input_audit.json"]
+    if inputs:
+        source = only(inputs, "pathway input audit")
+        audit = json.loads(Path(source["path"]).read_text(encoding="utf-8"))
+        scope = audit.get("tested_background") or {}
+        record["coverage"] = {key: scope[key] for key in (
+            "n_mapped_compounds", "n_query_compounds", "n_mapped_features", "n_unmapped_features")
+            if key in scope}
+        if "observed_universe" in scope and "query_compounds" in scope:
+            background, query = set(scope["observed_universe"]), set(scope["query_compounds"])
+            check(query <= background and len(background) == scope.get("n_mapped_compounds")
+                  and len(query) == scope.get("n_query_compounds"), "mapped background and query counts")
+            record["coverage_scope"] = "Query compounds are a subset of the mapped background compounds."
+        record["sources"].append(source["id"])
+    if count and "fdr" in table["columns"]:
+        adjusted = [float(row["fdr"]) for row in rows(table) if row.get("fdr") not in ("", "NA", None)]
+        if adjusted:
+            check(all(0 <= value <= 1 for value in adjusted), "invalid pathway FDR")
+            record.update(minimum_fdr=min(adjusted), tested_fdr_rows=len(adjusted))
     if record.get("mapping_table"):
         mapping = next(f for f in files if f["id"] == record["mapping_table"])
         coverage = [{k: v for k, v in r.items() if k in {"pathway_id", "hits_unique_identities",
@@ -526,6 +550,87 @@ def _pair_impacts(facts, catalog, topology):
             record["impact_rows"] = paired
 
 
+def _preprocessing_facts(files, plan):
+    """Use the published recipe audit and its own verified acquisition sidecar."""
+    from src.tools.shared.acquisition import observed_order
+
+    audits = []
+    for item in files:
+        if item["name"] == "method_audit.json":
+            audit = json.loads(Path(item["path"]).read_text(encoding="utf-8"))
+            if audit.get("tool") == "pre_statistics":
+                audits.append((item, audit))
+    if not audits:
+        return {}
+    source, audit = only(audits, "preprocessing audit")
+    record = {"source": source["id"], **{key: audit[key] for key in (
+        "recipe", "order_source", "batch_source", "qc_validation", "qc_correction",
+        "qc_warning", "preprocessing_leakage") if audit.get(key) is not None}}
+    directory = Path(source["path"]).parent
+    detail = next((f for f in files if Path(f["path"]) ==
+                   directory / "_provenance" / "processing_audit.json"), None)
+    if detail:
+        data = json.loads(Path(detail["path"]).read_text(encoding="utf-8"))
+        check(data.get("recipe") == audit.get("recipe") and data.get("status") == "success",
+              "published preprocessing recipe")
+        params = data["effective_parameters"]
+        first = data["steps"][0]["audit"]
+        record.update(processing_source=detail["id"], methods=[s["method"] for s in data["steps"]],
+                      settings={k: params[k] for k in ("presence_basis", "presence_scope", "min_presence",
+                          "presence_filter", "background_ratio_filter", "blank_ratio_threshold",
+                          "knn_neighbors", "scaling", "missing_value_policy") if k in params},
+                      excluded_blank_count=len(first.get("excluded_blank_samples", [])),
+                      filtering={k: first[k] for k in ("n_features_input", "n_features_output",
+                          "imputed_cells", "background_filter_reason", "blank_only_count") if k in first})
+    roles = plan.get("sample_roles") or {}
+    groups = plan.get("sample_groups") or {}
+    scope = [s for s in roles if roles[s] in ("sample", "qc")]
+    sidecar = next((item for item in files if Path(item["path"]) ==
+                    directory / "_provenance" / "acquisition_samples.csv"), None)
+    if sidecar and scope:
+        try:
+            order = observed_order(directory, scope)
+        except ValueError as exc:
+            record["order_warning"] = str(exc)
+            return record
+        if order:
+            ranges = {}
+            for sample, pos in order.items():
+                if roles[sample] == "sample" and groups.get(sample):
+                    ranges.setdefault(groups[sample], []).append(pos)
+            spans = sorted((min(v), max(v), key) for key, v in ranges.items())
+            record["relative_acquisition"] = {
+                "source": sidecar["id"], "qc_positions": sorted(order[s] for s in scope if roles[s] == "qc"),
+                "biological_group_ranges": {key: [lo, hi] for lo, hi, key in spans},
+                "group_order_confounding_risk": len(spans) > 1 and all(
+                    left[1] < right[0] for left, right in zip(spans, spans[1:]))}
+    return record
+
+
+def _network_facts(files, output_type):
+    """Count only bound network nodes. Reuse the same identity and conflict rules as figures."""
+    from agent_c.identification_evidence import make_view
+
+    enhanced = output_type == "enhanced_molecular_network_directory"
+    names = {"enhanced_nodes.csv"} if enhanced else {"fbmn_nodes.csv", "network_nodes.csv"}
+    if not any(f["name"] in names for f in files):
+        return {}
+    paths = {Path(f["path"]): f["id"] for f in files}
+    if enhanced:
+        frame, sources, _ = make_view("chemical_composition", list(paths), {"classification_level": "category"})
+        result = dict(nodes=len(frame), categories=frame.chemical_class.value_counts().to_dict(),
+                      classification_sources=frame.classification_source.value_counts().to_dict(),
+                      scope="Network features only. Heuristics and propagation are tentative, not confirmed structures.")
+    else:
+        frame, sources, _ = make_view("identification_network", list(paths), {})
+        nodes = frame.loc[frame.record_type == "node"]
+        result = dict(nodes=len(nodes), edges=len(frame)-len(nodes))
+        if "molecular_family" in nodes and nodes.molecular_family.notna().all():
+            sizes = nodes.molecular_family.value_counts()
+            result.update(families=len(sizes), singleton_families=int((sizes == 1).sum()))
+    return dict(result, sources=[paths[path] for path in sources])
+
+
 def build_facts(inventory, *, goal_text="", original_goal="", user_description="", prior_intent=()):
     plan = inventory["plan"]
     intent = [{"source": e["source"], "text": sanitize_user_text(e["text"])}
@@ -562,6 +667,17 @@ def build_facts(inventory, *, goal_text="", original_goal="", user_description="
         facts["calls"].append({k: call[k] for k in (
             "id", "step", "tool", "method", "contrast_id", "groups",
             "selection", "backend_tool", "output_type") if k in call})
+        if tool.startswith("pre_statistics_"):
+            evidence = _preprocessing_facts(files, plan)
+            if evidence:
+                facts["calls"][-1]["preprocessing"] = evidence
+        if call.get("output_type") in {"molecular_network_directory", "enhanced_molecular_network_directory"}:
+            try:
+                network = _network_facts(files, call["output_type"])
+                if network:
+                    facts["calls"][-1]["network"] = network
+            except (ValueError, OSError) as exc:
+                facts.setdefault("validation_warnings", []).append(f"{owner} 网络摘要不可用，{exc}")
         role = call.get("role") or result_role(tool)
         if role == "differential":
             facts["statistics"].append(dict(selection(files), owner=owner))
@@ -579,6 +695,13 @@ def build_facts(inventory, *, goal_text="", original_goal="", user_description="
                         f"{owner} 的 {scope} 验证记录缺失或不一致，不能据此判断显著性")
             facts["models"].append(model)
             _vip_heatmaps(files, call, model, facts)
+        elif any(item.get("evidence_role") == "fold_validation" for item in files):
+            # Standalone fold validation has its own settings and may have no model contrast ID.
+            evidence = _validation(files)["fold_preprocessing"]
+            facts["calls"][-1]["fold_preprocessing"] = evidence
+            if evidence["status"] == "missing":
+                facts.setdefault("validation_warnings", []).append(
+                    f"{owner} 的折内验证证据不完整，不能据此判断显著性")
         elif role == "enrichment_result_directory":
             facts["pathways"].append(_pathways(files, call))
         elif role == "pathway_topology_directory":

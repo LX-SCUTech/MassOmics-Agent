@@ -148,16 +148,12 @@ def prepare_batch_recipe(params, frame, samples, metadata, role_by_col):
                 "audit": {"group_column": params["group_column"]},
             }
         }
-    batch_values, missing_batch = core._column_values(metadata, batch_column, samples)
-    if missing_batch:
-        return {
-            "blocked": {
-                "step": 3,
-                "status": "blocked",
-                "reason": f"样本缺少批次标签: {missing_batch}；不给缺失批次编造 batch id",
-                "audit": {"batch_column": batch_column, "samples_without_batch": missing_batch},
-            }
-        }
+    from src.tools.shared.acquisition import metadata_series
+    try:
+        batch_column, batch_values = metadata_series(metadata, samples, "batch", batch_column)
+    except ValueError as exc:
+        return {"blocked": {"step": 3, "status": "blocked", "reason": str(exc),
+                            "audit": {"batch_column": batch_column}}}
     group_values: dict[str, Any] = {}
     missing_group: list[str] = []
     if group_column is not None:

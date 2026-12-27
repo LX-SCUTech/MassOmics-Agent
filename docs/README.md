@@ -20,6 +20,8 @@
 
 ## 使用和测试说明
 
+- [MOA 采集顺序、统计预处理与重规划方案](plans/20261227-moa-qc-and-replanning.md)（2026-12-27）记录都匀毛尖运行基准、已有实现、定向测试及待验收事项。
+
 - [都匀毛尖详细/简洁四组验证矩阵](plans/20261020-duyun-validation-matrix.md)：2026-10-20补齐两版描述/目标及DD/DS/SD/SS五行输入；四组A-only为前置，最终DD/SS各两次真实main全流程、两轮成对并行，详见[完整执行—测试验收提示词](plans/20261020-reference-guided-planning-execution-prompt.md)。正式对照使用原始正文与附件提取文本；输入已用于真实A-only验证；当前修复及验收进展见任务证据目录，最终四次全流程尚未完成。
 
 - [参考方法复用、本地谱库与分析分组修复设计](design/20261020-reference-guided-planning-design.md)、[工作计划](plans/20261020-fix-reference-guided-planning.md)、[跨窗口执行提示词](plans/20261020-reference-guided-planning-execution-prompt.md)：2026-10-20已实施修复，定向回归317项通过，真实OCR已验证；四组A-only科学验收进行中、最终四次全流程尚未完成。范围包括覆盖提示词与分组判定一致性、默认成分来源、参考入口文献清理及目标相关提取、可配置参考预算及本地图内文字读取。[本次MOA输入](plans/20261020-duyun-moa-input.md)与[补充方法置前的合并参考](references/main_with_supplement_methods.md)已准备；原论文正文不变，附件来源见相邻 `main_supplement_source.json`。

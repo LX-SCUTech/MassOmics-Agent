@@ -118,6 +118,7 @@ def _write_consensus_feature_table(
     # FeatureLinker uses UNKNOWN when featureXML has no primary MS-run path.
     # Its unique_id still identifies the input FeatureMap; never guess by position.
     source_by_id = {}
+    generated_centroids = {}
     for source_file in source_feature_files or []:
         source_root = ET.parse(source_file).getroot()
         source_id = source_root.get("id", "").removeprefix("fm_")
@@ -126,14 +127,22 @@ def _write_consensus_feature_table(
         if source_id in source_by_id:
             raise ValueError("输入 featureXML map 唯一 ID 重复，不能恢复样本身份")
         source_by_id[source_id] = os.path.basename(source_file)
+        # Only reverse our own PeakPicker path, with both map ID and path evidence.
+        source_dir, filename = os.path.split(os.path.abspath(source_file))
+        if os.path.basename(source_dir) == "featureXML":
+            generated_centroids[source_id] = os.path.join(
+                os.path.dirname(source_dir), "mzML_centroid", os.path.splitext(filename)[0] + "_centroid.mzML")
     maps = {}
     for element in root.iter():
         if local(element) != "map":
             continue
         map_id = element.get("id")
         raw_name = element.get("name", "").replace("\\", "/").rsplit("/", 1)[-1]
-        if not raw_name or raw_name.upper() == "UNKNOWN":
-            raw_name = source_by_id.get(element.get("unique_id", ""), "")
+        uid = element.get("unique_id", "")
+        if uid in generated_centroids and element.get("name") == generated_centroids[uid]:
+            raw_name = os.path.splitext(source_by_id[uid])[0]
+        elif not raw_name or raw_name.upper() == "UNKNOWN":
+            raw_name = source_by_id.get(uid, "")
         # MapAligner uses <sample>_aligned.featureXML; remove only that known wrapper.
         if raw_name.lower().endswith(".featurexml"):
             raw_name = raw_name[:-len(".featureXML")]
@@ -765,7 +774,8 @@ TextExporter \
                 f"OpenMS consensus map count mismatch: expected {len(mzml_inputs)}, observed {observed}"
             )
         _require_nonempty_file(feature_table, "TextExporter native output")
-        _write_consensus_feature_table(consensus, os.path.join(output_abs, "feature_table_openms.csv"))
+        _write_consensus_feature_table(consensus, os.path.join(output_abs, "feature_table_openms.csv"),
+                                       source_feature_files=feature_files)
 
     finally:
         os.unlink(script)

@@ -193,7 +193,7 @@ def validate_route(plan, *, data_profile=None, original_plan=None, completed_ste
         reject("structure", note="goal and steps are required")
         return result
     version = plan.get("tool_selection_version", 0)
-    if type(version) is not int or version not in (0, 1, 2):
+    if type(version) is not int or version not in (0, 1, 2, 3):
         reject("tool_selection_version")
     entries = planning_entries()
     positions, modules, parents, output_owner, resolved = {}, {}, {}, {}, {}
@@ -260,6 +260,20 @@ def validate_route(plan, *, data_profile=None, original_plan=None, completed_ste
         if selected and selected_entry not in matched:
             reject("selected_output_tool", number)
         choose_one = mode == "choice"
+        if data_profile and any("pre_statistics_qc_pipeline" in item["mcp_tools"] for item in matched):
+            from src.tools.shared.acquisition import qc_applicability
+            evidence = (data_profile.get("execution_evidence") or {}).get(str(number), [])
+            sources = [item for item in evidence if item.get("producer_step") in step.get("depends_on", [])
+                       and item.get("qc_applicability")]
+            check = (sources[0]["qc_applicability"] if len(sources) == 1 else
+                     {"status": "pending", "note": "多个上游矩阵，需先选择数据来源"} if sources else
+                     qc_applicability(data_profile))
+            if check["status"] != "ready":
+                issue = {"type": "method_prerequisite", "step": number, **check}
+                if check["status"] == "ineligible" and (not choose_one or selected_entry and "pre_statistics_qc_pipeline" in selected_entry["mcp_tools"]):
+                    result.errors.append(issue)
+                else:
+                    result.warnings.append(issue)
         producers[number] = matched
         if selected_entry is not None:
             producers[number] = [selected_entry]
@@ -409,3 +423,33 @@ def validate_route(plan, *, data_profile=None, original_plan=None, completed_ste
             if new_steps.get(number) != original_steps.get(number):
                 reject("completed_step", number)
     return result
+
+
+def revision_issues(failures, profile, steps):
+    """Keep B's original report separate from the verified current prerequisites."""
+    observed = profile.get("execution_evidence") or {}
+    targets = {step.step_number: step for step in steps}
+    issues = []
+    for failure in failures:
+        number = failure.get("step")
+        evidence = observed.get(str(number), [])
+        step = targets.get(number)
+        issue = dict(failure)
+        if evidence and failure.get("tool_invoked") is False:
+            issue["preflight_assessment"] = issue.pop("reason", "")
+        if step and "pre_statistics_qc_pipeline" in step.tools and len(evidence) == 1:
+            row = evidence[0]
+            order = row.get("injection_order") or {}
+            applicability = row.get("qc_applicability") or {}
+            if (row.get("producer_step") in step.depends_on and order.get("status") == "observed"
+                    and order.get("value") and not row.get("verification_issue")):
+                issue["verified_prerequisites"] = {
+                    "producer_step": row["producer_step"], "tool": row["tool"],
+                    "order_source": order.get("method"), "order_verified": True,
+                    "samples_with_order": len(order["value"]), "qc_applicability": applicability}
+                if applicability.get("missing") == "single_batch" and failure.get("tool_invoked") is False:
+                    # The original request stays in the receipt. A receives the measured cause.
+                    issue.pop("preflight_assessment", None)
+                    issue["reason"] = "已核实非空白样本的相对进样顺序与 QC 首尾覆盖。缺少单批证据。"
+        issues.append(issue)
+    return issues

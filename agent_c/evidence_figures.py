@@ -1416,6 +1416,12 @@ def _bind_inputs(job, catalog, facts):
              else next((m for m in facts["models"] if m["scores"] == refs[0]), None))
     if job.get("renderer") in {"table", "evidence"}:
         model = None
+        if job.get("kind") == "hca_dendrogram":
+            matches = [item["inputs"] for item in facts.get("clusterings", [])
+                       if set(refs) <= set(item["inputs"])]
+            if len(matches) != 1 or not all(key in catalog for key in matches[0]):
+                raise ValueError("请选择同一次 HCA 的已登记聚类标签与连接矩阵")
+            refs = matches[0]
     elif job.get("renderer") == "pathway":
         if len(refs) != 1:
             raise ValueError("请选择一份已登记的通路表，不可混用多个分析来源")

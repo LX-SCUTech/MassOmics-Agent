@@ -14,7 +14,11 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
+
+import numpy as np
+import pandas as pd
 
 from src.tools.pre_statistics import _pipeline as core
 
@@ -42,6 +46,7 @@ def run_qc_pipeline(
     missing_value_policy: str = "preserve_zero",
     exclude_constant_features: bool = False,
     batch_column: str | None = None,
+    single_batch_declaration: dict | None = None,
     role_column: str | None = None,
     pca_n_components: int = core.PCA_N_COMPONENTS,
     background_ratio_filter: bool = True,
@@ -75,7 +80,7 @@ def run_qc_pipeline(
         必需；写入 feature view 的 ``contrast_id`` 与审计。
     injection_order_column : str | None
         进样序所在元数据列；None 时按 ``InjectionOrder``/``injection_order``/``Injection_Order``
-        /``RunOrder``/``run_order``/``Sequence``/``AcquisitionOrder``/``injection_sequence`` 查找。值必须是原始有限唯一值。
+        /``RunOrder``/``run_order``/``Sequence``/``AcquisitionOrder``/``injection_sequence`` 查找。无声明时可使用完整时间戳核验的相对顺序。
     background_ratio_filter, blank_ratio_threshold : 按生物样本与空白均值之比过滤，阈值须为正。
     presence_filter, min_presence, presence_scope, knn_neighbors : 步骤 1 参数。
     missing_value_policy : ``preserve_zero``（默认，0 保留为真实观测）或 ``zero_as_missing``。
@@ -103,130 +108,43 @@ def run_qc_pipeline(
         pca_n_components=pca_n_components, recipe=RECIPE,
         qc_rlsc_frac=qc_rlsc_frac,
         qc_rlsc_it=qc_rlsc_it, injection_order_column=injection_order_column,
-        batch_column=batch_column,
+        batch_column=batch_column, single_batch_declaration=single_batch_declaration,
     )
     return core._run(RECIPE, params, prepare_qc_recipe)
 
 
-def _resolve_qc_column(metadata, samples, requested, aliases, *, numeric=False):
-    """只自动采用唯一列或对参与者取值一致的列。显式列名优先。"""
-    if requested is not None and requested in metadata.columns:
-        return requested
-    names = aliases if requested is None else {str(requested).strip().casefold()}
-    candidates = [col for col in metadata.columns if str(col).strip().casefold() in names]
-    if not candidates:
-        return None
-    if len(candidates) > 1:
-        def values(col):
-            raw, _ = core._column_values(metadata, col, samples)
-            return {s: core._finite_number(v) if numeric else str(v) for s, v in raw.items()}
-
-        first = values(candidates[0])
-        if any(values(col) != first for col in candidates[1:]):
-            raise ValueError(f"候选列 {candidates} 的值不一致")
-    return candidates[0]
-
-
-# ============================================================ recipe 前置判定
 def prepare_qc_recipe(params, frame, samples, metadata, role_by_col):
     """推导步骤 3 参数；条件不满足时返回步骤 3 的 blocked（不静默改配方）。"""
     samples = params["numeric_samples"]
     qc = [s for s in samples if role_by_col.get(s) == "qc"]
+    from src.tools.shared.acquisition import metadata_series, resolve_order
+    audit = params["effective_parameters"]
     try:
-        batch_column = _resolve_qc_column(
-            metadata, samples, params["batch_column"], {"batch", "批次", "batch_id", "batchid"},
-        )
-    except ValueError as exc:
-        return {"blocked": {"step": 3, "status": "blocked", "reason": f"{exc}，请指定 batch_column"}}
-    if params["batch_column"] is not None and batch_column is None:
-        return {
-            "blocked": {
-                "step": 3,
-                "status": "blocked",
-                "reason": f"batch_column={params['batch_column']!r} 不存在于 metadata 列: "
-                          f"{list(metadata.columns)}",
-            }
-        }
-    if batch_column is not None:
-        batch_values, missing = core._column_values(metadata, batch_column, samples)
-        batch_ids = sorted({str(v) for v in batch_values.values()})
-        params["effective_parameters"].update(batch_column=batch_column, batch_ids=batch_ids)
-        single_batch = len(batch_ids) == 1 and not missing
-        if not single_batch:
-            return {
-                "blocked": {
-                    "step": 3,
-                    "status": "blocked",
-                    "reason": (
-                        f"QC-RLSC 不跨批拟合：数据含 {len(batch_ids)} 个批次"
-                        f"{'（另有缺失批次标签的样本）' if missing else ''}（列 {batch_column!r}）；"
-                        "请核对批次列，或按实际设计重新选择处理方法"
-                    ),
-                    "audit": {
-                        "batch_column": batch_column,
-                        "batch_ids": batch_ids,
-                        "samples_missing_batch": missing,
-                        "qc_rlsc_cross_batch_fitting": "refused",
-                    },
-                }
-            }
-    try:
-        order_column = _resolve_qc_column(
-            metadata, samples, params["injection_order_column"],
-            {"injectionorder", "injection_order", "runorder", "run_order",
-             "sequence", "acquisitionorder", "injection_sequence"}, numeric=True,
-        )
-    except ValueError as exc:
-        return {"blocked": {"step": 3, "status": "blocked",
-                            "reason": f"{exc}，请指定 injection_order_column"}}
-    raw, missing_order = core._column_values(metadata, order_column, samples)
-    injection: dict[str, float] = {}
-    invalid: list[str] = []
-    for sample, value in raw.items():
-        number = core._finite_number(value)
-        if number is None:
-            invalid.append(sample)
-        else:
-            injection[sample] = number
-    params["injection_positions"] = injection
-    params["qc_samples"] = qc
-    params["effective_parameters"].update(
-        {
-            "qc_sample_ids": qc,
-            "injection_order_column": order_column,
-            "injection_order_missing_samples": missing_order,
-            "injection_order_invalid_samples": invalid,
-        }
-    )
-    if order_column is None:
-        return {
-            "blocked": {
-                "step": 3,
-                "status": "blocked",
-                "reason": "metadata 没有进样序列（显式 injection_order_column 或已知列名）；"
-                          "QC-RLSC 需要原始有限唯一进样序，不排名、不续排",
-                "audit": {"injection_order_column": None},
-            }
-        }
-    if missing_order or invalid:
-        return {
-            "blocked": {
-                "step": 3,
-                "status": "blocked",
-                "reason": f"进样序缺失 {missing_order} 或非有限 {invalid}；不能排名或续排",
-                "audit": {"injection_order_column": order_column},
-            }
-        }
-    if len(set(injection.values())) != len(injection):
-        return {
-            "blocked": {
-                "step": 3,
-                "status": "blocked",
-                "reason": "进样序存在重复值；QC-RLSC 要求原始有限唯一进样序",
-                "audit": {"injection_order_column": order_column,
-                          "injection_order": dict(injection)},
-            }
-        }
+        proof = params.get("single_batch_declaration")
+        if proof:
+            from src.tools.shared.acquisition import valid_batch_proof
+            if not valid_batch_proof(proof, params["metadata_csv"]):
+                raise ValueError("单批声明与当前样本表不符")
+        column, values = metadata_series(metadata, samples, "batch", params["batch_column"], partial_batch=True)
+        complete = len(values) == len(samples)
+        batches = sorted(set(values.values()))
+        if len(batches) > 1:
+            raise ValueError(f"QC-RLSC 不跨批拟合，检测到 {len(batches)} 个批次")
+        if not complete and not proof:
+            reason = "批次字段未覆盖全部非空白样本" if column else "缺少批次字段"
+            raise ValueError(f"metadata {reason}，且无与本样本表绑定的单批声明")
+        audit.update(batch_column=column, batch_ids=batches, batch_verified=True,
+                     batch_source="metadata" if complete else "user_declaration",
+                     single_batch_declaration=proof)
+        order_column, injection, basis = resolve_order(
+            metadata, samples, source=params.get("source"), requested=params["injection_order_column"])
+        audit.update(qc_sample_ids=qc, injection_order_column=order_column, order_source=basis)
+        if not injection:
+            raise ValueError("没有可核验的进样序，需提供 injection_order_column 或完整采集时间")
+    except (OSError, ValueError) as exc:
+        return {"blocked": {"step": 3, "status": "blocked", "reason": str(exc),
+                            "audit": dict(audit)}}
+    params.update(injection_positions=injection, qc_samples=qc)
     if len(qc) < 3:
         return {
             "blocked": {
@@ -257,3 +175,64 @@ def prepare_qc_recipe(params, frame, samples, metadata, role_by_col):
             }
         }
     return {}
+
+def qc_observations(params, frame, qc, step):
+    """Select observations before statistical imputation, in exactly the fitted row order."""
+    from src.measurement_provenance import load_measurement_state
+
+    ids = frame.feature_id.tolist()
+    raw = params["qc_original"].set_index("feature_id").loc[ids, qc]
+    observed = np.isfinite(raw) & (raw > 0)
+    states, meta = load_measurement_state(params["source"], ids, qc)
+    known = meta["status"] != "absent" and not states.eq("unknown").all().all()
+    usable = observed & states.eq("detected") if known else observed
+    from src.tools.shared.preprocessing.feature_matrix import retained_imputation_events
+    prior = retained_imputation_events([Path(params["source"]).parent], ids, qc, params["feature_namespace"])
+    prior = prior[["feature_id", "sample_id"]].drop_duplicates()
+    for sample, events in prior.groupby("sample_id"):
+        usable.loc[events.feature_id, sample] = False
+    step["audit"].update(
+        qc_prior_imputed_cells=len(prior),
+        qc_observation_basis="detected" if known else "pre_imputation_positive_unverified_detection",
+        qc_gap_filled_cells=int(states.eq("gap_filled").sum().sum()),
+        qc_missing_or_nonpositive=int((~observed).sum().sum()),
+        qc_statistical_imputations=int((raw.isna() | ((raw == 0) & (params["missing_value_policy"] == "zero_as_missing"))).sum().sum()),
+        qc_state_counts=meta["state_counts"],
+        qc_under_three_detected=int((usable.sum(axis=1) < 3).sum()) if known else None)
+    return usable.to_numpy(dtype=bool).T
+
+
+def record_qc_evaluation(frame, observations, fitted, step, out_dir):
+    """Record the candidate separately from what may actually be published."""
+    diagnostics = fitted["diagnostics"]
+    audit = step["audit"]
+    audit["qc_validation"] = diagnostics
+    status = fitted["fit_status"]
+    errors = fitted["feature_errors"]
+    paired = fitted["paired_improvement"]
+    corrected = int((status == "corrected").sum())
+    allowed = corrected > 0 and diagnostics["validation"] == "improved"
+    table = pd.DataFrame({"feature_id": frame.feature_id, "observations": observations.sum(axis=0),
+                          "holdout_pairs": np.nan_to_num(paired[:, 0]).astype(int),
+                          "mean_paired_improvement": paired[:, 1], "paired_standard_error": paired[:, 2],
+                          "assessment": np.where((status == "corrected") & (not allowed), "withheld_global_review", status),
+                          "median_absolute_log_error": errors[:, 0],
+                          "median_baseline_log_error": errors[:, 1],
+                          "applied": (status == "corrected") & allowed})
+    path = out_dir / "qc_feature_evaluation.csv"
+    table.to_csv(path, index=False)
+    step["artifact_paths"]["qc_feature_evaluation"] = str(path)
+    audit["qc_summary"] = dict(observation_basis=audit["qc_observation_basis"],
+                               corrected_features=corrected if allowed else 0,
+                               baseline_features=len(status) - (corrected if allowed else 0),
+                               assessment_counts=table.assessment.value_counts().to_dict(),
+                               screen="median error lower and mean paired gain above one SE (descriptive only)",
+                               scope="retained linear features before scaling",
+                               feature_evaluation=str(path), sha256=core._sha256(path))
+    if not allowed:
+        audit["qc_warning"] = "校正未获留出证据支持，可调整参数重评或选择已授权的未校正路线"
+        core._mark(step, "not_applicable", f'{audit["qc_warning"]}（{diagnostics["validation"]}，'
+                   f'逐点拟合风险 {diagnostics["interpolation_risk_features"]}，可校正 {corrected}）')
+    elif corrected < len(status):
+        audit["qc_warning"] = "部分特征保留未校正基准，参见逐特征评价。留出结果仅供内部诊断。"
+    return allowed

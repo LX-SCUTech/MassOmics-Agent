@@ -12,7 +12,7 @@ from plan.sample_facts import (
 )
 
 from src.tools.shared.acquisition import acquisition_sample_facts
-from src.acquisition_inputs import acquisition_root, is_acquisition_container, is_acquisition_file
+from src.acquisition_inputs import is_internal_input, acquisition_root, is_acquisition_container, is_acquisition_file
 
 MZML_EXTS = {"mzml", "mzxml"}
 TABLE_EXTS = {"csv", "txt", "tsv", "tab"}
@@ -430,7 +430,7 @@ def detect(data_path: str, recursive: bool = False, skip_hidden: bool = True, *,
             full = os.path.join(root, name)
             if is_acquisition_file(Path(full)) and (Path(root) != scope or name.startswith(".")):
                 continue
-            if metadata and Path(full).resolve() in metadata:
+            if is_internal_input(Path(full)) or (metadata and Path(full).resolve() in metadata):
                 continue
             d = _sniff_file(full, strict=strict)
             if d["stage"] in {"raw", "converted"} and Path(root) != scope:

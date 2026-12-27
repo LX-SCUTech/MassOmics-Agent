@@ -189,17 +189,21 @@ def _matrix_view(kind, inputs, meta, config):
             if (name not in sheet.index or (roles and roles.get(name) != row["_role"])
                     or ("group" in sheet and sheet.at[name, "group"].strip() != row["_group"])):
                 raise ValueError("进样表与计划中的样本、角色或分组不符")
-        order = column(sheet, "InjectionOrder", "injection_order", "acquisition_order", "RunOrder", "run_order")
-        if not sid or not order:
+        from src.tools.shared.acquisition import resolve_order
+        samples = [(row, c) for row, c in samples if row["_role"] != "blank"]
+        _, orders, basis = resolve_order(sheet, [sample_name(row["_sample"]) for row, _ in samples],
+                                         source=inputs[0]["path"])
+        if not orders:
             raise ValueError("未记录进样顺序")
-        orders = sheet[order]
         frame = pd.DataFrame([dict(sample=c, order=orders[sample_name(r["_sample"])], role=r["_role"],
                                    intensity=values[c].sum(min_count=1)) for r, c in samples])
         publication.numeric(frame, ("order", "intensity"))
         if len(frame) < 2 or frame.order.duplicated().any():
             raise ValueError("进样顺序重复或不足")
         frame = frame.sort_values("order")
-        notes = ["按实测进样顺序展示特征强度之和，不能当作原始 TIC。"]
+        notes = [f"按进样顺序（{basis}）展示特征强度之和，不能当作原始 TIC。"]
+    if kind in {"drift", "qc_rsd"}:
+        notes.append("校正后参与拟合的 QC 仅反映拟合表现。评价效果需对照校正前数据和留出误差。")
     frame.attrs["samples"] = [c for row, c in samples if kind != "qc_rsd" or row["_role"] == "qc"]
     if kind == "correlation":
         frame.attrs["samples"] = list(frame.sample_a.unique())

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from src.tools.shared.acquisition import bind_batch_declaration
 import json
 
 from plan.agents.base import invoke_completion, request_role_completion
@@ -88,6 +89,16 @@ class PlanningOrchestrator:
             if not any(s.objective_evidence for s in plan.steps) and not plan.risks:
                 result.warnings.append({"type": "objective_evidence", "note": "尚未逐项声明目标产物或未满足的目标"})
             excluded.update(result.excluded_models)
+            # One opportunity to reconsider an unresolved, exclusive method. A justified
+            # single route remains valid when alternatives would change the objective.
+            if attempt == 0 and attempt < limit:
+                for issue in result.warnings:
+                    if issue.get("type") != "method_prerequisite" or issue.get("status") != "pending":
+                        continue
+                    step = next(s for s in plan.steps if s.step_number == issue["step"])
+                    if step.mode != "choice" and step.allow_replacement and not step.selected_output_tool:
+                        result.errors.append({**issue, "note": issue["note"] +
+                            "。请核对是否应使用 choice。若目的要求唯一方法，保留并说明前提。"})
             if not result.errors:
                 mapped = any(s.supervised_scope and s.supervised_scope.group_mapping for s in plan.steps)
                 conditional = any(s.supervised_scope and s.supervised_scope.permission and
@@ -108,7 +119,7 @@ class PlanningOrchestrator:
     def plan_inputs(self, plan, *, data_profile=None):
         """Assemble a fresh role context without draft history or reference passages."""
         p = self.planner
-        profile = getattr(p, '_data_profile', {}) if data_profile is None else data_profile
+        profile = dict(getattr(p, '_data_profile', {}) if data_profile is None else data_profile)
         trace = plan.method_trace
         boundaries = p._provenance_snapshot(plan)
         facts = next((row['text'] for row in boundaries if row.get('kind') == 'data_fact' and row.get('text')), '')
@@ -128,7 +139,10 @@ class PlanningOrchestrator:
         failed = {item["step"] for item in failures if item.get("step") is not None}
         locked = set(completed) - failed
         inputs = self.plan_inputs(plan)
-        inputs["validation_errors"] = [*failures, {"type": "locked_steps",
+        from plan.route_validation import revision_issues
+
+        issues = revision_issues(failures, inputs["data_profile"], plan.steps)
+        inputs["validation_errors"] = [*issues, {"type": "locked_steps",
             "note": "Preserve the goal, user constraints, comparison scope and completed steps. "
                     "Only change the unfinished route. Return the complete plan.",
             "step_numbers": sorted(locked)}]
@@ -136,7 +150,7 @@ class PlanningOrchestrator:
         for step in original["steps"]:
             step["mode"] = execution_mode(step["mode"], step["module"], step["tools"],
                                           plan.tool_selection_version)
-        original["tool_selection_version"] = 2
+        original["tool_selection_version"] = max(2, plan.tool_selection_version)
         by_number = {s["step_number"]: s for s in original["steps"]}
         fields = ("tools", "depends_on", "mode", "selected_output_tool")
         errors = []
@@ -145,12 +159,14 @@ class PlanningOrchestrator:
                 "validation_errors": inputs["validation_errors"] + errors})
             candidate = self._as_plan_document(raw, goal=plan.goal)
             payload = {**original, "plan_version": plan.plan_version + 1,
+                       "risks": list(candidate.risks), "assumptions": list(candidate.assumptions),
+                       "figure_hints": [item.model_dump(mode="json") for item in candidate.figure_hints],
                        "steps": [s.model_dump(mode="json") for s in candidate.steps]}
             for index, step in enumerate(payload["steps"]):
                 number = step["step_number"]
                 if number in locked and all(step[k] == by_number[number][k] for k in fields):
                     payload["steps"][index] = by_number[number]
-            errors = validate_route(payload, original_plan=original,
+            errors = validate_route(payload, original_plan=original, data_profile=inputs.get("data_profile"),
                 completed_steps=[{"step_number": n} for n in locked]).errors
             if [s["step_number"] for s in payload["steps"] if s["step_number"] in locked] != [
                     n for n in by_number if n in locked]:
@@ -167,7 +183,8 @@ class PlanningOrchestrator:
                         continue
                     seen.add(n)
                     pending.extend(revised[n]["depends_on"])
-                if all(n in by_number and all(revised[n][k] == by_number[n][k] for k in fields) for n in seen):
+                if all(n in by_number and all(revised[n][k] == by_number[n][k]
+                       for k in (*fields, "tool_parameters")) for n in seen):
                     errors.append({"type": "unchanged_failure", "step": number, "note": "请调整失败步骤或其供数依赖"})
             if not errors:
                 return PlanDocument.model_validate(payload)
@@ -219,6 +236,8 @@ class PlanningOrchestrator:
             provenance.append(p._provenance_record(
                 'user_feedback' if origin == 'user' else 'program_validation', feedback,
                 'user' if origin == 'user' else 'program_validation'))
+        if feedback and origin == 'user':
+            bind_batch_declaration(provenance, inputs['data_profile'], feedback_only=True)
         inputs['source_boundaries'] = provenance
 
         errors = list(failures or [])
@@ -275,6 +294,9 @@ class PlanningOrchestrator:
             user_text=f'{goal}\n{constraints}')
         p._data_profile = dict(data_profile or {})
         p._provenance = p._build_input_provenance(goal, user_description or "", data_desc, references)
+        if data_path:
+            p._data_profile["dataset_path"] = str(data_path)
+        bind_batch_declaration(p._provenance, p._data_profile)
         p._record_provenance('analysis_context', p.analysis_context, 'host_or_original_user_input')
         warnings = []
         try:

@@ -25,7 +25,8 @@ def register_pre_statistics(mcp) -> None:
     02 六步预处理入口 A（recipe=qc_rlsc_v1）：过滤与 KNN 填补 → total_area 归一化 →
     QC-RLSC（log 域 LOWESS 工程变体）→ 唯一一次 log2 → UV/Auto 标度化 → PCA 距离异常复核。
     六步顺序固定、每步只用一个方法；任一步非 success 时不发布消费者视图。
-    QC < 3、缺/重复进样序、QC 未覆盖首尾、多批次 → 第 3 步 blocked（不跨批拟合）。
+    需完整单批列或执行器绑定的用户单批声明。逐特征核验检测和留出预测，证据不足时保留基准，整体未改善时不发布。
+    QC < 3、无可靠进样序、QC 未覆盖首尾、多批次会阻断。无显式顺序时可核验上游采集时间。拟合 QC 的低 RSD 不能证明校正有效。
     input_dir 必须是上游特征表目录/文件且不能是另一次 02 的输出；
     空白只参与背景比过滤（默认开启，阈值 2.0）。没有空白时记录未执行。
     output_dir 必须指向调用方已创建的空目录。目录缺失、非空或目标为文件、符号链接时直接报错，不另选位置。
@@ -51,6 +52,7 @@ def register_pre_statistics(mcp) -> None:
         missing_value_policy: str = "preserve_zero",
         exclude_constant_features: bool = False,
         batch_column: str | None = None,
+        single_batch_declaration: dict[str, Any] | None = None,
         role_column: str | None = None,
         pca_n_components: int = 2,
         background_ratio_filter: Annotated[bool, Field(strict=True)] = True,
@@ -77,7 +79,7 @@ def register_pre_statistics(mcp) -> None:
             knn_neighbors=knn_neighbors,
             missing_value_policy=missing_value_policy,
             exclude_constant_features=exclude_constant_features,
-            batch_column=batch_column,
+            batch_column=batch_column, single_batch_declaration=single_batch_declaration,
             role_column=role_column,
             pca_n_components=pca_n_components,
             background_ratio_filter=background_ratio_filter,

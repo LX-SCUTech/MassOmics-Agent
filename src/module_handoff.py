@@ -51,6 +51,8 @@ def executor_owned_parameters(entry: dict, tool_info: dict, parameters: dict | N
     entry = effective_entry(entry, parameters)
     primary = entry["primary_input"]["parameter"]
     owned = {"output_dir", "metadata_csv", primary} | file_input_parameters(entry, tool_info, parameters)
+    if "single_batch_declaration" in tool_info.get("params", {}):
+        owned.add("single_batch_declaration")
     owned.update(entry.get("output_filenames", {}))
     if entry.get("submodule") == "supervised":
         owned.update({"group_mapping", "comparison_groups", "contrast_id", "supervised_scope"})
@@ -221,7 +223,7 @@ def defer_file_selection(stage, manifest):
             continue
         options = manifest.file_options(ref, role)
         if len(options) > 1 or (role == "input_mgf" and name == "input_dir" and
-                                len(manifest.file_options(ref, "feature_table")) > 1):
+                                len(manifest.file_options(ref, "input_feature_table")) > 1):
             stage.extra.setdefault("ambiguous_inputs", {})[name] = [{"reference": ref}]
             params.pop(name)
         elif name == "input_dir":
@@ -241,7 +243,7 @@ def _file_rows(manifest, endpoint, row):
     if not options:
         return []
     if role == "input_mgf" and endpoint["parameter"] == "input_dir":
-        tables = manifest.file_options(ref, "feature_table")
+        tables = manifest.file_options(ref, "input_feature_table")
         if len(tables) > 1:
             return [{**row, "reference": token + "::" + table_ref.rsplit("::", 1)[1],
                      "producer_reference": ref, "file_role": role, "spectrum_ref": token,
@@ -268,7 +270,7 @@ def selected_input_files(choices, selection, manifest):
             sources[port] = row["producer_reference"]
             path = manifest.file_options(sources[port], row["file_role"]).get(row.get("spectrum_ref", ref))
             if "table_ref" in row:
-                table = manifest.file_options(sources[port], "feature_table").get(row["table_ref"])
+                table = manifest.file_options(sources[port], "input_feature_table").get(row["table_ref"])
                 if not table:
                     raise ValueError("配套特征表已失效，请重新选择")
                 files["paired_table"] = table
@@ -402,7 +404,10 @@ def check_input_sources(choices, selection):
         return
     if (not required <= selection.keys() <= allowed.keys()
             or any(ref not in allowed[k] for k, ref in selection.items())):
-        raise ValueError(f"必须在 input_sources 中为必选项 {sorted(required)} 选择已登记的 artifact:// 或 input:// 引用，可选项可省略，合法候选 {allowed}")
+        unexpected = sorted(set(selection) - set(allowed))
+        if unexpected:
+            raise ValueError(f"input_sources 含不可手动选择的端口 {unexpected}，请移除。合法候选 {allowed}")
+        raise ValueError(f"input_sources 必选项 {sorted(required)}，只能选择已登记的引用，可选项可省略。合法候选 {allowed}")
 
 
 def bind_dispatch_inputs(entry, params, sources, manifest, metadata_path, schema, *,

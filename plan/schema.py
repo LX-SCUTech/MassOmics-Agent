@@ -198,7 +198,8 @@ def tool_selection_markdown(mode: ExecutionMode, tools: list[str], *, version: i
     if version < 2:
         return selection, ""
     allowed = allow_replacement and not selected_output_tool and (mode == "choice" or len(tools) == 1)
-    return selection, "**失败后另找等效工具** " + ("允许" if allowed else "不允许")
+    label = "已核实不适用或失败后另找等效工具" if version >= 3 else "失败后另找等效工具"
+    return selection, f"**{label}** " + ("允许" if allowed else "不允许")
 
 
 class PlanStep(BaseModel):
@@ -221,7 +222,7 @@ class PlanStep(BaseModel):
     tools: List[str] = Field(default_factory=list)
     expected_output: str = ""
     mode: ExecutionMode = "sequential"
-    allow_replacement: bool = Field(default=False, strict=True, description="失败后是否允许 B 寻找计划外的等效工具")
+    allow_replacement: bool = Field(default=False, strict=True, description="核实当前方法不适用或调用失败后是否允许 B 寻找计划外的等效工具")
     tool_parameters: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     selected_output_tool: str | None = None
     supervised_scope: SupervisedScope | None = None
@@ -333,7 +334,7 @@ class PlanDocument(BaseModel):
     references: List[str] = Field(default_factory=list)
     group_design_policy: Literal["", "preserve_input", "explicit_user_defined", "conditional"] = "preserve_input"
     plan_version: int = Field(default=1, ge=1)
-    tool_selection_version: int = Field(default=0, ge=0, le=2)
+    tool_selection_version: int = Field(default=0, ge=0, le=3)
 
     def to_json(self) -> str:
         return self.model_dump_json(indent=2)
@@ -444,7 +445,7 @@ class LightweightPlanStep(BaseModel):
     selectors: dict[str, str] = Field(default_factory=dict, description="Only registered dispatch when fields for a single method, if needed to produce the requested evidence")
     depends_on: List[int] = Field(default_factory=list)
     mode: ExecutionMode = "sequential"
-    allow_replacement: bool = Field(default=False, strict=True, description="失败后是否允许 B 寻找计划外的等效工具")
+    allow_replacement: bool = Field(default=False, strict=True, description="核实当前方法不适用或调用失败后是否允许 B 寻找计划外的等效工具")
     selected_output_tool: str | None = None
     supervised_scope: SupervisedScope | None = None
     objective_evidence: list[ObjectiveEvidence] = Field(default_factory=list)
@@ -474,6 +475,7 @@ def load_historical_plan_readonly(path_or_dict):
 
 
 class LightweightRoute(BaseModel):
+    assumptions: list[str] = Field(default_factory=list, description="Revisable method assumptions, separate from user constraints")
     limitations: list[str] = Field(default_factory=list)
     goal: str
     constraints: List[str] = Field(default_factory=list)
@@ -491,5 +493,5 @@ class LightweightRoute(BaseModel):
 class LightweightPlan(LightweightRoute):
     """Host view with the confirmed tool selection version and original user messages."""
 
-    tool_selection_version: int = Field(default=0, ge=0, le=2)
+    tool_selection_version: int = Field(default=0, ge=0, le=3)
     user_figure_intent: List[UserFigureIntentSource] = Field(default_factory=list)

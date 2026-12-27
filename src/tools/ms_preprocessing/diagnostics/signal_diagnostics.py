@@ -81,7 +81,7 @@ _GROUP_COLUMNS = ("group", "group_id", "condition", "class")
 _SAMPLE_COLUMNS = ("sample", "sample_id", "sampleid", "sample_name", "name")
 _TIME_COLUMNS = ("acquisition_time", "acquisitiontime", "acq_time", "timestamp",
                  "run_start_time", "run_time", "date")
-_ORDER_COLUMNS = ("injection_order", "run_order", "order", "injection_sequence", "sequence")
+
 
 _QC_TOKENS = frozenset({
     "qc", "quality control", "quality_control", "quality-control", "pool",
@@ -338,7 +338,16 @@ def _read_metadata(path: Path | None) -> tuple[dict[str, dict[str, Any]], str]:
     role_col = _pick_column(columns, _ROLE_COLUMNS)
     group_col = _pick_column(columns, _GROUP_COLUMNS)
     time_col = _pick_column(columns, _TIME_COLUMNS)
-    order_col = _pick_column(columns, _ORDER_COLUMNS)
+    from src.tools.shared.acquisition import metadata_series
+    import pandas as pd
+    frame = pd.DataFrame(rows)
+    frame.index = frame[sample_col].map(sample_name)
+    try:
+        participants = [name for name, row in frame.iterrows()
+                        if not role_col or _classify_role(row[role_col]) != "blank"]
+        order_col, _ = metadata_series(frame, participants, "order")
+    except ValueError as exc:
+        return {}, str(exc)
     index: dict[str, dict[str, Any]] = {}
     for row in rows:
         key = sample_name(row.get(sample_col, ""))
@@ -346,7 +355,7 @@ def _read_metadata(path: Path | None) -> tuple[dict[str, dict[str, Any]], str]:
             continue
         order: float | None = None
         basis = "unavailable"
-        if time_col:
+        if time_col and not order_col:
             order = _parse_timestamp(row.get(time_col))
             if order is not None:
                 basis = "metadata_acquisition_time"
@@ -847,6 +856,14 @@ def collect_lcms_signal_diagnostics(
         records.append({"sample_id": key, "role": info.get("role"), "group": info.get("group"),
                         "order": order, "order_basis": basis})
 
+    explicit = {r["sample_id"]: r["order"] for r in records if r["order_basis"] == "metadata_injection_order"}
+    stamps = {s: _parse_timestamp(run_start_by_sample.get(s)) for s in explicit}
+    if explicit and all(v is not None for v in stamps.values()) and (
+            len(set(stamps.values())) != len(stamps) or sorted(explicit, key=explicit.get) != sorted(stamps, key=stamps.get)):
+        metadata_error = "metadata 进样序与采集时间顺序冲突"
+    if metadata_error and ("进样序" in metadata_error or "候选列" in metadata_error):
+        for record in records:
+            record.update(order=None, order_basis="conflict")
     if sample_ids is None:
         sample_selection, sample_audit = _select_samples(records, max_samples)
     else:

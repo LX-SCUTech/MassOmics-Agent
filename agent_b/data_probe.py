@@ -318,3 +318,115 @@ def summarize_input(path: str) -> dict[str, Any]:
         return facts
     except (OSError, ValueError, csv.Error) as exc:
         return {"status": "read_error", "path": path, "reason": f"{type(exc).__name__}: {exc}"}
+
+def preprocessing_evidence(source, metadata, *, declaration=None):
+    """Compact measured facts for the decision and any revision, never full matrix rows."""
+    from src.table_contracts import matrix_numeric_facts
+    from src.tools.shared.acquisition import resolve_order, qc_applicability
+    from src.metadata_roles import matrix_metadata
+    from src.table_contracts import sample_name
+    from plan.sample_facts import metadata_facts
+    from src.measurement_provenance import load_measurement_state
+    import json
+    evidence = {}
+    if not source or not metadata:
+        return evidence
+    try:
+        numbers = matrix_numeric_facts(source, metadata_path=metadata)
+        if numbers.get("status") != "verified":
+            return {"numeric_status": numbers.get("status")}
+        path = Path(numbers["source_path"])
+        evidence["matrix"] = numbers["all_measurements"]
+        evidence["matrix_sha256"] = numbers["source_sha256"]
+        facts = metadata_facts(metadata)
+        sheet, ids, roles = matrix_metadata(metadata)
+        sheet.index = ids
+        samples = [sample_name(c) for c in numbers["sample_ids"]]
+        scope = [k for k in samples if roles.get(k) != "blank"]
+        facts["sample_roles"] = {"status": "observed", "source": str(metadata), "value": {s: roles.get(s) for s in samples}}
+        evidence.update({k: facts[k] for k in ("sample_roles", "batches", "injection_order")})
+        try:
+            _, order, basis = resolve_order(sheet, scope, source=path)
+        except ValueError as exc:
+            evidence["injection_order"] = {"status": "conflict", "reason": str(exc)}
+            evidence["verification_issue"] = str(exc)[:300]
+        else:
+            if order:
+                evidence["injection_order"] = {"status": "observed", "value": order, "method": basis}
+        if declaration:
+            evidence["single_batch_declaration"] = declaration
+        evidence["qc_applicability"] = qc_applicability(evidence)
+        qc = [s for s in scope if roles.get(s) == "qc"]
+        evidence["qc_count"] = len(qc)
+        evidence["presence_filter_scope"] = {
+            "all_samples": "biological samples only", "any_group": "within biological groups",
+            "biological_count": sum(roles.get(s) == "sample" for s in scope),
+            "excluded_blank_count": len(samples) - len(scope), "excluded_qc_count": len(qc)}
+        evidence["metadata_columns"] = list(sheet.columns)
+        if qc:
+            states, state_meta = load_measurement_state(path, numbers["feature_ids"], qc)
+            evidence["qc_state_counts"] = state_meta.get("state_counts")
+            evidence["qc_all_detected_features"] = int(states.eq("detected").all(axis=1).sum())
+            if len(qc)*0.67 < 4:
+                evidence["smoothing_warning"] = "默认 LOWESS 局部窗口不足四点，可能逐点插值。优先检查未校正基准和留出误差。"
+        audit = path.parent / "_provenance" / "processing_audit.json"
+        if audit.is_file():
+            operations = json.loads(audit.read_text(encoding="utf-8")).get("operations", [])
+            evidence["upstream"] = [{k: op[k] for k in ("producer","blank_subtracted","background_filter_scope","intensity_scale","quantity") if k in op}
+                                    for op in operations if isinstance(op, dict)]
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        evidence["verification_issue"] = str(exc)[:300]
+    return evidence
+
+
+def revision_profile(final, requests, *, metadata="", original=None):
+    """Keep input facts separate from each failed step's actual producers."""
+    from agent_b.plan_facts import current_calls
+    from src.tools.shared.acquisition import verified_batch_declaration
+
+    profile = dict(original or {})
+    steps = {row["step_number"]: row for row in final["steps"]}
+    calls = {}
+    for number, _, call in current_calls(final):
+        if call.get("status") == "success" and call.get("output_dir"):
+            calls.setdefault(number, []).append(call)
+    branches = {}
+    for request in requests:
+        target = request.get("step")
+        if target not in steps:
+            continue
+        rows = []
+        for number in steps[target].get("depends_on", []):
+            source = steps.get(number, {})
+            selected = source.get("selected_output_tool")
+            for call in calls.get(number, []):
+                tool = call["tool_name"]
+                if selected and selected != tool:
+                    continue
+                row = {"producer_step": number, "tool": tool, "contrast_id": call.get("contrast_id")}
+                if (tool.startswith("ms_preprocessing_") or any(
+                        v.get("kind") in {"statistics_input", "ms1_full"} for v in call.get("feature_views", []))):
+                    params = call.get("effective_parameters") or {}
+                    sheet = params.get("metadata_csv") or (params.get("parameters") or {}).get("metadata_csv") or metadata
+                    proof = verified_batch_declaration((final.get("method_trace") or {}).get("input_provenance"), sheet, dataset=profile.get("dataset_path"))
+                    row.update(preprocessing_evidence(call["output_dir"], sheet, declaration=proof))
+                else:
+                    row["views"] = [v.get("kind") for v in call.get("feature_views", [])]
+                    row["outputs"] = [Path(p).name for p in call.get("output_paths", [])[:20]]
+                rows.append(row)
+        if rows:
+            branches[str(target)] = rows
+    if branches:
+        profile["execution_evidence"] = branches
+    return profile
+
+def qc_decision_issue(measured, parameters):
+    """Known missing prerequisites concern the current method and bindings only."""
+    check = measured.get("qc_applicability") or {}
+    if check.get("missing") == "single_batch":
+        if parameters.get("batch_column") and parameters["batch_column"] in measured.get("metadata_columns", []):
+            return None
+        return {"failure_kind": "method_prerequisite", "tool_invoked": False,
+                "issues": [check["note"] + "。本次绑定不支持 QC-RLSC，需核对实际批次列或选择已获准的可行路线。"],
+                "method_evidence": check}
+    return None
