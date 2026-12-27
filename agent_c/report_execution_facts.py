@@ -29,10 +29,10 @@ def bind_report_figures(figures, inventory, facts):
         raise ValueError("Duplicate report figure ID")
     # Facts occur once at the top level. References use the same section and row order.
     links = {}
-    for section in ("statistics", "models", "annotations", "pathways", "vip_heatmaps"):
+    for section in ("statistics", "models", "annotations", "pathways", "vip_heatmaps", "clusterings"):
         for index, record in enumerate(facts.get(section, [])):
             sources = _fact_inputs(record)
-            if section == "vip_heatmaps":
+            if section in {"vip_heatmaps", "clusterings"}:
                 sources.update(record["inputs"])
             for ref in sources:
                 if ref not in catalog:

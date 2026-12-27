@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from agent_c.runner import run_agent_c
-from agent_c.delivery_history import active_results_root as _active_results_root, current_delivery
+from agent_c.delivery_history import active_results_root as _active_results_root, handoff_digests, report_source
 from web_frontend.backend.session_storage import session_upload_dir, session_work_dir
 
 
@@ -50,7 +50,7 @@ def stream_session_agent_c(
                            user_message, flags=re.IGNORECASE)
         report_only = (allow_report_reuse and intent == "c_report" and not redraw
                        and classify_frontend_intent(user_message) != "c_from_results"
-                       and current_delivery(base) is not None)
+                       and report_source(base, results_root, handoff_digests(results_root)) is not None)
         yield {"delta": ("正在复用已审核图件并更新报告…\n\n" if report_only
                          else "正在根据 B 的实际结果作图并撰写报告…\n\n")}
         manifest = run_agent_c(

@@ -154,7 +154,8 @@ def adapt_massomics_plan(
         if step.get("selected_output_tool"):
             step["selected_output_tool"] = _resolve_entry(stage, step["selected_output_tool"], step.get("step_number"))["mcp_tools"][0]
     profile = None
-    mapped = any(isinstance(step.get("supervised_scope"), dict) and step["supervised_scope"].get("group_mapping")
+    mapped = any(isinstance(step.get("supervised_scope"), dict) and (
+                     step["supervised_scope"].get("group_mapping") or step["supervised_scope"].get("permission"))
                  for step in canonical_route["steps"])
     if mapped and metadata_path:
         from src.tool_capabilities import statistical_metadata_groups

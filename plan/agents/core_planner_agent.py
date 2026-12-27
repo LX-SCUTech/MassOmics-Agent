@@ -23,8 +23,12 @@ class CorePlannerAgent(BasePlanningAgent):
         'closed list or mandatory set. A single suggestion alone is not a user restriction. '
         'Leave selected_output_tool empty unless a downstream source '
         'was explicitly requested. Use observed input checks from the data profile directly. '
-        'Keep original biological groups unless the user explicitly requests a merge or rename. '
-        'For such requests use supervised_scope.group_mapping on a separate full-group PLS-DA step. '
+        'Cover each user objective in objective_evidence using its research_objectives label when available, exact artifact_type and route selectors, '
+        'or explain the unsupported part in limitations. Interpret complete chronological source_boundaries. '
+        'Only user_input/user_feedback can grant supervised_scope.permission. Later corrections revoke earlier permissions. '
+        'Distinguish a quoted example, advice, prohibition, explicit mapping and conditional permission. '
+        'Use group_mapping only for an explicit directive on a separate full-group model. For conditional permission '
+        'list all eligible metadata groups, exclusions and condition, keeping the original model and unsupervised evidence. '
         'Omit OPLS-DA when pairwise comparisons are disabled and omit PLS-DA when include_pls_da is false. '
         'During repair remove excluded tools and fix dependencies without lifting restrictions. '
         'OPLS-DA selected_pairs must use original biological labels. Preserve reviewed group choices '
@@ -96,7 +100,9 @@ class CorePlannerAgent(BasePlanningAgent):
                 'stage': entry.get('stage', ''),
                 'module': entry.get('module', ''),
                 'mode': step.mode, 'allow_replacement': step.allow_replacement, 'selected_output_tool': canonical(step.selected_output_tool),
+                'objective_evidence': [e.model_dump() for e in step.objective_evidence],
+                'tool_parameters': {tools[0]: step.selectors} if step.selectors and tools else {},
                 'supervised_scope': step.supervised_scope.model_dump() if step.supervised_scope else None,
                 'expected_output': step.purpose, 'tools': tools, 'depends_on': step.depends_on})
-        return {'tool_selection_version': 2, 'goal': route.goal, 'constraints': route.constraints, 'steps': steps,
+        return {'tool_selection_version': 2, 'goal': route.goal, 'constraints': route.constraints, 'risks': route.limitations, 'steps': steps,
                 'figure_hints': [item.model_dump(mode='json') for item in route.figure_hints]}

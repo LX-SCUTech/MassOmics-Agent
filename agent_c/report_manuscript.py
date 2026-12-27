@@ -148,7 +148,7 @@ def writing_context(facts: dict) -> dict:
 
     evidence = {k: project(facts[k]) for k in (
         "objective", "plan_goal", "user_figure_intent", "calls", "incomplete_calls", "models",
-        "statistics", "annotations", "pathways", "omitted", "validation_warnings") if k in facts}
+        "statistics", "annotations", "pathways", "clusterings", "sample_relationships", "omitted", "validation_warnings") if k in facts}
     if "biological_evidence" in facts:
         evidence["biological_evidence"] = project_biological_evidence(
             facts["biological_evidence"], mode="writing"

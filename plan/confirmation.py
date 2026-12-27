@@ -83,3 +83,13 @@ def verify_confirmation(root, document):
         if path != root.parent / session_plan or current != document:
             raise ValueError("网页会话已更换确认计划，不能沿用原执行记录")
     return record["sha256"]
+
+
+def execution_fingerprint(root, document, *, saved):
+    if saved:
+        return verify_confirmation(root, document)
+    for step in document["steps"]:
+        scope = step.get("supervised_scope") or {}
+        if scope.get("group_mapping") or (scope.get("permission") or {}).get("mode") == "conditional":
+            raise ValueError("分组调整需要已审阅的计划快照和确认指纹，请在 CLI 或 Web 中确认计划")
+    return plan_fingerprint(document)

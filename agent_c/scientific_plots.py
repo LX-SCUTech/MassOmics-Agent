@@ -1499,6 +1499,7 @@ def render_annotated_heatmap(
     *,
     reviewed=None,
     attempt=1,
+    check_cancelled=None,
 ) -> dict[str, Any]:
     cfg = dict(plot_config or {})
     root = Path(data_dir)
@@ -1783,6 +1784,8 @@ def render_annotated_heatmap(
         pages = []
         plan = page_plan or [(1, global_order)]
         for number, indices in plan:
+            if check_cancelled:
+                check_cancelled()
             image = png_path if number == 1 else png_path.parent / f"page_{number:03d}" / png_path.name
             ids = [feature_ids[i] for i in indices]
             if number in reviewed:

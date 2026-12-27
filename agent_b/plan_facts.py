@@ -77,6 +77,8 @@ def record_invocation_result(run_dir, step_number, facts, *, expected_invocation
             invocations[key] = receipt
     if "supervised_scope" in facts:
         step["supervised_scope"] = facts["supervised_scope"]
+    if "group_review" in facts:
+        step["group_review"] = facts["group_review"]
     if decision := facts.get("resume_decision"):
         from agent_b.invocations import invalidate_comparison
 
@@ -137,7 +139,7 @@ def initialize_final_plan(run_dir: str | Path, initial_plan: dict[str, Any], *, 
                       "reason": item.get("reason", ""),
                       "tool_candidates": list(item.get("tool_candidates") or item.get("tools") or []),
                       "depends_on": list(item.get("depends_on") or []),
-                      **{key: item[key] for key in ("mode", "allow_replacement", "selected_output_tool") if key in item},
+                      **{key: item[key] for key in ("mode", "allow_replacement", "selected_output_tool", "objective_evidence") if key in item},
                       **({"supervised_scope": item["supervised_scope"]} if item.get("supervised_scope") else {}),
                       "execution": {"status": "pending", "tool_name": "",
                                     "method_identity": "", "effective_parameters": {},
@@ -309,3 +311,52 @@ def current_calls(plan):
             yield number, key, call
         if not execution.get("tool_name") and execution.get("status") in {"failed", "scientific_infeasible"}:
             yield number, f"step-{number}:unassigned", execution
+
+
+def seed_completed_steps(prepared: dict[str, Any], seed_root: Path, seed_final: dict[str, Any]) -> set[int]:
+    """Identify steps from a prior run whose dependencies match and succeeded."""
+    from plan.confirmation import CONFIRMED_PLAN
+
+    seed_confirmed_path = seed_root / CONFIRMED_PLAN
+    seed_deps: dict[int, Any] = {}
+    if seed_confirmed_path.is_file():
+        try:
+            seed_confirmed = json.loads(seed_confirmed_path.read_text(encoding="utf-8"))
+            for item in seed_confirmed.get("steps") or []:
+                if isinstance(item, dict) and item.get("step_number") is not None:
+                    seed_deps[int(item["step_number"])] = list(item.get("depends_on") or [])
+        except (OSError, ValueError, TypeError):
+            seed_deps = {}
+    seed_facts = {
+        int(step["step_number"]): step
+        for step in seed_final.get("steps") or []
+        if isinstance(step, dict) and step.get("step_number") is not None
+    }
+    eligible: set[int] = set()
+    for step in prepared.get("steps") or []:
+        if not isinstance(step, dict) or step.get("step_number") is None:
+            continue
+        number = int(step["step_number"])
+        if number in seed_deps and seed_deps[number] != list(step.get("depends_on") or []):
+            continue
+        fact = seed_facts.get(number)
+        if not fact:
+            continue
+        invocations = fact.get("invocations") if fact.get("expected_invocations", True) else None
+        if invocations:
+            if ((step.get("supervised_scope") or {}).get("permission") or {}).get("mode") == "conditional":
+                continue  # Evidence and the optional fit belong to this confirmed run only.
+            expected = fact.get("expected_invocations") or list(invocations)
+            if expected and all((invocations.get(k) or {}).get("status") == "success" for k in expected):
+                eligible.add(number)
+            continue
+        receipts = fact.get("tool_receipts") or {}
+        tools = list(step.get("tools") or [])
+        if receipts:
+            complete = all if step.get("mode") == "comparison" else any
+            if complete((receipts.get(t) or {}).get("status") == "success" for t in tools):
+                eligible.add(number)
+            continue
+        if (fact.get("execution") or {}).get("status") == "success":
+            eligible.add(number)
+    return eligible

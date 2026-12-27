@@ -73,6 +73,11 @@ def spectral_annotation_impl(
     """
 
     # Explicit resources are authoritative; never fall back to implicit libraries.
+    for name, value in (("precursor_ppm", precursor_ppm), ("fragment_tol", fragment_tol), ("min_cosine", min_cosine)):
+        if type(value) not in (float, int) or not np.isfinite(value) or value < 0 or (name == "min_cosine" and value > 1):
+            raise ValueError(f"{name} must be finite and nonnegative (min_cosine in [0,1])")
+    if not isinstance(include_precursor, bool):
+        raise ValueError("include_precursor must be boolean")
     if ion_mode not in (None, "positive", "negative"):
         raise ValueError("ion_mode must be positive or negative")
     if not isinstance(offline, bool):
@@ -170,6 +175,7 @@ explicit_libraries <- {"TRUE" if library_paths is not None else "FALSE"}
 library_paths <- c({", ".join(json.dumps(path) for path in (library_paths or []))})
 ion_mode <- {json.dumps(ion_mode or "")}
 polarity_audit <- list()
+precursor_audit <- list()
 requested_paths <- if (explicit_libraries) library_paths else c(
     gnps_pos_path, gnps_neg_path, if (use_mona) c(mona_pos_path, mona_neg_path),
     if (use_spectraverse) spectraverse_path)
@@ -181,7 +187,11 @@ completed_paths <- character()
 # When include_precursor=TRUE, matchSpectra uses bplapply to parallelize
 # per-query-spectrum matching against precursor-filtered library candidates.
 n_workers <- {n_cores if n_cores is not None else "min(16L, max(1L, parallel::detectCores() - 1L))"}
-register(MulticoreParam(workers = n_workers))
+if (n_workers == 1L) {{
+    register(SerialParam())
+}} else {{
+    register(MulticoreParam(workers = n_workers))
+}}
 bp <- bpparam()
 cat("Parallel backend registered with", n_workers, "workers\\n")
 
@@ -277,9 +287,11 @@ cat("Canonical feature ID intersection:", length(intersect(query_features, feat_
 
 # ============================= define matching parameters =============================
 match_param <- CompareSpectraParam(
-    ppm = prec_ppm,
-    tolerance = frag_tol,
-    requirePrecursor = include_precursor,
+    # Native per-query precursor selection uses ppm only. Override the fragment join separately.
+    ppm = prec_ppm, tolerance = 0, requirePrecursor = include_precursor,
+    MAPFUN = function(x, y, ppm, tolerance, ...)
+        Spectra::joinPeaks(x, y, ppm = 0, tolerance = frag_tol, ...),
+    THRESHFUN = function(x) which(is.finite(x) & x >= min_cosine),
     FUN = MsCoreUtils::ndotproduct
 )
 
@@ -429,8 +441,29 @@ search_library <- function(lib_path, backend_type, lib_name) {{
         lib_spectra <- lib_spectra[keep]
         if (length(lib_spectra) == 0) return(data.frame())
     }}
+    qm <- precursorMz(query_spectra)
+    tm <- precursorMz(lib_spectra)
+    valid <- is.finite(tm) & tm > 0
+    if (include_precursor) {{
+        if (any(!is.finite(qm) | qm <= 0)) stop("include_precursor requires positive query precursor m/z")
+        if (!any(valid)) stop(paste("No usable precursor m/z in", lib_path))
+        if (!all(valid)) {{
+            lib_spectra <- lib_spectra[valid]
+            original_indices <- original_indices[valid]
+        }}
+    }}
     res <- matchSpectra(query_spectra, lib_spectra, match_param, BPPARAM = bp)
-    matches <- MetaboAnnotation::matches(res)
+    matches <- as.data.frame(MetaboAnnotation::matches(res))
+    masses <- sort(tm[valid])
+    window <- qm * prec_ppm / 1e6
+    within <- if (include_precursor) findInterval(qm + window, masses) -
+        findInterval(qm - window, masses, left.open=TRUE) else NA_integer_
+    precursor_audit[[length(precursor_audit) + 1L]] <<- data.frame(
+        query_feature_id=query_titles, query_precursor_mz=qm, library_source=lib_name,
+        library_path=lib_path, precursor_ppm=prec_ppm, fragment_tolerance_da=frag_tol,
+        include_precursor=include_precursor, min_cosine=min_cosine,
+        library_spectra_before=length(tm), spectra_with_precursor=sum(valid),
+        spectra_within_precursor_ppm=within, scored_hits=tabulate(matches$query_idx, length(qm)))
     completed_paths <<- c(completed_paths, lib_path)
 
     if (nrow(matches) == 0) {{
@@ -446,6 +479,10 @@ search_library <- function(lib_path, backend_type, lib_name) {{
     matches$compound_name <- meta_info$name
     matches$smiles <- meta_info$smiles
     matches$library_precursor_mz <- meta_info$prec_mz
+    matches$query_precursor_mz <- qm[matches$query_idx]
+    matches$precursor_error_ppm <- (meta_info$prec_mz - matches$query_precursor_mz) /
+        matches$query_precursor_mz * 1e6
+    matches$precursor_error_ppm[!is.finite(matches$precursor_error_ppm)] <- NA_real_
     matches$formula <- meta_info$formula
     matches$library_source <- lib_name
     matches$library_path <- lib_path
@@ -519,6 +556,10 @@ if (use_spectraverse) {{
 if (length(polarity_audit) > 0) {{
     write.csv(bind_rows(polarity_audit), file.path(dirname(out_csv), "library_polarity_audit.csv"), row.names=FALSE)
 }}
+if (length(precursor_audit) > 0) {{
+    write.csv(bind_rows(precursor_audit), file.path(dirname(out_csv),
+              "precursor_tolerance_audit.csv"), row.names=FALSE)
+}}
 
 search_audit <- data.frame(library_path=requested_paths,
     available=file.exists(requested_paths), searched=requested_paths %in% completed_paths)
@@ -539,9 +580,6 @@ if (length(all_matches) == 0) {{
 }} else {{
     # Combine all matches
     anno_total <- bind_rows(all_matches)
-
-    # Filter by min_cosine
-    anno_total <- anno_total[anno_total$score >= min_cosine, ]
 
     cat("Total raw matches (all libraries, min_cosine >=", min_cosine, "):", nrow(anno_total), "\\n")
 
@@ -565,7 +603,12 @@ if (length(all_matches) == 0) {{
 
 
 if (nrow(anno_total) == 0) {{
-    write.csv(data.frame(feature_id=character(), featureID=character(), query_feature_id=character(), score=numeric()),
+    write.csv(data.frame(query_idx=integer(), target_idx=integer(), score=numeric(),
+              compound_name=character(), smiles=character(), library_precursor_mz=numeric(),
+              query_precursor_mz=numeric(), precursor_error_ppm=numeric(), formula=character(),
+              library_source=character(), library_path=character(), library_spectrum_index=integer(),
+              target_idx_orig=integer(), ion_mode=character(), query_feature_id=character(),
+              feature_id=character(), featureID=character()),
               file.path(dirname(out_csv), "library_matches_all.csv"), row.names=FALSE)
 }}
 

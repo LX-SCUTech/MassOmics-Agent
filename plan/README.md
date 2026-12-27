@@ -59,6 +59,12 @@ identities. For a mapped invocation, `plan_final.json` records `original_groups`
 `groups` and `group_mapping`. Resume checks the confirmed plan and invocation
 evidence before reusing outputs. See `tests/test_confirmed_group_scope.py`.
 
+The planner links objectives to catalog output types through "objective_evidence".
+Dispatch selectors identify the producing operation. Unavailable evidence belongs in the plan limitations.
+Group permission refers to an ordered user message. Later feedback must be considered before retaining a permission.
+Explicit pooling or renaming requires a reviewed mapping. Historical mappings without a permission record remain readable and need a new review to execute.
+Conditional pooling requires an earlier unsupervised analysis and a separate original full-group model. The confirmation permits at most one exploratory pair alongside the original model.
+
 ## Evidence
 
 CLI and Web initialize knowledge through `knowledge.py`. A may read indexed

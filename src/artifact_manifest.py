@@ -185,7 +185,8 @@ def missing_step_artifacts(context, manifest):
     sources = [*(context.get("dependency_sources") or []), context.get("data_probe_path"),
                (context.get("module_input_binding") or {}).get("source")]
     return [source for source in dict.fromkeys(s for s in sources if isinstance(s, str))
-            if source.startswith(ARTIFACT_URI_PREFIX) and manifest.identity(source) is None]
+            if source.startswith(ARTIFACT_URI_PREFIX) and manifest.identity(source) is None
+            and not (hasattr(manifest, "model_choices") and manifest.model_choices(source))]
 
 
 class ArtifactManifest:
@@ -218,7 +219,9 @@ class ArtifactManifest:
         matches = [model for model in self._step_models.get(number, [])
                    if model["contrast_id"] == contrast_id and model["groups"] == list(groups)]
         if len(matches) != 1:
-            raise ValueError("VIP evidence requires exactly one matching supervised model")
+            choices = [(m["contrast_id"], m["groups"]) for m in self._step_models.get(number, [])]
+            raise ValueError(f"VIP evidence requires exactly one matching supervised model. "
+                             f"Use a registered (contrast_id, comparison_groups) from {choices}")
         return matches[0]["output_dir"]
 
     def publish(

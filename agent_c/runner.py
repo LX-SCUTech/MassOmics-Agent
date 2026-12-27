@@ -11,7 +11,7 @@ from typing import Any
 from src.run_directories import create_run_directory, existing_run_directory
 from agent_c.delivery_history import (
     bind_custom_output, checked_facts, current_delivery, generation_lock,
-    handoff_digests, publish, run_identity,
+    handoff_digests, publish, report_source, run_identity,
 )
 from agent_c.b_handoff import read_document
 from agent_c.results_inventory import add_external_tables, inventory_results
@@ -336,8 +336,8 @@ def _generate(root, *, output_dir, language, goal_text, original_goal, user_desc
     if out == root or any(Path(item["path"]).is_relative_to(out) for item in inventory["files"]):
         raise ValueError("C output must be separate from the input artifacts")
     base = out
-    source = current_delivery(base) if report_only else None
-    if figure_edit is not None and not source:
+    source = report_source(base, root, handoff) if report_only else None
+    if figure_edit is not None and (not source or current_delivery(base) != source):
         raise ValueError("采用编辑图需要指定当前版本并选择重写报告")
     if report_only and not source:
         raise ValueError("没有可复用的新版交付，请先重新作图")
@@ -439,7 +439,8 @@ def _generate(root, *, output_dir, language, goal_text, original_goal, user_desc
 
             client = WebLLMClient()
             figures = produce_figures(client, WebLLMClient(model=_vision_model()), inventory, facts, out,
-                                      skill_log=skills, literature_root=root if use_literature else None)
+                                      skill_log=skills, literature_root=root if use_literature else None,
+                                      check_cancelled=check_cancelled)
         from agent_c.report_execution_facts import bind_report_figures
 
         check_cancelled()
@@ -514,6 +515,8 @@ def _generate(root, *, output_dir, language, goal_text, original_goal, user_desc
         return manifest
     except Exception as exc:
         manifest = read_document(out, manifest_file.name)
+        if manifest.get("snapshot_id") and manifest.get("status") == "failed" and "facts_digest" in locals():
+            manifest.update(facts_sha256=facts_digest, b_run_id=run_identity(root), handoff_sha256=handoff)
         manifest.update(status="cancelled" if cancelled and cancelled() else "failed", error=str(exc), skills=skills)
         _atomic_json(manifest_file, manifest)
         raise

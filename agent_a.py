@@ -135,8 +135,13 @@ def _plan_markdown(plan):
             lines.append(f"  - {selection}")
             if replacement:
                 lines.append(f"  - {replacement}")
+        if step.selectors:
+            lines.append("  - " + ", ".join(f"{k}={v}" for k, v in step.selectors.items()))
+        lines.extend(f"  - {e.objective} → {e.artifact_type}" for e in step.objective_evidence)
         scope = step.supervised_scope or SupervisedScope()
         lines.extend(f"  - {line}" for line in scope.review_lines(step.tool_candidates))
+    if plan.limitations:
+        lines.extend(["", "## 限制", *plan.limitations])
     if plan.user_figure_intent:
         lines.extend(["", "## 用户原始要求与审阅意见"])
         for record in plan.user_figure_intent:

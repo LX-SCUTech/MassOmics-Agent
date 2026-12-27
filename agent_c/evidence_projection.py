@@ -250,7 +250,7 @@ def _compact_feature(feat: dict[str, Any], src_idx: _HandleIndex) -> dict[str, A
     out: dict[str, Any] = {
         "id": feat.get("feature_id"),
         "ref": feat.get("result_ref"),
-        "ann": ann_summary,
+        "ann": ann_summary, "selected": feat.get("selected"),
     }
     for k in ("mz", "rt", "vip", "log2fc", "pvalue", "padj"):
         if feat.get(k) is not None:
@@ -349,7 +349,7 @@ def project_biological_evidence(pack: dict[str, Any] | None, *, mode: str) -> di
             "identity_gap": pack.get("identity_gap"),
             "grouping_conflict": pack.get("grouping_conflict"),
             "comparison": pack.get("comparison"),
-            "statistics_status": _compact_source_status(pack.get("statistics_status"), src_idx),
+            "feature_scope": pack.get("feature_scope", {}), "statistics_status": _compact_source_status(pack.get("statistics_status"), src_idx),
             "grouping_status": _compact_source_status(pack.get("grouping_status"), src_idx),
             "pathway_comparisons": pack.get("pathway_comparisons") or [],
             "enrichment_outcomes": [_compact_outcome(o, src_idx) for o in pack.get("enrichment_outcomes") or [] if isinstance(o, dict)],
@@ -418,7 +418,7 @@ def project_biological_evidence(pack: dict[str, Any] | None, *, mode: str) -> di
         "matrices": matrices,
         "result_facts": projected_facts,
         "pathway_graphs": list(pack.get("pathway_graphs") or []),
-        "statistics_status": _compact_source_status(pack.get("statistics_status"), src_idx),
+        "feature_scope": pack.get("feature_scope", {}), "statistics_status": _compact_source_status(pack.get("statistics_status"), src_idx),
         "grouping_status": _compact_source_status(pack.get("grouping_status"), src_idx),
         "pathway_comparisons": pack.get("pathway_comparisons") or [],
         "enrichment_outcomes": [_compact_outcome(o, src_idx) for o in pack.get("enrichment_outcomes") or [] if isinstance(o, dict)],

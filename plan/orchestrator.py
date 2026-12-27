@@ -7,7 +7,7 @@ import json
 from plan.agents.base import invoke_completion, request_role_completion
 from plan.agents.knowledge_agent import KnowledgeAgent, KnowledgeBrief
 from plan.agents.core_planner_agent import CorePlannerAgent
-from plan.schema import PlanDocument, UserFigureIntentSource, classify_group_requirement
+from plan.schema import PlanDocument, UserFigureIntentSource
 from plan.citations import CitationRegistry, sanitize_audit_messages
 
 
@@ -78,10 +78,21 @@ class PlanningOrchestrator:
         for attempt in range(limit + 1):
             payload = plan.model_dump(mode="json")
             result = validate_route(payload, data_profile=inputs.get("data_profile"), excluded_models=excluded)
+            objectives = (inputs.get("knowledge_brief") or {}).get("research_objectives", [])
+            if objectives and not inputs.get("user_feedback"):
+                covered = {e.objective.strip() for s in plan.steps for e in s.objective_evidence}
+                for objective in objectives:
+                    if objective.strip() not in covered and not any(objective in note for note in plan.risks):
+                        result.errors.append({"type": "objective_evidence", "step": None,
+                            "note": f"请为目标 {objective!r} 声明对应步骤产物，或在 limitations 引用该目标说明限制"})
+            if not any(s.objective_evidence for s in plan.steps) and not plan.risks:
+                result.warnings.append({"type": "objective_evidence", "note": "尚未逐项声明目标产物或未满足的目标"})
             excluded.update(result.excluded_models)
             if not result.errors:
                 mapped = any(s.supervised_scope and s.supervised_scope.group_mapping for s in plan.steps)
-                plan.group_design_policy = "explicit_user_defined" if mapped else "preserve_input"
+                conditional = any(s.supervised_scope and s.supervised_scope.permission and
+                                  s.supervised_scope.permission.mode == "conditional" for s in plan.steps)
+                plan.group_design_policy = "conditional" if conditional else "explicit_user_defined" if mapped else "preserve_input"
                 plan.steps = PlanDocument.model_validate(payload).steps
                 plan.method_trace.planning_warnings.extend(result.warnings)
                 return plan
@@ -207,8 +218,8 @@ class PlanningOrchestrator:
         if feedback:
             provenance.append(p._provenance_record(
                 'user_feedback' if origin == 'user' else 'program_validation', feedback,
-                'user' if origin == 'user' else 'program_validation',
-                classify_group_requirement(feedback) if origin == 'user' else ''))
+                'user' if origin == 'user' else 'program_validation'))
+        inputs['source_boundaries'] = provenance
 
         errors = list(failures or [])
         if feedback and origin != 'user':

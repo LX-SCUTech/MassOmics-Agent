@@ -179,7 +179,8 @@ def discover_local_spectral_libraries() -> dict[str, Any]:
             entries.append({
                 "id": item.get("id") or full.stem,
                 "path": full_str,
-                "ion_mode": mode,
+                "ion_mode": mode, "manifest": manifest_path.name,
+                **{key: item[key] for key in ("url", "release", "version", "ion_modes", "sha256", "license") if item.get(key)},
                 "parsed_spectra": ion_counts.get(mode, item.get("parsed_spectra")),
             })
     if not by_ion_mode["positive"] and not by_ion_mode["negative"]:

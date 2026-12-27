@@ -1,10 +1,9 @@
 """Route-only validation shared by planning and execution adapters."""
 from pathlib import Path
 from typing import Any, get_args
-import re
 from dataclasses import dataclass, field
 
-from plan.schema import ExecutionMode, execution_mode, SupervisedScope, classify_group_requirement, require_current_route, supervised_models
+from plan.schema import ExecutionMode, execution_mode, SupervisedScope, require_current_route, supervised_models
 from plan.type_repair import find_entry
 from src.tool_registry import planning_entries
 from src.type_planner import artifact_compatible
@@ -17,64 +16,43 @@ class RouteValidationResult:
     excluded_models: set[str] = field(default_factory=set)
 
 
-def _mentioned_groups(text: str, groups: list[str]) -> list[str]:
-    """Return actual metadata labels mentioned in text, in textual order."""
-    positioned: list[tuple[int, str]] = []
-    for group in groups:
-        token = str(group).strip()
-        if not token:
-            continue
-        if re.fullmatch(r"[A-Za-z0-9_.+-]+", token):
-            pattern = r"(?<![A-Za-z0-9])" + re.escape(token) + r"(?![A-Za-z0-9])"
-            found = list(re.finditer(pattern, text, re.I))
-        else:
-            found = list(re.finditer(re.escape(token), text, re.I))
-        if found:
-            positioned.append((found[0].start(), token))
-    positioned.sort()
-    mentioned: list[str] = []
-    for _, token in positioned:
-        if token not in mentioned:
-            mentioned.append(token)
-    return mentioned
-
-
-def _group_request(plan, groups):
-    """Read user instructions in reverse order, ignoring unrelated changes."""
-    records = (plan.get("method_trace") or {}).get("input_provenance") or []
-    for record in reversed(records):
-        if record.get("kind") not in {"user_input", "user_feedback"}:
-            continue
-        for text in reversed(re.split(r"[，,。；;！？!?\n]", record.get("text") or "")):
-            request = classify_group_requirement(text)
-            if request == "independent":
-                return request, set(), text
-            if request:
-                named = set(_mentioned_groups(text, groups))
-                if len(named) >= (2 if request == "merge" else 1):
-                    return request, named, text
-    return "", set(), ""
-
-
 def _check_requested_mapping(plan, scope, profile):
-    groups = list(profile.get("biological_groups") or [])
-    request, named, text = _group_request(plan, groups)
+    permission = scope.permission
     mapping = scope.group_mapping
-    if not mapping:
-        if request in {"merge", "rename"}:
-            raise ValueError("全组监督分析遗漏了用户明确要求的分组映射")
+    if permission is None:
+        if mapping:
+            raise ValueError("分组映射缺少结构化授权，请重新审阅并确认分组范围")
         return
-    labels = scope.analysis_groups(groups, profile.get("control_groups") or [])
-    changed = {g for g in groups if mapping.get(g, g) != g}
-    if request == "merge" and len(labels) < len(groups):
-        targets = {mapping[g] for g in changed}
-        affected = {g for g in groups if mapping.get(g, g) in targets}
-        if affected == named and len(targets) == 1:
-            return
-    if request == "rename" and changed and len(labels) == len(groups) and changed <= named and all(
-            mapping[g] in text for g in changed):
-        return
-    raise ValueError("分组映射必须符合用户最近明确要求合并或改名的生物组")
+    records = (plan.get("method_trace") or {}).get("input_provenance", [])
+    index = permission.source_index
+    source = records[index] if isinstance(records, list) and index < len(records) else {}
+    if not isinstance(source, dict):
+        raise ValueError("授权来源记录不是有效消息")
+    if (source.get("kind") not in {"user_input", "user_feedback"} or source.get("source") != "user"
+            or not str(source.get("text", "")).strip()):
+        raise ValueError("permission.source_index 必须指向 source_boundaries 中真实用户消息的零起始索引")
+    groups = (profile or {}).get("biological_groups") or []
+    allowed, protected = set(permission.allowed_groups), set(permission.protected_groups)
+    controls = set((profile or {}).get("control_groups") or [])
+    if (allowed & protected or (groups and (not allowed <= set(groups) or not protected <= set(groups) | controls))
+            or any(not g.strip() for g in allowed | protected)):
+        raise ValueError(f"分组范围冲突或超出 metadata 生物组 {groups}")
+    last = max((i for i, row in enumerate(records) if isinstance(row, dict) and
+                row.get("kind") == "user_feedback" and row.get("source") == "user"), default=index)
+    if permission.mode in {"explicit", "conditional"} and last > index and permission.reviewed_through != last:
+        raise ValueError(f"请结合用户修正重新判断是否撤销。保留授权时保留原来源，并标明 reviewed_through={last}")
+    if permission.mode == "explicit":
+        if not mapping or set(mapping) - allowed or any(v in protected for v in mapping.values()):
+            raise ValueError("explicit 需要限定在 allowed_groups 的完整分组映射")
+        if groups:
+            scope.analysis_groups(groups, (profile or {}).get("control_groups", []))
+            outside = set(groups) - allowed
+            if outside.intersection(mapping.values()):
+                raise ValueError("分组映射目标涉及未授权原组")
+    elif mapping:
+        raise ValueError("只有 explicit 授权可预先指定分组映射，条件式必须先保留原组")
+    if permission.mode == "conditional" and (len(allowed) < 2 or not permission.condition.strip()):
+        raise ValueError("conditional 需要列出至少两个可调生物组及可核验条件")
 
 
 def profile_artifacts(profile: dict[str, Any] | None) -> set[str]:
@@ -147,6 +125,10 @@ def _producer_output_types(producer_entries) -> set[str]:
             route["primary_output"]["artifact_type"]
             for route in (producer.get("dispatch") or {}).get("routes") or []
         )
+    # A paired CSV is a possible output here. ArtifactManifest.publish verifies
+    # the actual feature identifiers and verify_feature_pair checks the MGF.
+    if {"feature_table_directory", "mgf_file"} <= outputs:
+        outputs.add("feature_table_csv")
     return outputs
 
 
@@ -242,6 +224,18 @@ def validate_route(plan, *, data_profile=None, original_plan=None, completed_ste
         if len(set(tools)) != len(tools):
             reject("duplicate_tool", number)
         matched = [item for tool in tools if (item := find_entry(None, tool, entries=entries))]
+        from src.tool_catalog import resolve_dispatch_route
+        from plan.schema import ObjectiveEvidence
+
+        for i, entry in enumerate(matched):
+            options = (step.get("tool_parameters") or {}).get(entry["mcp_tools"][0], {})
+            selectors = (entry.get("dispatch") or {}).get("selector_parameters", ())
+            if any(k in options for k in selectors):
+                try:
+                    route = resolve_dispatch_route(entry, options)
+                    matched[i] = {**entry, **route, "dispatch": {}}
+                except ValueError as exc:
+                    reject("dispatch", number, str(exc))
         resolved[number] = matched
         if len({item["keyword"] for item in matched}) != len(matched) and len(set(tools)) == len(tools):
             reject("duplicate_tool", number)
@@ -271,6 +265,16 @@ def validate_route(plan, *, data_profile=None, original_plan=None, completed_ste
             producers[number] = [selected_entry]
             if choose_one:
                 resolved[number] = producers[number]
+        for raw in step.get("objective_evidence") or []:
+            try:
+                claim = ObjectiveEvidence.model_validate(raw)
+                available_types = [_producer_output_types([entry]) if not entry.get("dispatch") else set()
+                                   for entry in producers[number]]
+                if not available_types or not (all if choose_one else any)(
+                        claim.artifact_type in types for types in available_types):
+                    raise ValueError(f"{claim.objective}: {claim.artifact_type} 需要为分派工具指定 selectors，且属于已选方法输出 {[sorted(v) for v in available_types]}")
+            except ValueError as exc:
+                reject("objective_evidence", number, str(exc))
         models = supervised_models([entry["keyword"] for entry in matched])
         full_group = models.count("all_groups")
         if models or step.get("supervised_scope") is not None:
@@ -291,8 +295,14 @@ def validate_route(plan, *, data_profile=None, original_plan=None, completed_ste
                     raise ValueError(f"请移除已禁用的 {labels} 并修正相关依赖，禁止解除限制")
                 if scope.group_mapping and (not full_group or full_group != len(matched)):
                     raise ValueError("分组合并或重命名只适用于单独的全组监督分析步骤")
-                if full_group and data_profile is not None:
+                if scope.permission and (not full_group or (scope.permission.mode == "conditional" and len(matched) != 1)):
+                    raise ValueError("permission 仅可设置在全组监督模型")
+                if full_group:
                     _check_requested_mapping(plan, scope, data_profile)
+                    if scope.permission and scope.permission.mode == "conditional" and not any(
+                            entry.get("submodule") == "unsupervised" for prior, methods in resolved.items()
+                            if prior != number for entry in methods):
+                        raise ValueError("条件式合并需在原组监督模型前安排可比较的无监督样本分析，否则保持原组并说明限制")
                 observed_groups = set((data_profile or {}).get("biological_groups") or [])
                 if scope.opls_da_mode == "selected_pairs" and observed_groups and any(group not in observed_groups
                                            for pair in scope.selected_pairs for group in pair):

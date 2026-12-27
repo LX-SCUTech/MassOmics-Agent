@@ -14,7 +14,7 @@ from src.llm_session import gateway_session_headers
 
 from .knowledge import KnowledgeBase
 from .orchestrator import PlanningOrchestrator
-from .schema import PlanDocument, classify_group_requirement, resolve_analysis_context
+from .schema import PlanDocument, resolve_analysis_context
 
 
 def _local_library_root() -> Path:
@@ -70,6 +70,9 @@ def _lightweight_catalog_row(entry: dict, produced_types: set[str]) -> dict:
         "output": deepcopy(entry.get("primary_output", {})),
         "purpose": entry.get("backend", ""),
     }
+    if (row["output"].get("artifact_type") == "feature_table_directory" and
+            any(p["artifact_type"] == "mgf_file" for p in entry.get("conditional_outputs", []))):
+        row["paired_table"] = {"artifact_type": "feature_table_csv", "requires": "published matching MGF and feature IDs"}
     if entry.get("additional_inputs"):
         row["additional_inputs"] = [_annotate_input_port(p, produced_types) for p in entry["additional_inputs"]]
     for key in ("additional_outputs", "conditional_outputs", "input_dependent_outputs"):
@@ -84,6 +87,8 @@ def _lightweight_catalog_row(entry: dict, produced_types: set[str]) -> dict:
                 "input": _annotate_input_port(route["primary_input"], produced_types),
                 "output": deepcopy(route["primary_output"]),
             }
+            if route.get("additional_outputs"):
+                item["additional_outputs"] = deepcopy(route["additional_outputs"])
             if route.get("additional_inputs"):
                 item["additional_inputs"] = [_annotate_input_port(p, produced_types) for p in route["additional_inputs"]]
             routes.append(item)
@@ -124,27 +129,16 @@ class Planner:
                                 data_desc: str, references: str = "") -> list[dict]:
         """程序构建的来源边界：真实用户原文、输入文件事实、用户参考资料。
 
-        只信任调用方传入的原始文本，不读取任何模型自述；分组要求也在这里由
-        共享分类器从真实文本判定，CLI/Web 走同一条路径。
+        仅由调用方提供来源，完整保留每条用户消息及先后顺序。
         """
-        records: list[dict] = []
-        user_text = "\n".join(
-            part for part in (str(goal or "").strip(), str(user_description or "").strip()) if part
-        )
-        if user_text:
-            records.append({
-                "kind": "user_input",
-                "text": user_text,
-                "source": "user",
-                "group_requirement": classify_group_requirement(user_text),
-            })
+        records = [{"kind": "user_input", "text": part, "source": "user"}
+                   for part in (goal, user_description) if part and part.strip()]
         facts = str(data_desc or "").strip()
         if facts and facts != str(user_description or "").strip():
             records.append({
                 "kind": "data_fact",
                 "text": facts,
                 "source": "input_files",
-                "group_requirement": "",
             })
         reference_text = str(references or "").strip()
         if reference_text:
@@ -152,7 +146,6 @@ class Planner:
                 "kind": "user_reference",
                 "citation": f"User supplied reference. SHA-256 {hashlib.sha256(reference_text.encode()).hexdigest()}.",
                 "source": "user",
-                "group_requirement": "",
             })
         return records
 
@@ -160,35 +153,20 @@ class Planner:
     def _provenance_snapshot(plan: PlanDocument) -> list[dict]:
         """只使用当前计划的来源记录，重复指令以最后一次出现的位置为准。"""
         existing = plan.method_trace.input_provenance
-        merged: list[dict] = []
-        seen: set[str] = set()
-        # Repeated instructions after a withdrawal must keep their latest position.
-        for record in reversed(existing):
-            if not isinstance(record, dict):
-                continue
-            key = json.dumps(record, sort_keys=True, ensure_ascii=False, default=str)
-            if key in seen:
-                continue
-            seen.add(key)
-            merged.append(deepcopy(record))
-        merged.reverse()
-        return merged
+        return deepcopy(existing)
 
     @staticmethod
-    def _provenance_record(kind: str, text: str, origin: str,
-                          group_requirement: str = "") -> dict:
+    def _provenance_record(kind: str, text: str, origin: str) -> dict:
         if kind in {"reference_content", "user_reference"}:
             text = f"[{origin}] SHA-256 {hashlib.sha256(str(text or '').encode()).hexdigest()}"
         return {
             "kind": kind,
-            "text": str(text or "").strip(),
+            "text": str(text or ""),
             "source": origin,
-            "group_requirement": group_requirement,
         }
 
-    def _record_provenance(self, kind: str, text: str, origin: str,
-                           group_requirement: str = "") -> None:
-        record = self._provenance_record(kind, text, origin, group_requirement)
+    def _record_provenance(self, kind: str, text: str, origin: str) -> None:
+        record = self._provenance_record(kind, text, origin)
         if record not in self._provenance:
             self._provenance.append(record)
 

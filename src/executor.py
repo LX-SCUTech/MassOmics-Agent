@@ -374,7 +374,8 @@ def _prepare_attempt_parameters(st: Stage, tool_name: str, raw_parameters: dict[
 
         try:
             choices = input_candidates(entry, params, st.extra, cfg.artifact_manifest)
-            check_input_sources(choices, input_sources or {})
+            input_sources = {} if input_sources is None else input_sources
+            check_input_sources(choices, input_sources)
             input_sources, selected_files = selected_input_files(choices, input_sources or {}, cfg.artifact_manifest)
             paired_table = selected_files.pop("paired_table", None)
         except ValueError as exc:
@@ -573,7 +574,8 @@ async def _execute_supervised_invocations(st, vs, cfg, reg, call_tool, stage_out
     for key in rerun:
         receipts[key] = invalidate_comparison(receipts[key], resume_reason)
     outputs = []
-    for index, row in enumerate(selected_rows):
+    from agent_b.group_review import reviewed_invocations
+    for index, row in enumerate(reviewed_invocations(st, cfg, selected_rows, expected)):
         child_parameters = deepcopy(parameters)
         inner = dict(child_parameters.get("parameters") or {})
         child_parameters["parameters"] = inner
@@ -859,6 +861,7 @@ async def _execute_stage(
                     "output_options_by_tool": st.extra.get("output_options_by_tool", {}),
                     "tool_candidates": [tool_name, *alternatives],
                     "massomics_mode": st.extra.get("massomics_mode"),
+                    "scheduled_tools": st.extra.get("_scheduled_tools", []),
                     "allow_replacement": st.extra.get("allow_replacement", False),
                     "recovery_options": [t for t in alternatives if t not in st.extra.get("tool_candidates", [])],
                     "failure_evidence": evidence,
@@ -1254,6 +1257,12 @@ async def _execute_with(
                if s.stage in finished})
         st.extra["_finished_stage_labels"] = sorted(finished)
         current_step_no = st.extra.get("massomics_step_number")
+        if current_step_no is not None and len(st.extra.get("step_tools", ())) > 1:
+            status = {r.stage: r.status for r in results}
+            st.extra["_scheduled_tools"] = [
+                {"tool": item.tool, "status": "current" if item is st else status.get(item.stage, "pending"),
+                 "responsibility": reg.get(item.tool, {}).get("description", "")[:380]}
+                for item in plan_stages if item.extra.get("massomics_step_number") == current_step_no]
         downstream_steps = []
         seen_downstream = set()
         for future in plan_stages[stage_index + 1:]:

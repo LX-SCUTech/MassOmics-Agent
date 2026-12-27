@@ -12,8 +12,11 @@ from pathlib import Path
 
 from src.llm_security import ContextBudgetError
 
+from agent_c import differential_heatmap, heatmap_review, heatmap_scope
+from agent_c.differential_heatmap import NoFigureData, draw_page as _draw_heatmap_page
+from agent_c.heatmap_scope import limit as _heatmap_limit
 from agent_c.analysis_facts import rows, score_model
-from agent_c.results_inventory import has_kind, table_delimiter
+from agent_c.results_inventory import has_kind
 from agent_c.isolated_plot import run_plot
 from agent_c.plotting import plot_language as pl
 from agent_c.plotting.plot_edit_registry import TABLE_COMPANIONS, TABLE_PLOT_TYPES, get_plot_spec
@@ -100,23 +103,31 @@ def request_key(text):
     return re.sub(r"^(?:另请|另需|还需|另外|请|生成|绘制|提供)+", "", compact)
 
 
-def _active_requests(client, facts):
+def _active_requests(client, facts, *, choices=(), intents=None):
     intent = facts.get("user_figure_intent", [])
     if not intent and not facts.get("objective"):
         return []
-    context = {"messages": intent, "objective": facts.get("objective")}
+    messages = intent or [dict(source="objective", text=facts["objective"])]
+    context = {"messages": messages, "selections": choices}
     for _ in range(MAX_PLAN_ATTEMPTS):
         result = ask(client, """Extract the user's concrete explicit figure requests before choosing figures.
 Read the messages in order. Apply replacements and cancellations. If there are no messages, use the objective.
 Extract only specific chart, layout, pagination, coverage, style, or composite figure requests.
 Exclude generic analysis goals or catch-all requests like "generate publication-ready scientific figures and report".
 Separate distinct requested figures, retain user wording, style and comparison details. Include unsupported
-specific figure requests. Exclude inferred suggestions. Return only JSON {"requests":["..."]}, with [] if none.""", context)
+specific figure requests. Exclude inferred suggestions. Return only JSON {"requests":["..."],"heatmaps":[]}.
+""" + (heatmap_scope.REQUEST_SCHEMA if choices else ""), context)
         requests = result.get("requests")
         if isinstance(requests, list) and all(isinstance(r, str) and request_key(r) for r in requests):
-            return list({request_key(r): r for r in requests}.values())
+            if intents is not None:
+                try:
+                    intents.update(heatmap_scope.extract(result, messages, choices))
+                except ValueError as exc:
+                    context["correction"] = str(exc)
+                    continue
+            return requests
         context["correction"] = "Return a requests array of nonempty strings."
-    raise ValueError("无法整理用户作图要求，模型未返回有效清单")
+    raise ValueError("无法整理用户作图要求，模型未返回有效清单。" + context["correction"])
 
 
 def _bind_unique_vip_selection(job, vip_heatmaps):
@@ -130,17 +141,17 @@ def _bind_unique_vip_selection(job, vip_heatmaps):
             job["selection"] = by_inputs[0]["selection"]
 
 
-def _validate_figure_job(job, *, vip_heatmaps=None):
+def _validate_figure_job(job, *, vip_heatmaps=None, scope=None):
     if (not isinstance(job, dict) or not isinstance(job.get("title"), str) or not job["title"].strip()
             or job.get("renderer") not in _RENDERERS):
         raise ValueError("Each figure needs a title and a valid renderer")
-    for field in ("pages", "page_reviews", "sha256", "quality"):
+    for field in ("pages", "page_reviews", "sha256", "quality", "display_scope"):
         job.pop(field, None)
     if "visual_review_scope" in job:
-        scope = job.get("visual_review_scope")
-        if scope is None:
+        review_scope = job.get("visual_review_scope")
+        if review_scope is None:
             job.pop("visual_review_scope", None)
-        elif not isinstance(scope, str) or scope not in _VISUAL_REVIEW_SCOPES:
+        elif not isinstance(review_scope, str) or review_scope not in _VISUAL_REVIEW_SCOPES:
             raise ValueError("visual_review_scope must be 'all', 'important_pages', or 'essential'")
     job["language"] = pl.normalize_language(job.get("language"))
     if job["renderer"] == "vip_heatmap":
@@ -190,15 +201,21 @@ def _validate_figure_job(job, *, vip_heatmaps=None):
         check_options(job["kind"], job)
     elif job["renderer"] == "python" and job.get("kind") not in {"heatmap", "volcano", "other"}:
         raise ValueError("Custom figure plans must identify whether the figure is a heatmap")
+    if scope:
+        if job["renderer"] == "python" and _is_volcano(job) and scope.facts.get("calls"):
+            allowed = scope.facts.get("volcano_evidence", {})
+            if len(job.get("inputs", [])) != 1 or job["inputs"][0] not in allowed:
+                raise ValueError(f"Volcano requires a directional effect in one full table. Eligible inputs {list(allowed)}. Otherwise omit.")
+        scope.validate(job)
 
 
-def _check_plan(result, requests, *, vip_heatmaps=None):
+def _check_plan(result, requests, *, vip_heatmaps=None, scope=None):
     figures, omitted = result.get("figures"), result.get("omitted")
     if not isinstance(figures, list) or not isinstance(omitted, list):
         raise ValueError("Return figures and omitted arrays")
     required = {request_key(text): text for text in requests}
     for job in figures:
-        _validate_figure_job(job, vip_heatmaps=vip_heatmaps)
+        _validate_figure_job(job, vip_heatmaps=vip_heatmaps, scope=scope)
     for item in omitted:
         if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip()
                                                 for k in ("request", "reason", "evidence")):
@@ -206,7 +223,12 @@ def _check_plan(result, requests, *, vip_heatmaps=None):
     group_request = result.get("group_request", "")
     if not isinstance(group_request, str):
         raise ValueError("group_request must be a string")
+    if scope:
+        scope.check_coverage(figures, omitted)
     for item in figures + omitted:
+        if scope and item.get("heatmap_request") is not None:
+            item["request"] = requests[item["heatmap_request"]]
+            continue
         text = item.get("request", "")
         if not isinstance(text, str):
             raise ValueError("request must be a string")
@@ -218,6 +240,8 @@ def _check_plan(result, requests, *, vip_heatmaps=None):
         key = request_key(cleaned)
         item["request"] = required.get(key, cleaned)
     plan = {"figures": figures, "omitted": omitted, "active_requests": requests}
+    if scope and scope.intents:
+        plan["heatmap_requests"] = list(scope.intents.values())
     if group_request.strip():
         cleaned_group = group_request.strip()
         plan["group_request"] = required.get(request_key(cleaned_group), cleaned_group)
@@ -260,14 +284,13 @@ Optional page_size is a positive integer. Values are the bound statistical input
 unless explicitly requesting a display transform (none/log2p1/log10) or row_scale (none/zscore).
 For a ranked Top-N VIP request do not use vip_heatmap or claim complete coverage.
 Use heatmap for a differential heatmap with statistics_significant and preprocessing_linear, in that order.
-For this heatmap set display_top_n to "all" for complete coverage or pagination, otherwise a positive
-integer for the requested or most informative leading rows. Resolve the latest user request first.
-This changes display only. All requested rows are paged in one order with a shared scale, first page
-in the manuscript and all pages in the figure collection. Never use a single custom plot to truncate it.
+Bind each heatmap_requests entry once via heatmap_request=request_index in figures or omitted.
+Use its exact top_n or "all" for explicit full delivery. Overviews fit one page (prefer 25–50).
+The renderer applies the requested display or defaults to log1p then row Z-score.
 Use plsda_permutation for PLS-DA fixed-matrix permutation plots. Give only the ID of
 model.validation.fixed_matrix.sources["permutation_trials"] for one performed model with R2Y and Q2.
 Its observed metrics are bound automatically. Never interpret permutation index as similarity.
-For volcano plots use python, kind volcano and one full table ID from volcano_evidence for
+For recorded HCA use evidence kind hca_dendrogram with clusterings.inputs. For volcano plots use python, kind volcano and one full table ID from volcano_evidence for
 the requested comparison. Never substitute a selected subset or a different comparison.
 Use pathway with one published table ID for saved pathway plots. Choose kind pathway_ora
 (KEGG or MetaboAnalyst ORA), pathway_association (KEGG member IDs), pathway_coverage
@@ -346,7 +369,7 @@ Otherwise answer directly. Use references for design only, never for scientific 
         if offline_requested(intent + " " + (facts.get("objective") or "")):
             query += " offline"
         guidance = visual_guidance(literature_root, topic.strip()[:100], query, warnings, vision=vision)
-    except ContextBudgetError:
+    except (ContextBudgetError, InterruptedError):
         raise
     except Exception as exc:
         warnings.append(f"绘图文献检索不可用（{type(exc).__name__}），继续绘图。")
@@ -365,9 +388,14 @@ Otherwise answer directly. Use references for design only, never for scientific 
 def choose(client, inventory, facts, skill_log=None, literature_root=None, vision=None):
     from agent_c.evidence_views import available
     from agent_c.library_review import guidance
-    requests = _active_requests(client, facts)
+    intents = {}
+    choices = heatmap_scope.selections(inventory)
+    requests = (_active_requests(client, facts, choices=choices, intents=intents)
+                if choices else _active_requests(client, facts))
+    scope = heatmap_scope.Scope(inventory, facts, intents, HEATMAP_PAGE_ROWS)
     context = {"evidence": _figure_evidence(facts),
-               "active_requests": requests,
+               "heatmap_input_pairs": scope.discover(),
+               "active_requests": requests, "heatmap_requests": list(intents.values()),
                "evidence_inputs": available(inventory), "library_guidance": guidance({}),
                "table_plot_inputs": {kind: get_plot_spec(kind).data_files for kind in sorted(TABLE_PLOT_TYPES)},
                "figure_planning_guidance": _figure_guidance(facts, skill_log),
@@ -385,17 +413,17 @@ def choose(client, inventory, facts, skill_log=None, literature_root=None, visio
             )
         result = _ask_figure(client, instruction, context, literature_root, facts, vision)
         try:
-            return _check_plan(result, requests, vip_heatmaps=vip_heatmaps)
+            return _check_plan(result, requests, vip_heatmaps=vip_heatmaps, scope=scope)
         except ValueError as exc:
             context.update(previous_plan=result, correction=str(exc))
     last_result = context.get("previous_plan")
-    degraded = _degrade_invalid_optional_figures(last_result, requests, vip_heatmaps=vip_heatmaps)
+    degraded = _degrade_invalid_optional_figures(last_result, requests, vip_heatmaps=vip_heatmaps, scope=scope)
     if degraded is not None:
         return degraded
     raise ValueError("作图计划未能交代用户要求，最后一次核对结果为 " + context["correction"])
 
 
-def _degrade_invalid_optional_figures(last_result, requests, *, vip_heatmaps=None):
+def _degrade_invalid_optional_figures(last_result, requests, *, vip_heatmaps=None, scope=None):
     if (not isinstance(last_result, dict)
             or not isinstance(last_result.get("figures"), list)
             or not isinstance(last_result.get("omitted"), list)):
@@ -407,13 +435,13 @@ def _degrade_invalid_optional_figures(last_result, requests, *, vip_heatmaps=Non
     for job in last_result["figures"]:
         candidate = copy.deepcopy(job)
         try:
-            _validate_figure_job(candidate, vip_heatmaps=vip_heatmaps)
+            _validate_figure_job(candidate, vip_heatmaps=vip_heatmaps, scope=scope)
         except ValueError as err:
             req_text = str(job.get("request") or "").strip() if isinstance(job, dict) else ""
             is_explicit = bool(req_text) and (
                 request_key(req_text) in required_keys or bool(requests)
             )
-            if is_explicit:
+            if is_explicit or (isinstance(job, dict) and job.get("heatmap_request") is not None):
                 return None
             title = str(job.get("title") or "附加图表").strip() if isinstance(job, dict) else "附加图表"
             renderer = job.get("renderer") if isinstance(job, dict) else None
@@ -434,7 +462,7 @@ def _degrade_invalid_optional_figures(last_result, requests, *, vip_heatmaps=Non
         "group_request": last_result.get("group_request", ""),
     }
     try:
-        return _check_plan(degraded_plan, requests, vip_heatmaps=vip_heatmaps)
+        return _check_plan(degraded_plan, requests, vip_heatmaps=vip_heatmaps, scope=scope)
     except ValueError:
         return None
 
@@ -443,7 +471,7 @@ def _revise_job(client, job, inventory, facts, defects):
     revision = ask(client, """Correct only this figure. Preserve the user request, intended comparison and
 purpose. Review the defects and reselect the actual input table IDs from this run when necessary.
 For vip_heatmap keep the same selection and execution. Copy its exact inputs from evidence.vip_heatmaps.
-For built-in differential heatmaps retain renderer heatmap and the display scope.
+For differential heatmaps retain renderer, selection and scope. Layout may be standard or roomy.
 If switching to heatmap, return display_top_n as "all" for full coverage or a positive integer.
 For table retain its kind and execution. Use only registered input IDs.
 For pathway retain the same kind, comparison and original execution, selecting one matching published result.
@@ -534,14 +562,17 @@ Never invent fields, results or substitute a different comparison. Return JSON
         if (isinstance(previous, list) and len(previous) == 1 and isinstance(previous[0], str)
                 and previous[0] in tables and tables[previous[0]]["owner"] != tables[revised[0]]["owner"]):
             raise ValueError("重选通路表不能更换原分析步骤的执行记录")
-    if job["renderer"] != "table" and _is_volcano(job):
+    if job["renderer"] not in ("table", "heatmap") and _is_volcano(job):
         previous = facts.get("volcano_evidence", {}).get((job.get("inputs") or [None])[0])
         revised = revision.get("inputs")
         if (revision["renderer"] != "python" or not isinstance(revised, list) or len(revised) != 1
                 or previous and revised[0] != previous["table"]):
             raise ValueError("重新选表不能改变火山图已绑定的比较")
         kind = "volcano"
-    return dict(job, inputs=revision.get("inputs"), renderer=revision["renderer"], kind=kind)
+    revised = dict(job, inputs=revision.get("inputs"), renderer=revision["renderer"], kind=kind)
+    if revised["renderer"] == "heatmap":
+        heatmap_scope.revise(job, revised, revision, inventory, facts, HEATMAP_PAGE_ROWS)
+    return revised
 
 
 def render_score(job, inputs, facts, path, attempt):
@@ -644,14 +675,7 @@ def render_permutation(job, inputs, model, path, attempt):
                                     Q2=evidence["Q2"], pQ2=evidence["pQ2"], sources=evidence["sources"])
 
 
-HEATMAP_PAGE_ROWS = 60
-
-
-def _heatmap_limit(job):
-    limit = job.get("display_top_n", 25)
-    if limit != "all" and (type(limit) is not int or limit < 1):
-        raise ValueError("Heatmap display_top_n must be a positive integer or 'all'")
-    return limit
+HEATMAP_PAGE_ROWS = heatmap_scope.PAGE_ROWS
 
 
 def _vip_options(job):
@@ -694,7 +718,7 @@ def _vip_source(job, facts):
     return matches[0]
 
 
-def render_vip_heatmap(job, inputs, facts, path, reviewed, attempt=1):
+def render_vip_heatmap(job, inputs, facts, path, reviewed, attempt=1, check_cancelled=None):
     from agent_c.scientific_plot_data import prepare_bound_vip_view, ViewError
     from agent_c.scientific_plots import render_annotated_heatmap
 
@@ -710,7 +734,8 @@ def render_vip_heatmap(job, inputs, facts, path, reviewed, attempt=1):
         raise ValueError(str(exc)) from exc
     if not source["n_selected"]:
         raise NoFigureData("该比较的入选表为零行，无法绘制完整 VIP 热图")
-    view = render_annotated_heatmap(folder, path, options, reviewed=reviewed, attempt=attempt)
+    view = render_annotated_heatmap(folder, path, options, reviewed=reviewed, attempt=attempt,
+                                    check_cancelled=check_cancelled)
     view.update(audit, group_colors=options["palette"], row_transform=options["row_scale"] if options["row_scale"] != "none"
                 else options["transform"])
     return "heatmap_vip_complete", view
@@ -766,110 +791,21 @@ def render_table(job, inputs, path, attempt):
     return kind, audit
 
 
-def _draw_heatmap_page(job, values, path, attempt, page, count, total, color_limits):
-    import matplotlib.pyplot as plt
-    from agent_c.plotting.paper_plot_helpers import save_figure_png_svg
-
-    lang = pl.language_of(job)
-    title = job["title"]
-    if count > 1:
-        title = pl.page_title(title, page=page, total=count, rows=len(values), language=lang)
-    elif len(values) < total:
-        title += (f"（展示 {len(values)}，入选 {total}）" if lang == "zh"
-                  else f" ({len(values)} displayed, {total} selected)")
-    height = max(6, 2 + len(values) * .27) + attempt
-    width = max(8, min(22, len(values.columns) * .5)) + attempt
-    fig, ax = plt.subplots(figsize=(width, height), layout="constrained")
-    try:
-        m = ax.imshow(values, aspect="auto", cmap="RdBu_r", vmin=color_limits[0], vmax=color_limits[1])
-        ax.set_xticks(range(len(values.columns)), values.columns, rotation=90 if len(values.columns) > 20 else 60, ha="right",
-                      fontsize=7 if len(values.columns) > 20 else 9)
-        ax.set_yticks(range(len(values)), values.index)
-        ax.set_title(title, pad=16)
-        fig.colorbar(m, ax=ax, label="log1p(abundance)", shrink=.7)
-        save_figure_png_svg(fig, path, dpi=200)
-    finally:
-        plt.close(fig)
-
-
 def render_heatmap(job, inputs, facts, path, attempt, *, reviewed=None):
-    import numpy as np
-    import pandas as pd
-
-    selected, abundance = inputs
-    if not has_kind(selected, "statistics_significant") or not has_kind(abundance, "preprocessing_linear"):
-        raise ValueError("Requires statistics_significant and preprocessing_linear")
-    if not selected["namespace"] or selected["namespace"] != abundance["namespace"]:
-        raise ValueError("Feature namespaces do not match")
-    stats = next(s for s in facts["statistics"] if s["owner"] == selected["owner"])
-    samples = stats["comparison_samples"]
-    ranking = "padj" if stats.get("use_fdr") else "pvalue"
-
-    def read(table):
-        return pd.read_csv(table["path"], sep=table_delimiter(table["path"]), dtype={"feature_id": str})
-
-    frame = read(selected)
-    if frame.empty:
-        raise NoFigureData("本次比较的显著特征表为空，无法绘制差异热图。")
-    frame[ranking] = pd.to_numeric(frame[ranking], errors="raise")
-    if not np.isfinite(frame[ranking]).all() or frame["feature_id"].isna().any() or frame["feature_id"].duplicated().any():
-        raise ValueError("差异热图排序值无效或入选特征编号缺失、重复")
-    limit = _heatmap_limit(job)
-    ids = frame.sort_values([ranking, "feature_id"])["feature_id"]
-    if limit != "all":
-        ids = ids.head(limit)
-    matrix = read(abundance).set_index("feature_id")
-    if not matrix.index.is_unique:
-        raise ValueError("丰度表中的特征编号重复，无法唯一对应热图行")
-    missing_features = [feature_id for feature_id in ids if feature_id not in matrix.index]
-    if missing_features:
-        raise ValueError(
-            "丰度表缺少显著特征：" + ", ".join(map(str, missing_features[:10]))
-            + (" …" if len(missing_features) > 10 else "")
-        )
-    missing_samples = [sample_id for sample_id in samples if sample_id not in matrix.columns]
-    if missing_samples:
-        raise ValueError(
-            "丰度表缺少比较样本：" + ", ".join(map(str, missing_samples[:10]))
-            + (" …" if len(missing_samples) > 10 else "")
-        )
-    matrix = matrix.loc[ids, samples].apply(pd.to_numeric, errors="raise")
-    linear = matrix.to_numpy(dtype=float)
-    if not np.isfinite(linear).all():
-        raise ValueError("差异热图丰度含缺失值或无穷值")
-    if (linear < 0).any():
-        raise ValueError("差异热图要求线性丰度非负，不能对负值取 log1p")
-    displayed = np.log1p(matrix)
-    low = float(displayed.to_numpy(dtype=float).min())
-    high = float(displayed.to_numpy(dtype=float).max())
-    if low == high:
-        high = low + max(abs(low) * .01, .01)
-    color_limits = (low, high)
-    count = (len(ids) + HEATMAP_PAGE_ROWS - 1) // HEATMAP_PAGE_ROWS
-    pages = []
-    for index, start in enumerate(range(0, len(ids), HEATMAP_PAGE_ROWS), 1):
-        block = displayed.iloc[start:start + HEATMAP_PAGE_ROWS]
-        image = path if index == 1 else path.parent / f"page_{index:03d}" / path.name
-        if reviewed and index in reviewed:
-            if reviewed[index][2] != block.index.tolist():
+    """Direct export of an explicitly scoped matrix. Delivery runs the staged review below."""
+    display = differential_heatmap.prepare(job, inputs, facts, HEATMAP_PAGE_ROWS)
+    for page in display.pages:
+        n = page["page"]
+        image = heatmap_review.image_path(path, n)
+        page.update(rel=image.relative_to(path.parent).as_posix(), layout=job.get("layout", "standard"))
+        if reviewed and n in reviewed:
+            if reviewed[n][2] != page["feature_ids"]:
                 raise InputRevisionRequired("重试时热图行序变化，需要重新核对所有分页")
         else:
-            image.parent.mkdir(parents=True, exist_ok=True)
-            _draw_heatmap_page(job, block, image, attempt, index, count, len(frame), color_limits)
-        pages.append(dict(page=index, n_rows=len(block), feature_ids=block.index.tolist(),
-                          rel=image.relative_to(path.parent).as_posix()))
-    view = {"ranking": ranking, "features": pages[0]["n_rows"], "total_selected": len(frame),
-            "order": "ascending, ties by feature_id", "samples": len(samples),
-            "row_transform": "log1p", "display": "log1p of non-negative linear abundances", "color_scale": list(color_limits),
-            "colormap": "RdBu_r",
-            "sample_ids": list(samples)}
-    if count > 1:
-        view.update(page_count=count, collection_features=len(ids), pages=pages)
-    return "heatmap_differential", view
-
-
-class NoFigureData(ValueError):
-    """The bound data are valid but cannot support the requested figure."""
+            heatmap_review.export_page(_draw_heatmap_page, job, display, page, image)
+    if len(display.pages) > 1:
+        display.audit["pages"] = display.pages
+    return "heatmap_differential", display.audit
 
 
 class InputRevisionRequired(ValueError):
@@ -1241,7 +1177,7 @@ def review_svg(vision, svg, context, folder):
 
 _PAGE_REVIEW_SELECTION_PROMPT = """Select which additional pages of a multi-page figure warrant multimodal vision review.
 Mandatory pages (page 1, the last page, and any page with local geometry errors/warnings) are already included automatically.
-Review the candidate page summaries (page number, row range, annotated compound count, max label length, VIP range, sample labels)
+Review candidate pages by contrast, label density, annotation coverage and available VIP range
 and select up to max_extra_pages pages that are scientifically most important or most likely to have label/layout crowding.
 You may select 0 pages if the mandatory pages are sufficient.
 Return only JSON {"selected_pages":[int,...],"reasons":{"<page>":"简短中文理由"},"summary":"简短中文总结"}."""
@@ -1341,7 +1277,7 @@ def _build_page_review_summaries(pages, candidate_nums, lookup):
     return sorted(chosen.values(), key=lambda x: x["page"])[:25]
 
 
-def _select_visual_review_pages(client, job, pages, local_results, *, reviewed, folder):
+def _select_visual_review_pages(client, job, pages, local_results, *, reviewed, folder, prior=()):
     explicit_scope = job.get("visual_review_scope")
     scope = explicit_scope or (
         "all" if len(pages) <= SMALL_PAGINATION_FULL_REVIEW_LIMIT else "important_pages"
@@ -1349,6 +1285,7 @@ def _select_visual_review_pages(client, job, pages, local_results, *, reviewed, 
     mandatory = {1, len(pages)} | {
         n for n, (_, _, errs, warns) in local_results.items() if errs or warns
     }
+    mandatory.update(prior)
     if scope == "all":
         meta = {
             "scope": "all",
@@ -1377,8 +1314,10 @@ def _select_visual_review_pages(client, job, pages, local_results, *, reviewed, 
             "summary": "全部页面均已纳入默认必审",
         }
         return mandatory, meta
-    lookup = _load_page_annotation_lookup(folder)
-    summaries = _build_page_review_summaries(pages, candidate_nums, lookup)
+    if job["renderer"] == "heatmap":
+        summaries = heatmap_review.summaries(pages, set(candidate_nums))
+    else:
+        summaries = _build_page_review_summaries(pages, candidate_nums, _load_page_annotation_lookup(folder))
     payload = {
         "title": job.get("title", ""),
         "purpose": job.get("purpose", ""),
@@ -1389,39 +1328,20 @@ def _select_visual_review_pages(client, job, pages, local_results, *, reviewed, 
         "candidate_count": len(candidate_nums),
         "candidates": summaries,
     }
-    candidate_set = set(candidate_nums)
-    selected_extra = []
+    candidate_set = {p["page"] for p in summaries}
     reasons = {}
-    summary = ""
-    try:
-        reply = ask(client, _PAGE_REVIEW_SELECTION_PROMPT, payload)
-        if not isinstance(reply, dict) or not isinstance(reply.get("selected_pages"), list):
-            raise ValueError("Invalid page selection JSON")
-        for item in reply["selected_pages"]:
-            if type(item) is int and item in candidate_set and item not in selected_extra:
-                selected_extra.append(item)
-                if len(selected_extra) >= MAX_MODEL_SELECTED_VISUAL_PAGES:
-                    break
-        raw_reasons = reply.get("reasons")
-        if isinstance(raw_reasons, dict):
-            reasons = {
-                str(n): str(raw_reasons.get(str(n)) or "").strip()
-                for n in selected_extra
-                if str(raw_reasons.get(str(n)) or "").strip()
-            }
-        summary = str(reply.get("summary") or "").strip() or (
-            f"模型按重要性额外选中 {len(selected_extra)} 页进行视觉审核"
-        )
-    except ContextBudgetError:
-        raise
-    except Exception:
-        if len(pages) <= SMALL_PAGINATION_FULL_REVIEW_LIMIT:
-            selected_extra = list(candidate_nums)
-            summary = "选页模型不可用，小分页自动回退为全页视觉审核"
-        else:
-            mid = len(pages) // 2
-            selected_extra = [mid] if mid in candidate_set else []
-            summary = "选页模型不可用，自动回退为中间页抽检加审"
+    reply = ask(client, _PAGE_REVIEW_SELECTION_PROMPT, payload)
+    if not isinstance(reply, dict) or not isinstance(reply.get("selected_pages"), list):
+        raise ValueError("Invalid page selection JSON")
+    selected_extra = reply["selected_pages"]
+    if (len(selected_extra) > MAX_MODEL_SELECTED_VISUAL_PAGES
+            or any(type(n) is not int or n not in candidate_set for n in selected_extra)
+            or len(set(selected_extra)) != len(selected_extra)):
+        raise ValueError("Invalid visual review page selection")
+    raw_reasons = reply.get("reasons")
+    if isinstance(raw_reasons, dict):
+        reasons = {str(n): raw_reasons[str(n)] for n in selected_extra if raw_reasons.get(str(n))}
+    summary = str(reply.get("summary") or "").strip() or f"模型额外选中 {len(selected_extra)} 页进行视觉审核"
     meta = {
         "scope": "important_pages",
         "mandatory_pages": sorted(mandatory),
@@ -1429,9 +1349,6 @@ def _select_visual_review_pages(client, job, pages, local_results, *, reviewed, 
         "reasons": reasons,
         "summary": summary,
     }
-    (folder / "visual_review_selection.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
     return mandatory | set(selected_extra), meta
 
 
@@ -1451,7 +1368,7 @@ def inspect_image(vision, image, context, *, pdf_error=None, prechecked=None):
             verdict = ask(vision, _VISUAL_REVIEW + "\nRecheck this same image. The previous answer lacked "
                           "a boolean data_verified. If unsupported, reject it and explain the defects.",
                           context, image, response_file="visual_response_retry.json")
-    except ContextBudgetError:
+    except (ContextBudgetError, InterruptedError):
         raise
     except Exception as exc:
         errors.append(f"Visual review error {type(exc).__name__}: {exc}. "
@@ -1531,7 +1448,8 @@ def _bind_inputs(job, catalog, facts):
         refs.append(model["metadata"])
     inputs = [catalog[ref] for ref in refs]
     if any("path" in t and not t.get("columns") and not (
-            job.get("renderer") == "evidence" and t["name"].lower().endswith(".mgf")) for t in inputs):
+            job.get("renderer") == "evidence" and (t["name"].lower().endswith(".mgf") or
+            job.get("kind") == "hca_dendrogram" and t["name"] == "python_callable_result.json")) for t in inputs):
         raise ValueError("Expected published tables with columns")
     if model and any(t["owner"] != model["owner"] for t in inputs):
         raise ValueError("Mismatched model invocations")
@@ -1646,7 +1564,7 @@ For explicit requests, omit only if the underlying evidence is insufficient. Ret
                                  quality=quality, attempts=attempt, png=str(final),
                                  svg=str(final.with_suffix(".svg")), rel=final.relative_to(out).as_posix()))
             return
-        except ContextBudgetError:
+        except (ContextBudgetError, InterruptedError):
             raise
         except (ValueError, KeyError, TypeError, RuntimeError, OSError, StopIteration) as exc:
             defects.append(dict(attempt=attempt, defect=str(exc) or type(exc).__name__))
@@ -1661,7 +1579,26 @@ For explicit requests, omit only if the underlying evidence is insufficient. Ret
         composition.update(status="skipped", reason=defects[-1]["defect"])
 
 
-def produce_figures(client, vision, inventory, facts, out, *, skill_log=None, literature_root=None):
+class _CancellableClient:
+    def __init__(self, client, check):
+        self.client, self.check = client, check
+
+    def __getattr__(self, name):
+        return getattr(self.client, name)
+
+    def think_complete(self, *args, **kwargs):
+        self.check()
+        result = self.client.think_complete(*args, **kwargs)
+        self.check()
+        return result
+
+
+def produce_figures(client, vision, inventory, facts, out, *, skill_log=None, literature_root=None,
+                    check_cancelled=None):
+    check = check_cancelled or (lambda: None)
+    check()
+    if check_cancelled:
+        client, vision = (_CancellableClient(c, check) for c in (client, vision))
     from agent_c.plotting.plot_fonts import configure_matplotlib_cjk
 
     configure_matplotlib_cjk()
@@ -1673,7 +1610,8 @@ def produce_figures(client, vision, inventory, facts, out, *, skill_log=None, li
     accepted, failed, pending = [], [], []
     for index, job in enumerate(plan["figures"], 1):
         attempts = []
-        reviewed = {}
+        state = heatmap_review.ReviewState()
+        reviewed = state.reviewed
         work = out / "attempts" / str(index)
         if work.exists():
             from tempfile import mkdtemp
@@ -1681,13 +1619,17 @@ def produce_figures(client, vision, inventory, facts, out, *, skill_log=None, li
             work = Path(mkdtemp(dir=work.parent, prefix=f"{index}-"))
         reselect = False
         for attempt in range(1, MAX_ATTEMPTS + 1):
+            check()
+            state.current, state.image = 0, None
+            display = None
             folder = work / str(attempt)
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / "plot.png"
             try:
                 if reselect:
-                    reviewed.clear()
                     job = _revise_job(client, job, inventory, facts, attempts)
+                    if job["renderer"] != "heatmap":
+                        reviewed.clear()
                 reselect = True
                 refs, inputs, model = _bind_inputs(job, catalog, facts)
                 (folder / "job.json").write_text(json.dumps(dict(job, inputs=refs), ensure_ascii=False))
@@ -1709,14 +1651,13 @@ def produce_figures(client, vision, inventory, facts, out, *, skill_log=None, li
                         raise NoFigureData(str(exc)) from exc
                 elif job["renderer"] == "table":
                     kind, transform = render_table(job, inputs, path, attempt)
-                elif job["renderer"] in ("heatmap", "vip_heatmap"):
-                    if job["renderer"] == "vip_heatmap":
-                        kind, transform = render_vip_heatmap(job, inputs, facts, path, reviewed, attempt)
-                    else:
-                        kind, transform = render_heatmap(job, inputs, facts, path, attempt, reviewed=reviewed)
+                elif job["renderer"] == "vip_heatmap":
+                    kind, transform = render_vip_heatmap(job, inputs, facts, path, reviewed, attempt, check)
                     pages = transform.pop("pages", [])
-                    if pages:
-                        job = dict(job, display_top_n=_heatmap_limit(job))
+                elif job["renderer"] == "heatmap":
+                    display = differential_heatmap.prepare(job, inputs, facts, HEATMAP_PAGE_ROWS, inventory.get("plan"))
+                    state.begin(job, display, attempt, folder)
+                    kind, transform, pages = "heatmap_differential", display.audit, display.pages
                 else:
                     labels = []
                     path, transform = render_custom(client, job, inputs, facts, folder / "script", attempts,
@@ -1733,81 +1674,18 @@ def produce_figures(client, vision, inventory, facts, out, *, skill_log=None, li
                 number = len(accepted) + 1
                 final = target / f"figure_{number:02d}.png"
                 if pages:
-                    local_results = {}
-                    for page in pages:
-                        n = page["page"]
-                        if n in reviewed:
-                            continue
-                        page_path = folder / page["rel"]
-                        svg = page_path.with_suffix(".svg")
-                        if not svg.is_file() or not svg.stat().st_size:
-                            raise ValueError(f"热图第 {n} 页未生成 SVG，不能复用本页")
-                        path = page_path
-                        geometry, errors, warnings = _local_page_check(page_path)
-                        local_results[n] = (page_path, geometry, errors, warnings)
-                    visual_pages, review_policy = _select_visual_review_pages(
-                        client, job, pages, local_results, reviewed=reviewed, folder=folder,
-                    )
-                    for page in pages:
-                        n = page["page"]
-                        if n in reviewed or n not in visual_pages:
-                            continue
-                        page_path, geometry, errors, warnings = local_results[n]
-                        path = page_path
-                        details = dict(context, page=n, feature_ids=page["feature_ids"],
-                                       transform=dict(transform, features=page["n_rows"]))
-                        reviewed[n] = (
-                            page_path,
-                            inspect_image(vision, page_path, details, prechecked=(geometry, errors, warnings)),
-                            page["feature_ids"],
-                        )
-                    for page in pages:
-                        n = page["page"]
-                        if n in reviewed:
-                            continue
-                        page_path, geometry, errors, warnings = local_results[n]
-                        if (errors or warnings or geometry.get("auditable") is not True
-                                or geometry.get("summary", {}).get("fail") != 0):
-                            path = page_path
-                            details = dict(context, page=n, feature_ids=page["feature_ids"],
-                                           transform=dict(transform, features=page["n_rows"]))
-                            reviewed[n] = (
-                                page_path,
-                                inspect_image(vision, page_path, details, prechecked=(geometry, errors, warnings)),
-                                page["feature_ids"],
-                            )
-                            continue
-                        page_path.with_name("geometry.json").write_text(
-                            json.dumps(geometry, ensure_ascii=False, default=str)
-                        )
-                        quality_skipped = {
-                            "geometry": dict(
-                                geometry["summary"],
-                                auditable=True,
-                                verdict=geometry.get("verdict"),
-                                limited_pages=geometry.get("limited_pages", []),
-                                warnings=0,
-                                repaired=False,
-                            ),
-                            "visual": {
-                                "skipped": True,
-                                "review_mode": "geometry_only_importance_filtered",
-                                "reason": review_policy.get("summary") or "模型按重要性评估未列入额外视觉审核页",
-                                "selected_visual_pages": sorted(visual_pages),
-                            },
-                            "review_mode": "geometry_only_importance_filtered",
-                        }
-                        reviewed[n] = (page_path, quality_skipped, page["feature_ids"])
-                    if job.get("visual_review_scope") or any(
-                        reviewed[p["page"]][1].get("review_mode") == "geometry_only_importance_filtered"
-                        for p in pages
-                    ):
-                        transform["visual_review_policy"] = review_policy
-                    quality = reviewed[1][1]
+                    if display:
+                        context.update(annotations=[], pathways=[], statistics=[heatmap_scope.binding(inputs, facts)])
+                    quality = heatmap_review.review_pages(
+                        state, job, pages, context, path, client, vision, display=display, draw=_draw_heatmap_page,
+                        check=_local_page_check, inspect=inspect_image, select=_select_visual_review_pages, cancel=check)
+                    if len(pages) == 1:
+                        pages = []
                 else:
                     quality = inspect_image(vision, path, context)
-                images = {n: item[0] for n, item in reviewed.items()} if pages else {1: path}
+                images = {n: item[0] for n, item in reviewed.items()} if reviewed else {1: path}
                 for n, image in images.items():
+                    check()
                     dst = final if n == 1 else target / f"{final.stem}_page_{n:03d}.png"
                     for ext in (".png", ".pdf", ".svg"):
                         shutil.copyfile(image.with_suffix(ext), dst.with_suffix(ext))
@@ -1830,7 +1708,7 @@ def produce_figures(client, vision, inventory, facts, out, *, skill_log=None, li
                         [job["title"], job.get("purpose"), transform], heatmap=kind == "heatmap_custom")
                 accepted.append(dict(record, png=str(final), svg=str(final.with_suffix(".svg")), rel=final.relative_to(out).as_posix()))
                 break
-            except ContextBudgetError:
+            except (ContextBudgetError, InterruptedError):
                 raise
             except (ValueError, RuntimeError, OSError, KeyError, TypeError, StopIteration, subprocess.TimeoutExpired) as exc:
                 if isinstance(exc, NoFigureData):
@@ -1840,11 +1718,14 @@ def produce_figures(client, vision, inventory, facts, out, *, skill_log=None, li
                     (folder / "omitted.json").write_text(json.dumps(omission, ensure_ascii=False))
                     break
                 defect = str(exc).strip() or type(exc).__name__
-                if path.parent.name.startswith("page_"):
-                    defect = f"{path.parent.name} {defect}"
+                if state.image:
+                    path = state.image
+                    defect = f"page_{state.current:03d} {defect}"
                 attempts.append({"attempt": attempt, "defect": defect, "inputs": job.get("inputs")})
+                if isinstance(exc, heatmap_review.DuplicateRender):
+                    attempts[-1]["duplicate_of"] = exc.previous
                 (folder / "defect.json").write_text(json.dumps(attempts[-1], ensure_ascii=False))
-                if isinstance(exc, IncompleteReview):
+                if isinstance(exc, (IncompleteReview, heatmap_review.DuplicateRender)):
                     failed.append(dict(job, status="render_failed", attempts=attempts))
                     break
                 if isinstance(exc, InputRevisionRequired):
@@ -1858,6 +1739,8 @@ def produce_figures(client, vision, inventory, facts, out, *, skill_log=None, li
                         else:
                             failed.append(dict(job, status="render_failed", attempts=attempts))
                         break
+                    if display and exc.layout_only:
+                        state.layouts[state.current] = "roomy"
                     reselect = exc.quality["visual"].get("data_verified") is False
                 if not reselect and job["renderer"] == "pathway":
                     job = dict(job, renderer="python", kind="other")
@@ -1865,6 +1748,7 @@ def produce_figures(client, vision, inventory, facts, out, *, skill_log=None, li
                     job = dict(job, renderer="python", kind=job.get("kind", "other"))
         else:
             failed.append(dict(job, status="render_failed", attempts=attempts))
+    check()
     _produce_paper_group(client, vision, accepted, facts, out, target, plan.get("group_request", ""),
                          failed, plan["omitted"], skill_log, literature_root)
     facts["figures"] = [{k: v for k, v in row.items() if k not in ("png", "svg", "gallery", "quality", "page_reviews")} for row in accepted]

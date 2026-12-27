@@ -315,6 +315,27 @@ def select_differential_features(
         allow_missing_blanks=True,
     )
     role_frame = role_frame[role_frame["Sample"].isin(sample_cols)].reset_index(drop=True)
+    if selection_rule == "statistics_and_vip" and vip_input_dir:
+        from pathlib import Path
+        scores_path = Path(vip_input_dir) / "plsda_scores.csv"
+        if scores_path.is_file():
+            scores = read_table(scores_path)
+            if {"OriginalGroup", "Group", "Sample"} <= set(scores):
+                samples = scores.Sample.map(sample_name)
+                original = role_frame.loc[role_frame.Role == "sample"].set_index("Sample").Group
+                _require(samples.is_unique and set(samples) == set(original.index) and
+                         original.reindex(samples).tolist() == scores.OriginalGroup.tolist(),
+                         "PLS-DA original biological sample groups differ from metadata")
+                mapping = scores[["OriginalGroup", "Group"]].drop_duplicates()
+                _require(mapping.OriginalGroup.is_unique and mapping.Group.notna().all(),
+                         "PLS-DA mapping must assign each original group to one analysis group")
+                if not scores.Group.equals(scores.OriginalGroup):
+                    analysis = dict(zip(mapping.OriginalGroup, mapping.Group))
+                    _require(set(analysis.values()) == set(comparison_groups or ()),
+                             "Use the exact analysis groups of the selected VIP contrast")
+                    mask = role_frame.Role == "sample"
+                    role_frame.loc[mask, "Group"] = role_frame.loc[mask, "Group"].map(analysis)
+                    audit.update(group_mapping=analysis, sample_groups=dict(zip(samples, scores.Group)))
     columns, levels = _comparison_samples(
         role_frame, sample_cols,
         comparison_groups,

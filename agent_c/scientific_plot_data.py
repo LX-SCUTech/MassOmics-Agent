@@ -759,7 +759,7 @@ def _hca_view(figure: dict, root: Path, view_dir: Path, exclude, metadata_csv) -
         view_dir / "hca_linkage.csv", index=False)
     pd.DataFrame({"Sample": kept["Sample"], "Group": kept["_group"]}).to_csv(
         view_dir / "hca_samples.csv", index=False)
-    audit.update({"method": method, "metric": metric,
+    audit.update({"source": "derived_from_pca_scores", "method": method, "metric": metric,
                   "excluded_samples": df.loc[df["_nonbio"], "Sample"].tolist(),
                   "samples": kept["Sample"].tolist()})
     # 真实解释率 CSV（若与 pca_scores.csv 同目录）接入轴语义；缺值不编造
@@ -850,6 +850,8 @@ def _apply_display(values: pd.DataFrame, config: dict, audit: dict) -> pd.DataFr
     if row_scale == "zscore":
         mean = values.mean(axis=1)
         std = values.std(axis=1, ddof=0)
+        # Round-off in the mean can give identical floats a nonzero standard deviation.
+        std = std.mask(values.min(axis=1).eq(values.max(axis=1)), 0.0)
         constants = [str(i) for i in values.index[std.eq(0)]]
         if not np.isfinite(mean).all() or not np.isfinite(std).all():
             raise ViewError("显示行均值/标准差非有限")

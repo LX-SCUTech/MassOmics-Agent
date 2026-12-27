@@ -95,6 +95,16 @@ def publish_pathway_candidates(input_dir, output_dir, candidate_csv, *, tool):
             for column in full_keys:
                 candidates[f"reported_{column}"] = candidates[column]
                 candidates[column] = candidates[column].mask(conflict)
+    from src.annotation_contracts import structure_resolution
+
+    grouped = candidates.groupby(["feature_namespace", "feature_id"], dropna=False, sort=False)
+    candidates["structure_resolution"] = grouped.structure_identity_key.transform(lambda keys: structure_resolution(keys)[1])
+    if tool == "GNPS" and "score" in candidates:
+        candidates["spectral_score_rank"] = grouped.score.rank(method="min", ascending=False)
+        if "library_path" in candidates:
+            candidates["supporting_libraries"] = candidates.groupby(
+                ["feature_namespace", "feature_id", "structure_identity_key"], dropna=False
+            ).library_path.transform("nunique").where(candidates.structure_identity_key.notna())
     destination = Path(output_dir) / "annotation_candidates.csv"
     candidates.to_csv(destination, index=False)
     audit = {"candidate_source": str(source.resolve()),

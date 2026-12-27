@@ -15,7 +15,7 @@ from src.table_contracts import normalize_feature_table, sample_name, table_sha2
 
 MATRIX_KINDS = {"correlation", "feature_missingness", "missingness", "drift", "qc_rsd"}
 KINDS = (MATRIX_KINDS | set(publication.SOURCE_FILES) | set(identification.SOURCES)
-         | set(motif_panels.KINDS) | {"candidate_abundance", "annotation_evidence", "eic", "msms"})
+         | set(motif_panels.KINDS) | {"hca_dendrogram", "candidate_abundance", "annotation_evidence", "eic", "msms"})
 
 
 CONFLICT_KINDS = {
@@ -65,6 +65,8 @@ def available(inventory):
                 "msi_level", "identification_level", "confidence_level", "evidence_level",
                 "compound_name", "annotation"}:
             kinds.add("annotation_evidence")
+        if has_kind(item, "hca_labels"):
+            kinds.add("hca_dendrogram")
         if has_kind(item, "statistics_significant"):
             kinds.update(("candidate_abundance", "set_overlap"))
         if is_matrix(item):
@@ -420,6 +422,9 @@ def render(job, inputs, inventory, facts, path, attempt):
     from agent_c.plotting.journal_export import export_matplotlib_figure
 
     kind = job["kind"]
+    if kind == "hca_dendrogram":
+        from agent_c.sample_relationships import render as render_hca
+        return render_hca(inputs, inventory, facts, path, job)
     config = dict(font_size=9, title_size=12, palette={}, color="#4275B5", top_n=6,
                   title=job["title"], candidate_goal=job.get("request") or job.get("purpose", ""))
     for key in OPTIONS:

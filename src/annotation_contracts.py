@@ -67,6 +67,16 @@ def structure_identities(frame: pd.DataFrame) -> pd.Series:
     return identity
 
 
+def structure_resolution(keys):
+    """Resolve one feature's complete key set, independent of display rank."""
+    present = set(keys.dropna())
+    if len(present) > 1:
+        return None, ("same_connectivity" if len({k[:14] for k in present}) == 1 else "different_connectivity")
+    if not present or keys.isna().any():
+        return None, "incomplete"
+    return next(iter(present)), "unique_full_key"
+
+
 def candidate_tools(frame: pd.DataFrame, *, tools=()) -> pd.Series:
     """Keep the producer separate from its database. Legacy aliases must agree."""
     columns = [c for c in frame if _key(str(c)) == "tool"]

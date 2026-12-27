@@ -82,15 +82,25 @@ def reusable_invocation(receipt, signature, *, run_dir=None):
     if not output_dir:
         return False
     base = Path(run_dir or ".")
+    if run_dir and receipt.get("reused_from_run_dir"):
+        from src.active_artifacts import allowed_run_roots
+        raw_source = Path(receipt["reused_from_run_dir"])
+        if raw_source.is_symlink():
+            return False
+        source = raw_source.resolve()
+        if (source not in allowed_run_roots(base)[1:] or not receipt.get("output_identities")
+                or not (source / "plan_final.json").is_file()):
+            return False
+        base = source
     root = (base / output_dir).resolve()
-    if not root.is_dir() or (run_dir and not root.is_relative_to(Path(run_dir).resolve())):
+    if not root.is_dir() or (run_dir and not root.is_relative_to(base.resolve())):
         return False
     paths = {(base / path).resolve() for path in receipt.get("output_paths") or []} - {root}
     if not paths or any(not path.is_file() or not path.is_relative_to(root) for path in paths):
         return False
-    if "output_identities" in receipt and receipt["output_identities"] != output_identities(receipt, run_dir):
+    if "output_identities" in receipt and receipt["output_identities"] != output_identities(receipt, base):
         return False
-    return "result_sha256" not in receipt or receipt["result_sha256"] == result_hashes(receipt, run_dir)
+    return "result_sha256" not in receipt or receipt["result_sha256"] == result_hashes(receipt, base)
 
 
 def biological_groups(metadata_path):
@@ -167,6 +177,11 @@ def stage_signature(stage, effective, manifest):
     payload = {"plan": _public_parameters(planned), "required_outputs": stage.extra.get("required_output_options"), "effective": _public_parameters(effective),
                "binding": stage.extra.get("module_input_binding"),
                "dependencies": stage.extra.get("depends_on"), "sources": stage.extra.get("dependency_sources")}
+    if (stage.tool == "identification_gnps" and effective.get("operation") == "library_search"
+            or stage.tool == "pathway_enrichment_ora"):
+        from src.runtime_identity import producer_version
+        payload["producer_version"] = producer_version(stage.tool)
+        inputs.update({f"source_library_{i}": path for i, path in enumerate(effective.get("library_paths") or [])})
     return execution_signature(stage.tool, [], payload, upstream_identities(inputs, manifest))
 
 
@@ -269,15 +284,36 @@ def prime_models(stage, fact, manifest, run_dir, *, affected):
     if not metadata:
         raise ValueError(f"步骤 {number} 缺少监督分析样本分组文件")
     rows = stage_invocations(stage, metadata)
-    expected = [row["invocation_key"] for row in rows]
+    permission = (stage.extra.get("supervised_scope") or {}).get("permission") or {}
+    conditional = permission.get("mode") == "conditional"
     selected = [row for row in rows if row["tool_name"] == stage.tool]
     verified = []
+    if conditional and not affected and selected:
+        from agent_b.group_review import exploratory_row
+        original = selected[0]
+        receipt = receipts.get(original["invocation_key"], {})
+        if restore_model(stage, original, receipt, manifest, run_dir):
+            verified.append(original["invocation_key"])
+            try:
+                if not fact.get("group_review"):
+                    raise ValueError("Missing group review")
+                adjusted, _ = exploratory_row(stage, original, run_dir, manifest=manifest, saved=fact["group_review"])
+                stage.extra["group_review"] = fact["group_review"]
+                if adjusted:
+                    rows.append(adjusted)
+                    selected.append(adjusted)
+            except (OSError, KeyError, ValueError, TypeError):
+                # The original remains usable. Reassess only against the current evidence.
+                stage.extra["review_pending"] = True
+        else:
+            affected = True
+    expected = [row["invocation_key"] for row in rows]
     changed = expected != fact.get("expected_invocations")
     fact["expected_invocations"] = expected
     for row in selected:
         key = row["invocation_key"]
         receipt = receipts.get(key, {})
-        if receipt.get("status") != "success":
+        if key in verified or receipt.get("status") != "success":
             continue
         if not affected and restore_model(stage, row, receipt, manifest, run_dir):
             verified.append(key)
@@ -293,4 +329,4 @@ def prime_models(stage, fact, manifest, run_dir, *, affected):
         for row in selected if row["invocation_key"] not in verified]
     stage.extra["verified_invocations"] = verified
     stage.extra["resume_invocations"] = receipts
-    return bool(selected) and len(verified) == len(selected), changed
+    return bool(selected) and not stage.extra.get("review_pending") and len(verified) == len(selected), changed

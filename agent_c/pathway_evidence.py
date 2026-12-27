@@ -29,7 +29,7 @@ METABO = "enrichment_analysis_metaboanalyst_result.csv"
 MAPPING = "pathway_mapping_audit.csv"
 SOURCES = {
     "pathway_ora": (*KEGG_TABLES, METABO),
-    "pathway_association": KEGG_TABLES,
+    "pathway_association": (MAPPING, *KEGG_TABLES),
     "pathway_coverage": (MAPPING, *KEGG_TABLES, METABO),
     "pathway_impact": ("pathway_analysis_reactome_result.csv", "pathway_topology_result.csv", "pathway_impact.csv", "pathway_topology_results.csv"),
     "pathway_da": ("pathway_da_scores.csv",),
@@ -217,7 +217,9 @@ def make_view(kind, paths, config, *, valid_zero_hits=False, impact_rows=None):
             frame = _ora(frame)
             frame["set_method"] = "MetaboAnalyst ORA" if path.name == METABO else "KEGG ORA"
         else:
-            frame = _counts(frame, "Count", "hit_count", "hits")
+            frame = _counts(frame, "Count", "hit_count", "hits", "query_hits")
+            if path.name == MAPPING:
+                notes.append("描述性映射，仅表示已记录的通路归属，不代表显著富集。")
             if _column(frame, "padj", "p.adjust", "p_adjust", "FDR", "qvalue", "pvalue", "p_value",
                        "pval", "p", "raw_p", "Raw p", required=False):
                 frame = _probability(frame)
@@ -673,7 +675,7 @@ def render(job, inputs, facts, output):
     record = next((r for r in facts["pathways"] if r["owner"] == item["owner"]), None)
     paired = None
     if source.name == MAPPING:
-        if not record or call.get("selection", {}).get("database") != "kegg":
+        if not record or item["id"] != record.get("mapping_table") or call.get("selection", {}).get("database") != "kegg":
             raise ValueError("覆盖图需要同一次 KEGG 分析登记的映射表")
     elif kind == "pathway_da" and record:
         if item["id"] != record.get("da_table", record["sources"][0]):

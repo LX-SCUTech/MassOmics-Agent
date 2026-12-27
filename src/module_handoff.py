@@ -351,6 +351,35 @@ def input_candidates(entry, params, extra, manifest):
             choices[name] = [dict(row, optional=True) for row in rows]
         elif not optional_port and (name in matches or name in planned or len(rows) > 1):
             choices[name] = rows
+    port = "parameters.annotation_candidates_dir"
+    if (entry.get("keyword") == "pathway_enrichment_ora" and params.get("backend") in {"clusterprofiler", "reactome"}
+            and any(e["parameter"] == port for e in route.get("additional_inputs", ()))
+            and hasattr(manifest, "file_options")):
+        from src.tools.pathway_enrichment._database_ora import needs_annotation
+        from src.tools.pathway_enrichment._input_evidence import _with_namespace
+        from src.annotation_contracts import normalize_annotations
+
+        primary = select_artifact_source(route["primary_input"], list(records), types, required=False, ambiguous={})
+        paths = manifest.file_options(primary, "statistics_full") if primary else {}
+        if len(paths) == 1 and needs_annotation(next(iter(paths.values())), params["database"]):
+            def scope(path):
+                table = _with_namespace(normalize_annotations(read_table(path)), Path(path))
+                contrasts = {str(x).strip() for x in table.get("contrast_id", ()) if str(x).strip()}
+                return set(table.feature_namespace), set(table.feature_id), contrasts
+
+            namespaces, ids, contrasts = scope(next(iter(paths.values())))
+            compatible = []
+            for item in choices.get(port, []):
+                try:
+                    candidate = manifest.resolve(item["reference"], "annotation_candidates_dir")
+                    ns, features, tasks = scope(candidate)
+                except (ValueError, OSError):
+                    continue
+                if ns == namespaces and features & ids and (not tasks or tasks == contrasts):
+                    compatible.append(dict(item, optional=False))
+            if len(compatible) == 1:
+                compatible[0]["auto_bind"] = True
+            choices[port] = compatible
     return choices
 
 
@@ -359,6 +388,11 @@ def check_input_sources(choices, selection):
     required = {k for k, rows in choices.items() if not rows or not all(row.get("optional") for row in rows)}
     if not isinstance(selection, dict):
         raise ValueError("input_sources 必须是字典对象")
+    for name, rows in choices.items():
+        if not rows and name == "parameters.annotation_candidates_dir":
+            raise ValueError(f"{name}: 主表缺少本方法可用的化合物标识，需同一 feature_namespace、比较和特征来源的候选注释表")
+        if len(rows) == 1 and rows[0].get("auto_bind"):
+            selection.setdefault(name, rows[0]["reference"])
     if not allowed:
         if selection:
             raise ValueError(

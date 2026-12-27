@@ -58,12 +58,14 @@ def _declared_view_value(value):
     return value
 
 
-def inventory_results(results_dir):
+def inventory_results(results_dir, *, manifest=None, plan=None):
     from src.result_tables import EVIDENCE_ROLES
 
     root = Path(results_dir).resolve()
-    plan = read_document(root, "plan_final.json")
-    manifest = read_document(root, "artifact_manifest.json")
+    if plan is None:
+        plan = read_document(root, "plan_final.json")
+    if manifest is None:
+        manifest = read_document(root, "artifact_manifest.json")
     incomplete = []
     bindings = bind_artifacts(root, plan, manifest, incomplete=incomplete)
     views = {}
@@ -125,6 +127,8 @@ def inventory_results(results_dir):
         for path in paths:
             view = views.get(path, {})
             kinds = view.get("kinds", [])
+            if call["tool_name"] == "statistics_unsupervised_hca" and path.name in {"labels.csv", "linkage.csv"}:
+                kinds = ["hca_" + path.stem]
             ref = f"T{len(files) + 1}"
             refs.append(ref)
             ctx = artifact_context.get(path, {})
@@ -176,7 +180,10 @@ def inventory_results(results_dir):
                       "contrast_id": call.get("contrast_id"), "groups": call.get("groups", []),
                       "output_dir": str((root / call["output_dir"]).resolve()) if call.get("output_dir") else None,
                       "role": result_role(call["tool_name"]), **_method_output(call),
+                      "matrix_view": (call.get("matrix_input") or {}).get("view_id"),
+                      "matrix_samples": (call.get("matrix_input") or {}).get("selected_samples"),
                       "group_mapping": call.get("group_mapping") or {},
+                      "original_contrast_id": call.get("original_contrast_id"),
                       "contrast_definition": call.get("contrast_definition"),
                       "metrics": call.get("metrics") or {}, "files": refs})
     warnings = [f"步骤 {row['step']} {row['tool'] or row['id']} 已记录状态 {row['status']}"

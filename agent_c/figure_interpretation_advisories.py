@@ -95,7 +95,7 @@ def _variance_by_axis(figure):
     fractions = transform.get("variance_fractions") or []
     if isinstance(fractions, list) and isinstance(axes, list) and len(axes) == len(fractions):
         fractions = dict(zip(axes, fractions))
-    sources = [fractions]
+    sources = [fractions, figure.get("explained_variance_ratio")]
     for item in figure.get("facts") or []:
         if isinstance(item, dict) and item.get("fact_type") in {
                 "variance_explained", "component_coordinate_variance"}:
@@ -110,31 +110,85 @@ def _variance_by_axis(figure):
             except (TypeError, ValueError):
                 continue
             if 0 <= ratio <= 1:
-                result.setdefault(str(key).upper().replace(" ", ""), round(ratio * 100, 1))
+                result.setdefault(str(key).upper().replace(" ", ""), ratio * 100)
     return result
 
 
-def check_figure_percentages(markdown: str, figure_facts: list[dict[str, Any]]) -> list[str]:
-    """Check individual component shares, leaving combined and unsupported claims alone."""
+def check_figure_percentages(markdown: str, figure_facts: list[dict[str, Any]], models=()) -> list[str]:
+    """Use the bound score source and the precision printed in each claim."""
+    shares = {m['scores']: m['explained_variance_ratio'] for m in models if m.get('scores') and m.get('explained_variance_ratio')}
+    figures = [dict(f, explained_variance_ratio=shares.get((f.get('inputs') or [None])[0],
+                    f.get('explained_variance_ratio'))) for f in figure_facts]
     reminders = []
-    for sentence, scoped in _scoped_sentences(markdown, figure_facts):
-        values = list(_PERCENT.finditer(sentence))
-        if not values or not scoped:
-            continue
-        axes = list(_PC.finditer(sentence))
-        if axes and len(axes) != len(values):
-            if len(axes) != 1 or axes[0].start() > values[0].start():
-                continue
-            values = values[:1]
+    for sentence, scoped in _scoped_sentences(markdown, figures):
         records = [_variance_by_axis(f) for f in scoped]
-        for i, match in enumerate(values):
-            axis = "PC" + axes[i][1] if axes else ""
-            if not axis and not re.search(r"方差|解释比例|variance", sentence, re.I):
+        if not _FIGURE.search(sentence):
+            records.extend(_variance_by_axis(m) for m in models if m.get('explained_variance_ratio'))
+        axes = ['PC' + m[1] for m in _PC.finditer(sentence)]
+        numbers = []
+        for match in _PERCENT.finditer(sentence):
+            before, after = sentence[:match.start()], sentence[match.end():]
+            if re.search(r'(?:置信|confidence|准确率|accuracy|[QR][²2][XY]?)\s*(?:水平|区间)?[ =为]*$', before, re.I) or re.match(
+                    r'\s*(?:置信|confidence|CI\b)', after, re.I):
                 continue
-            allowed = {v for record in records for k, v in record.items() if not axis or k == axis}
-            stated = round(float(match[1]), 1)
-            if allowed and min(abs(v - stated) for v in allowed) > 0.200001:
-                figure = scoped[0] if len(scoped) == 1 else {}
-                fid = figure.get("figure_id") or figure.get("id") or ""
-                reminders.append(f"{fid} {axis} 正文中的解释比例 {match[1]}% 未在对应图表事实中找到，请让 C 核对来源。".strip())
+            numbers.append(match[1])
+        cumulative = re.search(r'累计|累积|合计|共解释|combined|cumulative|together', sentence, re.I)
+        if not numbers or not (axes or cumulative or re.search(r'方差|解释比例|variance', sentence, re.I)):
+            continue
+        for i, number in enumerate(numbers):
+            if cumulative and i == len(numbers)-1:
+                components = axes
+                if not components and re.search(r'前(?:两|二|2)个?主成分|first two', sentence, re.I):
+                    components = ['PC1','PC2']
+                if not components:
+                    continue
+                allowed = [sum(row[c] for c in set(components)) for row in records if set(components) <= row.keys()]
+                axis = '+'.join(components)
+            else:
+                if axes and i >= len(axes):
+                    continue
+                axis = axes[i] if axes else ''
+                allowed = [v for row in records for k,v in row.items() if not axis or k == axis]
+            tolerance = 0.5 * 10 ** -len(number.partition('.')[2]) + 1e-9
+            if allowed and min(abs(v - float(number)) for v in allowed) > tolerance:
+                fid = scoped[0].get('figure_id', '') if len(scoped) == 1 else ''
+                reminders.append(f"{fid} {axis} 正文中的解释比例 {number}% 与已登记值 {sorted(set(allowed))} 不一致。".strip())
     return reminders
+
+
+_MODEL_VALUE = re.compile(
+    r'(?<![A-Za-z0-9])(?P<metric>R[2²]Y|Q[2²]|PC\s*\d+)\s*'
+    r'(?:解释率|解释比例|explained variance)?\s*(?:=|为|是|:|：|was|of)\s*'
+    r'(?P<value>-?\d+(?:\.\d+)?)(?![\dEe]|\.\d)(?P<pct>\s*[%％])?', re.I)
+
+
+def model_value_issues(markdown, figures, models):
+    """Compare only labelled metrics from a uniquely identified model and fit scope."""
+    issues = []
+    for sentence, scoped in _scoped_sentences(markdown, figures):
+        sources = {ref for figure in scoped for ref in figure.get('inputs', [])}
+        for match in _MODEL_VALUE.finditer(sentence):
+            metric = match['metric'].upper().replace('²', '2').replace(' ', '')
+            if metric.startswith('PC') and (match['pct'] or re.search('累计|累积|cumulative', sentence, re.I)):
+                continue
+            expected = set()
+            for model in models:
+                fixed = (model.get('validation') or {}).get('fixed_matrix', {})
+                refs = {model.get('scores'), *fixed.get('sources', {}).values()}
+                if _FIGURE.search(sentence) and sources.isdisjoint(refs):
+                    continue
+                if metric.startswith('PC'):
+                    value = (model.get('explained_variance_ratio') or {}).get(metric)
+                elif len(model.get('validation') or {}) == 1:
+                    value = fixed.get(metric)
+                else:
+                    continue
+                if value is not None:
+                    expected.add(float(value))
+            if len(expected) != 1:
+                continue
+            actual = expected.pop() * (100 if match['pct'] else 1)
+            precision = len(match['value'].partition('.')[2])
+            if abs(float(match['value']) - actual) > .5 * 10 ** -precision + 1e-9:
+                issues.append(f"{match[0]} 与对应模型的 {metric} = {actual:.8g}{'%' if match['pct'] else ''} 不一致。")
+    return issues

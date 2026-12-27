@@ -504,6 +504,7 @@ def build_bio_evidence(
         "pathways": targets["pathways"],
         "pathways_total": targets["pathways_total"],
         "features": targets["features"],
+        "feature_scope": targets.get("feature_scope", {}),
         "result_facts": targets["result_facts"],
         "pathway_graphs": targets.get("pathway_graphs", []),
         "annotation_candidates": targets.get("annotation_candidates", []),

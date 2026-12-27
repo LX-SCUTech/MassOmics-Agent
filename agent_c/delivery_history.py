@@ -140,6 +140,33 @@ def current_delivery(base: Path) -> Path | None:
     return version
 
 
+def report_source(base, root, handoff):
+    """A failed writing attempt is a figure source only, never a delivery."""
+    current = current_delivery(base)
+    if current or not base.is_dir():
+        return current
+    for path in sorted(base.iterdir(), reverse=True):
+        if not TIMESTAMP_PATTERN.fullmatch(path.name) or path.is_symlink() or not path.is_dir():
+            continue
+        record = _document(path / "agent_c_manifest.json")
+        if record.get("status") != "failed" or not record.get("figures"):
+            continue
+        facts = checked_facts(path, record)
+        if record.get("facts_sha256"):
+            if record.get("b_run_id") != run_identity(root) or record.get("handoff_sha256") != handoff:
+                raise ValueError("报告恢复来源与 B 版本不一致")
+        else:
+            # Early failures predate the manifest digest. Require the independent frozen copies.
+            audit = path / "audit_report.md"
+            if (not (path / "report_review.json").is_file() or audit.is_symlink()
+                    or audit.read_text(encoding="utf-8") != "# Agent C evidence\n\n```json\n" + json.dumps(
+                        facts, ensure_ascii=False, indent=2) + "\n```\n"
+                    or _document(path / "figure_checklist.json").get("rendered") != facts["figures"]):
+                raise ValueError("失败版本缺少一致的事实及图件审核记录")
+        return path
+    return None
+
+
 def publish(out: Path, manifest: dict):
     if manifest["status"] not in ("ok", "partial"):
         return

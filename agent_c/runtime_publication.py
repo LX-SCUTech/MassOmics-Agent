@@ -232,12 +232,20 @@ def checked_pages(fig, root):
     if (main.parent != Path("figures") or main.suffix != ".png" or directory.is_symlink()
             or Path(fig["png"]).resolve() != directory / main.name):
         raise ValueError("分页主图不属于当前交付目录")
+    policy = view.get("visual_review_policy", {})
+    required = set(policy.get("mandatory_pages", [])) | set(policy.get("model_selected_pages", []))
+    required.update(policy.get("preflight_pages", []))
+    if fig.get("visual_review_scope") == "all" or policy.get("scope") == "all":
+        required.update(range(1, len(pages) + 1))
+    if view.get("render_signature") and not policy:
+        raise ValueError("缺少热图分页审核范围")
     first_visual_ok = visual_passed(fig["quality"].get("visual"))
     last_visual_ok = visual_passed(fig["page_reviews"][-1].get("visual"))
     for number, item in enumerate(pages, 1):
         ids = item["feature_ids"]
         quality = fig["quality"] if number == 1 else fig["page_reviews"][number - 2]
         if (item["page"] != number or not isinstance(ids, list) or not ids or len(ids) != item["n_rows"]
+                or (number in required and not visual_passed(quality.get("visual")))
                 or not _page_review_valid(
                     quality,
                     number=number,

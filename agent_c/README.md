@@ -57,12 +57,23 @@ For sample correlations, select the stored values or explicitly choose log1p for
 linear intensities. The figure ZIP includes the plotted data as CSV. Report-only rewrites
 verify the original inputs and the companion CSV against their recorded SHA-256 hashes.
 
-For built-in differential heatmaps, request all selected features or a specific leading count.
-C records the display choice as `display_top_n` (`"all"` or a positive integer). The first page
-appears in the manuscript. The figure collection and ZIP include every requested row in the same
-order and color scale, with up to 60 rows per page under a single figure number. Each page requires
-its own layout and visual review. Report-only rewrites verify all three formats of every page.
-Changing the selection for display requires a new figure run.
+A differential heatmap overview fits one page of up to 60 rows, usually 25–50.
+C checks the selection size before rendering. An explicit Top N or complete request binds
+to its source message and comparison. The first page appears in the manuscript. The
+collection retains every requested row in ascending adjusted P value order when FDR
+is enabled, otherwise ascending P value, with feature ID breaking ties.
+
+The default display applies log1p to linear abundance and then a row Z-score (population
+standard deviation, constant rows set to zero). The shared scale is symmetric around zero.
+Colors compare samples within each feature. An explicit abundance view preserves the
+requested transformation without row scaling. Display choices leave statistical selection intact.
+
+C preflights representative differential pages before bulk export. Every page receives a
+geometry check. The visual scope includes preflight pages, first and last pages, warnings,
+and any additional selected or previously rejected pages. A full visual review checks every page.
+The attempt directory records page facts and a render signature. Repeating a failed configuration
+stops export. A page-specific layout revision can reuse unchanged approved pages.
+Report-only rewrites verify all three formats of every page.
 
 For a complete VIP heatmap, choose the registered selection and statistical input matrix
 from one model and comparison. Use renderer `vip_heatmap`, `selection` of `vip_only` or
@@ -128,3 +139,18 @@ metrics. Fold-local and fixed-matrix results are reported separately.
 用户提供的 `tea_constituents.csv`、`bioactivity_assays.csv`、`sensory_scores.csv`、`correlation_matrix.csv` 及可选辅助表只能通过明确的上传目录接入 C。它们会复制到本次快照专属的 `agent_c_inputs/<snapshot_id>/`，登记文件指纹、来源和列结构，不会伪装成 B 的工具产物。网页和 CLI 都使用同一套登记与来源核对规则。报告重写时只接受同名且指纹一致的外部表。
 
 六类表格图的报告重绘复用 `agent_c/plotting/table_plots.py`。网页编辑记录统一使用 600 PPI，旧的其他分辨率编辑记录不再作为当前重写候选。HCA 使用 B 已交接的矩阵顺序，正式 B 来源不在 C 侧重新计算聚类树。独立外部矩阵仍可显式要求绘制聚类。
+
+### Evidence scope and recovery after writing failure
+
+When no delivery has been published, a report-only request can use a failed
+writing attempt with a complete matching snapshot, verified B inputs and approved
+figure files. Failed drafts and check details stay in report_drafts and
+report_review.json. Opening a delivery still requires a published version.
+
+Executed HCA trees and clusters are distinct from clustering derived from PCA.
+Between-model observations compare ranks within matching biological cohorts and
+feature sets. QC inclusion and transformations can differ between fits. The
+annotation percentage uses the full selected-feature intersection for one comparison.
+Displayed examples are a bounded subset. Abundance summaries use verified linear
+intensities. Row-standardized heatmap colors show within-feature patterns.
+Descriptive pathway coverage and associations do not imply significant enrichment.

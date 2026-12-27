@@ -1,4 +1,3 @@
-import re
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Any, Dict, List, Literal, Union
@@ -9,51 +8,35 @@ def resolve_analysis_context(value: str | None = None, *, user_text: str = "") -
     """Only expert analysis is supported."""
     return "expert"
 
-# 显式分组要求的判定（单一来源，CLI/Web 共用）：
-# 只应用于**程序持有的真实用户原文**。模型自称的 user_provided/user_modification
-# 不经过这里，因此不能凭自称获得"用户要求优先"。
-_INDEPENDENT_GROUP_PATTERNS = (
-    "各组独立", "组间独立", "保持独立", "独立分组", "不要合并", "不合并",
-    "不得合并", "不能合并", "不要做合并", "各自独立", "分别独立", "一一对应",
-    "逐一对应", "独立比较", "keep groups independent",
-)
-_PRESERVE_LABEL_PATTERN = "保留原始等级"
-_MERGE_GROUP_PATTERNS = (
-    "合组", "并为一组", "归为一组", "合成一组", "合并分组",
-    "merge groups", "merged group", "group merge",
-)
+class GroupPermission(BaseModel, extra="forbid"):
+    """A request interpreted in context and displayed before the plan is locked."""
+    mode: Literal["preserve", "explicit", "conditional", "suggest", "forbid"] = Field(
+        description="preserve by default or on withdrawal, forbid on explicit prohibition, suggest for advice only")
+    source_index: int = Field(ge=0, strict=True, description="Zero-based index in source_boundaries of the actual user instruction")
+    reviewed_through: int | None = Field(default=None, ge=0, strict=True, description="Index of the latest user feedback considered, including unrelated corrections")
+    allowed_groups: list[str] = Field(default_factory=list, description="Only biological labels authorized to change. Empty for preserve, forbid or advice. Never predict a merge.")
+    protected_groups: list[str] = Field(default_factory=list)
+    condition: str = ""
+
+    @model_validator(mode="after")
+    def check_scope(self):
+        if self.mode not in {"conditional", "explicit"} and self.allowed_groups:
+            raise ValueError("Only explicit or conditional permission can allow group changes")
+        for labels in (self.allowed_groups, self.protected_groups):
+            if len(set(labels)) != len(labels) or any(not g or g != g.strip() for g in labels):
+                raise ValueError("Use distinct nonempty metadata labels without surrounding whitespace")
+        return self
+
+    def review(self):
+        label = {"preserve": "保留原组", "explicit": "按下列映射执行", "conditional": "保留原组模型。条件满足且无监督结果支持时，可另拟合一对组探索性合并的模型，证据不足则保留原组",
+                 "suggest": "仅提出建议，保持原组", "forbid": "禁止调整"}[self.mode]
+        return (f"分组权限（来源记录 {self.source_index + 1}）{label}。范围 {', '.join(self.allowed_groups) or '无调整'}。"
+                f"受保护组 {', '.join(self.protected_groups) or '其余各组'}。条件 {self.condition or '无'}")
 
 
-def classify_group_requirement(text: str) -> str:
-    """从用户原文识别保留、合并或重命名分组的要求。
-
-    - 否定式（"不合并"）优先判为 independent，避免把"不要合并"误读成合并要求；
-    - 空文本或未表达分组偏好时返回空串。
-    """
-    compact = re.sub(r"\s+", "", text or "").casefold()
-    if not compact:
-        return ""
-    preserve_labels = re.sub(r"\s+", "", _PRESERVE_LABEL_PATTERN).casefold() in compact
-    explicit_independent = (
-        any(re.sub(r"\s+", "", pattern).casefold() in compact for pattern in _INDEPENDENT_GROUP_PATTERNS)
-        or re.search(r"(?:保持|保留)[^。；;\n]{0,12}(?:分组|组别|等级)[^。；;\n]{0,4}独立|(?:各|所有|每|五|5)组独立|donot(?:merge|combine)", compact)
-    )
-    if explicit_independent or re.search(r"(?:恢复|保留|保持|按)原(?:始)?分组|(?:不要|禁止|不得|取消)(?:合并|改名|重命名)", compact):
-        return "independent"
-    if preserve_labels and not re.search(r"(?:将|把|merge\s+).{1,30}(?:合并|merge)", text, re.I):
-        return "independent"
-    if any(re.sub(r"\s+", "", pattern).casefold() in compact for pattern in _MERGE_GROUP_PATTERNS):
-        return "merge"
-    clauses = re.split(r"[。；;.!?！？\n]", text or "")
-    if any(re.search(r"(?:合并|合组).{0,24}(?:分析组|分组|等级|组别|一组)|"
-                     r"(?:组别|等级|两组|分组).{0,24}合并|"
-                     r"(?:和|与|及|、|&).{1,20}合并|(?:merge|combine)\s+.+?\s+(?:and|with)\s+|"
-                     r"合并\s*[A-Za-z0-9_.-]+\s*(?:和|与|及|、|&)\s*[A-Za-z0-9_.-]+",
-                     clause, re.I) for clause in clauses):
-        return "merge"
-    if re.search(r"重命名|改名|改称|更名|rename\b", text, re.I):
-        return "rename"
-    return ""
+class ObjectiveEvidence(BaseModel, extra="forbid"):
+    objective: str = Field(min_length=1, pattern=r"\S")
+    artifact_type: str = Field(min_length=1, description="Exact output artifact_type of this step from tool_catalog")
 
 
 class EvidenceRef(BaseModel):
@@ -141,6 +124,7 @@ def supervised_models(tools):
 
 
 class SupervisedScope(BaseModel):
+    permission: GroupPermission | None = None
     include_pls_da: bool = True
     opls_da_mode: Literal["all_pairs", "selected_pairs", "none"] = "all_pairs"
     selected_pairs: List[tuple[str, str]] = Field(default_factory=list)
@@ -177,6 +161,8 @@ class SupervisedScope(BaseModel):
     def review_lines(self, tools):
         models = supervised_models(tools)
         lines = []
+        if self.permission:
+            lines.append(self.permission.review())
         if "all_groups" in models:
             lines.append("**PLS-DA** 全部生物组")
         if "all_groups" in models and self.group_mapping:
@@ -239,6 +225,7 @@ class PlanStep(BaseModel):
     tool_parameters: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     selected_output_tool: str | None = None
     supervised_scope: SupervisedScope | None = None
+    objective_evidence: list[ObjectiveEvidence] = Field(default_factory=list)
     quality_check: str = ""
     input_contract: ArtifactContract = Field(default_factory=ArtifactContract)
     output_contract: ArtifactContract = Field(default_factory=ArtifactContract)
@@ -344,7 +331,7 @@ class PlanDocument(BaseModel):
     risks: List[str] = Field(default_factory=list)
     assumptions: List[str] = Field(default_factory=list)
     references: List[str] = Field(default_factory=list)
-    group_design_policy: Literal["", "preserve_input", "explicit_user_defined"] = "preserve_input"
+    group_design_policy: Literal["", "preserve_input", "explicit_user_defined", "conditional"] = "preserve_input"
     plan_version: int = Field(default=1, ge=1)
     tool_selection_version: int = Field(default=0, ge=0, le=2)
 
@@ -380,6 +367,14 @@ class PlanDocument(BaseModel):
                 allow_replacement=s.allow_replacement, selected_output_tool=s.selected_output_tool,
             )
             md.append(f"- {selection}")
+            if s.tool_parameters:
+                from plan.type_repair import find_entry
+                for tool, options in s.tool_parameters.items():
+                    dispatch = (find_entry(None, tool) or {}).get("dispatch") or {}
+                    chosen = [f"{k}={options[k]}" for k in dispatch.get("selector_parameters", ()) if k in options]
+                    if chosen:
+                        md.append(f"- {tool} " + ", ".join(chosen))
+            md.extend(f"- {e.objective} → {e.artifact_type}" for e in s.objective_evidence)
             scope = s.supervised_scope or SupervisedScope()
             md.extend(f"- {line}" for line in scope.review_lines(s.tools))
             md.append(f"- **阶段**: {s.stage}")
@@ -446,11 +441,23 @@ class LightweightPlanStep(BaseModel):
     phase: str = ""
     reason: str = ""
     tool_candidates: List[str] = Field(default_factory=list)
+    selectors: dict[str, str] = Field(default_factory=dict, description="Only registered dispatch when fields for a single method, if needed to produce the requested evidence")
     depends_on: List[int] = Field(default_factory=list)
     mode: ExecutionMode = "sequential"
     allow_replacement: bool = Field(default=False, strict=True, description="失败后是否允许 B 寻找计划外的等效工具")
     selected_output_tool: str | None = None
     supervised_scope: SupervisedScope | None = None
+    objective_evidence: list[ObjectiveEvidence] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def registered_selectors(self):
+        if self.selectors:
+            from plan.type_repair import find_entry
+            entry = (find_entry(None, self.tool_candidates[0]) or {}) if len(self.tool_candidates) == 1 else {}
+            allowed = (entry.get("dispatch") or {}).get("selector_parameters", [])
+            if set(self.selectors) - set(allowed):
+                raise ValueError(f"selectors require a single method and registered dispatch keys {allowed}")
+        return self
 
 
 def load_historical_plan_readonly(path_or_dict):
@@ -467,6 +474,7 @@ def load_historical_plan_readonly(path_or_dict):
 
 
 class LightweightRoute(BaseModel):
+    limitations: list[str] = Field(default_factory=list)
     goal: str
     constraints: List[str] = Field(default_factory=list)
     steps: List[LightweightPlanStep] = Field(min_length=1)

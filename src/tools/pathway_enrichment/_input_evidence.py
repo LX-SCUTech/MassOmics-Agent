@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.annotation_contracts import normalize_annotations, structure_identities
+from src.annotation_contracts import normalize_annotations, structure_identities, structure_resolution
 from src.measurement_provenance import load_feature_views
 from src.result_tables import StatisticsAnnotationJoin, join_statistics_annotations, resolve_result_table
 from src.table_contracts import column_key, read_table, read_table_header, validate_feature_keys
@@ -324,14 +324,11 @@ def prepare_pathway_input(input_dir, annotation_candidates_dir, output_dir, *,
         group = grouped.get((row.feature_namespace, row.feature_id))
         if group is None or group.empty:
             continue
-        identities = group.structure_identity_key.dropna().unique()
-        if len(identities) != 1 or group.structure_identity_key.isna().any():
+        identity, _ = structure_resolution(group.structure_identity_key)
+        if not identity or identity in mapping_evidence.get("ambiguous_structures", {}):
             excluded += 1
             continue
-        if identities[0] in mapping_evidence.get("ambiguous_structures", {}):
-            excluded += 1
-            continue
-        full.at[index, "InChIKey"] = identities[0]
+        full.at[index, "InChIKey"] = identity
         for name, aliases in _MAPPING_ALIASES.items():
             columns = [c for c in group if _column_token(c) in aliases]
             values = {_candidate_id(v, name, column) for column in columns for v in group[column].dropna()}
@@ -435,7 +432,7 @@ def database_compound_sets(frame, id_column, output_dir, observed_universe=None)
 
 def write_pathway_mapping_audit(frame, id_column, output_dir, path2compounds, *,
                                 observed_universe=None, min_gs=1, max_gs=1000000, reactome=None,
-                                pathway_resource=None):
+                                pathway_resource=None, ora_sets=None):
     """Audit feature/candidate multiplicity separately from the unique ORA count."""
     mapped = frame.dropna(subset=[id_column, "InChIKey"]).copy()
     mapped[id_column] = mapped[id_column].map(lambda v: compound_key(v, id_column))
@@ -467,6 +464,10 @@ def write_pathway_mapping_audit(frame, id_column, output_dir, path2compounds, *,
             audit.update(tested)
     if reactome:
         audit["reactome_resource"] = reactome
+    if ora_sets is not None:
+        from scipy.stats import hypergeom
+        if ora_sets != (universe, set(query)):
+            raise ValueError("ORA and mapping audit must use the same compound sets")
     rows, da = [], []
     for pathway, compounds in sorted(path2compounds.items()):
         members = compounds & universe
@@ -479,6 +480,12 @@ def write_pathway_mapping_audit(frame, id_column, output_dir, path2compounds, *,
                      "hits_unique_identities": int(hits.InChIKey.nunique()),
                      "background_unique_identities": int(mapped.loc[
                          mapped[id_column].isin(members), "InChIKey"].nunique())})
+        if ora_sets is not None:
+            size, draws = len(members), len(query)
+            overlap = sorted(members.intersection(query))
+            rows[-1].update(hit_compounds=";".join(overlap), background_compounds=size,
+                            query_hits=len(overlap), minimum_raw_p=float(hypergeom.sf(
+                                min(size, draws) - 1, len(universe), size, draws)))
         pid = rows[-1]["pathway_id"]
         if scope:
             rows[-1]["impact_key"] = impact_key(scope, pid, members)
@@ -493,6 +500,10 @@ def write_pathway_mapping_audit(frame, id_column, output_dir, path2compounds, *,
                                n_missing=counts["missing"], da_score=(counts["up"] - counts["down"]) / total))
     columns = ["pathway_id", "hits_rows", "hits_candidate_rows", "hits_unique_identities",
                "background_unique_identities"]
+    if ora_sets is not None:
+        columns.extend(["hit_compounds", "background_compounds", "query_hits", "minimum_raw_p"])
+        audit["ora_bound"] = {"eligible_pathways": len(rows), "method": "one-sided hypergeometric",
+                              "minimum_raw_p": min((r["minimum_raw_p"] for r in rows), default=None)}
     if scope:
         columns.append("impact_key")
     da_path = Path(output_dir) / "pathway_da_scores.csv"

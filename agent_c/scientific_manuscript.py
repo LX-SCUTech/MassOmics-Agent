@@ -70,7 +70,7 @@ Cite every accepted figure explicitly as Figure N in the text. For each one also
 [[Figure N]] at its discussion point, followed by a separate short factual caption beginning Figure N.
 Use one plain caption line per figure. For table-rendered matrices describe the measured axes and any
 recorded transformation, without inventing a feature selection. For other heatmaps label displayed and selected counts separately,
-then state the recorded ranking, sort order and row transformation. Never exchange their counts.
+then state ranking, order and display_steps in sequence. Row Z-scores compare samples within each feature only.
 For a paginated heatmap use features for the first page and total_selected for selection. Cite the same
 figure only once in a marker. Mention the figure collection (图册) and page 1/N, replacing N with page_count in the caption.
 collection_features is the number across all pages. Never claim complete coverage for a subset.
@@ -132,12 +132,55 @@ def _caption_count(text, labels):
     return list(dict.fromkeys(values))
 
 
+_REFERENCE_LIST = re.compile(r"[\[［【]\s*(L\d+(?:\s*[,，、;；]\s*L\d+)*)\s*[\]］】]", re.I)
+_REFERENCE_TOKEN = re.compile(
+    r"(?im)^(?:#{1,6}\s*)?(?:references|bibliography|参考文献)\s*[:：]?\s*$|"
+    r"[\[［【]\s*(?:L\s*\d+[^\]］】\n]*|\d+(?:\s*[,，、;–—-]\s*\d+)*|\^\d+|L[-_]?\d+|L[?X]+)\s*[\]］】]"
+    r"|\b(?:doi\s*:\s*|https?://doi.org/)?10\.\d{4,9}/[^\s，。]+|\bPM(?:ID|CID)\s*:\s*(?:PMC)?\d+")
+
+
 def _citation_issues(text, facts):
+    allowed = {ref["id"] for ref in facts.get("references", [])}
+    options = ", ".join(f"[{key}]" for key in sorted(allowed)) or "none supplied"
+    issues = []
+    for match in _REFERENCE_TOKEN.finditer(text):
+        token = match[0]
+        canonical = _CITATION.fullmatch(token)
+        if canonical and canonical[1] in allowed:
+            continue
+        if re.fullmatch(r"\[\d+\]", token):
+            if re.search(r"(?<![A-Za-z0-9_])(?:[tpuwxc]|PC|LV|VIP|comp)$", text[:match.start()], re.I):
+                continue
+            if text[match.end():].startswith("(") or text[:match.start()].endswith("`"):
+                continue
+        line = text.count("\n", 0, match.start()) + 1
+        column = match.start() - text.rfind("\n", 0, match.start())
+        issues.append(f"Line {line}, column {column}: {token!r} is not a supplied inline citation. "
+                      f"Use separate [L#] IDs from {options}. Omit the bibliography and unsupported claims.")
+    return issues
+
+
+def _normalize_citation_lists(text, facts):
     available = {ref["id"] for ref in facts.get("references", [])}
-    if set(_CITATION.findall(text)) - available or re.search(
-            r"(?im)^#{1,6}\s*(?:references|bibliography|参考文献)\s*$|\[(?:\d+|L\d+[,， –-].*?)\]", text):
-        return ["Use only supplied [L1] style reference IDs and omit the bibliography."]
-    return []
+
+    def replace(match):
+        ids = re.findall(r"L\d+", match[1].upper())
+        if set(ids) <= available:
+            return " ".join(f"[{key}]" for key in dict.fromkeys(ids))
+        return match[0]
+
+    return _REFERENCE_LIST.sub(replace, text)
+
+
+def _save_draft_diagnostic(out, attempt, text, issues):
+    """Keep failed drafts and their checks inside this C run for diagnosis."""
+    directory = Path(out) / "report_drafts"
+    directory.mkdir(parents=True, exist_ok=True)
+    draft_path = directory / f"attempt_{attempt:02d}.md"
+    draft_path.write_text(text.rstrip() + "\n", encoding="utf-8")
+    return {"draft": str(draft_path),
+            "sha256": hashlib.sha256(draft_path.read_bytes()).hexdigest(),
+            "issues": list(issues)}
 
 
 def _caption(text, fid):
@@ -252,6 +295,14 @@ def _count_issues(text, facts):
     records = [row for section in ("models", "statistics", "annotations", "pathways")
                for row in facts.get(section, [])]
     issues = []
+    coverage = {(r['selected'], r['annotated_selected']) for item in facts.get('annotations', [])
+                for r in item.get('comparisons', []) if r.get('selected') and r.get('annotated_selected') is not None}
+    if len(coverage) == 1:
+        total, hits = coverage.pop()
+        for claim in re.finditer(r'(?:差异特征|联合入选特征|selected features)[^。；\n]{0,12}?'
+                                 r'(?:注释率|注释覆盖率|annotation coverage)\s*[为是=:：]*\s*(\d+(?:\.\d+)?)\s*[%％]', text, re.I):
+            if abs(float(claim[1]) - 100 * hits / total) > .5 * 10 ** -len(claim[1].partition('.')[2]) + 1e-9:
+                issues.append(f"{claim[0]} 与总体交集 {hits}/{total} 不一致。展示子集不可用于总体覆盖率。")
     for key, label in _COUNT_LABELS.items():
         for sentence in re.split(r"(?<=[。.!?！？;；])|\n", text):
             claims = re.findall(rf"(?:{label})\s*[:：=为是（(]*\s*(\d+)|"
@@ -291,7 +342,10 @@ def _count_issues(text, facts):
 
 
 def _blocking_issues(text, facts):
-    return _citation_issues(text, facts) + _caption_issues(text, facts["figures"]) + _count_issues(text, facts)
+    from agent_c.figure_interpretation_advisories import model_value_issues
+
+    return (_citation_issues(text, facts) + _caption_issues(text, facts["figures"]) + _count_issues(text, facts)
+            + model_value_issues(text, facts["figures"], facts.get("models", [])))
 
 
 def _advisories(text, facts):
@@ -305,7 +359,7 @@ def _advisories(text, facts):
     # checks and never modify the manuscript text.
     figure_facts = facts.get("figure_facts") or facts.get("figures") or []
     issues.extend(collect_figure_interpretation_advisories(figure_facts, text))
-    issues.extend(check_figure_percentages(text, figure_facts))
+    issues.extend(check_figure_percentages(text, figure_facts, facts.get("models", [])))
     if re.search(r"(?<![\d.])0\s*[/／]\s*0(?![\d.])", text):
         issues.append("Presentation suggestion: omit 0/0 and state unavailable counts in prose only if relevant.")
     required = {item["figure_id"] for item in facts["figures"]}
@@ -500,6 +554,7 @@ def write_manuscript(client, facts, out, language, *, warnings=None, report=None
                 continue
             text = sanitize_user_text(text)
             text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+            text = _normalize_citation_lists(text, facts)
             draft_attempt = n
             draft_language, section_issues = _check_sections(text, language)
             blocking = _blocking_issues(text, facts) + section_issues
@@ -520,7 +575,10 @@ def write_manuscript(client, facts, out, language, *, warnings=None, report=None
             first_review = False
             latest = (text, draft_attempt, review, advisories)
         issues = blocking + advisories + review.get("issues", [])
-        history.append({"attempt": n, "draft_attempt": draft_attempt, "issues": issues, "model_review": review})
+        diagnostic = _save_draft_diagnostic(out, n, text, issues) if issues else None
+        history.append({"attempt": n, "draft_attempt": draft_attempt, "issues": issues,
+                        "model_review": review, "diagnostic": diagnostic})
+        (out / "report_review.json").write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
         review_only = not issues and review["status"] == "unavailable"
         if review_only:
             continue
@@ -536,7 +594,8 @@ def write_manuscript(client, facts, out, language, *, warnings=None, report=None
                                        "errors and improve explanations, structure and clarity where warranted. "
                                        "Do not add any feedback item to the evidence or present it as a fact. "
                                        "Recheck the whole manuscript after editing.\n" + "\n".join(issues))}]
-    (out / "report_review.json").write_text(json.dumps(history, ensure_ascii=False, indent=2))
+    if not latest and not (out / "report_review.json").exists():
+        (out / "report_review.json").write_text(json.dumps(history, ensure_ascii=False, indent=2))
     if not latest:
         raise ValueError("No complete manuscript passed the required checks. See report_review.json.")
     complete, draft_attempt, review, advisories = latest

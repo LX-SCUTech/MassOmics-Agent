@@ -52,10 +52,13 @@ def selection(files):
     check(len(chosen) == len(set(chosen)) == evidence["n_selected"] and set(chosen) <= ids,
           "selected feature IDs")
     check(evidence["n_features_tested"] + evidence["n_untestable"] == len(ids), "tested count")
-    keys = ("test_method", "group_order", "effect_direction", "comparison_samples", "comparison_group_sizes", "n_features_total", "n_features_tested",
+    keys = ("test_method", "group_order", "group_mapping", "sample_groups", "effect_direction", "comparison_samples", "comparison_group_sizes", "n_features_total", "n_features_tested",
             "n_significant", "n_selected", "n_untestable", "use_fc_threshold", "fc_definition",
             "use_fdr", "fdr_method", "selection_rule", "transform_method")
     result = {k: evidence[k] for k in keys if k in evidence}
+    if evidence.get("contrast_id"):
+        check(selected.get("contrast_id") in (None, evidence["contrast_id"]), "selection comparison")
+        result["contrast_id"] = evidence["contrast_id"]
     if evidence.get("fc_definition") in {"log2_mean_ratio", "difference_of_transformed_means"}:
         field = next((k for k in ("effect_size", "fc", "log2fc") if k in full["columns"]), None)
         if field:
@@ -364,6 +367,11 @@ def _supervised(files, call, membership):
     declared = call["groups"]
     check(not declared or set(groups.values()) == set(declared), "model group membership")
     model.update(groups=declared or list(dict.fromkeys(groups.values())), sample_groups=groups)
+    if mapping:
+        model["group_mapping"] = mapping
+        if call.get("original_contrast_id"):
+            model.update(exploratory=True, original_contrast_id=call["original_contrast_id"],
+                         limitation="Post hoc pooled model. Internal validation does not establish equivalence or external validity.")
     if "comp1" in score["columns"]:
         model["validation"] = _validation(files)
     return model
@@ -448,6 +456,13 @@ def _pathways(files, call):
             item = only(companion, name)
             record[field] = item["id"]
             record["sources"].append(item["id"])
+    if record.get("mapping_table"):
+        mapping = next(f for f in files if f["id"] == record["mapping_table"])
+        coverage = [{k: v for k, v in r.items() if k in {"pathway_id", "hits_unique_identities",
+                     "background_unique_identities", "hit_compounds", "query_hits", "background_compounds",
+                     "minimum_raw_p"}} for r in rows(mapping)]
+        record["descriptive_mapping"] = {"pathways": len(coverage), "preview": coverage[:20],
+                                         "scope": "size-filtered coverage, not significant enrichment"}
     if valid_zero:
         evidence = only([value for key, value in metrics.items()
                          if key.endswith("_zero_evidence") and isinstance(value, dict)], "zero-hit evidence")
@@ -592,8 +607,57 @@ def build_facts(inventory, *, goal_text="", original_goal="", user_description="
                 annotation.update(ms2_features=len(ids), matched_ms2_features=len(ids.intersection(key for _, key in counts)))
                 annotation["sources"].append(spectra[0]["id"])
             facts["annotations"].append(annotation)
+    from agent_c.sample_relationships import relationships
+    relationships(inventory, facts, catalog)
+    _feature_coverage(facts, catalog)
     _pair_impacts(facts, catalog, topology)
     return facts
+
+
+def _feature_coverage(facts, catalog):
+    """Join verified inventories only within the same feature and comparison scope."""
+    from src.annotation_contracts import structure_identities, structure_resolution
+    from src.table_contracts import read_table
+
+    for annotation in facts["annotations"]:
+        item = catalog[annotation["sources"][0]]
+        ns = item.get("namespace")
+        if not ns or "candidate_rows" not in annotation:
+            continue
+        candidates = read_table(item["path"])
+        identities = structure_identities(candidates)
+        resolved = {fid for fid, keys in identities.groupby(candidates.feature_id)
+                    if structure_resolution(keys)[0]}
+        annotation["unique_structure_features"] = len(resolved)
+        annotated = set(candidates.feature_id)
+        related = [i for i in catalog.values() if i.get("namespace") == ns]
+        for stats in facts["statistics"]:
+            sources = [catalog[key] for key in stats.get("sources", []) if key in catalog]
+            full = [i for i in sources if has_kind(i, "statistics_full") and i.get("namespace") == ns]
+            chosen = [i for i in sources if has_kind(i, "statistics_significant") and i.get("namespace") == ns]
+            if len(full) != 1 or len(chosen) != 1:
+                continue
+            contrast = chosen[0].get("contrast_id")
+            if item.get("contrast_id") and item["contrast_id"] != contrast:
+                continue
+            if "contrast_id" in candidates and set(candidates.contrast_id.dropna()) - {contrast}:
+                continue
+            selected = {r["feature_id"] for r in rows(chosen[0])}
+            analyzed = {r["feature_id"] for r in rows(full[0])}
+            block = dict(contrast_id=contrast, statistics_owner=stats["owner"],
+                         sources=[full[0]["id"], chosen[0]["id"], item["id"]],
+                         analyzed=len(analyzed), selected=len(selected), annotated_selected=len(selected & annotated),
+                         unique_structure_selected=len(selected & resolved))
+            if selected:
+                block["annotated_selected_fraction"] = block["annotated_selected"] / len(selected)
+            for kind, field in (("ms1_full", "detected"), ("ms2_paired", "ms2")):
+                matches = [i for i in related if has_kind(i, kind) and "feature_id" in i.get("columns", [])]
+                if len(matches) == 1:
+                    ids = {r["feature_id"] for r in rows(matches[0])}
+                    block[field] = len(ids)
+                    block[field + "_in_statistics"] = len(ids & analyzed)
+                    block["sources"].append(matches[0]["id"])
+            annotation.setdefault("comparisons", []).append(block)
 
 
 def write_snapshot(out, facts):

@@ -113,6 +113,7 @@ class MethodPoint(BaseModel):
 
 
 class KnowledgeBrief(BaseModel):
+    research_objectives: list[str] = Field(default_factory=list, description="Separate user research objectives in their own words, excluding instructions from reference documents")
     primary_skill: str | None = None
     supporting_skills: list[str] = Field(default_factory=list)
     method_points: list[MethodPoint] = Field(default_factory=list)

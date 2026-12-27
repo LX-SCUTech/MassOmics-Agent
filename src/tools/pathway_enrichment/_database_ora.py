@@ -75,6 +75,19 @@ def _extract_kegg_ids(df: pd.DataFrame, col: str) -> list[str]:
     return ids
 
 
+def needs_annotation(path, database):
+    """Use the actual single-input resolvers. Preserve ambiguity errors for B."""
+    frame = normalize_annotations(read_table(path), require_id=False)
+    if database == "kegg":
+        column = _detect_kegg_column(frame)
+        return column is None or not _extract_kegg_ids(frame, column)
+    if database == "biocyc" and not biocyc_columns(frame):
+        return True
+    resolvers = {"hmdb": _resolve_hmdb_ids,
+                 "biocyc": _resolve_biocyc_ids, "reactome": _resolve_reactome_ids}
+    return not resolvers[database](frame)[0]
+
+
 def _detect_precursor_mz_column(df: pd.DataFrame) -> str | None:
     """Locate measured query-ion m/z, never reference-library or molecular-formula mass."""
     columns = {str(column).strip().casefold(): column for column in df.columns}
@@ -377,6 +390,7 @@ def _run_ora_enricher(compound_ids: list[str], mapping_tsv: str,
         write_pathway_mapping_audit(evidence_frame, id_column, directory, pathways,
                                     observed_universe=background_ids, min_gs=min_gs,
                                     max_gs=max_gs, reactome=reactome,
+                                    ora_sets=(set(background_ids), set(query_ids)),
                                     pathway_resource=reactome or mapping_audit(mapping_tsv))
     empty_input = audit.pop("empty_reason", None)
     if require_mapped_query and empty_input == "no_mapping_match":

@@ -24,9 +24,10 @@ from src.run_directories import create_run_directory, existing_run_directory  # 
 from src.runtime_identity import RuntimeCapabilityError, pinned_runtime, producer_version  # noqa: E402
 
 
+from agent_b.plan_facts import seed_completed_steps as _seed_completed_steps  # noqa: E402
 from plan.confirmation import (  # noqa: E402
     CONFIRMED_PLAN, LEGACY_PLAN_FILES, PLAN_CONFIRMATION, plan_fingerprint, save_confirmed_document,
-    verify_confirmation,
+    verify_confirmation, execution_fingerprint,
 )
 
 
@@ -244,49 +245,6 @@ def _step_failure_matches_current_code(row: dict[str, Any], tool_name: str) -> b
     return (not current) or (recorded == current)
 
 
-def _seed_completed_steps(prepared: dict[str, Any], seed_root: Path, seed_final: dict[str, Any]) -> set[int]:
-    """Identify steps from a prior run whose dependencies match and succeeded."""
-    seed_confirmed_path = seed_root / CONFIRMED_PLAN
-    seed_deps: dict[int, Any] = {}
-    if seed_confirmed_path.is_file():
-        try:
-            seed_confirmed = json.loads(seed_confirmed_path.read_text(encoding="utf-8"))
-            for item in seed_confirmed.get("steps") or []:
-                if isinstance(item, dict) and item.get("step_number") is not None:
-                    seed_deps[int(item["step_number"])] = list(item.get("depends_on") or [])
-        except (OSError, ValueError, TypeError):
-            seed_deps = {}
-    seed_facts = {
-        int(step["step_number"]): step
-        for step in seed_final.get("steps") or []
-        if isinstance(step, dict) and step.get("step_number") is not None
-    }
-    eligible: set[int] = set()
-    for step in prepared.get("steps") or []:
-        if not isinstance(step, dict) or step.get("step_number") is None:
-            continue
-        number = int(step["step_number"])
-        if number in seed_deps and seed_deps[number] != list(step.get("depends_on") or []):
-            continue
-        fact = seed_facts.get(number)
-        if not fact:
-            continue
-        invocations = fact.get("invocations") if fact.get("expected_invocations", True) else None
-        if invocations:
-            expected = fact.get("expected_invocations") or list(invocations)
-            if expected and all((invocations.get(k) or {}).get("status") == "success" for k in expected):
-                eligible.add(number)
-            continue
-        receipts = fact.get("tool_receipts") or {}
-        tools = list(step.get("tools") or [])
-        if receipts and any((receipts.get(t) or {}).get("status") == "success" for t in tools):
-            eligible.add(number)
-            continue
-        if (fact.get("execution") or {}).get("status") == "success":
-            eligible.add(number)
-    return eligible
-
-
 def _copy_seeded_step_facts(target_root: Path, seed_root: Path, seed_final: dict[str, Any],
                             all_stages, pending_stages) -> None:
     """Copy verified reused step receipts into the new run's plan_final.json read-only from seed_root."""
@@ -368,7 +326,8 @@ def _prime_completed_artifacts(stages, completed: set[int], final_plan: dict[str
                     or invalid_sources.intersection(stage.extra.get("dependency_sources", [])))
         invocations = fact.get("invocations") if fact.get("expected_invocations", True) else None
         if invocations and run_dir and stage.extra.get("submodule") == "supervised":
-            reused, changed = prime_models(stage, fact, manifest, run_dir, affected=affected)
+            reused, changed = prime_models(stage, fact, manifest, run_dir,
+                                           affected=affected or (seed_mode and number not in completed))
             invalidated |= changed
             if reused:
                 continue
@@ -528,6 +487,9 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
     registry = get_tool_registry()
 
     def decide(context):
+        if "group_review" in context:
+            from agent_b.group_review import review
+            return review(agent, context["group_review"])
         tool = str(context.get("tool_name") or "")
         info = registry.get(tool) or {}
         attempted = set(map(str, context.get("attempted_tool_names") or []))
@@ -643,7 +605,7 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
             state["step"]["tool_choice"] = (
                 "必须明确填写 tool_name。从候选中选择当前工具用 execute，选择其他工具用 switch_tool。")
         state["step"]["pending_steps"] = context.get("pending_steps") or []
-        state["step"]["mode"] = context.get("massomics_mode")
+        state["step"].update(mode=context.get("massomics_mode"), scheduled_tools=context.get("scheduled_tools", []))
         state["step"]["allow_replacement"] = context.get("allow_replacement", False)
         from src.artifact_manifest import missing_step_artifacts
 
@@ -680,7 +642,9 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                 {**row, "effective_parameters": _route_options(tool, row["effective_parameters"], registry=registry)}
                 for row in reusable]
             state["step"]["pending_comparisons"] = context["pending_comparisons"]
+        rechecked = False
         for _ in range(20):
+            state["executor_owned_parameters"] = sorted(managed_parameters.difference(state["ambiguous_inputs"]))
             options = state["current_parameters"]
             contract["missing_required_parameters"] = [
                 key for key in contract["required"]
@@ -706,6 +670,10 @@ def _build_step_decision_callback(run_dir: str, *, enabled: bool,
                 state["last_result"] = {"issues": [f"{action.action} requires a nonempty reason，请说明依据"]}
                 continue
             if action.action == "request_replan":
+                if not rechecked and context.get("scheduled_tools") and not missing and not context.get("last_result"):
+                    rechecked = True
+                    state["last_result"] = {"issues": [f"核对 step.scheduled_tools。仅说明 {tool} 自身无法完成的职责及依据，其他分支独立执行。"]}
+                    continue
                 return {"action": action.action, "reason": action.reason}
             if action.action == "inspect_data":
                 requested_path = next((action.parameters.get(key) for key in
@@ -1079,7 +1047,7 @@ def _read_route(root, requested):
             or not step.get("step_number") for step in document["steps"]):
         raise ValueError("仅支持包含 goal、steps 和明确工具的执行计划，旧方案只读")
     require_current_route(document)
-    fingerprint = verify_confirmation(root, document) if saved else plan_fingerprint(document)
+    fingerprint = execution_fingerprint(root, document, saved=saved)
     final_path = root / "plan_final.json"
     final = None
     if final_path.exists():
